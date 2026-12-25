@@ -1,9 +1,10 @@
+//go:build integration
+
 package driver_test
 
 import (
 	"context"
 	"maps"
-	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -15,55 +16,13 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// readsCluster is a fakerados cluster whose pools record the steps of each
-// read op they run, by object name.
-type readsCluster struct {
-	*fakerados.Cluster
-	mu    sync.Mutex
-	reads map[string][][]radosclient.Step
-}
-
-func (c *readsCluster) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
-	p, err := c.Cluster.Pool(ctx, pool, namespace)
-	if err != nil {
-		return nil, err
-	}
-	return &readsPool{Pool: p, c: c}, nil
-}
-
-// biGets decodes the bi_get request of each read op run on oid, in order.
-func (c *readsCluster) biGets(oid string) []rgwcls.BIGetOp {
-	GinkgoHelper()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var out []rgwcls.BIGetOp
-	for _, steps := range c.reads[oid] {
-		Expect(steps).To(HaveLen(1), "bi_get is a read op of its own, rgw_rados.cc:9487-9502 at v19.2.7")
-		x := execStep(steps[0])
-		Expect(x.Method).To(Equal("bi_get"))
-		d := denc.NewDecoder(x.In)
-		out = append(out, rgwcls.DecodeBIGetOp(d))
-		Expect(d.Err()).NotTo(HaveOccurred())
-	}
-	return out
-}
-
-type readsPool struct {
-	radosclient.Pool
-	c *readsCluster
-}
-
-func (p *readsPool) Read(ctx context.Context, oid string, op *radosclient.ReadOp, flags radosclient.OpFlags) (uint64, error) {
-	p.c.mu.Lock()
-	p.c.reads[oid] = append(p.c.reads[oid], op.Steps())
-	p.c.mu.Unlock()
-	return p.Pool.Read(ctx, oid, op, flags)
-}
-
-var _ = Describe("the OLH index operations", func() {
+var _ = Describe("the OLH index operations", cephtest.CheckCluster, func() {
 	const (
 		bucketID = "zone-ceph-objectstore.4156.1"
 		// tag ends in a NUL, which the requests carry whole, as
@@ -71,8 +30,7 @@ var _ = Describe("the OLH index operations", func() {
 		tag = "olhtag-olhtag-olhtag-olhtag\x00"
 	)
 	var (
-		c   *fakerados.Cluster
-		rc  *readsCluster
+		c   *site
 		s   *driver.Store
 		rec *op.BucketRecord
 		oid string
@@ -81,20 +39,33 @@ var _ = Describe("the OLH index operations", func() {
 	open := func(ctx context.Context, release denc.Release) {
 		GinkgoHelper()
 		var err error
-		s, err = driver.Open(ctx, rc, conf(nil), driver.Options{Release: &release})
+		s, err = openOn(ctx, c, nil, driver.Options{Release: &release})
 		Expect(err).NotTo(HaveOccurred())
 		s.SetReshardWaitForTest(time.Millisecond)
 		idx = s.NewOLHIndexForTest(rec, meta.ObjKey{Name: "k"})
 	}
 	BeforeEach(func(ctx SpecContext) {
-		c = newIndexCluster()
-		rc = &readsCluster{Cluster: c, reads: map[string][][]radosclient.Step{}}
+		c = newIndexSite(ctx)
 		rec = testBucket(bucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
 		oid = indexShardOID(rec, "k")
-		open(ctx, denc.Squid)
+		open(ctx, cephlink.Release())
 	})
+	// biGets decodes the bi_get request of each read op sent to oid, in order.
+	biGets := func(oid string) []rgwcls.BIGetOp {
+		GinkgoHelper()
+		var out []rgwcls.BIGetOp
+		for _, read := range c.ReadsOf(rookIndexPool, "", oid) {
+			Expect(read.Steps()).To(HaveLen(1), "bi_get is a read op of its own, rgw_rados.cc:9487-9502 at v19.2.7")
+			x := execStep(read.Steps()[0])
+			Expect(x.Method).To(Equal("bi_get"))
+			d := denc.NewDecoder(x.In)
+			out = append(out, rgwcls.DecodeBIGetOp(d))
+			Expect(d.Err()).NotTo(HaveOccurred())
+		}
+		return out
+	}
 	trace := func() []string { return []string{s.Zone().ID + ":plain:" + bucketID} }
 	// head is the OLH head of k as get_obj_state reads it, its olh.idtag idTag.
 	head := func(idTag string) *op.ObjectState {
@@ -116,7 +87,7 @@ var _ = Describe("the OLH index operations", func() {
 	}
 	// guarded checks that w is assert_exists, the reshard guard and one call
 	// of method, and returns that call's input.
-	guarded := func(w fakerados.RecordedWrite, method string) []byte {
+	guarded := func(w cephstate.Sent, method string) []byte {
 		GinkgoHelper()
 		steps := w.Steps()
 		Expect(steps).To(HaveLen(3))
@@ -134,7 +105,7 @@ var _ = Describe("the OLH index operations", func() {
 		seedShards(c, next)
 		nextOID := indexShardOID(next, "k")
 		Expect(nextOID).NotTo(Equal(oid))
-		maps.Copy(c.Object(rookIndexPool, "", nextOID).Omap, c.Object(rookIndexPool, "", oid).Omap)
+		c.Edit(rookIndexPool, "", nextOID, func(o *cephstate.Object) { o.Omap = c.Object(rookIndexPool, "", oid).Omap })
 		seedRecordInstance(c, next)
 		c.Remove(rookIndexPool, "", oid)
 		return nextOID
@@ -177,8 +148,8 @@ var _ = Describe("the OLH index operations", func() {
 				Expect(e.Epoch).To(BeEquivalentTo(2), "epoch 0 lets the class take the next, 2 for a name's first")
 				Expect(e.Tag).To(Equal(tag))
 			},
-			Entry("a version on Squid", denc.Squid, false),
-			Entry("a delete marker on Tentacle", denc.Tentacle, true),
+			Entry("a version on Squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("a delete marker on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 
 		It("sends the epoch its caller gives", func(ctx SpecContext) {
@@ -246,7 +217,7 @@ var _ = Describe("the OLH index operations", func() {
 					OLHTag: tag, ZonesTrace: trace(),
 				}
 				in := guarded(c.LastWrite(rookIndexPool, "", oid), "bucket_unlink_instance")
-				Expect(in).To(Equal(encodeAt(want, denc.Squid)), "rgw_rados.cc:8814-8818 and :8207-8216 at v19.2.7")
+				Expect(in).To(Equal(encodeAt(want, cephlink.Release())), "rgw_rados.cc:8814-8818 and :8207-8216 at v19.2.7")
 				Expect(execIn(c.LastWrite(rookIndexPool, "", oid), 2, "bucket_unlink_instance", rgwcls.DecodeUnlinkInstanceOp)).To(Equal(want))
 
 				e, err := idx.GetOLH(ctx, head(tag))
@@ -274,13 +245,13 @@ var _ = Describe("the OLH index operations", func() {
 			Expect(steps).To(HaveLen(1), "no assert_exists and no guard, rgw_rados.cc:8249-8256 at v19.2.7, :8995-9002 at v20.2.4")
 			x := execStep(steps[0])
 			Expect(x.Method).To(Equal("bucket_read_olh_log"))
-			Expect(x.In).To(Equal(encodeAt(rgwcls.ReadOLHLogOp{OLH: rgwcls.ObjKey{Name: "k"}, OLHTag: tag}, denc.Squid)))
+			Expect(x.In).To(Equal(encodeAt(rgwcls.ReadOLHLogOp{OLH: rgwcls.ObjKey{Name: "k"}, OLHTag: tag}, cephlink.Release())))
 
 			ret, err = idx.ReadLog(ctx, head(tag), 2)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(ret.Log).To(BeEmpty(), "the class answers the epochs above the marker")
 			Expect(execStep(c.LastRead(rookIndexPool, "", oid).Steps()[0]).In).To(
-				Equal(encodeAt(rgwcls.ReadOLHLogOp{OLH: rgwcls.ObjKey{Name: "k"}, VerMarker: 2, OLHTag: tag}, denc.Squid)))
+				Equal(encodeAt(rgwcls.ReadOLHLogOp{OLH: rgwcls.ObjKey{Name: "k"}, VerMarker: 2, OLHTag: tag}, cephlink.Release())))
 		})
 
 		It("passes on the class's ECANCELED for a head whose tag the OLH entry does not carry", func(ctx SpecContext) {
@@ -290,16 +261,12 @@ var _ = Describe("the OLH index operations", func() {
 			Expect(err).To(MatchError(radosclient.ErrCanceled))
 		})
 
-		It("answers UnknownError for a reply that does not decode, as cls_rgw_get_olh_log's EIO", func(ctx SpecContext) {
-			rgw := fakerados.RGWClass()
-			c.RegisterClassMethods("rgw", func(call *fakerados.ClassCall) ([]byte, int32) {
-				if call.Method == "bucket_read_olh_log" {
-					return []byte{1, 1, 9, 0, 0, 0}, 0
-				}
-				return rgw(call)
-			}, fakerados.RGWMethods, fakerados.RGWWriteMethods)
+		It("answers UnknownError for a log that does not decode, as cls_rgw_get_olh_log's EIO", func(ctx SpecContext) {
+			write(ctx, version("v1"), "e1")
+			link(ctx, version("v1"), "link-1")
+			c.Edit(rookIndexPool, "", oid, func(o *cephstate.Object) { o.Omap[rgwcls.OLHDataKey("k")] = []byte{1} })
 			_, err := idx.ReadLog(ctx, head(tag), 0)
-			Expect(err).To(MatchError(op.ErrUnknown))
+			Expect(op.FromRADOS(err, op.ScopeObject)).To(MatchError(op.ErrUnknown), "the class's -EIO")
 			Expect(err).To(MatchError(ContainSubstring(oid)))
 		})
 
@@ -324,7 +291,7 @@ var _ = Describe("the OLH index operations", func() {
 		It("trims the log up to ver in a guarded op", func(ctx SpecContext) {
 			Expect(idx.TrimLog(ctx, head(tag), 2)).To(Succeed())
 			want := rgwcls.TrimOLHLogOp{OLH: rgwcls.ObjKey{Name: "k"}, Ver: 2, OLHTag: tag}
-			Expect(guarded(c.LastWrite(rookIndexPool, "", oid), "bucket_trim_olh_log")).To(Equal(encodeAt(want, denc.Squid)),
+			Expect(guarded(c.LastWrite(rookIndexPool, "", oid), "bucket_trim_olh_log")).To(Equal(encodeAt(want, cephlink.Release())),
 				"rgw_rados.cc:8349-8356 at v19.2.7")
 			e, err := idx.GetOLH(ctx, head(tag))
 			Expect(err).NotTo(HaveOccurred())
@@ -343,7 +310,7 @@ var _ = Describe("the OLH index operations", func() {
 			Expect([]any{none.Key, none.Op, len(none.Value)}).To(Equal([]any{rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, false), radosclient.CmpEQ, 0}),
 				"no null data behind the version marker")
 			Expect(execStep(steps[3]).Method).To(Equal("bucket_clear_olh"))
-			Expect(execStep(steps[3]).In).To(Equal(encodeAt(want, denc.Squid)), "rgw_rados.cc:8380-8388 at v19.2.7")
+			Expect(execStep(steps[3]).In).To(Equal(encodeAt(want, cephlink.Release())), "rgw_rados.cc:8380-8388 at v19.2.7")
 			_, err := idx.GetOLH(ctx, head(tag))
 			Expect(err).To(MatchError(radosclient.ErrNotFound))
 		})
@@ -353,7 +320,7 @@ var _ = Describe("the OLH index operations", func() {
 		It("answers radosclient.ErrNotFound for a name without an OLH entry, once the bucket names the same shard", func(ctx SpecContext) {
 			_, err := idx.GetOLH(ctx, head(""))
 			Expect(err).To(MatchError(radosclient.ErrNotFound), "cls_cxx_map_get_val's ENOENT, cls_rgw.cc:2655-2659 at v19.2.7")
-			Expect(rc.biGets(oid)).To(Equal([]rgwcls.BIGetOp{{Key: rgwcls.ObjKey{Name: "k"}, Type: rgwcls.BIIndexOLH}}))
+			Expect(biGets(oid)).To(Equal([]rgwcls.BIGetOp{{Key: rgwcls.ObjKey{Name: "k"}, Type: rgwcls.BIIndexOLH}}))
 			Expect(c.Reads(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID())).To(Equal(1), "the bucket read again for its shard")
 		})
 
@@ -386,7 +353,7 @@ var _ = Describe("the OLH index operations", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(e.Key).To(Equal(rgwcls.ObjKey{Name: "k", Instance: "v1"}))
 			Expect(c.Reads(rookIndexPool, "", oid)).To(Equal(1), "the read the missing shard refused")
-			Expect(rc.biGets(nextOID)).To(Equal([]rgwcls.BIGetOp{{Key: rgwcls.ObjKey{Name: "k"}, Type: rgwcls.BIIndexOLH}}))
+			Expect(biGets(nextOID)).To(Equal([]rgwcls.BIGetOp{{Key: rgwcls.ObjKey{Name: "k"}, Type: rgwcls.BIIndexOLH}}))
 		})
 
 		It("answers ErrNotFound after ten reads when each re-read of the bucket names another shard that is gone too", func(ctx SpecContext) {
@@ -412,24 +379,48 @@ var _ = Describe("the OLH index operations", func() {
 		})
 
 		It("answers UnknownError for an OLH entry that does not decode, as bi_get_olh's EIO", func(ctx SpecContext) {
-			c.Object(rookIndexPool, "", oid).Omap[rgwcls.OLHDataKey("k")] = []byte{1}
+			write(ctx, version("v1"), "e1")
+			link(ctx, version("v1"), "link-1")
+			c.Edit(rookIndexPool, "", oid, func(o *cephstate.Object) { o.Omap[rgwcls.OLHDataKey("k")] = []byte{1} })
 			_, err := idx.GetOLH(ctx, head(tag))
 			Expect(err).To(MatchError(op.ErrUnknown), "rgw_rados.cc:9476-9482 at v19.2.7")
 		})
 	})
 
+	// finished has k's shard refuse the next op and the poll after it read the
+	// reshard as finished. Squid's class refuses an op under a finished one's
+	// status too
+	// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L4597-L4599 at v19.2.7),
+	// where Tentacle's takes one in progress to refuse it
+	// (https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L913-L918 at v20.2.4),
+	// which ends once it has.
+	finished := func(ctx context.Context) {
+		GinkgoHelper()
+		if cephlink.Release() < denc.Tentacle {
+			setReshardStatus(ctx, c, oid, rgwcls.ReshardDone)
+			return
+		}
+		setReshardStatus(ctx, c, oid, rgwcls.ReshardInProgress)
+		c.On(cephtap.Writes, c.At(rookIndexPool, "", oid)).After(func(_ context.Context, o cephtap.Op) {
+			Expect(o.Err).To(MatchError(radosclient.ErrBusyResharding))
+			c.Apply(rookIndexPool, "", oid, func(w *radosclient.WriteOp, r denc.Release) {
+				rgwcls.SetBucketResharding(w, rgwcls.InstanceEntry{}, r)
+			})
+		}).Send()
+	}
+
 	Describe("the reshard guard", func() {
 		It("waits out a busy shard and links on the shard the bucket, read again, names", func(ctx SpecContext) {
 			write(ctx, version("v1"), "e1")
-			setReshardStatus(ctx, c, oid, rgwcls.ReshardDone)
+			finished(ctx)
 			next := nextGeneration(c, rec)
 			nextOID := indexShardOID(next, "k")
-			maps.Copy(c.Object(rookIndexPool, "", nextOID).Omap, c.Object(rookIndexPool, "", oid).Omap)
+			c.Edit(rookIndexPool, "", nextOID, func(o *cephstate.Object) { o.Omap = c.Object(rookIndexPool, "", oid).Omap })
 			before := c.Writes(rookIndexPool, "", oid)
 
 			link(ctx, version("v1"), "link-1")
 			Expect(c.Writes(rookIndexPool, "", oid)).To(Equal(before+1), "the link the guard refused")
-			Expect(c.Reads(rookIndexPool, "", oid)).To(Equal(1), "one poll, which reads the reshard as finished on Squid")
+			Expect(c.Reads(rookIndexPool, "", oid)).To(Equal(1), "one poll, which reads the reshard as finished")
 			Expect(c.Writes(rookIndexPool, "", nextOID)).To(Equal(1), "the link the new shard took")
 			e, err := idx.GetOLH(ctx, head(tag))
 			Expect(err).NotTo(HaveOccurred())
@@ -471,7 +462,7 @@ var _ = Describe("the OLH index operations", func() {
 				Op: rgwcls.OpAdd, Key: rgwcls.ObjKey{Name: "k", Instance: "v1"}, Ver: rgwcls.EntryVer{Pool: 7, Epoch: 42},
 				Meta: meta5(), Tag: "tag", ZonesTrace: trace(),
 			}
-			Expect(guarded(c.LastWrite(rookIndexPool, "", oid), "bucket_complete_op")).To(Equal(encodeAt(want, denc.Squid)),
+			Expect(guarded(c.LastWrite(rookIndexPool, "", oid), "bucket_complete_op")).To(Equal(encodeAt(want, cephlink.Release())),
 				"cls_obj_complete_op's request, rgw_rados.cc:9690-9709 at v19.2.7")
 		})
 
@@ -497,10 +488,10 @@ var _ = Describe("the OLH index operations", func() {
 		It("waits out a busy shard and completes on the shard the bucket, read again, names", func(ctx SpecContext) {
 			x := s.NewIndexOpForTest(rec, version("v1"), "tag")
 			Expect(x.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
-			setReshardStatus(ctx, c, oid, rgwcls.ReshardDone)
+			finished(ctx)
 			next := nextGeneration(c, rec)
 			nextOID := indexShardOID(next, "k")
-			maps.Copy(c.Object(rookIndexPool, "", nextOID).Omap, c.Object(rookIndexPool, "", oid).Omap)
+			c.Edit(rookIndexPool, "", nextOID, func(o *cephstate.Object) { o.Omap = c.Object(rookIndexPool, "", oid).Omap })
 
 			Expect(x.CompleteSync(ctx, rgwcls.EntryVer{Pool: 7, Epoch: 42}, meta5())).To(Succeed())
 			en, _ := c.Entry(rookIndexPool, "", nextOID, rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "v1"}, false))
@@ -537,8 +528,8 @@ var _ = Describe("the OLH index operations", func() {
 				Expect(guarded(c.LastWrite(rookIndexPool, "", oid), "bucket_complete_op")).To(Equal(encodeAt(want, release)),
 					"rgw_rados.cc:9708-9709 at v19.2.7, :10444-10445 at v20.2.4")
 			},
-			Entry("on Squid", denc.Squid, rgwcls.BILogFlagVersionedOp),
-			Entry("on Tentacle, whose prepare takes none", denc.Tentacle, uint16(0)),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid, rgwcls.BILogFlagVersionedOp),
+			Entry("on Tentacle, whose prepare takes none", cephtest.On(denc.Tentacle), denc.Tentacle, uint16(0)),
 		)
 
 		It("does nothing for an indexless bucket", func(ctx SpecContext) {
@@ -570,9 +561,7 @@ var _ = Describe("the OLH index operations", func() {
 			Expect(plain.Flags&rgwcls.FlagVerMarker).To(Equal(rgwcls.FlagVerMarker), "the plain key holds the version marker: %+v", plain)
 		}
 		get := func(ctx context.Context, key meta.ObjKey) (rgwcls.DirEntry, error) {
-			rc.mu.Lock()
-			delete(rc.reads, oid)
-			rc.mu.Unlock()
+			c.ResetCounters()
 			return s.GetInstanceEntryForTest(ctx, rec, key)
 		}
 
@@ -582,7 +571,7 @@ var _ = Describe("the OLH index operations", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(en.Key).To(Equal(rgwcls.ObjKey{Name: "k", Instance: "v1"}))
 			Expect(en.Meta.ETag).To(Equal("e1"))
-			Expect(rc.biGets(oid)).To(Equal([]rgwcls.BIGetOp{{Key: rgwcls.ObjKey{Name: "k", Instance: "v1"}, Type: rgwcls.BIIndexInstance}}))
+			Expect(biGets(oid)).To(Equal([]rgwcls.BIGetOp{{Key: rgwcls.ObjKey{Name: "k", Instance: "v1"}, Type: rgwcls.BIIndexInstance}}))
 		})
 
 		It("reads a plain entry that was never converted with one bi_get of the plain key", func(ctx SpecContext) {
@@ -591,7 +580,7 @@ var _ = Describe("the OLH index operations", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(en.Meta.ETag).To(Equal("plain"))
 			plainGet, _, _ := nullGets()
-			Expect(rc.biGets(oid)).To(Equal([]rgwcls.BIGetOp{plainGet}))
+			Expect(biGets(oid)).To(Equal([]rgwcls.BIGetOp{plainGet}))
 		})
 
 		It("reads a converted key's null data behind its version marker, after looking for a null delete marker", func(ctx SpecContext) {
@@ -600,7 +589,7 @@ var _ = Describe("the OLH index operations", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(en.Meta.ETag).To(Equal("null-data"), "read_key_entry, cls_rgw.cc:946-978 at v19.2.7")
 			plainGet, dmGet, dataGet := nullGets()
-			Expect(rc.biGets(oid)).To(Equal([]rgwcls.BIGetOp{plainGet, dmGet, dataGet}))
+			Expect(biGets(oid)).To(Equal([]rgwcls.BIGetOp{plainGet, dmGet, dataGet}))
 		})
 
 		It("reads a converted key's null delete marker before its null data", func(ctx SpecContext) {
@@ -612,16 +601,16 @@ var _ = Describe("the OLH index operations", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(en.Flags & rgwcls.FlagDeleteMarker).NotTo(BeZero())
 			plainGet, dmGet, _ := nullGets()
-			Expect(rc.biGets(oid)).To(Equal([]rgwcls.BIGetOp{plainGet, dmGet}))
+			Expect(biGets(oid)).To(Equal([]rgwcls.BIGetOp{plainGet, dmGet}))
 		})
 
 		It("answers radosclient.ErrNotFound for a converted key with neither", func(ctx SpecContext) {
 			converted(ctx)
-			delete(c.Object(rookIndexPool, "", oid).Omap, rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, false))
+			c.RemoveEntry(rookIndexPool, "", oid, rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, false))
 			_, err := get(ctx, version(""))
 			Expect(err).To(MatchError(radosclient.ErrNotFound), "the last read's ENOENT is the caller's")
 			plainGet, dmGet, dataGet := nullGets()
-			Expect(rc.biGets(oid)).To(Equal([]rgwcls.BIGetOp{plainGet, dmGet, dataGet}))
+			Expect(biGets(oid)).To(Equal([]rgwcls.BIGetOp{plainGet, dmGet, dataGet}))
 			Expect(c.Reads(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID())).To(Equal(1), "the bucket read again, naming the same shard")
 		})
 
@@ -632,8 +621,8 @@ var _ = Describe("the OLH index operations", func() {
 			Expect(err).NotTo(HaveOccurred(), "not the removed shard's ENOENT")
 			Expect(en.Meta.ETag).To(Equal("e1"))
 			want := []rgwcls.BIGetOp{{Key: rgwcls.ObjKey{Name: "k", Instance: "v1"}, Type: rgwcls.BIIndexInstance}}
-			Expect(rc.biGets(oid)).To(Equal(want), "the read the removed shard refused")
-			Expect(rc.biGets(nextOID)).To(Equal(want))
+			Expect(biGets(oid)).To(Equal(want), "the read the removed shard refused")
+			Expect(biGets(nextOID)).To(Equal(want))
 		})
 
 		It("finds a shard a reshard removed again and resolves a converted key's null from the plain key on the new one", func(ctx SpecContext) {
@@ -643,12 +632,14 @@ var _ = Describe("the OLH index operations", func() {
 			Expect(err).NotTo(HaveOccurred(), "not the removed shard's ENOENT")
 			Expect(en.Meta.ETag).To(Equal("null-data"))
 			plainGet, dmGet, dataGet := nullGets()
-			Expect(rc.biGets(oid)).To(Equal([]rgwcls.BIGetOp{plainGet}), "the read the removed shard refused")
-			Expect(rc.biGets(nextOID)).To(Equal([]rgwcls.BIGetOp{plainGet, dmGet, dataGet}), "read_key_entry's order again, from the plain key")
+			Expect(biGets(oid)).To(Equal([]rgwcls.BIGetOp{plainGet}), "the read the removed shard refused")
+			Expect(biGets(nextOID)).To(Equal([]rgwcls.BIGetOp{plainGet, dmGet, dataGet}), "read_key_entry's order again, from the plain key")
 		})
 
 		It("answers UnknownError for an instance entry that does not decode, as bi_get_instance's EIO", func(ctx SpecContext) {
-			c.Object(rookIndexPool, "", oid).Omap[rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "v1"}, false)] = []byte{1}
+			c.Edit(rookIndexPool, "", oid, func(o *cephstate.Object) {
+				o.Omap[rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "v1"}, false)] = []byte{1}
+			})
 			_, err := get(ctx, version("v1"))
 			Expect(err).To(MatchError(op.ErrUnknown), "rgw_rados.cc:9454-9460 at v19.2.7")
 		})
@@ -666,7 +657,7 @@ func commitReshardBeforeRead(c cluster, rec *op.BucketRecord, name string) *op.B
 	c.BeforeRead(rookIndexPool, "", oid, func() {
 		c.BeforeRead(rookIndexPool, "", oid, nil)
 		seedShards(c, next)
-		if old := storedOn(c, rookIndexPool, "", oid); old != nil {
+		if old := storedOn(c, rookIndexPool, "", oid); old != nil && len(old.Omap) > 0 {
 			editOn(c, rookIndexPool, "", nextOID, func(o *stored) { maps.Copy(o.Omap, old.Omap) })
 		}
 		seedRecordInstance(c, next)
