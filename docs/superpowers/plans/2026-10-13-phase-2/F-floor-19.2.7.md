@@ -3999,10 +3999,11 @@ found the timeout of 0 and the drain below.
 Found on 2026-12-24 by the same runs, on both releases beside radosgw.
 
 - **Layer:** s3, op, driver, admin. **Cluster:** yes.
-- **Files:** where the S3 and the admin handler take the request's body; the mappers of its errors
-  (`readWholeParam` and `readChunkedParam` in `internal/op/parambody.go`, `readBodyUpTo` in
-  `internal/s3/bucket.go`, `readMetadataBody` in `internal/admin/metadata.go`, `bodyErr` in
-  `internal/driver/stripe.go`); their specs; `docs/differences.md`.
+- **Files:** the frontend's wrapper of the request's body (`internal/frontend/deadline.go`) and of its
+  connection (`internal/frontend/framing.go`), below every handler; specs there, in `internal/s3` and
+  in `internal/admin`; `docs/differences.md`. The mappers of the body's errors need no change
+  (`internal/op/parambody.go`, `internal/s3/bucket.go`, `internal/admin/metadata.go`,
+  `internal/driver/stripe.go`): each passes an S3 error through as it is.
 - **Security boundary:** yes: it is what an untrusted client's body reaches. Adversarial review.
 - **Why.** Each mapper knows only `io.ErrUnexpectedEOF`, a body cut short. Any other error of
   net/http's chunked reader passes up unmapped and is answered 500 InternalError, which counts as a
@@ -4021,7 +4022,8 @@ Found on 2026-12-24 by the same runs, on both releases beside radosgw.
   | a body cut off inside or behind a chunk | 400 RequestTimeout | 404 NoSuchKey |
 
   No failed write stored an object, or left one in the data pool, 9 MiB bodies included. The two rows
-  that differ by release may differ by how the bytes arrived; the task runs them again.
+  that differ by release do so however the bytes are split into packets, run three times for each of
+  five ways: v19.2.7 answers them only when more bytes follow the body, and then as v20.2.4 does.
 - **Decision:** 400 InvalidArgument for every one that is 500 today. radosgw's answers are no model:
   they are Boost error codes read as errnos (`docs/ceph-upstream-bugs.md`, "radosgw's beast frontend
   passes Boost error codes off as errno"). Amazon S3 documents no error for a malformed chunked
@@ -4047,17 +4049,21 @@ Found on 2026-12-24 by the same runs, on both releases beside radosgw.
      tell them apart, but the connection does: its wrapper sees every read (`framingConn.Read`). So when
      a read of the connection failed during the read of the body, that failure is the verdict: a timeout
      ends the connection, an end of the stream is 400 RequestTimeout, and anything else is the failed
-     connection's. Not run. If it cannot be made to hold, 400 InvalidArgument for the three is accepted
-     and recorded.
+     connection's. Run: it holds, plain and under TLS. A read that returns bytes and an error together
+     has the error left out, which the next read returns again, so that a body that is whole and
+     malformed stays malformed when the client's end comes with its last bytes. The connection must end
+     behind a trailer that timed out, by F81's rule: net/http holds its bytes, sets the idle connection
+     a new deadline and would serve them as a request.
   5. Nothing is stored, as today. What the connection does is F81's.
 - **To settle in the task:** the trailer name with a space. rgw-go stores the object, since net/http
   takes the line for valid; radosgw refuses it. Proposal: keep serving it and record it, since F81 ends
   the connection and the body itself was whole.
 - **Specs:** on both releases: each row of the table on a PutObject and a PutBucketPolicy, with the
-  answer and nothing stored; one row on an upload's part, a DeleteObjects and an admin metadata PUT; a
-  trailer that stalls, one that is cut off and one whose connection is reset; a store failure during a chunked PutObject stays 5xx. Deliberate breaks: one mapper left out; the
-  mapping put where a store's error passes; a body cut short mapped with the rest; a
-  timeout inside the trailer answered.
+  answer and nothing stored, and on a POST object's form, malformed among its fields, since a chunked
+  form is 411 behind them; one row on an upload's part, a DeleteObjects and an admin metadata PUT; a
+  trailer that stalls, one that is cut off and one whose connection is reset; a store failure during a
+  chunked PutObject stays 5xx. Deliberate breaks: the mapping put where a store's error passes; a body
+  cut short mapped with the rest; a timeout inside the trailer answered.
 - **s3-tests (PP-19):** none: its client frames its own chunks.
 - **Registry:** `docs/differences.md`: the answers above, and what rgw-go refuses and radosgw stores,
   the leading zeros and the long extensions, which net/http bounds. `docs/exclusions.md`: nothing.

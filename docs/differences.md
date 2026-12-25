@@ -12848,11 +12848,42 @@ does the following.
   `internal/driver/stripe.go`). A chunked body cut short, which that branch
   exempts, gets the same 400 from rgw-go, as net/http reports either cut as
   `io.ErrUnexpectedEOF` (`net/http/internal/chunked.go:113-161` at
-  go1.27.1). radosgw answers both 404 NoSuchKey: beast reports either cut
+  go1.27.1), but for one inside a chunked body's trailer, which rgw-go tells by
+  the connection's own end. radosgw answers both 404 NoSuchKey: beast reports either cut
   as its own `partial_message` code, 2, which radosgw takes for an errno,
   ENOENT
   (`docs/ceph-upstream-bugs.md`, "[radosgw's beast frontend passes Boost
   error codes off as errno](ceph-upstream-bugs.md#radosgws-beast-frontend-passes-boost-error-codes-off-as-errno)").
+- **A malformed chunked body is 400 InvalidArgument.** On every route that
+  reads a body, the admin API's included, rgw-go answers a chunked
+  Transfer-Encoding that net/http refuses with 400 InvalidArgument, its answer
+  to a malformed aws-chunked body too, and stores nothing
+  (`internal/frontend/framing.go`, `bodyErr`). radosgw answers the code of
+  Boost's error read as an errno, as for a body cut short (above). A PutObject
+  and a PutBucketPolicy, run on v19.2.7 and v20.2.4:
+  - 400 InvalidArgument, as rgw-go, for a bare LF behind a chunk's size and for
+    a size of `0x4`. For a bare LF behind the last chunk's size v20.2.4 answers
+    the same, and v19.2.7 only with more bytes behind the body; without them it
+    gave no answer in 6 seconds, however the bytes were split into packets.
+  - 500 UnknownError for a size that is empty, negative, over 64 bits or no
+    hexadecimal number, for a chunk without its CRLF, and for a CR inside a
+    chunk's line.
+  - 409 BucketAlreadyExists for a trailer line without a colon.
+  - It takes for valid, and stores, a size of 17 digits with leading zeros and
+    chunk extensions of 5000 bytes in one line, or of 20 lines of 1000 bytes.
+    net/http bounds these, and rgw-go refuses them.
+
+  A POST object's form that is malformed among its fields has the same answers,
+  but 400 InvalidArgument for the last group, whose form has ended too soon.
+  Behind the fields both gateways answer 411 MissingContentLength, as for any
+  chunked form.
+
+  rgw-go stores an object that radosgw refuses when only a trailer line's name
+  holds a space (409 BucketAlreadyExists), or the line ends in a bare LF (500
+  UnknownError; no answer in 6 seconds from v19.2.7 with nothing behind it):
+  net/http takes both for valid, the body itself is whole, and the connection
+  ends with it ("A connection ends with a chunked body that ends in a trailer
+  or an error").
 
 - **A GC chain object too large for one entry is queued alone.** rgw-go
   splits an overwritten object's tails into GC entries whose estimated
