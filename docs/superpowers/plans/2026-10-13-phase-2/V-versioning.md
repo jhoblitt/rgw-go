@@ -6550,6 +6550,127 @@ it (0b31820a5d5).
   tools and its group 8, for the specs. V71 has an unlink refused 100 times answered SlowDown: either order, the later
   rebases. **PR:** one. **Brief:** about 12 lines.
 
+### Task V73: a conditional write to a key whose versions are listed above its OLH entry is checked on every write
+
+Found on 2026-12-24 by C25 and its review, on a cluster of each release. Main has all three, the first at more
+schedules.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/olh_cond.go` (`checkOLHLink`, `linkVoid`), `internal/driver/olh_behind.go`, specs;
+  `docs/differences.md`.
+- **Security boundary:** yes, the request path: it decides a write's condition. Adversarial review applies (PP-14).
+- **The state:** a radosgw's failed clear took the key's OLH entry and a radosgw wrote the key since (C25), so the
+  class links at epochs below those of the versions the key already lists.
+- **What a client loses:**
+  1. An update. Two PUTs with the same `If-Match` overlap, both answer 200, and one replaces the other unseen. Two
+     conditional deletes do the same. A whole key refuses one of them.
+  2. The read of an acknowledged write. Once a replay has brought `olh.ver` down to the entry, PUT B answers 200, and
+     a conditional PUT or DELETE A linked before B's check is refused 412. A's unlink has the class make the newest
+     listed version current, an old one, so B is stored and listed and not read.
+  3. Space. A conditional write that meets an unconditional one's second link answers 412 and leaves its own version
+     listed, not current.
+- **Why:** `linkVoid` reads the list from its top down to the version the condition matched and judges what stands
+  above it. Here every new link stands below, the writer's own among them. So the check misses the other write, or
+  misses its own version and does not take it back.
+- **To settle first:** what the check compares in place of the list's order. The OLH entry's log holds both links in
+  the order they landed until a replay trims it. A radosgw's write that no read shows must not void a condition (C20).
+- **Behaviour:**
+  1. Of two conditional writes whose conditions name one state, one succeeds at most.
+  2. A refused write leaves no version, and the key reads as the write that was answered 200.
+  3. A conditional write to a key whose entry is whole sends the ops it sends today.
+- **Specs:** on both releases: pairs of conditional PUTs and deletes, and of a conditional and an unconditional write,
+  the second run whole before each request of the first, on a key behind and on one whose `olh.ver` a replay has
+  lowered; the ops of a whole key's.
+- **s3-tests (PP-19):** none: no client can cause the state.
+- **Exclusions and registry:** `docs/differences.md`, "A versioned write whose key's OLH entry is behind its OLH head
+  reads as written": what stays open under a condition goes.
+- **Depends on:** C25. C26 changes where a link is listed, so it goes first: it may end part of this. Not beside C27 or
+  V74, which change the same code. **PR:** one. **Brief:** about 25 lines.
+
+### Task V74: a delete by version id leaves a key behind its OLH head reading as its newest write
+
+Found on 2026-12-24 by C25 and its review, on a cluster of each release. Main has all four.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/olh.go` (`unlinkVersion`, `finishOLHModification`), `internal/driver/olh_behind.go`, the
+  store's DeleteObjects, specs; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **The state:** V73's.
+- **What a client loses:**
+  1. The read of an acknowledged write. PUT A is linked; another client's PUT and its DELETE by id of that new version
+     both complete; A answers 200 and the key reads as an older version. A stays listed.
+  2. The read of what is stored. A DELETE by id of the version the key reads as, or of the radosgw's, answers 204 and
+     the key reads 404 with versions stored.
+  3. An acknowledged delete. A DeleteObjects names the key, then a version that is a noncurrent delete marker or is not
+     there. The marker is answered as written, and the key keeps reading as before. On a whole key the next read is 404.
+  4. The read of a completed upload. A CompleteMultipartUpload stops between its two links. Then either any request that
+     replays the key takes its first link off the log, or the link stays there and a delete by id of a version linked
+     since has the class name an older one. The retry answers 200 and the key reads as an older version.
+- **Why:** the class promotes the version listed first, whatever was linked last, and logs that below `olh.ver`, where
+  every replay passes over it. rgw-go lifts an unlink only for a delete marker that waits in the log. In 1 the promoted
+  version is the one the head names already, so A's writer finds nothing to lift. In 3 the unlink logs nothing.
+- **To settle first:**
+  1. Whether every unlink that finds itself behind may lift. C25 tried it: 2 is mended, and 14 of `olh_heal_test.go`'s
+     specs change their cost.
+  2. How A's writer learns in 1 that its version was passed over by a promotion and not by a later write.
+  3. What tells the retry in 4 that its version is the newest. The entry's name does not: a delete by id may have
+     chosen the version from the list, below one the head names. C25 asks for both the name and the completion's link in
+     the log (`showLinked`). A replay removes the link, and a delete by id renames the entry while the link stands.
+- **Behaviour:** after a DELETE by id, or a DeleteObjects, that answered success, the key reads as the newest write that
+  is still stored. A delete on a key whose entry is whole sends the ops it sends today.
+- **Specs:** on both releases, the schedules above, 4 both ways, the DELETE run whole before each request of the PUT, and
+  the ops of a whole key's delete.
+- **s3-tests (PP-19):** none: no client can cause the state.
+- **Exclusions and registry:** `docs/differences.md`, the same entry: its lines on deletes by version id and on
+  DeleteObjects go.
+- **Depends on:** C25; V72, which changes `unlinkVersion` too, in either order, the later rebases; C26 first, which
+  settles the list's order that the class promotes by. Not beside C27 or V73. **PR:** one. **Brief:** about 25 lines.
+
+### Task V75: a key whose OLH head is gone while its OLH entry stands takes writes again
+
+Found on 2026-12-25 by C25's third review, in seeds 20082 and 11057 of its sweep on Tentacle, and reduced by C25 on a
+cluster of each release. Main has it, and so does radosgw.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/olh.go` (`setOLH`, `unlinkVersion`), `internal/driver/olh_head.go`
+  (`olhCancelModification`), specs; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **The state:** the index's OLH entry stands, not marked for removal, and the key has no OLH head. Two ways lead to
+  it, on both releases:
+  1. With radosgws alone. The gateway of a key's first versioned PUT dies between its link and its replay. After
+     `rgw_olh_pending_timeout_sec` (an hour) a GET takes the expired pending attr off the head. The link of any later
+     PUT then fails, and its cancel removes the head.
+  2. The review's. An rgw-go PUT stops before its replay, the OLH entry is lost, and a radosgw deletes that version by
+     id. A second write stops before its replay, and its version is deleted by id once its pending attr has expired.
+     The second write may be a PUT or a completion, and either gateway may do each step.
+- **What a client loses:** every PUT of the key, of either gateway, is answered 404 NoSuchKey. A radosgw's plain
+  DELETE is answered 204 and writes no marker. In way 1 a DELETE by id of the listed version frees the key. In way 2
+  none does: each is answered 204 and changes nothing. A GET frees it in neither. Nor does radosgw-admin's `bucket
+  check olh --fix`, which finds nothing wrong.
+- **Why:** `olh_cancel_modification` removes a head that has no `olh.info` and no pending attr, and never asks whether
+  the index's entry holds that head's tag. Each later link then makes a head with a new tag, which the class refuses
+  with ECANCELED. `set_olh` cancels before it repairs, so the cancel removes the new head and `repair_olh` finds none.
+  `setOLH` has the same order.
+- **To settle first:**
+  1. The order in `setOLH`. C25 tried the repair before the cancel, while the attempt's own head stands: an rgw-go PUT
+     then frees the key in both ways, on both releases, and radosgw's PUTs succeed after it.
+  2. The same order in `unlinkVersion`, and what a DELETE by id does in way 2, where the class answers ENOENT because
+     the version it would promote is listed without an instance entry.
+  3. How rgw-go's cancel learns that the entry still holds the head's tag, so that rgw-go never makes the state, and
+     what that read costs a write that fails.
+- **Behaviour:**
+  1. A PUT, a completion or a plain DELETE of a key in the state succeeds, the key reads as it wrote, and a radosgw's
+     next PUT succeeds.
+  2. An rgw-go write whose link fails leaves the head while the index's entry holds its tag.
+  3. A write whose link the class takes sends the ops it sends today.
+- **Specs:** on both releases: both ways into the state, then each of the writes above by rgw-go and a PUT by a radosgw;
+  a failed link in place of the last step of way 1, by rgw-go; the ops of a whole key's write.
+- **s3-tests (PP-19):** none: no client is known to cause the state.
+- **Exclusions and registry:** `docs/differences.md`, a new entry: radosgw refuses the write. The registry's "radosgw's
+  cancelled link removes an OLH head the index still names, and every later PUT of the key is 404".
+- **Depends on:** C25. Not beside V72, V73, V74 or C27, which change the same code. **PR:** one. **Brief:** about 25
+  lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -6596,6 +6717,8 @@ recordings land one at a time through the controller.
 | after V49 and T-12's tools | V70 | V49 merged, whose clear it changes |
 | after T-12's tools | V71 | the tools merged, for its specs; V44, merged, whose test of a refused compare it uses. A DELETE is answered and does nothing, so it goes before other new work |
 | after C25 and T-12's group 8 | V72 | C25 merged, which changes `internal/driver/olh.go` too, and group 8 with T-12's tools, beside whose specs its own go. A lost object brings the state, no request is known to, so it goes ahead of nothing |
+| after C25 | V75, before V74; not beside V72, V73, V74 or C27 | C25 merged, which changes `setOLH` too. A key in the state refuses every write of both gateways, and radosgws alone can bring it, so it goes before V74 and V73 |
+| after C26 | V74, then V73 | C25 and C26 merged: both build on C25's second link and on the list's order that C26 settles, and change the same code, as C27 does. Each loses the read of an acknowledged write, in a state only a radosgw's failed clear brings, so they go ahead of C-unit and V-unit work that loses none |
 
 - V41, V38 and V37 all change the purge (`internal/driver/purge.go`) and the reference form V32
   leaves, so they merge one after the other in that order: V41 settles where the reference may be

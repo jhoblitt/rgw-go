@@ -1759,6 +1759,15 @@ C20 merged (PP-12). It loses the read of an acknowledged write, so it goes befor
     them it was 16 and 10. In 24 of the 26 left the new version could not be deleted by its id either.
   - V49's guard does not reach it: it guards rgw-go's own clear, and this one is a radosgw's. With
     V49 merged as it stood on 2026-12-23 every schedule ended as it did without.
+  - C25's second link has the same window, and a longer one: on a key whose entry is behind, a clear
+    that lands before any of the 9 requests from the first link to the last replay, where a whole key
+    has 3, leaves the key reading 404 after a write that answered success (C25's review, on clusters
+    of both releases). Before C25 such a write was not read either.
+  - The retry of a CompleteMultipartUpload that makes that second link (`showLinked`) has the window too, and
+    there leaves less than before C25: after its link the entry is lost, a radosgw PUTs, and a radosgw
+    deletes that version by id. Where the class finds nothing listed below the deleted version it logs an
+    unlink, and the retry's replay takes it: the key read 404 with its versions listed in 14 of 24 runs on
+    Tentacle, by the order of radosgw's random ids. Without the retry's replay it kept its older version.
 - **Behaviour:** a named version's or named delete marker's write that answers success after its
   replay found the log gone leaves the key reading as that write, or as one that was linked after it.
   A version a delete removed in between is not linked again.
@@ -1769,9 +1778,10 @@ C20 merged (PP-12). It loses the read of an acknowledged write, so it goes befor
   2. Whether C25's second link above a link that landed is the same op. If it is, the two are one task.
   3. A third clear, after the second link.
 - **Specs:** on both releases, the clear held between the link and the replay: over one version, over
-  two, over a null version, after an earlier loss, for a delete marker and for a completion under a
-  condition; a delete of the new version, and another write, between the clear and the replay; the ops
-  of a write nothing races, unchanged.
+  two, over a null version, after an earlier loss, before each request of C25's second link, for a delete marker and for a completion under a
+  condition; a delete of the new version, and another write, between the clear and the replay; the same
+  for the second link of a completion's retry, with a radosgw's PUT and its delete by id of that version
+  between the clear and the replay; the ops of a write nothing races, unchanged.
 - **s3-tests (PP-19):** none: no client can cause the state.
 - **Exclusions and registry:** the differences entries of C18 and C20, and the rgw-go line of the
   registry entry of radosgw's clear.
