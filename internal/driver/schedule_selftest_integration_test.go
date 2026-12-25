@@ -474,6 +474,45 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 		}, func(e *schedEnv, _ *keyState) { e.takeOff(schedData, e.headOID("v1")) }),
 	)
 
+	It("excuses as V68 no write whose data a replay took by a removal that it had recorded itself", func() {
+		report := runSchedules("self-test of the excuses", 0, 1, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
+			e := l.open(s, 1)
+			e.suspended()
+			e.logRemoval()
+			x := e.gets(0, "X")
+			records := cephtap.Step(func(st *radosclient.SetXattrStep) bool { return st.Name == meta.AttrOLHVer })
+			schedReached(e.Until(x.Actor, cephsched.Sends(cephtap.Writes, records)), "the first replay's record")
+			at := e.lane.site.Place(schedData, "")
+			g := e.joins(&request{}, "G", func(ctx context.Context) error {
+				p, err := e.lane.site.Tap.Pool(ctx, at.Name, at.NS)
+				if err != nil {
+					return err
+				}
+				_, err = e.gateways[0].StatObject(ctx, e.rec, schedKey(""))
+				if err == nil {
+					err = e.Wait(ctx, "the write")
+				}
+				if err == nil {
+					w := radosclient.NewWriteOp()
+					w.Remove()
+					_, err = p.Write(ctx, e.headOID(""), w, radosclient.OpFlagNone)
+				}
+				return errors.Join(err, p.Close())
+			})
+			schedReached(e.Until(g.Actor, func(st cephsched.Step) bool { return st.Wait == "the write" }), "the replay's end")
+			e.Until(x.Actor, never)
+			w := e.writes(0, "W", op.PutParams{})
+			e.Until(w.Actor, never)
+			schedMust("the write", w.Err)
+			e.Until(g.Actor, never)
+			schedMust("the replay", g.Err)
+			e.Rest()
+			return e.judge(e.state("v1"), nil)
+		})
+		Expect(report.Kinds()).To(HaveKeyWithValue(writeLost, 1), "%v%v", report, report.Last)
+		Expect(report.Known()).NotTo(HaveKey("V68 "+writeLost), "%v", report)
+	})
+
 	DescribeTable("finds, of the tags of an object,", func(kind string, plant func(e *schedEnv, w *radosclient.WriteOp)) {
 		report := runSchedules("self-test", 0, 2, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
 			e := l.open(s, 1)

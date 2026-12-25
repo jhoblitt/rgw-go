@@ -535,27 +535,28 @@ func (e *schedEnv) refusedForRewrite(f *found) bool {
 // of the replay's other guards could have told it. Either the head had recorded
 // it before the write landed, the replay had met no data there since it read the
 // log, and no other removal was pending in the entry. Or it waited for the
-// removal to leave the log, which nobody had trimmed.
+// removal to leave the log, which nobody had trimmed. A replay that recorded the
+// removal itself before it took the data is no such one.
 func (e *schedEnv) removedAgain(f *found) bool {
 	head := e.headSteps()
-	took := tookLast(head, math.MaxInt)
-	if took == nil {
-		return false
-	}
 	landed := 0
 	for i := range head {
 		if head[i].stores && head[i].Who == f.about {
 			landed = head[i].At
 		}
 	}
-	judged := 0
+	i := slices.IndexFunc(head, func(h headStep) bool { return h.takes && h.At > landed })
+	if landed == 0 || i < 0 {
+		return false
+	}
+	took, judged := &head[i], 0
 	for _, st := range e.headReads() {
 		if st.Who == took.Who && st.At < took.At {
 			judged = st.At
 		}
 	}
 	recorded := slices.IndexFunc(head, func(h headStep) bool { return h.records() && h.At < judged })
-	if landed == 0 || landed > took.At || recorded < 0 {
+	if recorded < 0 {
 		return false
 	}
 	read := 0
@@ -563,6 +564,9 @@ func (e *schedEnv) removedAgain(f *found) bool {
 		if st.Who == took.Who && st.At < took.At {
 			read = st.At
 		}
+	}
+	if slices.ContainsFunc(head, func(h headStep) bool { return h.records() && h.Who == took.Who && h.At > read && h.At < took.At }) {
+		return false
 	}
 	if !slices.ContainsFunc(e.calls("bucket_trim_olh_log"), func(st cephsched.Step) bool { return st.At > head[recorded].At && st.At < read }) && read > landed {
 		return true
