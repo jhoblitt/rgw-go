@@ -10,7 +10,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/cors"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 )
 
 // readersCORS lets every origin GET and https://app.example alone PUT and
@@ -46,11 +45,9 @@ var _ = Describe("Run's check of a request's Origin against its bucket's CORS co
 	// readersCORS lets GET alone.
 	BeforeEach(func() {
 		rec = &recorder{mask: op.OpTypeWrite}
-		zone := &opfakes.FakeZoneInfo{}
-		zone.ZoneReturns(meta.Zone{Name: "rw"})
 		req = &op.Request{
 			Method: http.MethodPut, Bucket: "b", Object: meta.ObjKey{Name: "k"},
-			Header: http.Header{"Origin": {"https://other.example"}}, Identity: op.Anonymous(), Env: &op.Env{Zone: zone},
+			Header: http.Header{"Origin": {"https://other.example"}}, Identity: op.Anonymous(), Env: &op.Env{},
 			BucketRec: &op.BucketRecord{
 				Info:  meta.BucketInfo{Bucket: meta.BucketID{Name: "b"}},
 				Attrs: map[string][]byte{op.AttrCORS: readersCORS().Encode()},
