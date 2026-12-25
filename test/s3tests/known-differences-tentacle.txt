@@ -371,3 +371,6 @@
 ^s3tests\.functional\.test_s3::test_create_bucket_bucket_owner_enforced_with_public_acl$
 ^s3tests\.functional\.test_s3::test_bucket_ownership_controls_acl_grantee_denied$
 ^s3tests\.functional\.test_s3::test_list_multipart_upload_initiator_bucket_owner_owned$
+
+# A part after a gap in the part numbers, once the first part was sent again, is named where it is stored; radosgw completes the upload with 200 and cannot read the object back (differences: "A completed object names a part after a gap in the part numbers under its own prefix")
+^s3tests\.functional\.test_s3::test_multipart_upload_resend_first_part_skipped_part_numbers$
