@@ -40863,7 +40863,7 @@ Every new entry adds its row to this table, in document order.
   later link in the same log names"); a delete of the key's last version
   inside that hour cannot clear the OLH, and a bucket delete then leaves the
   head, in the emulator after the relist's version was listed again and
-  removed by its id. Tracked by V29.
+  removed by its id. Tracked by F59.
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 task V24's lifecycle-and-listing work, 2026-11-21, in
   its run of V21's adversarial harness (parts K1 and K2): a key emptied

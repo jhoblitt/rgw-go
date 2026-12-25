@@ -303,10 +303,9 @@ var _ = Describe("a version id holding an underscore", cephtest.CheckCluster, fu
 				//
 				// This asserts a COST, not a desired outcome: before the
 				// listing's check answered noVersion, that purge freed this
-				// head. **V41**, reading the pending-entry disk check's head
-				// through purgeRef, is the task that must flip it — it would
-				// keep the entry listed and let the purge free it. A failure
-				// here means either V41 landed, in which case this spec is what
+				// head. **V37**, whose purge frees the head an instance entry
+				// at such an id names, is the task that must flip it. A failure
+				// here means either V37 landed, in which case this spec is what
 				// changes, or something else altered that path, in which case
 				// it is the tripwire doing its job
 				// (.superpowers/sdd/reviews/V32-rereview.md, probe P9;

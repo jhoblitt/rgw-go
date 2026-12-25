@@ -2032,11 +2032,18 @@ both releases and neither exists, and that neither is reachable from a `Cluster:
 
 ### Task F40: op, the admin bucket listing renders as it reads
 
+**Checked on 2026-12-25: the fault stands,** in `BucketInfo.listOwner` and `BucketInfo.listAll`
+(`internal/op/adminbucket.go`), which `dumpBucketInfo` (`internal/admin/bucket.go`) renders at the end. Only
+an admin with the `buckets` cap reaches it, and what it costs is memory. The usage route's `Page`
+(`ShowUsage`, `internal/op/adminusage.go`) is the pattern. `truncated`, `count` and `marker` come after the
+array, so they need nothing kept. A failure on the first page stays an error answer. Line numbers below are
+those of the day the section was written; go by the function's name.
+
 F27 and F29's task review found, outside both briefs, that `internal/op/adminbucket.go:295-409`
 has the same unbounded collect-then-render shape F29 removed from the usage route. Pre-existing,
 and numbered here (PP-12).
 
-- **Layer:** op and admin. **Cluster:** no.
+- **Layer:** op and admin. **Cluster:** yes, both releases.
 - **Files:** `internal/op/adminbucket.go:295-409` and its specs; `docs/differences.md` if the
   framing changes as F29's did.
 - **Security boundary:** none beyond the standard review: the route is an admin route, and what it
@@ -2063,9 +2070,9 @@ and numbered here (PP-12).
 - **Seams:** `Formatter.Flush` and the page sink F29 introduced; this task consumes them, and
   changes neither.
 - **Specs:** one page held over a listing of many, bitten by moving the handover out of the loop;
-  the single-page document unchanged; the error part-way through. Bound the fake store so the
-  loop ends whatever the code does with a page — F29's runaway came from a fake that always
-  answered truncated.
+  the single-page document unchanged; the error part-way through. They run on a cluster of each
+  release. A user's listing takes its page from `rgw_list_buckets_max_chunk`; the page of the listing of
+  every bucket becomes a value a spec may lower. The page that fails does so through `cephtap`.
 - **s3-tests (PP-19):** none: no S3 request reaches an admin bucket listing.
 - **Exclusions and registry:** a `docs/differences.md` line only if this route's framing changes,
   beside F29's.
@@ -2169,80 +2176,122 @@ Numbered here (PP-12).
   way this task decides; the looser-than-beast line goes if a `WriteTimeout` lands.
 - **Depends on:** F30 merged. **PR:** one. **Brief:** about 25 lines.
 
-### Task F44: frontend and s3, a target of `*` with bytes after it
+### Task F44: frontend, a target of `*` with bytes after it is a recorded difference
 
-F30's adversarial review found that `*` with any byte after it answers net/http's 400 with no
-request id, where radosgw answers 405 with one. Pre-existing, adjacent to what F30 fixed, recorded
-nowhere, and numbered here (PP-12).
+F30's adversarial review found that `*` with any byte after it answers net/http's 400 with no request id, where
+radosgw answers 405 with one. Settled on 2026-12-25: rgw-go records the difference and keeps it.
 
-- **Layer:** frontend and s3. **Cluster:** no.
-- **Files:** the frontend's target handling and `internal/vhost`'s request target, with their specs;
-  `docs/differences.md`.
-- **Security boundary:** yes, by the project's rule — the request target is a value an untrusted
-  client chooses, reaching the router. Adversarial review applies.
-- **Why:**
-  - `*?acl` and `*x` are refused by net/http before any handler runs, so rgw-go answers a 400 with
-    no request id. radosgw's `req_info` splits the target at the `?`, leaving `*`, and answers 405
-    with a request id.
-  - A client that logs the request id to correlate a failure gets nothing from rgw-go for these
-    targets, where radosgw gives it something.
-- **Decision:** the task decides whether rgw-go answers as radosgw does here, and it must establish
-  first whether net/http can be made to hand such a target to the handler at all — if it cannot, the
-  answer is a recorded difference, not a fix. Reason: F30 established that `OPTIONS *` itself
-  reaches the router; this is about targets net/http rejects before that, which may not be
-  reachable without replacing its parser.
+- **Layer:** frontend. **Cluster:** for the first step alone.
+- **Files:** `internal/frontend/nethttp_test.go`; `docs/differences.md`.
+- **Security boundary:** none: no code changes. The standard review applies.
+- **Why:** net/http parses the target before any handler. It passes a target of `*` alone, and refuses any other
+  that does not start with `/` and has no scheme (`parse`, `net/url/url.go`). radosgw's `req_info` splits the
+  target at the `?` and answers 405.
+- **Decision:** a recorded difference, as F32 settled for the rest of what net/http refuses: only a second HTTP
+  parser in front of it would change the answer. No data and no permission is involved, and no known client sends
+  such a target.
+- **Behaviour:** unchanged. `*` alone still reaches the router (F30).
+- **Specs,** over a real connection and with no store: `*?acl` and `*x` answer 400, and `*` alone is served as
+  today, in the table of `internal/frontend/nethttp_test.go`.
+- **s3-tests (PP-19):** none: botocore cannot send such a target.
+- **Exclusions and registry:** one bullet beside F32's in `docs/differences.md`, with radosgw's answer from a run
+  on each release, which is the task's first step.
+- **Depends on:** nothing left: F30 and F32 are merged. **PR:** one. **Brief:** about 10 lines.
+
+### Task F45: a copy asks for the tag permission as radosgw's own fix does
+
+WP-31's task review found that rgw-go's copy differs in three places from ceph/ceph#70051, radosgw's fix of the
+tagging directive. The owner decided on 2026-12-25: rgw-go does what the fix does, in full and on both
+releases, and does not copy what v19 and v20 do without it. One difference is kept, the refusal of a tag
+header that no reader could decode.
+
+- **Layer:** op, authz and s3. **Cluster:** yes, both releases.
+- **Files:** `CopyObject.VerifyPermission` (`internal/op/copyobject.go`), `verifyWriteHeaders`
+  (`internal/op/writeacltags.go`), `writeKeys` and `opKeys` (`internal/authz/env.go`), their specs;
+  `docs/differences.md`; `docs/ceph-upstream-bugs.md`'s tagging-directive entry.
+- **Security boundary:** yes: authorization, which permission a copy's tags need. Adversarial review applies.
+- **What the fix does,** read at its merge commit and at v21.1.2, where the functions are the same. Neither
+  v19.2.7 nor v20.2.4 has it.
+  - `get_params` holds the request's set under REPLACE, an empty one when the header is absent, and otherwise
+    marks the source's tags to be copied
+    ([rgw_rest_s3.cc:3977-4001](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_rest_s3.cc#L3977-L4001)).
+  - `verify_permission` reads the source and checks `s3:GetObject` on it, or `s3:GetObjectVersion` when the source
+    names a version. It then takes the tags the destination will have, the request's or the source's, adds each
+    to the environment as `s3:RequestObjectTag/<key>`, checks `s3:PutObject`, and checks `s3:PutObjectTagging`
+    when there is a set
+    ([rgw_op.cc:6247-6379](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_op.cc#L6247-L6379)).
+- **What it means case by case,** which this task follows:
+
+  | copy | keys on both checks | `s3:PutObjectTagging` |
+  |---|---|---|
+  | COPY or no directive, source without a tag attr | none | not asked |
+  | COPY or no directive, source with a tag attr, an empty set too | the source's tags | asked |
+  | REPLACE with tags | the request's | asked |
+  | REPLACE with an empty header or none | none | asked |
+
+  - A source named with a version gives that version's tags. The destination's permission is
+    `s3:PutObjectTagging` all the same, never the version form.
+  - A copy onto itself has no exemption: it is judged by the table. One that replaces its tags alone stays 400
+    InvalidRequest, which comes before these checks, as today.
+  - No permission to read the source's tags is asked. Whoever may read the source and tag the destination gets
+    the tags with the copy. radosgw does the same with and without the fix.
+  - A refusal is 403 AccessDenied. A source's tag set that does not decode fails the copy under COPY with the
+    fix's -EIO, 500 UnknownError, whether or not a policy names a tag. An unknown directive stays 400.
+- **Decision:** the fix, for an Allow as for a Deny, with no switch and no wait for rgw-go's floor. Reason: v19
+  and v20 let a user whom a policy keeps from tagging write any tag by copying an object that has it, and clear
+  tags by a REPLACE without a header. That is a defect their maintainers mended, not a behaviour to match.
+- **What a client meets.** One that is allowed `s3:PutObject` alone, and copies tagged objects through radosgw 19
+  or 20, is refused by rgw-go with 403. It needs `s3:PutObjectTagging` on the destination. REPLACE, with new
+  tags or with none, needs that permission too, so it is no way round. A copy of an object without tags needs
+  nothing new.
+- **Where rgw-go does otherwise:**
+  1. **The one difference kept:** a tag header with a control character or with bytes that are not UTF-8 answers
+     400 under REPLACE, where the fix stores it. Storing tags that no reader can decode is no fix.
+  2. **The order,** which rgw-go has already and keeps: a requester the destination refuses is told so whatever
+     the source is (`docs/differences.md`, "PutObject and CopyObject authorize a request before they read what
+     the store holds for it"). The fix judges the destination after the source. Behaviour 3 joins the two.
+  3. rgw-go's own checks of the source object's ACL and of the request's lock and ACL headers stay.
 - **Behaviour:**
-  1. `*` alone is unchanged — F30 pinned it and this task must not move it.
-  2. `*` with trailing bytes answers whatever the decision says, per release, with its request id if
-     one is possible.
-  3. The answer is recorded in `docs/differences.md` whichever way it goes.
-- **Seams:** none new.
-- **Specs:** per release: `*?acl`, `*x`, `* ` with a trailing space, and `*` alone unchanged, each
-  driving a real connection as F30's specs do.
-- **s3-tests (PP-19):** none: no S3 client sends such a target, and botocore cannot construct one.
-- **Exclusions and registry:** a `docs/differences.md` entry either way, beside F30's.
-- **Depends on:** F30 merged. **PR:** one. **Brief:** about 15 lines.
+  1. The table above, on both releases, for policies of the bucket and of the identity.
+  2. The tags come from the source head the copy has read already, so no copy costs another read, and the set
+     judged is the set stored.
+  3. The destination is still checked first, without the source's tags. A refusal that no request tag can change
+     is answered at once, with the source unread. Under COPY, where a policy that applies names
+     `s3:RequestObjectTag`, a refusal waits: the source is read and its own permission checked, and the
+     destination is then judged with the tags. If anything about the source fails meanwhile, that requester gets
+     the destination's 403 and not the source's error. A first check that allows decides nothing about tags: the
+     check with the tags follows the source's.
+  4. A malformed tag header under COPY is ignored, as today.
+- **Seams:** the set a copy will store goes from `VerifyPermission` to the environment's builder, by the seam S19
+  gives a write's tag check.
+- **Specs,** on a cluster of each release, and for the evaluator without a store:
+  - each row of the table with `s3:PutObject` as the only grant, with `s3:PutObjectTagging` beside it, and under a
+    Deny of it; each through a bucket policy and an identity's;
+  - a Deny and an Allow of each of the two actions, conditioned on a tag's value: met and not met by the source's
+    tags, and by the request's;
+  - a source version whose tags differ from the current version's; a copy onto itself with replaced metadata; a
+    copy with replaced metadata and kept tags;
+  - a source tag set that does not decode: 500 under COPY with nothing written, served under REPLACE;
+  - a requester the destination refuses, with a missing source, a missing source bucket and one they may not
+    read, with and without a policy on request tags: 403 each time, and the source unread where the refusal
+    could not change;
+  - a refused copy leaves the destination as it was; malformed headers under each directive.
 
-### Task F45: the COPY rule against radosgw's own fix
-
-WP-31's task review found that rgw-go's REPLACE copy differs from ceph/ceph#70051 in three places,
-and asked that they be a named question rather than a ledger line. WP-31's `docs/differences.md`
-points at this task by description, so this number lands with it. Numbered here (PP-12).
-
-- **Layer:** s3, op and authz. **Cluster:** no.
-- **Files:** `internal/s3/copyobject.go`, `internal/op/copyobject.go`, `internal/authz/env.go` and
-  their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`'s tagging-directive entry.
-- **Security boundary:** yes: the rule decides which permission a copy's tags need, so it is an
-  authorization boundary. Adversarial review applies.
-- **Why, the three differences, each already recorded:**
-  1. **COPY needs `s3:PutObject` alone.** rgw-go asks for `s3:PutObjectTagging` only under tagging
-     REPLACE (`internal/op/copyobject.go:206`); the question is what the upstream fix asks and
-     whether a copy that keeps its source's tags should need the tagging permission at all.
-  2. **The source side.** Whether a copy's read of its source's tags needs a tagging permission.
-     radosgw checks the read action alone at both floors and under the fix, so rgw-go matches today;
-     the question is whether that is right rather than merely matching.
-  3. **The refused tag header.** rgw-go refuses a REPLACE copy whose `x-amz-tagging` holds a control
-     character or bytes that are not UTF-8, where the upstream fix at e82ccd08 validates with
-     `set_from_string` alone and serves it. It fails closed, and S13's pinned s3-test
-     `test_copy_object_replace_tagging_control_character` asserts the 400, so relaxing it is not an
-     additive s3-tests change.
-- **Decision:** each of the three is settled with its reason written down, and any change carries the
-  s3-tests move its flip requires (PP-19). Reason: three recorded differences from an upstream fix,
-  in an authorization rule, is the kind of thing that is cheap to settle now and expensive to
-  discover from a user's report. Rejected: closing them one at a time as they come up, which is how
-  they accumulated.
-- **Behaviour:**
-  1. Each of the three answers is pinned per release, whichever way it goes.
-  2. A difference that stays is in `docs/differences.md` with its reason; one that goes takes its
-     entry with it.
-  3. No pinned s3-test flips without its move landing in the same change.
-- **Seams:** none new.
-- **Specs:** per release, one per difference, under a Deny and under an Allow as the only grant, as
-  WP-31's authz specs are built.
-- **s3-tests (PP-19):** whatever difference 3's answer requires, with the pin move in the same task.
-- **Exclusions and registry:** the registry's tagging-directive entry gains whatever this settles.
-- **Depends on:** WP-31 merged. **PR:** one per difference if they diverge; one otherwise.
-  **Brief:** about 30 lines.
+  Deliberate breaks: the source's tags left out of either check; the permission asked under a Deny alone; an
+  empty stored set taken for none; REPLACE without a header not judged; the current version's tags read for a
+  named one; the source's error answered to a requester the destination refused.
+- **s3-tests (PP-19):** one test for a COPY of a tagged source, one for a REPLACE without a header, one for a
+  condition on a tag of the source. Each holds the refused form and the allowed one, so that each fails on
+  radosgw 19 and 20: `fails_on_rgw` on both releases. The pin moves in the same task.
+  `test_copy_object_replace_tagging_control_character` keeps its 400.
+- **Exclusions and registry:** `docs/differences.md` gains an entry of its own that says what a client meets, as
+  above. The passages of "A write's ACL and tag headers need s3:PutObjectAcl and s3:PutObjectTagging",
+  "CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys of the ACL and the tags they set" and
+  "CopyObject honours x-amz-tagging-directive" that say otherwise change with it. The comments of
+  `VerifyPermission` and `writeKeys` too. The registry's tagging-directive entry: its rgw-go line.
+- **Depends on:** S19, which changes the same check and gives it the seam used here. WP-31 is merged. **Not
+  beside:** S24, which changes the same case of `opKeys` and goes after this one, or S17 and S26, which change
+  `internal/authz/env.go`. **PR:** one. **Brief:** about 40 lines.
 
 ### Task F46: dropped
 
@@ -2250,6 +2299,12 @@ memstore applies every request attr over the source's under metadata COPY. Dropp
 2026-12-23: task T-12 removes memstore.
 
 ### Task F47: driver, bucket creation's shard count and upstream's draft clamp
+
+**Checked on 2026-12-25: nothing is broken.** `defaultLayout` bounds neither count, as released radosgw's
+does, and `ShardsMod` (`internal/meta/bucket_layout.go`) reduces the hash by 65521 before the count, so a
+shard it picks always exists and those past 65520 stay empty. The registry entry records that and #72256,
+still a draft when last read. What is left is the spec that pins it and one sentence on rgw-go's position.
+Only a zone's configuration brings the state.
 
 F28's adversarial review found it. Outside F28's change, and numbered here because PP-12 forbids a
 ledger line being a finding's only record.
@@ -2283,8 +2338,10 @@ ledger line being a finding's only record.
   3. If any arithmetic cannot be made safe without a bound, the decision above is reversed, and the
      reversal is recorded with the arithmetic that forced it.
 - **Seams:** `defaultLayout`'s returned layout, consumed by every index path.
-- **Specs:** a creation at a count above `meta.ShardsMax`, and a shard selection on that layout at
-  the extremes, per release.
+- **Specs:** with no store: the layout a new bucket gets at a count above `meta.ShardsMax`, on each release;
+  and over that layout, `ShardsMod` at the extremes of the hash, always below `meta.ShardsMax`, with the
+  shard objects a listing, a removal and the in-index log name. No spec creates such a bucket on a cluster:
+  it would make more than 65,521 objects.
 - **s3-tests (PP-19):** none unless the task reverses the decision — the count is zone
   configuration, which s3-tests does not set.
 - **Exclusions and registry:** the registry entry gains rgw-go's position on #72256, so a later
@@ -2334,97 +2391,35 @@ finding's only record.
   the entry for radosgw's unparsable admin output.
 - **Depends on:** F27 merged. **PR:** one. **Brief:** about 20 lines.
 
-### Task F49: cli, a profile's duration is the caller's and nothing bounds it
+### Task F49: cli, a profile that asks for too long is refused
 
-F41's review found it, as its Minor 3 and its own attack table's one unbounded row. Outside F41's
-change — F41 adds the bounds net/http can apply, and this is the one it cannot — and numbered here
-because PP-12 forbids a ledger line being a finding's only record.
-
-- **Layer:** cli. **Cluster:** no.
-- **Files:** `serveMetrics` and its mux (`internal/cli/serve.go`) and its specs; `docs/differences.md`
-  or `docs/exclusions.md` depending on the decision.
-- **Security boundary:** yes. The `--metrics-addr` listener has no authentication and its default
-  `:9100` binds every interface, so the duration is chosen by whoever can route to it. Adversarial
-  review applies.
-- **Why:**
-  - `net/http/pprof` extends the write deadline by the caller's own `seconds` parameter —
-    `configureWriteDeadline` sets it to `WriteTimeout + seconds` — so `profile?seconds=86400` holds a
-    goroutine and the process's single CPU profiler for a day, and `trace?seconds=` is worse because
-    it also writes for that whole time. F41 verified this mechanism at the toolchain the project
-    builds with; it is what makes F41's 2-minute write timeout safe for a legitimate profile, and it
-    is also what makes this hold unbounded.
-  - **No timeout can close it**, which is why it is a task rather than a field: the extension is the
-    attacker's parameter, so any write deadline is extended by exactly the amount that matters.
-  - Extreme values self-defeat — a float-to-Duration overflow yields an already-expired deadline —
-    so the reachable range is the one that is merely very long, not the one that is absurd.
-- **Decision:** the task decides between clamping `seconds` to a configured maximum and refusing a
-  profile that asks for more, and it states which radosgw does for its own admin socket profiling so
-  the answer is anchored rather than invented. Reason to prefer a clamp: a profile is a diagnostic an
-  operator wants to succeed, and silently shortening it is friendlier than refusing it — but a clamp
-  that is not recorded surprises whoever reads the flag, so the clamp's value is a flag with a
-  default and `docs/differences.md` records it. Rejected without more evidence: removing the
-  duration-taking endpoints, which would cost the operator the diagnostic the listener exists for.
-- **Behaviour:**
-  1. A profile or trace asking for more than the configured maximum is clamped (or refused) and the
-     answer says which, rather than appearing to honour the request.
-  2. A profile within the maximum behaves exactly as it does today, including the write-deadline
-     extension F41 depends on — F41's three long-profile specs stay green.
-  3. The concurrent-profile case is stated: the CPU profiler is process-wide and one profile excludes
-     another, so the task says what a second asker gets.
-- **Seams:** the mux registration in `serveMetrics`, and the deadline fields F41 placed beside it.
-- **Specs:** a request over the maximum, one at it, one under it, and a second concurrent profile,
-  each driving a real connection to a real `serveMetrics` listener as F41's specs do. A timing spec
-  states its margin.
-- **s3-tests (PP-19):** none — this listener serves no S3 request.
-- **Exclusions and registry:** `docs/differences.md` records the flag and its default, since radosgw
-  has no counterpart listener; `docs/ceph-upstream-bugs.md` only if radosgw's own profiling path is
-  found to have the same unbounded shape.
-- **Depends on:** F41 merged, whose comment already names the mechanism. **PR:** one.
-  **Brief:** about 20 lines.
-
-### Task F50: cli, what the metrics listener exposes to anyone who can reach it
-
-F41's review named this the real exposure, beside which the refusals F41 bounds are not worth
-defending. Outside F41's change and numbered here because PP-12 forbids a ledger line being a
-finding's only record.
+F41's review found it: F41 added the bounds net/http can apply to the metrics listener, and this is the one it
+cannot. The listener is off unless an operator gives `--metrics-addr`, which has had no default since
+61e70cc8285, so nobody meets it on a gateway started without the flag.
 
 - **Layer:** cli. **Cluster:** no.
-- **Files:** `serveMetrics` and the flag that configures it (`internal/cli/serve.go`), its specs,
-  and `docs/differences.md`.
-- **Security boundary:** yes, and it is the whole task. Adversarial review applies.
-- **Why:**
-  - The listener has **no authentication**, and `--metrics-addr`'s default `:9100` binds every
-    interface rather than loopback. Anyone who can route to it gets `/debug/pprof/goroutine?debug=2`
-    (every goroutine's stack, which F41 measured at 5.8 MB for 1024 of them), `heap`, `cmdline` —
-    whose output is the process's argv — and `/metrics`.
-  - Two of those are worth separating. A goroutine or heap dump leaks the shape of what the gateway
-    is doing and the addresses it is doing it at. `cmdline`'s argv is different in kind: it is
-    whatever the operator put on the command line, which in a deployment that passes a secret as a
-    flag is that secret.
-  - F41 bounded what this listener will *hold*. It did not change what it will *tell*, and nothing
-    in the project records that the two are different questions.
-- **Decision:** the task decides what the default should be, and the candidates are a loopback
-  default, authentication, serving metrics without pprof unless pprof is asked for, or leaving it and
-  recording the exposure. It states what radosgw's own admin socket does — that socket is a unix
-  socket with filesystem permissions, which is the comparison that matters and which the task must
-  verify rather than assume. **The one thing it may not do is leave the default as it is without a
-  recorded difference**, because a port that binds every interface and answers argv to anyone is a
-  deployment hazard an operator should meet in the documentation rather than in an incident.
+- **Files:** `serveMetrics` and its mux (`internal/cli/serve.go`) and its specs; `docs/differences.md`.
+- **Security boundary:** yes: the listener has no authentication, so whoever can route to it chooses the
+  duration. Adversarial review applies.
+- **Why:** `net/http/pprof` extends the write deadline by the caller's own `seconds`, so `profile?seconds=86400`
+  holds a goroutine and the process's one CPU profiler for a day, and `trace` writes all that time. No timeout
+  closes it, since the deadline moves with the parameter.
+- **Decision:** a `seconds` over 300 is refused. The bound is a constant. Reason: a profile cut short without a
+  word misleads whoever asked for it, and a flag would be one more to document for a diagnostic. Rejected: a
+  clamp, and leaving out the endpoints that take a duration. radosgw has no such listener to compare with.
 - **Behaviour:**
-  1. The default is whatever the task decides, and `docs/differences.md` states it and why.
-  2. If pprof becomes separately gated, `/metrics` still works with the gate closed, and the specs
-     prove both halves.
-  3. An operator who wants today's behaviour can still ask for it, and the flag that does so is
-     documented.
-- **Seams:** the flag, and the mux `serveMetrics` builds.
-- **Specs:** one per decided behaviour, driving real connections as F41's do; a spec that `/metrics`
-  survives whatever gate pprof gains.
-- **s3-tests (PP-19):** none.
-- **Exclusions and registry:** `docs/differences.md` records the listener's exposure and the default,
-  against radosgw's admin socket. If the comparison shows radosgw's socket is reachable in a way
-  nobody has recorded, that is a `docs/ceph-upstream-bugs.md` entry.
-- **Depends on:** F41 merged. **PR:** one, or two if the pprof gate and the default are separable
-  (PP-13). **Brief:** about 20 lines.
+  1. A `seconds` over 300 answers 400 with a text that gives the bound, on `profile`, on `trace` and on every
+     other pprof endpoint that takes it.
+  2. One at or under it is served as today, the longer write deadline of F41 among it.
+  3. A second CPU profile beside a running one gets net/http/pprof's own error, as today.
+- **Seams:** the mux's registration in `serveMetrics`.
+- **Specs,** over a real connection to `serveMetrics` and with no store: each endpoint over the bound; the bound
+  itself accepted, judged without waiting for it; a short profile; a second profile beside one; F41's specs.
+  Deliberate break: the bound left off one endpoint.
+- **s3-tests (PP-19):** none: this listener serves no S3 request.
+- **Exclusions and registry:** a `docs/differences.md` entry: the bound, what the listener shows to whoever
+  reaches it, the arguments of the process among it, and that it should be bound to loopback.
+- **Depends on:** nothing left: F41 is merged. **PR:** one. **Brief:** about 15 lines.
 
 ### Task F51: auth, a signed header has one value for the signature and the handlers
 
@@ -3745,7 +3740,7 @@ Found on 2026-12-24 by T-12, on a cluster of each release.
 - **s3-tests (PP-19):** none: the state needs a failing OSD request, and the purge is an administrator's.
 - **Exclusions and registry:** `docs/differences.md`, "The admin bucket removal with bypass-gc deletes every tail, and with a
   bound", gains that a failed delete stops the removal, and what radosgw's two callers do. The registry's entry stays.
-- **Depends on:** T-12's wrapper on main, and its move of the purge's specs. Not beside V41, V38 and V37, which change the
+- **Depends on:** T-12's wrapper on main, and its move of the purge's specs. Not beside V37 and F59, which change the
   same file. **PR:** one. **Brief:** about 6 lines.
 
 ### Task F78: op, an S3 DeleteBucket whose upload's abort loses every race answers 409
@@ -4069,58 +4064,79 @@ Found on 2026-12-24 by the same runs, on both releases beside radosgw.
   the leading zeros and the long extensions, which net/http bounds. `docs/exclusions.md`: nothing.
 - **Depends on:** nothing. **PR:** one.
 
-### Task F59: driver, a bucket's removal takes the OLH heads its index still names
+### Task F59: driver, an S3 bucket delete takes the OLH heads its index still names
 
-Found by V42's adversarial review on 2026-12-22, on the emulator on both releases. V42 keeps the OLH of a
-key whose last version, the null one, a DELETE removed on a bucket never versioned.
+Found by V42's adversarial review on 2026-12-22, and in a second form by V24's lifecycle-and-listing work. An
+admin purge has removed these heads since 6183983141e (`finishPurge` and `removeKeptHeads`,
+`internal/driver/purge_finish.go`). The S3 bucket delete runs neither, and leaves them.
 
-- **Layer:** driver. **Cluster:** no.
-- **Files:** `deleteBucket` and `cleanIndex` (`internal/driver/bucketops.go`); a read of the shard's OLH
-  entries (`internal/driver/olh_index.go`); their specs; `docs/differences.md`;
-  `docs/ceph-upstream-bugs.md`.
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `deleteBucket` (`internal/driver/bucketops.go`); `removeKeptHeads` and what it calls
+  (`internal/driver/purge_finish.go`); their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes: it removes data-pool objects by names read from an index, and radosgw's
-  rename can leave that index another bucket's too.
+  rename can leave that index another bucket's too. The quota side is untouched: such a head holds no data and
+  no count includes it.
 - **Why,** mechanism only. An OLH head holds a key's `user.rgw.olh.` attrs and, when the null version is
-  there, its data. V42's DELETE leaves such a head without data, an OLH entry that holds no version and
-  the version marker, since removing any of them loses or hides a write that follows. No listing shows
-  them and no count holds them, so the S3 bucket delete succeeds, drops the index and leaves one empty
-  object a key in the data pool. A purge removes them, by F53's finish. radosgw's removal leaves the
-  same, and a radosgw's own delete of the key leaves the head too (docs/ceph-upstream-bugs.md,
-  "radosgw's bucket purge on a record from before versioning leaves the OLH heads behind").
-- **Decision:** the removal reclaims them, not the DELETE. Reason: only once the bucket takes no more
-  writes does nobody need the head. Rejected: a lifecycle or background pass over live buckets, which
-  races every writer V42 keeps the head for.
+  there, its data. Two ways leave one without a version:
+  - V42's DELETE on a bucket never versioned keeps the head, an OLH entry that holds no version and the version
+    marker, since removing any of them loses or hides a write that follows.
+  - The delete of a key's last version cannot clear the head while a pending attr is on it, and nothing comes
+    back for it (`clearOLHHead`, and `clearVersionlessOLH` for `checkRemoval`). Such an attr is left by a relist
+    whose init was cut by its backstop or by a stalled call, by a link or unlink of unknown outcome that never
+    landed, and by a gateway, rgw-go or radosgw, that stopped between an init and its link. radosgw's own last
+    delete leaves the head in the same way.
+
+  No listing shows either and no count holds them, so the S3 delete succeeds, drops the index and leaves one
+  object a key in the data pool, named by nothing. radosgw's does the same.
+- **Decision:** the S3 delete runs the purge's last pass, `removeKeptHeads`, for the OLH heads alone, once the
+  bucket's instance is gone and before its index goes. Reasons: the index names every such head, whoever left
+  it, so nothing needs to be recorded when a clear is refused; and after the instance has gone no request
+  reaches a key, so a pending attr protects nobody. Before it, the removal can still be refused and the bucket
+  put back, and a write of a key whose OLH entry stands without its head is acknowledged and never listed.
+  Rejected: a removal by the DELETE; a pass over live buckets, which races every writer the head is kept for; a
+  wait for the attr to expire, an hour by default.
 - **Behaviour:**
-  1. A bucket's removal, by S3, by the admin API, and by purge with and without `bypass-gc`, removes the
-     head of each key whose OLH entry the index still has, once its claim holds and the index is counted
-     and before its instance goes, since no retry reaches the index after that.
-  2. Until the instance goes the removal can still be refused and the bucket put back, and a write of a
-     key whose OLH entry stands without its head is acknowledged and never listed. So a key's OLH entry
-     and version marker go right after its head, and a key written since stays whole and keeps the
-     bucket.
-  3. It removes a head only when it holds no null version's data, no pending modification, and the OLH
-     tag of the entry, all judged in the op that removes it. Any other head stays and is logged with its
-     key.
-  4. An entry that does not decode, and a head already gone, stop nothing.
-  5. A removal that dies part way leaves the instance, and an index that still names what is left, so a
-     retry finishes.
-  6. The OLH entries lie together in a shard's omap: the pass reads those alone, a page at a time, and a
-     bucket without any pays at most one index read a shard, F53's own where that task already reads.
-- **Seams:** F53's pass over what the index names before `DeleteBucketPurged` drops it becomes the one
-  pass of both, run by `DeleteBucket` too.
-- **Specs:** on both releases, against the emulator: a key deleted at `null`, at no instance and at both,
-  then each kind of removal: no data, index or bucket left; more keys than a page, over several shards;
-  a head that holds data under an entry that holds no version, one with a modification pending and one
-  of another tag: kept and logged; the removal ended at each write, then retried; a removal refused after
-  the pass, then a write of the key by either gateway: listed and served; a bucket another name loads:
-  refused, every head left (F54); the op count of a bucket without OLH entries.
-  Deliberate breaks: the pass run after the instance goes, the entry left behind its head, and each of
-  the three conditions dropped.
+  1. After an S3 bucket delete no OLH head without a null version's data is left of a key whose OLH entry the
+     index held, whatever pending attrs the head has and however old they are. An admin removal leaves none
+     either, as today.
+  2. A delete of the last version inside `rgw_olh_pending_timeout_sec` of a cut init, then the bucket's, leaves
+     what the same two leave once the attr has expired: nothing.
+  3. Each removal is guarded on the head as read. One that changed is read again, a bounded number of times. A
+     head that is gone is passed over.
+  4. A head that holds a null version's data is kept and logged with its key, since an S3 delete promises to
+     remove an empty bucket and no more. A head that does not decode, an entry that does not decode and a
+     failed removal are logged too, and stop nothing: the bucket is gone by then.
+  5. Until the instance goes nothing is removed. A writer whose link lands before the count leaves its key
+     listed and the delete answers 409, and a delete refused for any reason leaves every head as it was.
+  6. A gateway that dies in the pass leaves the heads it had not reached, as it leaves the index and as a
+     purge's does.
+  7. The pass costs one index read a shard for a bucket whose index holds no more than a page.
+- **Seams:** `removeKeptHeads` serves both removals. The purge's also takes what the index names of versions and
+  a null version's data; the S3 delete's does not.
+- **Specs,** on a cluster of each release, through `internal/testutil/cephsite` and `cephtap`:
+  - a key deleted at `null`, at no instance and at both on a bucket never versioned, then the bucket deleted by
+    S3 and by the admin API with and without `bypass-gc`: no data, index or bucket object left;
+  - a last version deleted while a pending attr stands, left by a relist cut by its backstop, by a stalled init
+    and by a gateway stopped before its link, rgw-go's and radosgw's: the head gone after the bucket delete,
+    with the attr young and with it expired; the same with the clear of `checkRemoval`;
+  - a live writer's init that stands at the clear and whose link lands after: the key listed, 409, and after
+    its delete the bucket goes;
+  - an init that lands between the pass's read of a head and its removal: read again, and removed; a null
+    write's head write there: kept and logged;
+  - more keys than a page, over several shards; a head already gone; one that does not decode;
+  - a delete refused after its claim, then a write of the key by either gateway: listed and served;
+  - a bucket another name loads: refused, every head left (F54);
+  - the index reads of a bucket without OLH entries: one a shard.
+
+  Deliberate breaks: the pass before the instance goes; the index dropped before the pass; a pending attr that
+  keeps the head; the guard on the head left out; a head with data removed.
 - **s3-tests (PP-19):** none: no S3 request shows the data pool.
-- **Exclusions and registry:** the sentence "An S3 delete of the bucket leaves the empty head in the data
-  pool, as radosgw's does" of `docs/differences.md`, V42's entry, goes; radosgw's stays registered.
-- **Depends on:** V42, F54 and F53, merged. **Order:** F54, F53, F59. F54 first, as F59 removes objects
-  another name's bucket may use; F53 next, whose pass this widens. **PR:** one. **Brief:** about 20 lines.
+- **Exclusions and registry:** `docs/differences.md`: "An S3 delete of the bucket leaves the empty head in the
+  data pool, as radosgw's does" in V42's entry goes, and so does "A bucket delete leaves the OLH head of a key
+  whose last delete could not clear it". `docs/ceph-upstream-bugs.md`: the rgw-go line of "radosgw's bucket
+  delete leaves the OLH head of a key whose last delete could not clear it". radosgw's own defects stay.
+- **Depends on:** nothing left: V42, F53 and F54 are merged. **Not beside:** V37 and F77, which change the same
+  removal. **PR:** one. **Brief:** about 25 lines.
 
 ## Order
 
@@ -4132,9 +4148,10 @@ key whose last version, the null one, a DELETE removed on a bucket never version
 | 4 | F9 | F8 |
 | cluster, one at a time | F11 | F1, F3, F4, F10; after F5 to F7 |
 | then | the deferred benchmark run (spec §9), then phase 2's S1 to S3 | every task of the waves above merged |
-| sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35, F36, F37, F38, F39, F40, F41, F43, F44, F45 | no wave above and no phase 2 task (F22 with F23; F31 after F30; F38 after F37; F39 after F27; F40 after F29; F41 after F30; F43 and F44 after F30; F45 after WP-31) |
+| sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35, F36, F37, F38, F39, F40, F41, F43, F44 | no wave above and no phase 2 task (F22 with F23; F31 after F30; F38 after F37; F39 after F27; F40 after F29; F41 after F30; F43 and F44 after F30; F45 after WP-31) |
 | late sweep | F47, F48 | F28 merged; F27 merged |
-| late sweep | F49, F50 | F41 merged |
+| late sweep | F49 | F41 merged |
+| after S19 | F45, then S24 | S19, whose seam both use; not beside S17 and S26 |
 | late sweep | F51 | F21 merged |
 | late sweep | F52 | C13's uncached recheck merged; not beside V28, which adds to the same store interface |
 | late sweep | F53 | F52 merged; not beside a V task that changes the OLH steps |
@@ -4159,7 +4176,7 @@ key whose last version, the null one, a DELETE removed on a bucket never version
 | late sweep, once T-12's wrapper is on main | F73, F75 | T-12's wrapper of the Ceph client |
 | late sweep, once T-12's wrapper is on main | F74 | F66 merged, which changes the same function; T-12's wrapper; not beside F69 |
 | late sweep, once T-12's fixture is on main and the owner has decided | F76 | F66 merged; T-12's fixture; not beside F70, which changes the same functions |
-| late sweep, once T-12's wrapper is on main | F77 | T-12's wrapper of the Ceph client and its move of the purge's specs; not beside V41, V38 and V37, which change the same file |
+| late sweep, once T-12's wrapper is on main | F77 | T-12's wrapper of the Ceph client and its move of the purge's specs; not beside V37 and F59, which change the same removal |
 | late sweep, once T-12's wrapper is on main | F78 | T-12's wrapper of the Ceph client |
 | late sweep, after the other fixes | F79 | WP-56 merged; T-12's fixture |
 | any time | F80 | nothing |
@@ -4180,7 +4197,7 @@ from the same wave's reviews: F42 from WP-37's, F43 and F44 from F30's adversari
 F46 from WP-31's two. They are maintenance of phase 1 code like the rest of the
 unit, but nothing waits for them except the phase 2 gate, which requires zero open findings. F21
 to F27, F30, F31 and F33 get adversarial review, and so do F39, whose value a client chooses, F41, whose listener serves pprof, F43, which is
-F30's own boundary, F44, whose target a client chooses, and F45, which is an authorization rule;
+F30's own boundary, and F45, which is an authorization rule;
 F36 to F38 and F40 do not, since no request writes the records they decode or chooses what the
 listing holds. F52 was numbered on 2026-12-21 from C13's sweep of the decisions that rest on a
 cached bucket record, and gets adversarial review. F53 and F54 were numbered on

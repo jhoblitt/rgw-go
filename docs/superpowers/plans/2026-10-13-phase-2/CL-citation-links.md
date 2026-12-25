@@ -93,6 +93,36 @@ Found in CL2's work (its report's concern 2), and numbered here before CL2 merge
      ceph paths at each pinned ref) and pins that choice with a spec.
 - **PR:** the tool, then the sweep with the owner's LGTM, as CL2's. **Depends on:** CL2, CL3.
 
+### Task CL5b: CL5's Markdown sweep, and the plain-citation check on by default
+
+CL5's tool is merged (8b4fb352e36). It reads plain citations in Markdown only under `--markdown-plain`,
+which neither the gate nor CI sets, so the sweep, CL5's second PR, is still to do and new plain citations
+get in unseen.
+
+- **Layer:** docs, hack. **Cluster:** no. **Security boundary:** none.
+- **Files:** every tracked `.md` that holds one; `hack/citecheck` and its specs; the Makefile.
+- **The state,** by a pattern search on 2026-12-25: some 2,000 code spans in 22 files name a Ceph file and
+  lines and are no link, 1,400 of them in `docs/ceph-upstream-bugs.md` and 420 in `docs/differences.md`. The
+  bare continuations behind them come on top. The task's first step is the tool's own count, by reason.
+- **Decision:** the sweep and the switch land in one PR, the switch as its last commit. Reason: between two PRs
+  other branches would add plain citations again. Rejected: a list of files that may stay plain, which is
+  never emptied.
+- **Behaviour:**
+  1. `--fix --markdown-plain` rewrites what it resolves. What it lists is read against the source and fixed by
+     hand, in a commit of its own. A citation keeps the ref it was written against (CL-D3).
+  2. The sweep changes no words, only citations. A check of the diff shows it: with each link put back to its
+     text and each plain citation cut to its name and lines, the files are the same.
+  3. After it the plain citations of Markdown are always read, and the flag goes. `make citation-form-check`,
+     which CI runs with no clone, fails one, as `make citation-go-check` does in Go.
+  4. rgw-go's own files stay plain (CL-D4).
+- **Specs:** a plain Ceph citation in Markdown fails the form check with no flag; one of rgw-go's own does not;
+  one in a fenced block does not. **Deliberate break:** the default put back.
+- **s3-tests (PP-19):** none. **Exclusions and registry:** no entry; the registries' citations change form.
+- **Not beside:** any branch that edits `docs/ceph-upstream-bugs.md` or `docs/differences.md`, which most do. It
+  takes a quiet hour: the tool's run is repeated on the main of that hour, the hand fixes are rebased, and it
+  merges at once.
+- **Depends on:** CL5's tool, merged. **PR:** one, with the owner's LGTM, as CL2's. **Brief:** about 20 lines.
+
 ### Task CL6: hack/citecheck, an existing link's lines hold what its text names
 
 Found in CL5's work (its report's second round), and numbered here before CL5 merged (PP-12).
@@ -130,4 +160,5 @@ Found in CL5's work (its report's second round), and numbered here before CL5 me
 | 1 | CL1 | nothing |
 | 2, in parallel | CL2, CL3 | CL1 |
 | 3, in parallel | CL4, CL5 | CL3; CL4 also unit F's code tasks, CL5 also CL2 |
-| 4 | CL6 | CL5 and its sweep |
+| 4 | CL5b, in a quiet hour | CL5's tool, merged |
+| 5 | CL6 | CL5 and its sweep, CL5b |
