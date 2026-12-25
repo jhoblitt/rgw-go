@@ -1,6 +1,7 @@
 package op
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -34,6 +35,8 @@ type purge struct {
 	env   *Env
 	rec   *BucketRecord
 	owner *meta.Owner
+	// page, when not zero, replaces purgePage.
+	page int
 }
 
 // removePurged is RadosBucket::remove with delete_children
@@ -181,7 +184,7 @@ func (p *purge) run(ctx context.Context, bypass bool) error {
 	if _, err := env.Buckets.RelistUnlisted(ctx, p.rec); err != nil {
 		slog.WarnContext(ctx, "could not list again the versions left unlisted before a purge; it leaves them", slog.String("bucket", p.rec.Info.Bucket.Name), slog.Any("error", err))
 	}
-	if err := PurgeObjects(ctx, env, p.hold); err != nil {
+	if err := p.objects(ctx, p.hold); err != nil {
 		return err
 	}
 	return env.Buckets.DeleteBucketPurged(ctx, p.hold, p.owner)
@@ -267,8 +270,14 @@ func purgeEntries(ctx context.Context, env *Env, rec *BucketRecord, entries []Ob
 // version would lose its data and keep its OLH and its list entry, and a key
 // written as a version since refuses the delete.
 func PurgeObjects(ctx context.Context, env *Env, hold BucketHold) error {
-	start := ListObjectsParams{ListVersions: true, AllowUnordered: true, MaxKeys: purgePage}
-	p := start
+	return (&purge{env: env}).objects(ctx, hold)
+}
+
+// objects is PurgeObjects in pages of p.page.
+func (p *purge) objects(ctx context.Context, hold BucketHold) error {
+	env := p.env
+	start := ListObjectsParams{ListVersions: true, AllowUnordered: true, MaxKeys: cmp.Or(p.page, purgePage)}
+	params := start
 	var (
 		last      *BucketRecord
 		idle      bool // the last page deleted nothing
@@ -281,10 +290,10 @@ func PurgeObjects(ctx context.Context, env *Env, hold BucketHold) error {
 		}
 		versioned := rec.Info.Versioned()
 		if last != nil && (versioned != last.Info.Versioned() || rec.Info.Layout.Current.Gen != last.Info.Layout.Current.Gen) {
-			p, idle = start, false
+			params, idle = start, false
 		}
 		last = rec
-		res, err := env.Buckets.ListObjects(ctx, rec, p)
+		res, err := env.Buckets.ListObjects(ctx, rec, params)
 		if err != nil {
 			return err
 		}
@@ -310,7 +319,7 @@ func PurgeObjects(ctx context.Context, env *Env, hold BucketHold) error {
 			return nil
 		}
 		if !versioned {
-			p.Marker, p.MarkerInstance = res.NextMarker, res.NextMarkerInstance
+			params.Marker, params.MarkerInstance = res.NextMarker, res.NextMarkerInstance
 			continue
 		}
 		var first meta.ObjKey
@@ -319,11 +328,11 @@ func PurgeObjects(ctx context.Context, env *Env, hold BucketHold) error {
 		}
 		if deleted == 0 && idle && first == idleFirst {
 			idle = false
-			p.Marker, p.MarkerInstance, p.RelistMarker = first.Name, "", false
+			params.Marker, params.MarkerInstance, params.RelistMarker = first.Name, "", false
 			continue
 		}
 		idle, idleFirst = deleted == 0, first
-		p.Marker, p.MarkerInstance, p.RelistMarker = res.NextMarker, "", true
+		params.Marker, params.MarkerInstance, params.RelistMarker = res.NextMarker, "", true
 	}
 }
 

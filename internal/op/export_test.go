@@ -53,6 +53,12 @@ const SkippedUpdateGraceForTest = skippedUpdateGrace
 // context, in place of skippedUpdateGrace.
 func SetUpdateGraceForTest(o *DeleteObjects, d time.Duration) { o.updateGrace = d }
 
+// PurgeObjectsForTest is PurgeObjects in pages of page entries, in place of
+// purgePage.
+func PurgeObjectsForTest(ctx context.Context, env *Env, hold BucketHold, page int) error {
+	return (&purge{env: env, page: page}).objects(ctx, hold)
+}
+
 // ParseErrForTest is the error Init kept of parsing the document, nil when
 // the document was not parsed or parsed.
 func (o *PutObjectRetention) ParseErrForTest() error { return o.parseErr }

@@ -727,6 +727,28 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 			_, err = store.GetUser(ctx, d.UID)
 			Expect(err).To(MatchError(op.ErrNoSuchUser))
 		})
+		It("deletes nothing of a bucket whose entry point alone names another owner, as a radosgw's chown leaves it halfway", func(ctx SpecContext) {
+			create(ctx, "leseb", "", "", "")
+			mine := bucket(ctx, "theirs", user("leseb"))
+			_, err := store.PutObject(ctx, mine, meta.ObjKey{Name: "keep"}, strings.NewReader("x"), op.PutParams{Size: 1})
+			Expect(err).NotTo(HaveOccurred())
+			e := denc.NewEncoder()
+			meta.BucketEntryPoint{Bucket: mine.Info.Bucket, Owner: user("other"), Linked: true}.Encode(e, store.Release())
+			pool, ns, oid := store.EntryPoint(mine.Info.Bucket)
+			store.Site.Edit(pool, ns, oid, func(o *cephstate.Object) { o.Data = e.Bytes() })
+			d := op.NewRemoveUser()
+			d.UID = meta.UserID{ID: "leseb"}
+			d.PurgeData = true
+			Expect(run(ctx, d)).To(MatchError(op.ErrBucketAlreadyExists), "the bucket's instance still names the user, who stays")
+			Expect(store.GetUser(ctx, d.UID)).Error().NotTo(HaveOccurred())
+			rec, err := store.GetBucketUncached(ctx, "", "theirs")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rec.EntryPoint.Owner).To(Equal(user("other")))
+			Expect(rec.Attrs).NotTo(HaveKey(op.RemovingAttr))
+			st, err := store.StatObject(ctx, rec, meta.ObjKey{Name: "keep"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(st.Exists).To(BeTrue())
+		})
 		It("drops an account user's index entry, the root user's included", func(ctx SpecContext) {
 			for _, u := range []struct {
 				id   string
