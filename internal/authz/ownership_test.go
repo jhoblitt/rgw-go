@@ -19,7 +19,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
@@ -521,16 +520,15 @@ var _ = Describe("a bucket's object ownership", cephtest.CheckCluster, func() {
 
 			It("reads nothing from the store to learn the setting", func() {
 				f.addSharedBucket("shared")
-				buckets, objects := &opfakes.FakeBucketStore{}, &opfakes.FakeObjectStore{}
+				asked := f.site().Site.Record()
 				for _, o := range storedOwnerships {
 					f.setOwnership("shared", o)
 					r := f.req(alice(), "shared", "gift")
-					r.Env = &op.Env{Zone: f.store, Buckets: buckets, Objects: objects, Authz: f.eval}
+					asked.Clear()
 					Expect(f.eval.VerifyObject(f.ctx, r, policy.S3GetObject, acl.PermRead)).To(Succeed(), o.name)
 					Expect(f.eval.VerifyBucket(f.ctx, r, policy.S3PutObject, acl.PermWrite)).To(Succeed(), o.name)
+					Expect(asked.Ops()).To(BeEmpty(), o.name)
 				}
-				Expect(buckets.Invocations()).To(BeEmpty())
-				Expect(objects.Invocations()).To(BeEmpty())
 			})
 		})
 	}
