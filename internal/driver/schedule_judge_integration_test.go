@@ -103,6 +103,8 @@ type keyState struct {
 	// loose are the bucket's objects of data that the gateways wrote, that are
 	// there and that no head names.
 	loose []placed
+	// uploadIDs are schedEnv's.
+	uploadIDs []string
 	// refused says that the null version is of a write answered an error.
 	refused bool
 	// died are the tags of the index operations of requests that died.
@@ -165,7 +167,7 @@ func schedDecode[T any](what string, b []byte, dec func(*denc.Decoder) T) T {
 
 // state reads k, whose versions besides the null one are of instances.
 func (e *schedEnv) state(instances ...string) *keyState {
-	st := &keyState{versions: map[string]*headVersion{}, entries: map[string]rgwcls.DirEntry{}, queued: map[placed][]string{}, refs: map[placed]tailRefs{}, died: map[string]bool{}}
+	st := &keyState{versions: map[string]*headVersion{}, entries: map[string]rgwcls.DirEntry{}, queued: map[placed][]string{}, refs: map[placed]tailRefs{}, uploadIDs: e.uploadIDs, died: map[string]bool{}}
 	heads := map[string]bool{}
 	named := map[placed]bool{}
 	for _, in := range append([]string{""}, instances...) {
@@ -500,7 +502,7 @@ func (st *keyState) tailFaults(out *verdict) {
 		out.add(len(r.swept) > 0, tailsLeft, t.oid, "no head names %s, and what is queued for garbage collection leaves the references %q", t, slices.Sorted(maps.Keys(r.swept)))
 	}
 	for _, t := range slices.SortedFunc(maps.Keys(st.queued), func(a, b placed) int { return strings.Compare(a.String(), b.String()) }) {
-		under := st.queued[t]
+		under := slices.DeleteFunc(slices.Clone(st.queued[t]), func(tag string) bool { return slices.Contains(st.uploadIDs, tag) })
 		out.add(len(under) > 1 && !st.refs[t].shared, queuedTwice, t.oid, "%s is queued under %q", t, under)
 	}
 }

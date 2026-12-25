@@ -507,9 +507,8 @@ The check is in the harness's successor, the schedules of `internal/driver` on a
 head's manifest and the references each of them holds, and compares them with what the collector's
 queue will give up. Two of its self-test's specs make it fire with requests or writes of their own: a
 head write that lands twice with a delete between (V50), and a queued tail that a head still names.
-It covers the schedules moved so far, V33's, V44's and V45's. V25's invariant, over a recorded
-completion, waits for V25's own schedules and T-10's: until those run, no review cites a schedule
-for it.
+It covers every family there is: V33's, V44's and V45's, and V43's with T-10's. V25's invariant, over a recorded completion, is
+checked by T-10's. V25's own schedules, of a named version, are still to move.
 
 Found by the controller reading the newly committed schedule harness against the reviews that cite
 its coverage, and numbered here rather than carried as a ledger line (PP-12). It is a gate defect
@@ -591,6 +590,10 @@ coverage is true.
 
 **Folded into T-12 by the owner on 2026-12-23,** for the same reason as T-9. What follows says which
 schedules the replacement must draw.
+
+Done, on a cluster, with V43's family: `stoppedRemoval` and `changedHead` in
+`internal/driver/schedule_stopped_integration_test.go`. What the epoch reset leaves, a head with no
+entry, a later pass lists again.
 
 V33's second finding (F2) is the record's consumer fencing a head a recorded completion froze; a
 re-review of its fix found that no schedule in the newly committed family reaches either the defect

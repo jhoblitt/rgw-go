@@ -139,6 +139,52 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 		Expect(report.Kinds()).To(HaveKeyWithValue(tailsQueued, report.Schedules), "%v%v", report, report.Last)
 	})
 
+	DescribeTable("finds, after a removal that stopped,", func(kinds []string, plant func(e *stopped, d *request)) {
+		report := runSchedules("self-test, stopped", 0, 2, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
+			e := &stopped{schedEnv: l.open(s, 1)}
+			e.suspended()
+			u := e.starts("first", 0)
+			e.settled()
+			d := e.stops(func() *request { return e.completes(0, "C0", u) })
+			plant(e, d)
+			e.ended()
+			out := cephsched.Outcome{}
+			for _, f := range append(e.stuck(), e.passFaults(e.state("v1"))...) {
+				out.Faults = append(out.Faults, f.Fault)
+			}
+			return out
+		})
+		var found []string
+		for kind := range report.Kinds() {
+			found = append(found, kind)
+		}
+		Expect(found).To(ConsistOf(kinds), "%v%v", report, report.Last)
+	},
+		Entry("what no pass has settled, and an upload that nobody ended", []string{removalLeft, recordLeft, uploadStuck}, func(_ *stopped, d *request) {
+			d.Dies = new(0)
+		}),
+		Entry("a pass that takes a later write's data", []string{laterTaken, recordLeft}, func(e *stopped, d *request) {
+			u := e.uploads[0]
+			e.Until(d.Actor, never)
+			e.Until(e.aborts("A", u).Actor, never)
+			e.Until(e.writes(0, "W", op.PutParams{}).Actor, never)
+			p := e.beside("P", nil, func(ctx context.Context) error { return e.remove(ctx, 0, meta.NullInstance) })
+			p.pass = true
+		}),
+		Entry("a write answered 200 that never landed", []string{neverLanded, recordLeft}, func(e *stopped, d *request) {
+			e.Until(d.Actor, never)
+			e.Until(e.aborts("A", e.uploads[0]).Actor, never)
+			e.joins(&request{stores: e.body("W")}, "W", func(ctx context.Context) error { return e.Wait(ctx, "nothing") })
+		}),
+		Entry("a pass that moves the head a completion has recorded", []string{heldMoved, removalLeft, recordLeft, uploadStuck}, func(e *stopped, d *request) {
+			d.Dies = new(0)
+			e.beside("P", nil, func(ctx context.Context) error {
+				_, err := e.gateways[0].FenceHeadForTest(ctx, e.rec, schedKey(""))
+				return err
+			}).pass = true
+		}),
+	)
+
 	DescribeTable("finds", func(kind string, before func(e *schedEnv), plant func(e *schedEnv, st *keyState) func()) {
 		report := judged(before, plant)
 		Expect(report.Kinds()).To(HaveKeyWithValue(kind, report.Schedules), "%v%v", report, report.Last)
