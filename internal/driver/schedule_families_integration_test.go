@@ -61,7 +61,7 @@ var _ = Describe("a schedule of the requests for one key", cephtest.CheckCluster
 	}
 
 	// This order alone catches the return of V45's defect. In the families, what
-	// it leaves is excused as V46's, V68's or V52's.
+	// it leaves is excused as V46's or V52's.
 	It("keeps a null write's data from a replay that finds another one's removal of the old data pending", func() {
 		var w *request
 		report := runSchedules("a removal pending", 0, 1, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {

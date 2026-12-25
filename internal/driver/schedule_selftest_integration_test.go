@@ -474,44 +474,154 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 		}, func(e *schedEnv, _ *keyState) { e.takeOff(schedData, e.headOID("v1")) }),
 	)
 
-	It("excuses as V68 no write whose data a replay took by a removal that it had recorded itself", func() {
-		report := runSchedules("self-test of the excuses", 0, 1, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
+	// A replay made by hand, G, takes the data of the write W for a removal of
+	// the null version. between is what the schedule does after each of its parts
+	// but the last.
+	inParts := func(e *schedEnv, parts []func(h *byHand), between ...func()) {
+		next := func(st cephsched.Step) bool { return st.Wait == "the next part" }
+		g := e.byHand("G", func(h *byHand) {
+			for i, part := range parts {
+				if i > 0 {
+					h.waits(1, "the next part")
+				}
+				part(h)
+			}
+		})
+		for _, do := range between {
+			schedReached(e.Until(g.Actor, next), "the replay's next part")
+			do()
+			e.Let(g.Actor)
+		}
+		e.Until(g.Actor, never)
+		schedMust("the replay made by hand", g.Err)
+	}
+	// lands has a write store its data and stops it before its link.
+	lands := func(e *schedEnv, name string) *request {
+		w := e.writes(0, name, op.PutParams{})
+		schedReached(e.Until(w.Actor, cephsched.Sends(cephtap.Calls("bucket_link_olh"))), "the write's link")
+		return w
+	}
+	// again is G in two parts, with the write between them, and first a replay of
+	// a gateway's, X, as far as at says.
+	again := func(e *schedEnv, x func() *request, at func(cephsched.Step) bool, before, after func(h *byHand)) {
+		inParts(e, []func(h *byHand){before, after}, func() {
+			if x != nil {
+				e.Until(x().Actor, at)
+			}
+			lands(e, "W")
+		})
+	}
+	// carriesOut has X carry the removal out and stop before it records that.
+	carriesOut := func(e *schedEnv) {
+		schedReached(e.Until(e.gets(0, "X").Actor, e.recordsRemovals()), "the other replay's record")
+	}
+	// taken has the null version's data gone from the head when a DELETE logs its
+	// removal, the first in the log.
+	taken := func(e *schedEnv) {
+		d := e.deletes(0, "D", meta.NullInstance)
+		schedReached(e.Until(d.Actor, cephsched.Sends(cephtap.Calls("bucket_unlink_instance"))), "the DELETE's unlink")
+		e.Until(e.byHand("R", (*byHand).removes).Actor, never)
+		e.Let(d.Actor)
+	}
+	waited := func(h *byHand) {
+		h.waits(replayWaits, "backoff")
+		h.readsHead()
+		h.removes()
+	}
+	DescribeTable("knows a write whose data a replay took for a removal that was over as", func(task string, order func(e *schedEnv)) {
+		known := "not told"
+		runSchedules("self-test of the excuses", 0, 1, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
 			e := l.open(s, 1)
 			e.suspended()
-			e.logRemoval()
-			x := e.gets(0, "X")
-			records := cephtap.Step(func(st *radosclient.SetXattrStep) bool { return st.Name == meta.AttrOLHVer })
-			schedReached(e.Until(x.Actor, cephsched.Sends(cephtap.Writes, records)), "the first replay's record")
-			at := e.lane.site.Place(schedData, "")
-			g := e.joins(&request{}, "G", func(ctx context.Context) error {
-				p, err := e.lane.site.Tap.Pool(ctx, at.Name, at.NS)
-				if err != nil {
-					return err
-				}
-				_, err = e.gateways[0].StatObject(ctx, e.rec, schedKey(""))
-				if err == nil {
-					err = e.Wait(ctx, "the write")
-				}
-				if err == nil {
-					w := radosclient.NewWriteOp()
-					w.Remove()
-					_, err = p.Write(ctx, e.headOID(""), w, radosclient.OpFlagNone)
-				}
-				return errors.Join(err, p.Close())
-			})
-			schedReached(e.Until(g.Actor, func(st cephsched.Step) bool { return st.Wait == "the write" }), "the replay's end")
-			e.Until(x.Actor, never)
-			w := e.writes(0, "W", op.PutParams{})
-			e.Until(w.Actor, never)
-			schedMust("the write", w.Err)
-			e.Until(g.Actor, never)
-			schedMust("the replay", g.Err)
-			e.Rest()
-			return e.judge(e.state("v1"), nil)
+			order(e)
+			known = e.known(&found{Kind: writeLost, about: "W"})
+			s.Rest()
+			return cephsched.Outcome{Line: e.answers()}
 		})
-		Expect(report.Kinds()).To(HaveKeyWithValue(writeLost, 1), "%v%v", report, report.Last)
-		Expect(report.Known()).NotTo(HaveKey("V68 "+writeLost), "%v", report)
-	})
+		Expect(known).To(Equal(task))
+	},
+		Entry("V79's, where nothing told the replay", "V79", func(e *schedEnv) {
+			e.logRemoval()
+			again(e, func() *request { return e.gets(0, "X") }, e.recordsRemovals(), (*byHand).readsLog, waited)
+		}),
+		Entry("nobody's, where the head that it had read recorded the removal", "", func(e *schedEnv) {
+			e.logRemoval()
+			again(e, func() *request { return e.gets(0, "X") }, never, (*byHand).readsLog, waited)
+		}),
+		Entry("nobody's, where it had read the older data since it read the log", "", func(e *schedEnv) {
+			e.logRemoval()
+			again(e, func() *request { return e.gets(0, "X") }, e.recordsRemovals(), func(h *byHand) {
+				h.readsLog()
+				h.readsHead()
+			}, waited)
+		}),
+		Entry("nobody's, where it had not waited for the log", "", func(e *schedEnv) {
+			e.logRemoval()
+			again(e, func() *request { return e.gets(0, "X") }, e.recordsRemovals(), (*byHand).readsLog, func(h *byHand) {
+				h.waits(replayWaits-1, "backoff")
+				h.readsHead()
+				h.removes()
+			})
+		}),
+		Entry("nobody's, where it had carried the removal out itself", "", func(e *schedEnv) {
+			e.logRemoval()
+			again(e, nil, nil, func(h *byHand) {
+				h.readsLog()
+				h.removes()
+			}, waited)
+		}),
+		Entry("nobody's, where nobody had carried the removal out", "", func(e *schedEnv) {
+			e.logRemoval()
+			again(e, nil, nil, (*byHand).readsLog, waited)
+		}),
+		Entry("nobody's, where the log that it had read did not hold the removal", "", func(e *schedEnv) {
+			again(e, func() *request { return e.deletes(0, "X", meta.NullInstance) }, e.recordsRemovals(), (*byHand).readsLog, waited)
+		}),
+		Entry("nobody's, where a clear of the key's OLH took it", "", func(e *schedEnv) {
+			e.logRemoval()
+			again(e, func() *request { return e.gets(0, "X") }, e.recordsRemovals(), (*byHand).readsLog, func(h *byHand) {
+				h.waits(replayWaits, "backoff")
+				h.readsHead()
+				h.write(schedData, h.e.headOID(""), (*radosclient.WriteOp).Remove)
+			})
+		}),
+		Entry("V79's, where the write was linked by the time it read the head, and it had no reason to wait", "V79", func(e *schedEnv) {
+			e.logRemoval()
+			inParts(e, []func(h *byHand){(*byHand).readsLog, func(h *byHand) {
+				h.readsHead()
+				h.removes()
+			}}, func() {
+				carriesOut(e)
+				e.Let(lands(e, "W").Actor)
+			})
+		}),
+		Entry("nobody's, where it had read the write's link in the log", "", func(e *schedEnv) {
+			e.logRemoval()
+			inParts(e, []func(h *byHand){(*byHand).readsLog, func(h *byHand) {
+				h.readsLog()
+				waited(h)
+			}}, func() {
+				carriesOut(e)
+				e.Let(lands(e, "W").Actor)
+			})
+		}),
+		Entry("nobody's, where it had read the write's data, which a newer write then replaced", "", func(e *schedEnv) {
+			e.logRemoval()
+			inParts(e, []func(h *byHand){(*byHand).readsLog, func(h *byHand) { h.readsHead() }, waited}, func() {
+				carriesOut(e)
+				lands(e, "W")
+			}, func() { lands(e, "W2") })
+		}),
+		Entry("nobody's, where the older data had been taken before the removal was logged", "", func(e *schedEnv) {
+			taken(e)
+			again(e, nil, nil, (*byHand).readsLog, waited)
+		}),
+		Entry("nobody's, where the other replay's removal found no data", "", func(e *schedEnv) {
+			taken(e)
+			e.Until(e.byHand("X", (*byHand).removes).Actor, never)
+			again(e, nil, nil, (*byHand).readsLog, waited)
+		}),
+	)
 
 	DescribeTable("finds, of a key's versions,", func(kind, versions, requests string, plant func(ctx context.Context, e *contested) error) {
 		report := runSchedules("self-test", 0, 2, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
@@ -607,6 +717,77 @@ func (e *schedEnv) sends(pool, oid string, r *request, name string, ops ...func(
 	})
 	e.Rest()
 	schedMust("sending the operations of "+name, r.Err)
+}
+
+// byHand is a replay of the key's OLH log whose steps a self-test names, which
+// heeds nothing of what it reads.
+type byHand struct {
+	e   *schedEnv
+	ctx context.Context
+	err error
+}
+
+func (e *schedEnv) byHand(name string, do func(h *byHand)) *request {
+	return e.joins(&request{}, name, func(ctx context.Context) error {
+		h := &byHand{e: e, ctx: ctx}
+		do(h)
+		return h.err
+	})
+}
+
+func (h *byHand) in(pool string, do func(p radosclient.Pool) error) {
+	at := h.e.lane.site.Place(pool, "")
+	p, err := h.e.lane.site.Tap.Pool(h.ctx, at.Name, at.NS)
+	if err == nil {
+		err = errors.Join(do(p), p.Close())
+	}
+	h.err = errors.Join(h.err, err)
+}
+
+func (h *byHand) waits(times int, what string) {
+	for range times {
+		h.err = errors.Join(h.err, h.e.Wait(h.ctx, what))
+	}
+}
+
+func (h *byHand) readsHead() (attrs map[string][]byte) {
+	h.in(schedData, func(p radosclient.Pool) error {
+		o := radosclient.NewReadOp()
+		got := o.GetXattrs()
+		_, err := p.Read(h.ctx, h.e.headOID(""), o, radosclient.OpFlagNone)
+		attrs = got.Xattrs
+		return err
+	})
+	return attrs
+}
+
+func (h *byHand) readsLog() {
+	tag := string(h.readsHead()[meta.AttrOLHIDTag])
+	h.in(schedIndex, func(p radosclient.Pool) error {
+		o := radosclient.NewReadOp()
+		got := rgwcls.ReadOLHLog(o, rgwcls.ReadOLHLogOp{OLH: rgwcls.ObjKey{Name: "k"}, OLHTag: tag}, cephlink.Release())
+		if _, err := p.Read(h.ctx, schedShard(h.e.rec), o, radosclient.OpFlagNone); err != nil {
+			return err
+		}
+		_, err := got.Result()
+		return err
+	})
+}
+
+func (h *byHand) write(pool, oid string, add func(w *radosclient.WriteOp)) {
+	h.in(pool, func(p radosclient.Pool) error {
+		w := radosclient.NewWriteOp()
+		add(w)
+		_, err := p.Write(h.ctx, oid, w, radosclient.OpFlagNone)
+		return err
+	})
+}
+
+// removes takes the null version's data off the head, as a replay's removal does.
+func (h *byHand) removes() {
+	h.write(schedData, h.e.headOID(""), func(w *radosclient.WriteOp) {
+		rgwcls.ObjRemove(w, []string{meta.AttrOLHPrefix}, cephlink.Release())
+	})
 }
 
 // goesBack has three completions of the null version's entry reach the class,
