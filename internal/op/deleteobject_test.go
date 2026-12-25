@@ -4,7 +4,9 @@ package op_test
 
 import (
 	"context"
+	"math"
 	"net/http"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -22,6 +24,21 @@ import (
 var _ = Describe("DeleteObject", cephtest.CheckCluster, func() {
 	var f *writeFixture
 	BeforeEach(func(ctx SpecContext) { f = newWriteSite(ctx) })
+	small := func(instance string) meta.ObjKey { return meta.ObjKey{Name: "small", Instance: instance} }
+	// loseRace has another gateway change small's attrs ahead of its removal.
+	loseRace := func(ctx context.Context) {
+		GinkgoHelper()
+		other := f.rival(ctx)
+		f.loseRaces(1, f.headOf(small("")), func(ctx context.Context) {
+			f.setHeadAttrs(ctx, other, "small", map[string][]byte{meta.AttrPrefix + "x-amz-meta-a": []byte("b")})
+		})
+	}
+	// watch has f's requests delete through a deleteWatch.
+	watch := func() *deleteWatch {
+		w := &deleteWatch{ObjectStore: f.store}
+		f.env.Objects = w
+		return w
+	}
 
 	DescribeTable("is radosgw's delete_obj, a delete of the action the instance selects",
 		func(ctx SpecContext, instance string, want policy.Action, wantErr error) {
@@ -306,6 +323,67 @@ var _ = Describe("DeleteObject", cephtest.CheckCluster, func() {
 			Entry("a version", "v1"),
 			Entry("the null version", "null"),
 		)
+		DescribeTable("hands the store the key, the requester as a delete marker's owner and no expected state, with the key's own update",
+			func(ctx SpecContext, flags uint32, instance string) {
+				f.setBucketFlags(ctx, meta.BucketVersioned)
+				f.putVersion(ctx, "small", "v1", "one")
+				f.setBucketFlags(ctx, flags)
+				w := watch()
+				r := f.req(http.MethodDelete, "plain", "small")
+				r.Object.Instance = instance
+				Expect(op.Run(ctx, &op.DeleteObject{}, r)).To(Succeed())
+				Expect(w.removed()).To(HaveLen(1))
+				sent := w.removed()[0]
+				p := sent.p
+				Expect(sent.rec.Info.Flags).To(Equal(flags))
+				Expect(sent.key).To(Equal(meta.ObjKey{Name: "small", Instance: instance}))
+				Expect(p.MarkerOwner).To(Equal(f.alice.Owner))
+				Expect(p.MarkerOwnerDisplayName).To(Equal("Alice"))
+				Expect(p.SkipOLHUpdate).To(BeFalse())
+				Expect(p.Expect).To(BeNil())
+			},
+			Entry("enabled, a delete marker", uint32(meta.BucketVersioned), ""),
+			Entry("enabled, a version", uint32(meta.BucketVersioned), "v1"),
+			Entry("suspended, the null delete marker", uint32(meta.BucketVersioned|meta.BucketVersionsSuspended), ""),
+			Entry("suspended, the null version", uint32(meta.BucketVersioned|meta.BucketVersionsSuspended), "null"),
+		)
+		DescribeTable("answers the version and the delete marker the store reports, and none for a delete that answers success without one",
+			func(ctx SpecContext, flags uint32, instance string, prepare func(ctx context.Context), wantErr error, marker bool) {
+				if flags != 0 {
+					f.setBucketFlags(ctx, flags)
+					f.putVersion(ctx, "small", "v1", "one")
+				}
+				w, o, r := watch(), &op.DeleteObject{}, f.req(http.MethodDelete, "plain", "small")
+				r.Object.Instance = instance
+				if prepare != nil {
+					prepare(ctx)
+				}
+				Expect(op.Run(ctx, o, r)).To(Succeed())
+				Expect(o.DeleteMarker).To(Equal(marker))
+				Expect(w.removed()).To(HaveLen(1))
+				if wantErr != nil {
+					Expect(w.removed()[0].err).To(MatchError(wantErr), "what the store answers")
+					if f.raced != nil {
+						Expect(f.answers(f.headOf(small("")))).To(HaveExactElements(lost))
+					}
+					Expect(o.VersionID).To(BeEmpty())
+					return
+				}
+				Expect(w.removed()[0].err).NotTo(HaveOccurred())
+				if marker {
+					latest := listed(ctx)[0]
+					Expect(latest.DeleteMarker).To(BeTrue())
+					Expect(o.VersionID).To(Equal(latest.Key.Instance), "the marker's")
+					return
+				}
+				Expect(o.VersionID).To(Equal(instance))
+			},
+			Entry("a delete marker written", uint32(meta.BucketVersioned), "", nil, nil, true),
+			Entry("a version removed", uint32(meta.BucketVersioned), "v1", nil, nil, false),
+			Entry("an unversioned delete", uint32(0), "", nil, nil, false),
+			Entry("a missing version, radosgw's 204 with neither header", uint32(meta.BucketVersioned), "v9", nil, op.ErrNoSuchKey, false),
+			Entry("a lost race, radosgw's 204 with neither header", uint32(0), "", loseRace, op.ErrConcurrentModification, false),
+		)
 	})
 	DescribeTable("takes a condition header present with an empty value as radosgw does, and keeps the object",
 		func(ctx SpecContext, o *op.DeleteObject, want error) {
@@ -316,5 +394,83 @@ var _ = Describe("DeleteObject", cephtest.CheckCluster, func() {
 		Entry("x-amz-delete-if-unmodified-since, which parse_date refuses", &op.DeleteObject{UnmodifiedSince: new("")}, op.ErrInvalidArgument),
 		Entry("x-amz-if-match-size, which strict_strtoll refuses", &op.DeleteObject{IfMatchSize: new("")}, op.ErrInvalidArgument),
 		Entry("x-amz-if-match-last-modified-time, which parse_time refuses", &op.DeleteObject{IfMatchLastModified: new("")}, op.ErrInvalidArgument),
+	)
+	It("passes the parsed conditions to the store, an absent one as unset", func(ctx SpecContext) {
+		w := watch()
+		Expect(op.Run(ctx, &op.DeleteObject{}, f.req(http.MethodDelete, "plain", "small"))).To(Succeed())
+		Expect(w.removed()[0].p).To(Equal(op.DeleteParams{MarkerOwner: f.alice.Owner, MarkerOwnerDisplayName: "Alice"}))
+		f.put(ctx, "small", payload(1024))
+
+		o := &op.DeleteObject{
+			IfMatch: new("*"), IfMatchSize: new("-1"),
+			UnmodifiedSince: new("2026-09-27T01:02:03Z"), IfMatchLastModified: new("Sun, 27 Sep 2026 01:02:03 GMT"),
+		}
+		Expect(op.Run(ctx, o, f.req(http.MethodDelete, "plain", "small"))).To(MatchError(op.ErrPreconditionFailed), "of that size")
+		p := w.removed()[1].p
+		Expect(p.IfMatch).To(Equal("*"))
+		Expect(p.IfMatchSize).To(Equal(new(uint64(math.MaxUint64))))
+		Expect(p.UnmodifiedSince).To(Equal(time.Date(2026, 9, 27, 1, 2, 3, 0, time.UTC)))
+		Expect(p.IfMatchLastModified).To(Equal(time.Date(2026, 9, 27, 1, 2, 3, 0, time.UTC)))
+	})
+	DescribeTable("reads x-amz-delete-if-unmodified-since as utime_t::parse_date does",
+		func(ctx SpecContext, value string, want time.Time) {
+			w := watch()
+			err := op.Run(ctx, &op.DeleteObject{UnmodifiedSince: new(value)}, f.req(http.MethodDelete, "plain", "small"))
+			older := want.Before(smallMtime().Truncate(time.Second))
+			if older {
+				Expect(err).To(MatchError(op.ErrPreconditionFailed))
+			} else {
+				Expect(err).NotTo(HaveOccurred())
+			}
+			Expect(f.stat(ctx, "small").Exists).To(Equal(older))
+			Expect(w.removed()[0].p.UnmodifiedSince).To(Equal(want), "%q", value)
+		},
+		Entry("a date alone", "2026-09-27", time.Date(2026, 9, 27, 0, 0, 0, 0, time.UTC)),
+		Entry("bytes after the date other than a space or T, ignored", "2026-09-27x01:02:03", time.Date(2026, 9, 27, 0, 0, 0, 0, time.UTC)),
+		Entry("a fraction of up to nine digits", "2026-09-27T01:02:03.123456789123", time.Date(2026, 9, 27, 1, 2, 3, 123456789, time.UTC)),
+		Entry("a short fraction padded with zeros", "2026-09-27 01:02:03.5", time.Date(2026, 9, 27, 1, 2, 3, 500000000, time.UTC)),
+		Entry("an offset with a colon", "2026-09-27T01:02:03.5-01:30", time.Date(2026, 9, 27, 2, 32, 3, 500000000, time.UTC)),
+		Entry("a time whose sixth byte ends the format", "2026-09-27T1:2:3", time.Date(2026, 9, 27, 1, 2, 0, 0, time.UTC)),
+		Entry("numbers in the time skipping white space", "2026-09-27T 1: 2: 3", time.Date(2026, 9, 27, 1, 2, 3, 0, time.UTC)),
+		Entry("a day past the month's end runs on", "2026-02-31", time.Date(2026, 3, 3, 0, 0, 0, 0, time.UTC)),
+		Entry("a NUL ends the value", "2026-09-27T01:02:03\x00+0100", time.Date(2026, 9, 27, 1, 2, 3, 0, time.UTC)),
+		Entry("seconds and microseconds after white space and signs", " +1790470923. -5", time.Unix(1790470927, 294962296).UTC()),
+		Entry("negative seconds, through utime_t's 32 bits", "-1.0", time.Unix(math.MaxUint32, 0).UTC()),
+		Entry("seconds past a long, saturated then cut to an int", "99999999999999999999.0", time.Unix(math.MaxUint32, 0).UTC()),
+	)
+	DescribeTable("reads x-amz-if-match-size as strict_strtoll does",
+		func(ctx SpecContext, value string, want uint64) {
+			w := watch()
+			Expect(op.Run(ctx, &op.DeleteObject{IfMatchSize: new(value)}, f.req(http.MethodDelete, "plain", "small"))).To(MatchError(op.ErrPreconditionFailed))
+			Expect(w.removed()[0].p.IfMatchSize).To(Equal(new(want)), "%q", value)
+		},
+		Entry("LLONG_MAX", "9223372036854775807", uint64(math.MaxInt64)),
+		Entry("LLONG_MIN, cast to uint64_t", "-9223372036854775808", uint64(1)<<63),
+		Entry("white space and a sign", "\t-0", uint64(0)),
+		Entry("bytes after a NUL", "12\x00x", uint64(12)),
+	)
+	DescribeTable("maps the store's outcome as RGWDeleteObj::execute does",
+		func(ctx SpecContext, prepare func(ctx context.Context, o *op.DeleteObject, r *op.Request), storeErr, want error) {
+			w, o, r := watch(), &op.DeleteObject{}, f.req(http.MethodDelete, "plain", "small")
+			prepare(ctx, o, r)
+			err := op.Run(ctx, o, r)
+			Expect(w.removed()).To(HaveLen(1))
+			Expect(w.removed()[0].err).To(MatchError(storeErr), "what the store answers")
+			if f.raced != nil {
+				Expect(f.answers(f.headOf(small("")))).To(HaveExactElements(lost))
+			}
+			if want == nil {
+				Expect(err).NotTo(HaveOccurred())
+				return
+			}
+			Expect(err).To(MatchError(want))
+		},
+		Entry("a lost race is success", func(ctx context.Context, _ *op.DeleteObject, _ *op.Request) { loseRace(ctx) }, op.ErrConcurrentModification, nil),
+		Entry("a missing key is success", func(_ context.Context, _ *op.DeleteObject, r *op.Request) { r.Object.Name = "missing" }, op.ErrNoSuchKey, nil),
+		Entry("a failed condition is 412", func(_ context.Context, o *op.DeleteObject, _ *op.Request) { o.IfMatch = new("other") },
+			op.ErrPreconditionFailed, op.ErrPreconditionFailed),
+		Entry("any other failure passes", func(context.Context, *op.DeleteObject, *op.Request) {
+			f.site().Site.On(cephtap.Calls("obj_remove"), f.at(f.headOf(small("")))).Refuse(cephtap.EIO)
+		}, op.ErrUnknown, op.ErrUnknown),
 	)
 })
