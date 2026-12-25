@@ -149,8 +149,9 @@ type olhCondGuard struct {
 // On success head is updated as radosgw updates its state: it exists, holds
 // the pending attr, and holds the new tags it was given, but not the
 // olh.info or olh.ver written. It returns the op tag and the olh.ver head
-// was read with.
-func (s *Store) olhInitModification(ctx context.Context, head *op.ObjectState, cond *olhCondGuard, expectTag []byte) (opTag string, ver []byte, err error) {
+// was read with. writer, when set, is the write tag the op tag is made of
+// (olhLink.Writer).
+func (s *Store) olhInitModification(ctx context.Context, head *op.ObjectState, cond *olhCondGuard, expectTag []byte, writer string) (opTag string, ver []byte, err error) {
 	if head.Key.Instance != "" {
 		return "", nil, fmt.Errorf("initializing an olh modification of %s: the head names instance %q", head.Key.Name, head.Key.Instance)
 	}
@@ -191,6 +192,9 @@ func (s *Store) olhInitModification(ctx context.Context, head *op.ObjectState, c
 	}
 	now := s.now()
 	opTag = meta.NewOLHOpTag(now)
+	if writer != "" {
+		opTag = meta.NewOLHOpTagOf(now, writer)
+	}
 	name := meta.AttrOLHPendingPrefix + opTag
 	pending := encodeAt(meta.OLHPendingInfo{Time: now}, s.release)
 	w.SetXattr(name, pending)

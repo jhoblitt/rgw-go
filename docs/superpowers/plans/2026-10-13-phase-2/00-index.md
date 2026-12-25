@@ -35,7 +35,7 @@ The set's files:
 | File | Unit | Tasks |
 |---|---|---|
 | `00-index.md` | this index, and the shared tasks S1 to S36, S38, S39 and S40 | 39 |
-| `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V72 |
+| `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V75 |
 | `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
 | `C-lifecycle.md` | lifecycle configuration and the worker | C1-C27 |
 | `B-bucket-config.md` | CORS, website, encryption configuration, ownership controls, public access block, policy status, POST object | BC-2 to BC-35 |
@@ -2259,6 +2259,8 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
    - V68, V69 and V70, numbered on 2026-12-24 from T-12's schedules, wait for T-12's tools, and V68 and V70 for V49 too. V68 mends the loss of an acknowledged write, which takes no failure, only requests that overlap. So it goes before other new work and before the other two, which mend leaks.
    - V71, numbered on 2026-12-24 from T-12's schedules, waits for T-12's tools. A DELETE answered 204 can leave its object, for good, when a tag write overlaps it. So it goes before other new work, beside V68.
    - V72, numbered on 2026-12-24 from T-12's group 8, waits for C25, which changes the same file, and for group 8 with T-12's tools. It mends a DELETE answered 204 that leaves a null version listed. Only a lost OLH head is known to bring it, so it goes ahead of nothing.
+   - V73 and V74, numbered on 2026-12-24 from C25 and its review, wait for C25 and C26 and run one after the other, V74 first, not beside C27. Each loses the read of an acknowledged write, and V73 an update under `If-Match`, on a key a radosgw's failed clear left behind its OLH head.
+   - V75, numbered on 2026-12-25 from C25's third review, waits for C25, not beside V72, V73, V74 or C27. A key whose OLH head is gone while its entry stands refuses every PUT of either gateway, and radosgws alone can bring that, so it goes before V74.
    - S40, numbered on 2026-12-24 from S32, waits for S32, whose limit does not count a parse.
    - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix.
 3. **The hot-file rule** (PP-5, settled after the whole-plan review). Where two tasks only add a field, a helper or one call line to a shared file, no order is fixed: whichever lands first, the later rebases. A fixed order stays only where two tasks change the same function body: WP-6, V11 and BC-26 on the write-path op files, and V7b and WP-9 on `mp_complete.go`.

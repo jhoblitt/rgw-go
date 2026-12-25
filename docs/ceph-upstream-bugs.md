@@ -680,6 +680,7 @@ its checks against the source at a named tag.
 | [radosgw judges a POST object without the bucket's tags](#radosgw-judges-a-post-object-without-the-buckets-tags) | [#82944](https://tracker.ceph.com/issues/82944), [#84123](https://tracker.ceph.com/issues/84123) and [#83411](https://tracker.ceph.com/issues/83411) are related | none | ✓ |
 | [radosgw matches a bucket policy's patterns however long that takes](#radosgw-matches-a-bucket-policys-patterns-however-long-that-takes) | none | none | ✓ |
 | [radosgw reads the body of a request as the next request unless its Transfer-Encoding holds chunked once, and last](#radosgw-reads-the-body-of-a-request-as-the-next-request-unless-its-transfer-encoding-holds-chunked-once-and-last) | none | [boostorg/beast#3098](https://github.com/boostorg/beast/pull/3098), [boostorg/beast#3100](https://github.com/boostorg/beast/pull/3100) |  |
+| [radosgw's cancelled link removes an OLH head the index still names, and every later PUT of the key is 404](#radosgws-cancelled-link-removes-an-olh-head-the-index-still-names-and-every-later-put-of-the-key-is-404) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -19087,8 +19088,11 @@ Every new entry adds its row to this table, in document order.
   answers success and the key keeps reading as 404, for one or more PUTs,
   after one failed removal of the key's OLH head and with no race. Not
   security-relevant: only an OSD failure, which no client can cause, opens
-  it. Unreproduced on a radosgw: derived from the source for radosgw's
-  replay, and run on the emulator with rgw-go's.
+  it. Reproduced on both releases' radosgw, 19.2.7 and 20.2.4, from the state
+  the failure leaves: with the key's OLH entry cleared by the class call
+  radosgw sends and the head kept, its PUT answers 200, and its own HEAD of
+  the key then 404 (`internal/driver/olh_behind_integration_test.go`). The
+  failed removal itself has not been run on a radosgw.
 - **Evidence:** paths are under `src/`.
   - A delete of a key's last version writes the log's last epoch to
     `olh.ver` on the head and then calls `clear_olh`
@@ -19125,12 +19129,13 @@ Every new entry adds its row to this table, in document order.
   alone"). On a head a radosgw left, its link of a named version or delete
   marker carries an epoch above `olh.ver` and above every version the key
   lists, so the key reads as written (docs/differences.md, "A versioned write
-  whose key's OLH entry is gone reads as written"). Two cases stay open. Where
-  a radosgw wrote the key first after the loss, the entry is there again,
-  behind `olh.ver`, and rgw-go's next PUT can still answer success and read
-  404 or an older version (phase 2 Task C25). A null version's link carries no
-  such epoch: the key reads as written, but the older version is listed above
-  it (phase 2 Task C26).
+  whose key's OLH entry is gone reads as written"). Where a radosgw wrote the
+  key first after the loss, the entry is there again, behind `olh.ver`, and
+  rgw-go's write links its version a second time, above both
+  (docs/differences.md, "A versioned write whose key's OLH entry is behind its
+  OLH head reads as written"). One case stays open: a null version's link
+  carries no such epoch, so the key reads as written, but the older version is
+  listed above it (phase 2 Task C26).
 - **Upstream:** none found. Searches of tracker.ceph.com's full text for
   `clear_olh`, `apply_olh_log`, `OLH_VER`, `update_olh ECANCELED`, `olh epoch
   2 ECANCELED` and `olh 404 put versioned`, and of ceph/ceph's issues and pull
@@ -19140,7 +19145,7 @@ Every new entry adds its row to this table, in document order.
   [#80653](https://tracker.ceph.com/issues/80653) is a read racing a replay,
   and passes.
 - **Found:** phase 2 Task C18, 2026-12-22, and its second review, on the
-  emulator, both releases.
+  emulator, both releases; on a radosgw by phase 2 Task C25, 2026-12-24.
 
 ## radosgw's versioned write fails when the key's OLH head goes between its read and its init
 
@@ -44617,3 +44622,63 @@ Every new entry adds its row to this table, in document order.
   tracker and of ceph/ceph's pull requests on 2026-12-24 found no report of it.
 - **Found:** phase 2 unit F, Task F32, 2026-12-24, by sending radosgw what
   net/http refuses.
+
+## radosgw's cancelled link removes an OLH head the index still names, and every later PUT of the key is 404
+
+- **Kind:** defect, S3-correctness and availability of a versioned key: every
+  PUT of the key is answered 404 NoSuchKey, for good. No client is known to
+  cause it: it takes a gateway that dies and a link that fails. Reproduced on
+  both releases' radosgw, 19.2.7 and 20.2.4.
+- **Evidence:** paths are under `src/`.
+  - A versioned write makes the key's OLH head, links its version in the index
+    and then replays the log, which gives the head its `olh.info`. A gateway
+    that dies before the replay leaves a head with a tag and a pending attr
+    alone, and an OLH entry that holds the same tag. Once the attr has
+    expired, a read removes it
+    ([rgw_rados.cc:8969-8982](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8969-L8982),
+    [rgw_rados.cc:9715-9728](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9715-L9728)).
+  - When a later write's link fails, `olh_cancel_modification` removes its
+    pending attr and then the head, which has no `olh.info` and no pending
+    attr. It does not ask whether the index's entry holds the head's tag
+    ([rgw_rados.cc:7784-7792](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7784-L7792),
+    [rgw_rados.cc:8447-8455](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8447-L8455)).
+  - Each link after that makes a head with a new tag, and the class refuses it
+    with ECANCELED, since the entry has another tag and is not marked for
+    removal
+    ([cls_rgw.cc:1768-1776](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1768-L1776),
+    [cls_rgw.cc:1909-1918](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1909-L1918)).
+  - `set_olh` then cancels before it repairs. The cancel removes the head just
+    made, and `repair_olh`, which guards its write on that head's tag, gets
+    ENOENT, which ends the write
+    ([rgw_rados.cc:8717-8725](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8717-L8725),
+    [rgw_rados.cc:9463-9471](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9463-L9471)).
+  - Steps, all by radosgws: a PUT of a new key in a versioned bucket, killed
+    after its link; past `rgw_olh_pending_timeout_sec`, a GET, answered 404; a
+    PUT whose link fails, answered 500 (here
+    `rgw_debug_inject_set_olh_err=5`); without the injection, any PUT is
+    answered 404. The probe removed the pending attr in place of the wait.
+- **Impact:** the key takes no write. A plain DELETE is answered 204 and
+  writes no delete marker, and each refused PUT leaves an unlinked instance.
+  A DELETE by id of the listed version frees the key. It does not where the
+  version the class would promote is listed without its instance entry, as
+  after a lost OLH entry: there no DELETE by id changes anything.
+  `radosgw-admin bucket check olh --fix` finds nothing. `bucket check unlinked
+  --fix` freed the key only where a refused PUT had left an instance.
+- **Releases:** Squid and Tentacle, run. Ceph main at 95c0b26c378 has the same
+  cancel
+  ([rgw_rados.cc:9445-9454](https://github.com/ceph/ceph/blob/95c0b26c378635df3fa308071382a73335e4fd2c/src/rgw/driver/rados/rgw_rados.cc#L9445-L9454))
+  and the same order
+  ([rgw_rados.cc:10609-10617](https://github.com/ceph/ceph/blob/95c0b26c378635df3fa308071382a73335e4fd2c/src/rgw/driver/rados/rgw_rados.cc#L10609-L10617)),
+  read, not run.
+- **rgw-go:** the same defect today. Phase 2 Task V75 repairs the head before
+  it cancels, which frees such a key.
+- **Upstream:** none found. Searches of tracker.ceph.com's full text for
+  `olh_cancel_modification`, `repair_olh`, `olh head is missing`, `set_olh
+  ECANCELED NoSuchKey` and `bucket_index_link_olh ECANCELED`, and of
+  ceph/ceph's issues and pull requests for `olh_cancel_modification` and
+  `repair_olh`, found no report or fix (2026-12-25). The first finds the known
+  [#81668](https://tracker.ceph.com/issues/81668), which is about the mtime the
+  cancel leaves. The cancel came with
+  [ceph/ceph#51700](https://github.com/ceph/ceph/pull/51700).
+- **Found:** phase 2 Task C25's third review, in a sweep of schedules, and
+  reduced by Task C25, 2026-12-25.

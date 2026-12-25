@@ -1,6 +1,7 @@
 package meta
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -115,4 +116,31 @@ func NewOLHTag() string { return ChooseFrom(lowerAlnum, olhTagLen) }
 func NewOLHOpTag(now time.Time) string {
 	prefix := fmt.Sprintf("%016x", uint32(now.Unix())) //nolint:gosec // utime_t truncates seconds to u32
 	return prefix + ChooseFrom(lowerAlnum, olhTagLen-len(prefix))
+}
+
+// olhWriterLen is how many of an op tag's last characters NewOLHOpTagOf takes
+// from the writer.
+const olhWriterLen = 8
+
+// NewOLHOpTagOf is NewOLHOpTag with its last characters taken from writer, a
+// write tag, instead of drawn, so that OLHOpTagIsOf finds the writer's own
+// entries in an OLH log later. radosgw compares op tags whole and reads nothing
+// from them.
+func NewOLHOpTagOf(now time.Time, writer string) string {
+	tag := NewOLHOpTag(now)
+	return tag[:olhTagLen-olhWriterLen] + olhWriter(writer)
+}
+
+// OLHOpTagIsOf reports whether NewOLHOpTagOf made opTag for writer.
+func OLHOpTagIsOf(opTag, writer string) bool {
+	return len(opTag) == olhTagLen && opTag[olhTagLen-olhWriterLen:] == olhWriter(writer)
+}
+
+func olhWriter(writer string) string {
+	sum := sha256.Sum256([]byte(writer))
+	b := make([]byte, olhWriterLen)
+	for i := range b {
+		b[i] = lowerAlnum[int(sum[i])%len(lowerAlnum)]
+	}
+	return string(b)
 }

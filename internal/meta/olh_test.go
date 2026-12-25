@@ -127,6 +127,17 @@ var _ = Describe("version names", func() {
 		Expect(drawn(128, func() string { return meta.NewOLHOpTag(now)[16:] })).To(Equal(sortedTable(lowerTable)))
 	})
 
+	It("makes an op tag that tells its writer's from every other", func() {
+		now := time.Unix(1, 0)
+		tag := meta.NewOLHOpTagOf(now, "writer")
+		Expect(tag).To(MatchRegexp(`^0000000000000001[0-9a-z]{16}$`))
+		Expect(meta.NewOLHOpTagOf(now, "writer")).NotTo(Equal(tag), "two modifications of one writer")
+		Expect(meta.OLHOpTagIsOf(tag, "writer")).To(BeTrue())
+		Expect(meta.OLHOpTagIsOf(tag, "another")).To(BeFalse())
+		Expect(meta.OLHOpTagIsOf(meta.NewOLHOpTag(now), "writer")).To(BeFalse())
+		Expect(meta.OLHOpTagIsOf("", "writer")).To(BeFalse())
+	})
+
 	It("names pending modifications so that a later second sorts later", func() {
 		// 0xf and 0x10 differ in hex width, so only the zero padding orders them.
 		for range 64 {

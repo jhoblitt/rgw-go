@@ -392,7 +392,7 @@ func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver 
 	}
 	if completion {
 		var refused bool
-		l.CondInLink, l.Refused = true, &refused
+		l.CondInLink, l.Refused, l.Writer = true, &refused, hw.tag
 		if err = s.setOLH(ctx, x.rec, hw.key, l); refused {
 			removed = s.removeRefused(ctx, x, hw, ver.Epoch, err)
 		}

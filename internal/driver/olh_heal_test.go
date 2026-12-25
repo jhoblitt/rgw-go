@@ -1300,7 +1300,7 @@ var _ = Describe("a key whose olh entry a failed clear took", cephtest.CheckClus
 				Entry("two versions, radosgw's PUT after the loss", versioned, func(ctx context.Context) {
 					lostLink(ctx, "v2")
 					writer("v1a").Run(ctx)
-				}, cost{4, 2}, cost{15, 7}, cost{5, 7}),
+				}, cost{4, 2}, cost{22, 8}, cost{5, 7}),
 				Entry("two versions and no entry", versioned, func(ctx context.Context) {
 					lostLink(ctx, "v2")
 					writer("v1a").Run(ctx)

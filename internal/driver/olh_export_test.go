@@ -4,12 +4,18 @@ import (
 	"context"
 	"time"
 
+	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 )
 
 // OLHLink is olhLink for the external specs.
 type OLHLink = olhLink
+
+// OLHRelinkForTest is the guard of a link that lists a version again over head.
+func OLHRelinkForTest(head *op.ObjectState) *olhRelink {
+	return &olhRelink{head: head, pendingOK: true}
+}
 
 // ErrRelinkMoved is errRelinkMoved for the external specs.
 var ErrRelinkMoved = errRelinkMoved
@@ -147,4 +153,24 @@ func (s *Store) RelistHeldForTest(ctx context.Context, rec *op.BucketRecord, key
 func SetVersionInstancesPageForTest(n uint32) (restore uint32) {
 	restore, versionInstancesPage = versionInstancesPage, n
 	return restore
+}
+
+// DropOLHPendingForTest takes every pending attr off the OLH head of key's
+// name, as they expire.
+func (s *Store) DropOLHPendingForTest(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) error {
+	head, err := s.readOLHHead(ctx, rec, olhHeadKey(key))
+	if err != nil {
+		return err
+	}
+	_, names := s.checkPendingOLHEntries(ctx, head)
+	return s.removeOLHPendingEntries(ctx, head, names)
+}
+
+// OLHEntryForTest is the index's OLH entry of key's name, over its OLH head.
+func (s *Store) OLHEntryForTest(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (rgw.OLHEntry, error) {
+	head, err := s.readOLHHead(ctx, rec, olhHeadKey(key))
+	if err != nil {
+		return rgw.OLHEntry{}, err
+	}
+	return s.newOLHIndex(rec, key).getOLH(ctx, head)
 }

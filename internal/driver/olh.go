@@ -74,6 +74,8 @@ const (
 // removal of a voided one is in the name's OLH log, and any gateway that
 // replays it queues the version's tails. Refused, when not nil, is set once
 // setOLH gives up on an answer that proves no link of its own landed or can.
+// Writer, when set, is the write tag of the completion that wrote the version,
+// which the link's op tag tells to a retry of the completion (showLinked).
 type olhLink struct {
 	DeleteMarker  bool
 	Meta          rgw.DirEntryMeta
@@ -91,6 +93,7 @@ type olhLink struct {
 	Entry         *rgw.BIEntry
 	CondInLink    bool
 	Refused       *bool
+	Writer        string
 }
 
 // olhRelink is a link that lists again a version a refused removal left
@@ -293,6 +296,10 @@ func (s *Store) stopsAfterLink() bool { return olhStopAfterLink != nil && olhSto
 //     this and every later attempt. radosgw's link starts the entry at
 //     epoch 2, and its replay passes the link over (docs/differences.md, "A
 //     versioned write whose key's OLH entry is gone reads as written").
+//   - One that finds an entry a radosgw made again since, behind the head's
+//     olh.ver, is linked a second time, above it (liftLink; docs/differences.md,
+//     "A versioned write whose key's OLH entry is behind its OLH head reads as
+//     written").
 //   - A link that fails cancels the modification, unless its outcome is
 //     unknown (outcomeUnknown), when its pending attr stays: set_olh cancels
 //     it then too
@@ -429,7 +436,7 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 			if p.Relink != nil && p.Relink.finish && ctx.Err() != nil {
 				return beforeInit(ctx.Err())
 			}
-			opTag, _, err = s.olhInitModification(after, head, a.guard, expect)
+			opTag, _, err = s.olhInitModification(after, head, a.guard, expect, p.Writer)
 			switch {
 			case errors.Is(err, radosclient.ErrCanceled), found && errors.Is(err, radosclient.ErrNotFound):
 				continue
@@ -479,7 +486,11 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 			if p.DeleteMarker && key.Instance == "" && p.Relink == nil && holdsNullData(head) {
 				rm = loggedRemoval(key, head, expect)
 			}
-			return s.finishOLHModification(ctx, idx, head, opTag, p.SkipUpdate, p.Relink == nil, expect, rm)
+			var linked *olhLinked
+			if chooses && p.Relink == nil {
+				linked = &olhLinked{key: key, conditional: p.Cond != nil}
+			}
+			return s.finishOLHModification(ctx, idx, head, opTag, p.SkipUpdate, p.Relink == nil, linked, expect, rm)
 		}
 		if !outcomeUnknown(err) {
 			s.olhCancelModification(after, head, opTag)
@@ -670,7 +681,7 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 		if noOLH {
 			f.cmps = append(slices.Clone(f.cmps), rgw.BIEntry{Type: rgw.BIIndexOLH, Idx: rgw.OLHDataKey(idx.olhKey().Name)})
 		}
-		opTag, _, err := s.olhInitModification(ctx, head, nil, initTag)
+		opTag, _, err := s.olhInitModification(ctx, head, nil, initTag, "")
 		switch {
 		case errors.Is(err, radosclient.ErrCanceled):
 			continue
@@ -703,7 +714,11 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 				}
 				rm = loggedRemoval(key, head, expect)
 			}
-			err = s.finishOLHModification(ctx, idx, head, opTag, p.SkipUpdate, false, expect, rm)
+			var after *olhLinked
+			if p.Epoch == 0 {
+				after = &olhLinked{conditional: true}
+			}
+			err = s.finishOLHModification(ctx, idx, head, opTag, p.SkipUpdate, false, after, expect, rm)
 			if err == nil && lost && !p.Marker && !p.SkipUpdate {
 				err = s.stillStored(ctx, rec, key)
 			}
@@ -828,13 +843,39 @@ func unlinkError(what string, err error) error {
 //
 // With heal, set for a link, a replay that finds the log gone looks whether a
 // clear took the link with it, and repairs the name (healOLH).
-func (s *Store) finishOLHModification(ctx context.Context, idx *bucketOLHIndex, head *op.ObjectState, opTag string, skip, heal bool, expectTag []byte, rm *olhRemoval) error {
+//
+// With linked, the replay ends before it applies anything when it finds the link
+// behind head's olh.ver (errLinkBehind), so that the modification's pending attr
+// stays, and runs again once the version is linked above it (liftLink). A replay
+// that met no entry of the link's, another having trimmed it, cannot tell, and
+// liftLink looks. A version that needs the second link and cannot have it fails
+// the write, which no read would find.
+//
+// A DeleteObjects that names a key and then a version of it leaves the replay of
+// its delete marker's link to the version's unlink. So an unlink passes linked
+// with no key, and on finding its own entries behind has that marker linked
+// again. One that logs none, of a noncurrent delete marker, does not find it.
+func (s *Store) finishOLHModification(ctx context.Context, idx *bucketOLHIndex, head *op.ObjectState, opTag string, skip, heal bool, linked *olhLinked, expectTag []byte, rm *olhRemoval) error {
 	if skip || s.stopsAfterLink() {
 		return nil
 	}
 	ctx = context.WithoutCancel(ctx)
 	r := olhReplay{opTag: opTag, expectTag: expectTag}
+	if linked != nil {
+		r.floor, r.unlink = olhVer(head), linked.key.Instance == ""
+	}
 	err := s.replayAndCheck(ctx, idx, head, &r, rm)
+	behind := errors.Is(err, errLinkBehind)
+	if linked != nil && (behind || !r.unlink && err == nil && !r.met && !r.logGone) {
+		lifted, lerr := s.liftLink(ctx, idx, head, opTag, linked)
+		if lerr != nil {
+			return lerr
+		}
+		if behind || lifted {
+			r = olhReplay{opTag: opTag, expectTag: expectTag}
+			err = s.replayAndCheck(ctx, idx, head, &r, rm)
+		}
+	}
 	if heal && r.logGone {
 		s.healOLH(ctx, idx, head, "", "")
 	}
@@ -936,7 +977,10 @@ func (s *Store) updateOLH(ctx context.Context, rec *op.BucketRecord, head *op.Ob
 // refused one. ownRefused names the versions whose removal under opTag
 // expectTag refused in any pass, whether or not that pass's head op landed.
 // logGone is set when the class refused a read of the log, the name's OLH
-// entry gone or another OLH's.
+// entry gone or another OLH's. met is set once any pass has read an entry under
+// opTag. floor, when not 0, ends the replay with errLinkBehind at a page whose
+// entries under opTag are all at or below it, and with unlink only at one that
+// holds another op's link of a delete marker too.
 type olhReplay struct {
 	opTag      string
 	expectTag  []byte
@@ -946,6 +990,9 @@ type olhReplay struct {
 	raced      bool
 	ownRefused []meta.ObjKey
 	logGone    bool
+	met        bool
+	floor      uint64
+	unlink     bool
 }
 
 // replayOLH replays head's pending log through idx, the index of head's
@@ -1043,7 +1090,10 @@ func (s *Store) replayPass(ctx context.Context, idx *bucketOLHIndex, cur *op.Obj
 			return refused, false, err
 		}
 		if r.opTag != "" && logHolds(ret.Log, r.opTag) {
-			r.own = true
+			r.own, r.met = true, true
+			if ownEpoch(ret.Log, r.opTag) <= r.floor && (!r.unlink || markerWaits(ret.Log, r.opTag)) {
+				return refused, false, errLinkBehind
+			}
 		}
 		later, err := s.linkedLater(ctx, idx, cur, ret, &ahead)
 		if err != nil {
