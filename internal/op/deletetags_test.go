@@ -10,7 +10,6 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -52,8 +51,8 @@ var _ = Describe("the tags a delete is checked with", func() {
 				st.Attrs[meta.AttrObjectLegalHold] = legalHoldBytes("ON")
 				return st
 			}
-			BeforeEach(func(ctx SpecContext) {
-				f = newWriteFixture(ctx, denc.Squid)
+			BeforeEach(func() {
+				f = newFakeFixture()
 				versions, judged = map[string][]*op.ObjectState{}, nil
 				stub, authz = &opfakes.FakeObjectStore{}, &opfakes.FakeAuthorizer{}
 				read := func(_ context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {

@@ -22,14 +22,12 @@ func secureTransport(*op.Request) bool { return true }
 // and release, are internal/s3's askedencryption_test.go.
 var _ = Describe("EncryptionDefaults", func() {
 	requestTo := func(ctx SpecContext, rel denc.Release, stored []byte) *op.Request {
-		f := newWriteFixture(ctx, rel)
+		f := newFakeFixture().on(rel)
 		if stored != nil {
-			f.setBucketAttrs(ctx, map[string][]byte{op.AttrBucketEncryption: stored})
+			f.rec.Attrs[op.AttrBucketEncryption] = stored
 		}
 		r := f.req(http.MethodPut, "plain", "k")
-		rec, err := f.store.GetBucket(ctx, "", "plain")
-		Expect(err).NotTo(HaveOccurred())
-		r.BucketRec = rec
+		r.BucketRec = f.rec
 		return r
 	}
 	rule := func(algorithm, keyID string, bucketKey bool) []byte {
