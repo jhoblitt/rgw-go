@@ -33,15 +33,19 @@ type served struct {
 
 // ServeHTTP echoes the body.
 func (s *served) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	s.paths = append(s.paths, r.URL.Path)
-	s.mu.Unlock()
+	s.add(r.URL.Path)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	_, _ = w.Write(body) //nolint:errcheck // a spec that expects the response reads it
+}
+
+func (s *served) add(path string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.paths = append(s.paths, path)
 }
 
 func (s *served) list() []string {
@@ -385,8 +389,6 @@ var _ = Describe("a connection whose requests name one framing each", func() {
 			"PUT /o HTTP/1.1\r\nHost: s3\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\nabc"),
 		Entry("an HTTP/1.0 keep-alive PUT",
 			"PUT /o HTTP/1.0\r\nConnection: keep-alive\r\nContent-Length: 3\r\n\r\nabc"),
-		Entry("a trailer of another name",
-			"PUT /o HTTP/1.1\r\nHost: s3\r\nTransfer-Encoding: chunked\r\nTrailer: X-T\r\n\r\n3\r\nabc\r\n0\r\nX-T: 1\r\n\r\n"),
 		Entry("a body that names the fields, though not at the start of a line with the colon behind",
 			"PUT /o HTTP/1.1\r\nHost: s3\r\nTransfer-Encoding: chunked\r\n\r\n"+
 				"66\r\nx Content-Length: 3\n Transfer-Encoding: chunked\nContent-Length 3\nTransfer-Encodings:\ntxContent-Length:\r\n0\r\n\r\n"),
@@ -519,7 +521,7 @@ var (
 const longChunked = "Transfer-Encoding: chunked\r\nTrailer: X-T\r\n"
 
 // longChunks is longBody in chunks of n bytes, each with an extension, and a
-// trailer behind them.
+// trailer behind them, which ends the connection.
 func longChunks(n int) string {
 	var b strings.Builder
 	for left := longBodySize; left > 0; left -= min(left, n) {
@@ -547,36 +549,51 @@ const readWhole = "read whole"
 var _ = Describe("a read into a slice longer than net/http's header buffer", func() {
 	for how, h := range bodyReaders {
 		entries := []any{
-			Entry("with a Content-Length", longHeader+longLength+"\r\n"+longBody),
-			Entry("in one chunk", longHeader+longChunked+"\r\n"+longChunks(longBodySize)),
-			Entry("in chunks of 64 KiB", longHeader+longChunked+"\r\n"+longChunks(64<<10)),
-			Entry("in chunks a few times as long as the buffer", longHeader+longChunked+"\r\n"+longChunks(3*frontend.HeaderBuffer+1)),
+			Entry("with a Content-Length", longHeader+longLength+"\r\n"+longBody, true),
+			Entry("in one chunk", longHeader+longChunked+"\r\n"+longChunks(longBodySize), false),
+			Entry("in chunks of 64 KiB", longHeader+longChunked+"\r\n"+longChunks(64<<10), false),
+			Entry("in chunks a few times as long as the buffer", longHeader+longChunked+"\r\n"+longChunks(3*frontend.HeaderBuffer+1), false),
 		}
 		if how == readWhole {
 			// net/http ends the connection of one it has not read whole.
 			entries = append(entries,
-				Entry("with a Content-Length, behind an Expect: 100-continue", longHeader+"Expect: 100-continue\r\n"+longLength+"\r\n"+longBody),
-				Entry("in chunks, behind an Expect: 100-continue", longHeader+"Expect: 100-continue\r\n"+longChunked+"\r\n"+longChunks(64<<10)))
+				Entry("with a Content-Length, behind an Expect: 100-continue", longHeader+"Expect: 100-continue\r\n"+longLength+"\r\n"+longBody, true),
+				Entry("in chunks, behind an Expect: 100-continue", longHeader+"Expect: 100-continue\r\n"+longChunked+"\r\n"+longChunks(64<<10), false))
 		}
 		DescribeTable("holds bytes of a body and nothing else, the body "+how, append([]any{
-			func(ctx SpecContext, request string) {
+			func(ctx SpecContext, request string, kept bool) {
 				var (
 					mu       sync.Mutex
 					long     []byte
 					buffered int
 				)
-				c := connect(ctx, false, h, func(c net.Conn) net.Conn { return recordConn{c, &mu, &long, &buffered} })
+				open := func() net.Conn {
+					return connect(ctx, false, h, func(c net.Conn) net.Conn { return recordConn{c, &mu, &long, &buffered} })
+				}
+				c, answers := open(), 4
 				r := bufio.NewReader(c)
-				for range 3 {
+				if !kept {
+					answers = 1
+				}
+				for i := range 3 {
+					if i > 0 && !kept {
+						c = open()
+						r = bufio.NewReader(c)
+					}
 					// Requests behind it are there to be read too far.
 					send(c, request+strings.Repeat(behind, 3))
-					for range 4 {
+					for range answers {
 						res := readResponse(r)
 						if res.StatusCode == http.StatusContinue {
 							res = readResponse(r)
 						}
 						Expect(res).To(HaveHTTPStatus(http.StatusOK))
-						Expect(res.Close).To(BeFalse())
+						if kept {
+							Expect(res.Close).To(BeFalse())
+						}
+					}
+					if !kept {
+						expectClosed(c, r)
 					}
 				}
 				mu.Lock()

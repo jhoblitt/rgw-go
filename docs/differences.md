@@ -4794,6 +4794,7 @@ crypto/tls and net/url ones go1.27.1's.
   the handler left of the body only up to 256 KiB and otherwise closes
   the connection (`transfer.go:999-1019`), where beast discards all of it
   to keep the connection (`:362-389` at v19.2.6, `:372-399` at v20.2.4).
+  The answer, sent before that read, does not say `Connection: close` then.
   A read net/http makes of a request no handler serves, the drain of a
   declared body it has answered 417 among them, falls under one deadline
   for the whole of it: `request_timeout_ms`, counted from the start of the
@@ -6585,6 +6586,33 @@ does the following.
     net/http is sending a close_notify on, which has up to 5 seconds as on any
     TLS connection. A write of the response that fails or times out closes it
     at once too.
+- **A connection ends with a chunked body that ends in a trailer or an
+  error.** A proxy and a gateway may place the end of a chunked body
+  differently when anything but the CRLF of an empty trailer section follows
+  its last chunk, and what one of them takes for a trailer the other may serve
+  as a request. Run on both releases: radosgw keeps the connection after a
+  valid trailer, and after a `Trailer` header with no trailer behind it, and
+  serves the next request. It answers an error and closes the connection
+  after a trailer line that has no colon or a space in its name. After a
+  section that is a bare LF it did the same with a request behind it, and with
+  nothing behind it gave no answer in 4 seconds; so did v19.2.7 after a
+  trailer line ended by a bare LF, where v20.2.4 answers and closes either
+  way. rgw-go
+  answers each such request and reads no request behind it, nor after a chunk
+  that does not parse: net/http takes the space and the bare LF for valid, and
+  in go1.27.5 may go on behind a trailer that it refused
+  ([golang/go#81143](https://github.com/golang/go/issues/81143)). The answer
+  is delivered whole, as behind two framings (above). It says
+  `Connection: close` when the handler had met the end of the body before it
+  answered, and otherwise the connection ends without that.
+  - It costs a client that sends HTTP trailers one connection for each such
+    request. The SDKs' checksum trailers are no HTTP trailers but part of the
+    aws-chunked body: botocore 1.44.3's uploads with `Transfer-Encoding:
+    chunked` and a trailing CRC32 or SHA256 kept their connection.
+  - The admin API's requests have the rule too. The metrics listener does not:
+    it is a plain net/http server, which closes the connection behind a trailer
+    it refuses and goes on behind any it takes, and it serves metrics and
+    profiles alone.
 - **A chunked body is read whatever the case of its Transfer-Encoding.**
   radosgw reads a body sent without a Content-Length only when
   `HTTP_TRANSFER_ENCODING` is exactly `chunked` (`strcmp`,

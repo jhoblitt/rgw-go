@@ -3911,7 +3911,8 @@ found the timeout of 0 and the drain below.
     `io.EOF`, which the wrapper sees.
   - A body the handler left unread is read by net/http after the handler has returned, so `Trailer` is
     known only once net/http is done with the request. The prototype judged it when the connection
-    became idle (`http.StateIdle`). An error in that read ends the connection today.
+    became idle (`http.StateIdle`), which is too late for a drain (below). An error in that read ends
+    the connection today.
   - It is judged where a read of the body returns, and once more when the request is done, and never
     where the answer is written: a handler may read in one goroutine and write in another.
   - A request that announces a trailer in its header and sends none has a `Trailer` as well, and its
@@ -3939,11 +3940,14 @@ found the timeout of 0 and the drain below.
   trailer, where behind F31's two framings all of it did.
   - What must hold: only the connection's own goroutine waits, never one that holds the server's lock,
     and no Close of `Shutdown`'s cuts that wait. `Close`, when the drain expires, still does.
-  - A way out, seen and not run: a connection counts as being judged from its handler's return, before
-    it can be idle. A Close from elsewhere is then noted and left to the connection's goroutine, which
-    judges, waits and closes. `Serve` returns only when those goroutines have, so the wait stays inside
-    F31's bounds. The task checks that a drain that ends early does not stop the wait
-    (`linger.stopped`).
+  - `Shutdown` forgets an idle connection once it has called its Close
+    ([server.go:3340-3352](https://github.com/golang/go/blob/go1.27.5/src/net/http/server.go#L3340-L3352)),
+    and `Close` then cannot reach it. So a Close of `Shutdown`'s must not be noted and left for later:
+    a client that never reads its answer would hold the process past the drain.
+  - What was built, and run: the connection is judged and closed before it is idle, where net/http
+    clears the write deadline behind `finishRequest`
+    ([server.go:2168-2176](https://github.com/golang/go/blob/go1.27.5/src/net/http/server.go#L2168-L2176)).
+    `Shutdown` waits for it as for a request in flight, and `Close` ends it when the drain expires.
 - **The other listeners.** The admin API is served by this frontend, so the rule covers it. The metrics
   listener (`internal/cli/serve.go`) is a plain net/http server without full duplex: it ends the
   connection after a refused trailer, and serves what stands behind one that net/http takes, a bare LF
@@ -3963,8 +3967,8 @@ found the timeout of 0 and the drain below.
   checksum trailers are not HTTP trailers: they stand in the aws-chunked body, before the end of the
   HTTP body
   ([httpchecksum.py:225](https://github.com/boto/botocore/blob/1.40.0/botocore/httpchecksum.py#L225);
-  aws-sdk-go-v2 writes them in its body's reader too). By reading: the task runs botocore's upload with
-  a checksum trailer and `Transfer-Encoding: chunked`, and sees its connection kept.
+  aws-sdk-go-v2 writes them in its body's reader too, by reading). Run: botocore 1.44.3's uploads with
+  a checksum trailer and `Transfer-Encoding: chunked` kept their connection.
 - **When Go's fix arrives** the rule stays, for the name and for a trailer that Go takes and another
   reader does not. A Go bump reruns the specs; nothing is removed for it.
 - **Specs,** over raw TCP. The hidden request's path is one that nothing else asks for.
@@ -3986,7 +3990,7 @@ found the timeout of 0 and the drain below.
     the wait; `Connection: close` alone, set after the answer was written.
 - **s3-tests (PP-19):** none: its client cannot send a malformed trailer.
 - **Registry:** `docs/differences.md`: the connection ends after an HTTP trailer, where radosgw keeps
-  it after a valid one if the task's run shows that. `docs/exclusions.md`: nothing. Announce it to
+  it after a valid one, as run on both releases. `docs/exclusions.md`: nothing. Announce it to
   rgw-rs.
 - **Depends on:** nothing. **PR:** one.
 

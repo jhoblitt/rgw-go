@@ -74,6 +74,21 @@ func BenchmarkKeepAlive(b *testing.B) {
 	roundTrips(b, c, []byte("GET /b/o HTTP/1.1\r\nHost: s3\r\nX-Amz-Date: 20261222T000000Z\r\nContent-Length: 0\r\n\r\n"))
 }
 
+// BenchmarkSmallPut is a PUT of three bytes, in each framing of a body, which
+// the handler reads.
+func BenchmarkSmallPut(b *testing.B) {
+	for name, request := range map[string]string{"length": ordinaryPut("/b/o"), "chunked": chunkedPut("/b/o")} {
+		b.Run(name, func(b *testing.B) {
+			c := benchConn(b, func(w http.ResponseWriter, r *http.Request) {
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+				}
+			})
+			roundTrips(b, c, []byte(request))
+		})
+	}
+}
+
 // BenchmarkPutBody is a PUT whose body the handler hashes as PutObject does,
 // so the framing scan is measured against the least a PutObject costs.
 func BenchmarkPutBody(b *testing.B) {

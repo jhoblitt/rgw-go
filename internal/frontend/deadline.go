@@ -39,17 +39,18 @@ type deadlines struct {
 }
 
 func (d deadlines) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	endUnsafeReuse(w, r)
+	f := endUnsafeReuse(w, r)
 	rc := http.NewResponseController(w)
 	// Without full duplex net/http reads the rest of the body before it sends
 	// the response header (chunkWriter.writeHeader); with it, finishRequest
 	// reads it after the response.
 	_ = rc.EnableFullDuplex() //nolint:errcheck // only a writer without full duplex refuses it, and HTTP/1 net/http has it
-	if d.timeout <= 0 {
-		d.h.ServeHTTP(w, r)
-		return
-	}
+	// Without a timeout the wrappers time nothing, and still see how the body
+	// ends.
 	c := &connDeadlines{rc: rc, timeout: d.timeout}
+	if len(r.TransferEncoding) > 0 {
+		c.framing = f
+	}
 	// New gives the http.Server this same timeout as its read and its write
 	// timeout, each armed for the whole request once its header has been read,
 	// which bounds the reads and the writes net/http makes with no handler to
@@ -65,12 +66,13 @@ func (d deadlines) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// away (connReader.startBackgroundRead, net/http/server.go:731-743 at
 	// go1.27.3), which it does not start while a body is unread.
 	c.disarm(true, true, nil)
+	served := r
 	if r.Body != nil && r.Body != http.NoBody {
 		c.unread.Store(true)
 		r2 := new(http.Request)
 		*r2 = *r
-		r2.Body = &deadlineBody{ReadCloser: r.Body, c: c}
-		r = r2
+		r2.Body = &deadlineBody{ReadCloser: r.Body, c: c, req: r}
+		served = r2
 	}
 	// After h returns net/http flushes what h left buffered, then reads up to
 	// 256 KiB of the body h left unread (response.finishRequest), operations
@@ -84,8 +86,14 @@ func (d deadlines) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// latched its deadlines off: net/http tests for the hijack only after h
 	// has returned (:2160-2163), so this arming is what a hijacker would
 	// otherwise inherit.
-	defer func() { c.arm(c.unread.Load(), true) }()
-	d.h.ServeHTTP(&deadlineWriter{ResponseWriter: w, c: c}, r)
+	//
+	// finish is behind the last of h's writes and lets no other of this
+	// request's operations reach the connection, which is net/http's again: a
+	// goroutine h left behind would otherwise clear the write deadline while
+	// net/http reads the body, and have the connection judged by a body not
+	// yet at its end (framing.finished).
+	defer c.finish(w, r)
+	d.h.ServeHTTP(&deadlineWriter{ResponseWriter: w, c: c}, served)
 }
 
 // connDeadlines is one request's hold on its connection's two deadlines. The
@@ -100,6 +108,15 @@ type connDeadlines struct {
 	// returns EOF or the handler closes it. Past that point a read is
 	// answered from net/http's state, not from the connection.
 	unread atomic.Bool
+	// framing is the connection's when the request's body is chunked, and nil
+	// for any other.
+	framing *framing
+
+	// writing is held by each operation on the response, so that finish waits
+	// for one in flight. It is taken before mu.
+	writing sync.Mutex
+	// returned is set, holding writing and mu, once the handler has returned.
+	returned atomic.Bool
 
 	mu      sync.Mutex
 	expired bool
@@ -112,8 +129,43 @@ type connDeadlines struct {
 // write at once.
 var aLongTimeAgo = time.Unix(1, 0)
 
+// errReturned is what an operation of a handler's gets once that handler has
+// returned.
+var errReturned = errors.New("the request's handler has returned")
+
+// finish ends the handler's hold on its connection, once it has returned: it
+// arms the deadlines net/http's own work on the request r needs, and no
+// operation sets or clears one afterwards.
+func (c *connDeadlines) finish(w http.ResponseWriter, r *http.Request) {
+	c.writing.Lock()
+	defer c.writing.Unlock()
+	unread := c.unread.Load()
+	c.arm(unread, true)
+	c.mu.Lock()
+	c.returned.Store(true)
+	hijacked := c.hijacked
+	c.mu.Unlock()
+	if c.framing != nil && !hijacked {
+		c.closeSaid(w)
+		c.framing.handled(r, unread)
+	}
+}
+
+// closeSaid puts Connection: close in the response's header, for a request
+// whose body has been seen to end so that it is its connection's last. Only
+// the goroutine that writes the response may call it. A header already written
+// stays as it is.
+func (c *connDeadlines) closeSaid(w http.ResponseWriter) {
+	if c.framing != nil && c.framing.ended.Load() {
+		w.Header().Set("Connection", "close")
+	}
+}
+
 // arm starts the deadlines an operation needs.
 func (c *connDeadlines) arm(read, write bool) {
+	if c.timeout <= 0 {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t := time.Now().Add(c.timeout)
@@ -129,6 +181,9 @@ func (c *connDeadlines) arm(read, write bool) {
 // when it timed out, expires both so the connection ends without another
 // read or write, as beast's shut-down socket does.
 func (c *connDeadlines) disarm(read, write bool, err error) {
+	if c.timeout <= 0 {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if errors.Is(err, os.ErrDeadlineExceeded) {
@@ -155,12 +210,12 @@ func (c *connDeadlines) setHijacked(hijacked bool) bool {
 	return was
 }
 
-// set applies a deadline unless the connection has expired or a handler has
-// hijacked it. net/http fails it only for a closed connection, which ends the
+// set applies a deadline unless the connection has expired, a handler has
+// hijacked it or the request's handler has returned. net/http fails it only for a closed connection, which ends the
 // request as a timeout does, and a writer without a connection answers
 // http.ErrNotSupported and has no deadline to set.
 func (c *connDeadlines) set(apply func(time.Time) error, t time.Time) {
-	if c.expired || c.hijacked {
+	if c.expired || c.hijacked || c.returned.Load() {
 		return
 	}
 	if err := apply(t); err != nil && !errors.Is(err, http.ErrNotSupported) {
@@ -168,10 +223,14 @@ func (c *connDeadlines) set(apply func(time.Time) error, t time.Time) {
 	}
 }
 
-// deadlineBody times each read of the request body.
+// deadlineBody times each read of the request body, and has the connection of
+// a chunked one told how it ends.
 type deadlineBody struct {
 	io.ReadCloser
 	c *connDeadlines
+	// req is net/http's own request, whose Trailer the read that ends the body
+	// sets; the handler's is a copy.
+	req *http.Request
 }
 
 // Read times the read, and the write net/http makes inside it: the first read
@@ -196,6 +255,9 @@ type deadlineBody struct {
 // written with the interim path still live, and no rgw-go handler writes a
 // 1xx.
 func (b *deadlineBody) Read(p []byte) (int, error) {
+	if b.c.returned.Load() {
+		return 0, errReturned
+	}
 	if !b.c.unread.Load() {
 		// net/http's background read, which starts at EOF, must not inherit
 		// a deadline.
@@ -203,8 +265,13 @@ func (b *deadlineBody) Read(p []byte) (int, error) {
 	}
 	b.c.arm(true, true)
 	n, err := b.ReadCloser.Read(p)
-	if errors.Is(err, io.EOF) {
-		b.c.unread.Store(false)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			b.c.unread.Store(false)
+		}
+		if f := b.c.framing; f != nil {
+			f.bodyEnded(b.req, err)
+		}
 	}
 	b.c.disarm(true, false, err)
 	return n, err
@@ -213,23 +280,40 @@ func (b *deadlineBody) Read(p []byte) (int, error) {
 // Close times the read net/http makes of an unread body, up to 256 KiB, to
 // reuse the connection (body.Close).
 func (b *deadlineBody) Close() error {
+	if b.c.returned.Load() {
+		return errReturned // net/http closes the body itself
+	}
 	if !b.c.unread.Swap(false) {
 		return b.ReadCloser.Close()
 	}
 	b.c.arm(true, false)
 	err := b.ReadCloser.Close()
+	if f := b.c.framing; f != nil {
+		if err != nil {
+			f.bodyEnded(b.req, err)
+		} else {
+			f.bodyEnded(b.req, io.EOF)
+		}
+	}
 	b.c.disarm(true, false, err)
 	return err
 }
 
 // deadlineWriter times each write and flush of the response. It has no
-// ReadFrom, which would make a whole copy one operation.
+// ReadFrom, which would make a whole copy one operation. Each fails once the
+// handler has returned.
 type deadlineWriter struct {
 	http.ResponseWriter
 	c *connDeadlines
 }
 
 func (w *deadlineWriter) Write(p []byte) (int, error) {
+	w.c.writing.Lock()
+	defer w.c.writing.Unlock()
+	if w.c.returned.Load() {
+		return 0, errReturned
+	}
+	w.c.closeSaid(w.ResponseWriter)
 	w.c.arm(false, true)
 	n, err := w.ResponseWriter.Write(p)
 	w.c.disarm(false, true, err)
@@ -242,12 +326,24 @@ func (w *deadlineWriter) Write(p []byte) (int, error) {
 // is buffered and the write or flush that sends it arms its own deadline. As
 // in deadlineBody.Read, the deadline is not cleared afterwards.
 func (w *deadlineWriter) WriteHeader(status int) {
+	w.c.writing.Lock()
+	defer w.c.writing.Unlock()
+	if w.c.returned.Load() {
+		return
+	}
+	w.c.closeSaid(w.ResponseWriter)
 	w.c.arm(false, true)
 	w.ResponseWriter.WriteHeader(status)
 }
 
 // FlushError flushes the response; http.ResponseController.Flush calls it.
 func (w *deadlineWriter) FlushError() error {
+	w.c.writing.Lock()
+	defer w.c.writing.Unlock()
+	if w.c.returned.Load() {
+		return errReturned
+	}
+	w.c.closeSaid(w.ResponseWriter)
 	w.c.arm(false, true)
 	err := w.c.rc.Flush()
 	w.c.disarm(false, true, err)
@@ -286,6 +382,11 @@ func (w *deadlineWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if !ok {
 		return nil, nil, http.ErrNotSupported
 	}
+	w.c.writing.Lock()
+	defer w.c.writing.Unlock()
+	if w.c.returned.Load() {
+		return nil, nil, errReturned
+	}
 	w.c.arm(false, true)
 	was := w.c.setHijacked(true)
 	conn, buf, err := h.Hijack()
@@ -293,6 +394,26 @@ func (w *deadlineWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		w.c.setHijacked(false)
 	}
 	return conn, buf, err
+}
+
+// SetReadDeadline and SetWriteDeadline are the ResponseController's, which
+// would otherwise go past this writer to the connection.
+func (w *deadlineWriter) SetReadDeadline(t time.Time) error {
+	return w.setDeadline(w.c.rc.SetReadDeadline, t)
+}
+
+// SetWriteDeadline is described at SetReadDeadline.
+func (w *deadlineWriter) SetWriteDeadline(t time.Time) error {
+	return w.setDeadline(w.c.rc.SetWriteDeadline, t)
+}
+
+func (w *deadlineWriter) setDeadline(apply func(time.Time) error, t time.Time) error {
+	w.c.mu.Lock()
+	defer w.c.mu.Unlock()
+	if w.c.returned.Load() {
+		return errReturned
+	}
+	return apply(t)
 }
 
 // Unwrap lets http.ResponseController reach the connection's other controls.
