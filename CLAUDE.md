@@ -45,6 +45,11 @@ before writing Go here.
   or update an entry, with evidence at a named release tag, whenever work meets one, and share
   it with rgw-rs. Every entry's **Upstream** line links its tracker.ceph.com issues and
   upstream PRs; update it in the same change that files, finds or closes one.
+- rgw-go does not copy radosgw's broken behaviour. Where Ceph has merged a fix, implement the
+  whole fix on both releases, whether or not Squid or Tentacle has it, and also where it refuses a
+  request that they serve. Never propose a weakened form or a wait for the oldest supported
+  release; only the owner departs from a merged fix (owner, 2026-12-25). RADOS formats stay
+  byte-identical (design spec, section 8).
 - Every behaviour that differs from radosgw is recorded in `docs/differences.md` in the same
   change that introduces it; a feature rgw-go will not implement is recorded in
   `docs/exclusions.md`.
