@@ -24,6 +24,9 @@ const (
 // it more than one action.
 var DeleteMarkerVersionForTest = deleteMarkerVersion
 
+// StoreErrForTest is storeErr, the mask over a user store's errors.
+var StoreErrForTest = storeErr
+
 // SkippedUpdateGraceForTest is skippedUpdateGrace, the bound on DeleteObjects'
 // OLH updates once its client has gone.
 const SkippedUpdateGraceForTest = skippedUpdateGrace
