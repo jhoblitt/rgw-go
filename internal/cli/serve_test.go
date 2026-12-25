@@ -33,7 +33,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/radosclient/goceph"
-	"github.com/jhoblitt/rgw-go/internal/radosclient/radosclientfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 )
 
@@ -634,9 +633,13 @@ var _ = Describe("the metrics listener", func() {
 	})
 })
 
-// statsCluster is a cluster that reports RADOS stats.
+// muteCluster is a cluster that reports no stats and cannot register. A spec
+// that asks it for anything panics.
+type muteCluster struct{ radosclient.Cluster }
+
+// statsCluster is a cluster that reports RADOS stats and nothing else.
 type statsCluster struct {
-	*radosclientfakes.FakeCluster
+	radosclient.Cluster
 	stats radosclient.Stats
 }
 
@@ -645,7 +648,7 @@ func (c statsCluster) Stats() radosclient.Stats { return c.stats }
 var _ = Describe("WatchRADOS", func() {
 	It("reports the cluster's RADOS stats under the completion mode", func(ctx SpecContext) {
 		reg := metrics.New()
-		c := statsCluster{FakeCluster: new(radosclientfakes.FakeCluster), stats: radosclient.Stats{InflightOps: 3}}
+		c := statsCluster{stats: radosclient.Stats{InflightOps: 3}}
 		Expect(cli.WatchRADOS(reg, goceph.ModePipe, c)).To(Succeed())
 		rec := httptest.NewRecorder()
 		reg.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/metrics", nil))
@@ -653,9 +656,9 @@ var _ = Describe("WatchRADOS", func() {
 	})
 
 	It("fails startup for a cluster that reports no stats", func() {
-		err := cli.WatchRADOS(metrics.New(), goceph.ModeCallback, new(radosclientfakes.FakeCluster))
+		err := cli.WatchRADOS(metrics.New(), goceph.ModeCallback, muteCluster{})
 		Expect(err).To(MatchError(cli.ErrNoStats))
-		Expect(err).To(MatchError(ContainSubstring("FakeCluster")))
+		Expect(err).To(MatchError(ContainSubstring("muteCluster")))
 	})
 })
 
@@ -669,7 +672,7 @@ func (b budgetStore) MemoryBudgetStats() driver.MemoryBudgetStats {
 var _ = Describe("WatchStore", func() {
 	It("reports the cluster's RADOS stats and the store's memory budget", func(ctx SpecContext) {
 		reg := metrics.New()
-		c := statsCluster{FakeCluster: new(radosclientfakes.FakeCluster), stats: radosclient.Stats{InflightOps: 3}}
+		c := statsCluster{stats: radosclient.Stats{InflightOps: 3}}
 		Expect(cli.WatchStore(reg, goceph.ModePipe, c, budgetStore{size: 1 << 20})).To(Succeed())
 		rec := httptest.NewRecorder()
 		reg.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/metrics", nil))
