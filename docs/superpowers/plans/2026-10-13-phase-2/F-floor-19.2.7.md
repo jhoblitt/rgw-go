@@ -2021,7 +2021,7 @@ both releases and neither exists, and that neither is reachable from a `Cluster:
      on both gateways, and each gateway's admin bucket stats are read in all three formats.
   2. Each document is recorded: rgw-go's escaped form and radosgw's raw form, per format, per
      release. A document that does not parse is a failure for the gateway that wrote it.
-  3. The case fails when rgw-go's bytes change, and reports — without failing — when radosgw's do.
+  3. The case fails when either gateway's bytes change: radosgw's do only with a move of its pin.
 - **Seams:** the integration suite's existing fixture for a bucket with tags.
 - **Specs:** the case itself, per release, in the cluster suite; no unit spec, which F27 covers.
 - **s3-tests (PP-19):** the tagging test F27 carries already sets such a key; this task adds no
