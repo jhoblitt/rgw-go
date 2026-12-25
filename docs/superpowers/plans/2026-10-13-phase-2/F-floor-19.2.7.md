@@ -1585,29 +1585,37 @@ product's own `frontend.Server`, and numbered here (PP-12).
 Found by the frontend sweep of 2026-11-28 (F2, F3, and its list of differences that
 `docs/differences.md` does not record), reproduced on both releases, and numbered here (PP-12).
 
-- **Layer:** docs and specs; no behaviour changes. **Cluster:** no.
-- **Files:** `docs/differences.md`; a gateway spec served through `frontend.Server`
-  (`internal/cli`), and the write ops' specs for the stored attr (`internal/s3`).
+- **Layer:** docs and specs; no behaviour changes. **Cluster:** for the stored attr's specs.
+- **Files:** `docs/differences.md`; `docs/ceph-upstream-bugs.md`;
+  `internal/frontend/nethttp_test.go` for what net/http answers and takes; and
+  `internal/s3/pragma_integration_test.go`, cluster specs of the stored attr, served through
+  `frontend.Server` beside a radosgw.
+- **As run (2026-12-24):** each request was sent to a radosgw v19.2.7 and v20.2.4 over TCP, and
+  the text below is corrected by what they answered. The Go citations are go1.27.5's, which CI
+  builds with.
 - **Security boundary:** none: nothing on the request path changes, so the standard review
   applies.
 - **Why:**
   - The sweep's F2. net/http's request reader adds `Cache-Control: no-cache` to the header map
     of a request that carries `Pragma: no-cache` and no Cache-Control
-    ([request.go:1177](https://github.com/golang/go/blob/go1.27.3/src/net/http/request.go#L1177), [response.go:218-224](https://github.com/golang/go/blob/go1.27.3/src/net/http/response.go#L218-L224)). rgw-go builds a write's generic attrs from that map
-    (`requestEnv`, `internal/s3/requestattrs.go:135-143`; `requestAttrs`, `:264-271`; the
-    table's row, `:60`), so the header becomes the object's `user.rgw.cache_control`, and every
-    later GET and HEAD sends it. PutObject was run. CopyObject, CreateMultipartUpload and
-    UploadPart build their attrs the same way (`internal/s3/copyobject.go:128`,
-    `internal/s3/multipart.go:130`, `:315`) and were not run.
+    ([request.go:1180](https://github.com/golang/go/blob/go1.27.5/src/net/http/request.go#L1180), [response.go:218-224](https://github.com/golang/go/blob/go1.27.5/src/net/http/response.go#L218-L224)). rgw-go builds a write's generic attrs from that map
+    (`requestEnv`, `internal/s3/requestattrs.go:137-145`; `requestAttrs`, `:272-279`; the
+    table's row, `:62`), so the header becomes the object's `user.rgw.cache_control`, and every
+    later GET and HEAD sends it. PutObject, CopyObject that replaces the metadata,
+    CreateMultipartUpload, UploadPart and UploadPartCopy build their attrs so
+    (`internal/s3/putobject.go:127`, `internal/s3/copyobject.go:140`,
+    `internal/s3/multipart.go:83`, `:387`), and each was run; a part's attr reaches no answer. No
+    other op stores it: a POST object's metadata is its form's (`internal/op/postobject.go`,
+    `readAttrs`), whichever way BC-33 routes it.
   - radosgw stores the headers the request itself carries
     ([rgw_rest.cc:123-131](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L123-L131), [rgw_rest.cc:123-131](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L123-L131);
     [rgw_rest.cc:2263-2270](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L2263-L2270), [rgw_rest.cc:2280-2287](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L2280-L2287)),
     so it stores no Cache-Control for that request.
   - The sweep's F3. net/http answers a request line whose version is not 1.x with 505
-    ([server.go:1062-1064](https://github.com/golang/go/blob/go1.27.3/src/net/http/server.go#L1062-L1064), [server.go:1129-1143](https://github.com/golang/go/blob/go1.27.3/src/net/http/server.go#L1129-L1143)), and a
+    ([server.go:1058-1060](https://github.com/golang/go/blob/go1.27.5/src/net/http/server.go#L1058-L1060), [server.go:1125-1138](https://github.com/golang/go/blob/go1.27.5/src/net/http/server.go#L1125-L1138)), and a
     `Transfer-Encoding: chunked` sent as two fields with 501
-    ([transfer.go:639-661](https://github.com/golang/go/blob/go1.27.3/src/net/http/transfer.go#L639-L661), [server.go:2098-2108](https://github.com/golang/go/blob/go1.27.3/src/net/http/server.go#L2098-L2108)): before any
-    handler, so with no request id and in no metric. radosgw answers 400 to both, by reading:
+    ([transfer.go:639-664](https://github.com/golang/go/blob/go1.27.5/src/net/http/transfer.go#L639-L664), [server.go:2102-2111](https://github.com/golang/go/blob/go1.27.5/src/net/http/server.go#L2102-L2111)): before any
+    handler, so with no request id and in no metric. radosgw answers 400 to both, as run:
     beast refuses a version other than 1.0 and 1.1 ([basic_parser.ipp:321-325](https://github.com/boostorg/beast/blob/boost-1.82.0/include/boost/beast/http/impl/basic_parser.ipp#L321-L325), [basic_parser.ipp:253-257](https://github.com/boostorg/beast/blob/boost-1.87.0/include/boost/beast/http/impl/basic_parser.ipp#L253-L257))
     and a second chunked Transfer-Encoding ([basic_parser.ipp:863-868](https://github.com/boostorg/beast/blob/boost-1.82.0/include/boost/beast/http/impl/basic_parser.ipp#L863-L868), [basic_parser.ipp:769-774](https://github.com/boostorg/beast/blob/boost-1.87.0/include/boost/beast/http/impl/basic_parser.ipp#L769-L774)), and
     radosgw answers what beast cannot parse with an empty 400
@@ -1616,19 +1624,23 @@ Found by the frontend sweep of 2026-11-28 (F2, F3, and its list of differences t
   - The sweep lists three more that it does not class as defects, and that
     `docs/differences.md` does not record either:
     - a Transfer-Encoding other than one `chunked`, such as `gzip`, `identity` or
-      `gzip, chunked`, is 501, where beast reports no error for it ([basic_parser.ipp:877-890](https://github.com/boostorg/beast/blob/boost-1.82.0/include/boost/beast/http/impl/basic_parser.ipp#L877-L890),
-      [basic_parser.ipp:783-796](https://github.com/boostorg/beast/blob/boost-1.87.0/include/boost/beast/http/impl/basic_parser.ipp#L783-L796));
-    - a version 1.x other than 1.0 and 1.1 is served ([server.go:1129-1132](https://github.com/golang/go/blob/go1.27.3/src/net/http/server.go#L1129-L1132)),
-      where beast refuses it;
-    - bare LF line endings and a folded header line are served, which the sweep did not compare
-      with beast.
+      `gzip, chunked`, is 501, where beast reports no error for it and radosgw serves the request ([basic_parser.ipp:877-890](https://github.com/boostorg/beast/blob/boost-1.82.0/include/boost/beast/http/impl/basic_parser.ipp#L877-L890),
+      [basic_parser.ipp:783-796](https://github.com/boostorg/beast/blob/boost-1.87.0/include/boost/beast/http/impl/basic_parser.ipp#L783-L796)); unless
+      `chunked` stands once, and last, it takes the body for the next request, a defect the registry
+      now records;
+    - a version 1.x other than 1.0 and 1.1 is served ([server.go:1125-1128](https://github.com/golang/go/blob/go1.27.5/src/net/http/server.go#L1125-L1128)),
+      where beast refuses it, as it does the `PRI * HTTP/2.0` that net/http hands to the router;
+    - bare LF line endings are served, where radosgw answers 400, or waits for the rest of the
+      header when only the blank line ends so. A folded header line is served by both alike, but
+      for what `docs/differences.md` records already ("A header value sent on more than one
+      line"), so it is no difference.
 - **Decision:** each is recorded and pinned by a spec, and none is changed. Reasons:
   - net/http writes the 505 and the 501 itself, with no hook before them;
   - the Pragma rewrite leaves no trace. The header map of a request that sent
     `Pragma: no-cache` alone is the map of one that sent both headers, so a handler that
     dropped the Cache-Control would drop it from a client that sent it;
   - undoing any of them takes a reader in front of net/http, which `docs/differences.md`,
-    "Expectations other than 100-continue", declines for the 417 (`docs/differences.md:3524-3528`),
+    "Expectations other than 100-continue", declines for the 417,
     for a reason that holds for these too;
   - a spec makes a Go release that changes one of these answers fail, where today it would
     pass unseen.
@@ -1637,22 +1649,23 @@ Found by the frontend sweep of 2026-11-28 (F2, F3, and its list of differences t
      `chunked`": what is stored, by which ops, and what radosgw stores;
   2. the 505 and the 501 in "Header limit and malformed requests", beside the 431;
   3. the 501 for another transfer coding, and the other 1.x versions that are served;
-  4. bare LF line endings and folded header lines, once the task has read what beast does with
-     each at Boost 1.82.0 and 1.87.0. One that beast serves too is no difference and is not
-     recorded.
+  4. bare LF line endings.
 - **Seams:** none.
-- **Specs:** the gateway ones on both releases:
+- **Specs:** those of the stored attr on both releases, against both gateways:
   - PutObject with `Pragma: no-cache` alone: the HEAD carries `Cache-Control: no-cache`, the
     difference, pinned; with both headers; with Pragma and another Cache-Control; with neither;
   - CopyObject under `x-amz-metadata-directive: REPLACE`, and CreateMultipartUpload through to
-    the completed object: the same, so that what was read is run;
-  - a request line naming `HTTP/2.0`, `HTTP/3.0` and `HTTP/0.9`: 505; `HTTP/1.2`: served;
+    the completed object: the same, so that what was read is run; and a part's own attr;
+  - a request line naming `HTTP/2.0`, `HTTP/3.0` and `HTTP/0.9`: 505; `HTTP/1.2` and
+    `PRI * HTTP/2.0`: served;
   - `Transfer-Encoding: chunked` as two fields, and `gzip`, `identity` and `gzip, chunked`: 501;
-  - bare LF line endings and a folded header line: served.
+  - bare LF line endings: served. A folded line has its specs
+    (`internal/frontend/headerend_test.go`).
 - **s3-tests (PP-19):** none: nothing is fixed, and a test of any of these would assert a
   difference from radosgw.
-- **Exclusions and registry:** `docs/differences.md`, as Behaviour lists. No registry entry:
-  radosgw is not at fault.
+- **Exclusions and registry:** `docs/differences.md`, as Behaviour lists. One registry
+  entry, "radosgw reads the body of a request as the next request unless its
+  Transfer-Encoding holds chunked once, and last"; the rest is no fault of radosgw's.
 - **Depends on:** nothing. **PR:** one. **Brief:** about 20 lines.
 
 ### Task F33: s3, op and authz, a value radosgw compares in ASCII folds ASCII letters alone

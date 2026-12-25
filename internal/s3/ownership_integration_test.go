@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -565,6 +566,30 @@ var _ = Describe("a bucket's object ownership, set through its route", cephtest.
 	})
 })
 
+// aliceSends sends the gateway at url a request that alice signs, over HTTP;
+// hdr alternates header names and values.
+func aliceSends(ctx context.Context, url, method, target, body string, hdr ...string) *httptest.ResponseRecorder {
+	GinkgoHelper()
+	req, err := http.NewRequestWithContext(ctx, method, url+target, strings.NewReader(body))
+	Expect(err).NotTo(HaveOccurred())
+	const unsigned = "UNSIGNED-PAYLOAD"
+	req.Header.Set("X-Amz-Content-Sha256", unsigned)
+	for i := 0; i < len(hdr); i += 2 {
+		req.Header.Set(hdr[i], hdr[i+1])
+	}
+	Expect(signtest.Sign(ctx, req, aws.Credentials{AccessKeyID: "alice", SecretAccessKey: ownSecret}, unsigned, "us-east-1")).To(Succeed())
+	resp, err := http.DefaultClient.Do(req)
+	Expect(err).NotTo(HaveOccurred())
+	defer resp.Body.Close() //nolint:errcheck // read to its end below
+	rec := httptest.NewRecorder()
+	maps.Copy(rec.Header(), resp.Header)
+	rec.WriteHeader(resp.StatusCode)
+	_, err = io.Copy(rec, resp.Body)
+	Expect(err).NotTo(HaveOccurred())
+	GinkgoWriter.Printf("%s: %s %s %v: %d %s\n", url, method, target, hdr, rec.Code, rec.Body.String())
+	return rec
+}
+
 var _ = Describe("object ownership beside a radosgw on the same site", cephtest.CheckCluster, func() {
 	var (
 		w   *ownWorld
@@ -578,22 +603,7 @@ var _ = Describe("object ownership beside a radosgw on the same site", cephtest.
 	// radosgw is the radosgw's answer to a request of alice's, and its body.
 	radosgw := func(ctx context.Context, method, target, body string, hdr ...string) (ownAnswer, string) {
 		GinkgoHelper()
-		req, err := http.NewRequestWithContext(ctx, method, url+target, strings.NewReader(body))
-		Expect(err).NotTo(HaveOccurred())
-		const unsigned = "UNSIGNED-PAYLOAD"
-		req.Header.Set("X-Amz-Content-Sha256", unsigned)
-		for i := 0; i < len(hdr); i += 2 {
-			req.Header.Set(hdr[i], hdr[i+1])
-		}
-		Expect(signtest.Sign(ctx, req, aws.Credentials{AccessKeyID: "alice", SecretAccessKey: ownSecret}, unsigned, "us-east-1")).To(Succeed())
-		resp, err := http.DefaultClient.Do(req)
-		Expect(err).NotTo(HaveOccurred())
-		defer resp.Body.Close() //nolint:errcheck // read to its end below
-		rec := httptest.NewRecorder()
-		rec.WriteHeader(resp.StatusCode)
-		_, err = io.Copy(rec, resp.Body)
-		Expect(err).NotTo(HaveOccurred())
-		GinkgoWriter.Printf("radosgw: %s %s %v: %d %s\n", method, target, hdr, rec.Code, rec.Body.String())
+		rec := aliceSends(ctx, url, method, target, body, hdr...)
 		return ownAnswerOf(rec), rec.Body.String()
 	}
 

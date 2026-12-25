@@ -4849,6 +4849,35 @@ crypto/tls and net/url ones go1.27.1's.
   sets beast's limit to 0, so radosgw answers every request with that
   empty 400 (`:643-657` at v19.2.6, `:595-609` at v20.2.4), where rgw-go
   takes 0 as net/http's 1 MiB default.
+  The two part on these requests too, radosgw's answers being from runs on
+  v19.2.7 and v20.2.4. None of rgw-go's is changed, for the reason
+  "Expectations other than 100-continue" gives, and
+  `internal/frontend/nethttp_test.go` pins each.
+  - **Refused with another status.** net/http answers a request line whose
+    version is not 1.x, such as `HTTP/2.0` or `HTTP/0.9`, `505 HTTP Version
+    Not Supported`
+    ([server.go:1058-1060](https://github.com/golang/go/blob/go1.27.5/src/net/http/server.go#L1058-L1060)),
+    and a Transfer-Encoding other than one field holding `chunked` `501 Not
+    Implemented`
+    ([transfer.go:639-664](https://github.com/golang/go/blob/go1.27.5/src/net/http/transfer.go#L639-L664)).
+    Each has a text body and `Connection: close` and is sent before any
+    handler runs, so it has no request id and counts in no request metric.
+    radosgw answers the version, and a second Transfer-Encoding field behind
+    a chunked one, with its empty 400.
+  - **Refused, and served by radosgw.** A Transfer-Encoding that is not
+    `chunked` alone, such as `gzip`, `identity`, `gzip, chunked` or no value,
+    is that 501. radosgw serves the request: where `chunked` stands once, and
+    last, it reads the body by its chunks, and otherwise, `chunked, chunked`
+    included, it takes the request to have no body, and the body for the next
+    request (`docs/ceph-upstream-bugs.md`, "radosgw reads the body of a request as the next request unless its Transfer-Encoding holds chunked once, and last"). rgw-go reads nothing behind
+    the 501.
+  - **Served, and refused by radosgw** with its empty 400: a version 1.x other
+    than 1.0 and 1.1, such as `HTTP/1.2`
+    ([server.go:1125-1138](https://github.com/golang/go/blob/go1.27.5/src/net/http/server.go#L1125-L1138));
+    the first line of an HTTP/2 preface, `PRI * HTTP/2.0`, which reaches the
+    router and is 405 MethodNotAllowed; and a request line or a header line
+    ended by a bare LF. When only the blank line that ends the header is a
+    bare LF, radosgw does not see the end and waits for the rest of the header.
 - **Host header refusals.** net/http answers `400 Bad Request`, with a
   text body and before any handler runs, an HTTP/1.1 request without a
   Host header (`server.go:1069-1073`), one with more than one
@@ -5053,8 +5082,9 @@ crypto/tls and net/url ones go1.27.1's.
     Transfer-Encoding is ignored with a blank line or without, as "A request
     that names two framings is served, and ends its connection" says. A
     `Pragma: no-cache` without a `Cache-Control` has net/http add
-    `Cache-Control: no-cache`, which radosgw does not do and plan task F32
-    records; with a blank line behind it, it adds none, as radosgw.
+    `Cache-Control: no-cache` ("A write with `Pragma: no-cache` alone stores
+    `Cache-Control: no-cache`"); with a blank line behind it, it adds none, as
+    radosgw.
 - **Expectations other than 100-continue.** net/http answers `417
   Expectation Failed`, with `Connection: close`, no body and before any
   handler runs, a request whose `Expect` holds anything but a
@@ -6466,6 +6496,24 @@ does the following.
   signs the values the client sent. A request that signs
   `Transfer-Encoding: chunked` in lower case over HTTP/1.1, and signs no
   Trailer header, is authenticated alike.
+- **A write with `Pragma: no-cache` alone stores `Cache-Control: no-cache`.**
+  To a request whose first Pragma is exactly `no-cache` and that has no
+  Cache-Control, net/http adds `Cache-Control: no-cache` before any handler
+  has it
+  ([request.go:1180](https://github.com/golang/go/blob/go1.27.5/src/net/http/request.go#L1180),
+  [response.go:218-224](https://github.com/golang/go/blob/go1.27.5/src/net/http/response.go#L218-L224)).
+  A PutObject, a CopyObject that replaces the metadata and a
+  CreateMultipartUpload store it as the object's `user.rgw.cache_control`, so
+  every later GET and HEAD, from either gateway, sends it. An UploadPart and an
+  UploadPartCopy store it with the part, where no answer shows it. radosgw
+  stores the headers the request carries
+  ([rgw_rest.cc:2263-2270](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L2263-L2270),
+  [rgw_rest.cc:2280-2287](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L2280-L2287)),
+  and so no Cache-Control, as run on v19.2.7 and v20.2.4. With a Cache-Control
+  of its own, the request stores that one through both. A CopyObject that keeps
+  the source's metadata and a POST object, whose metadata is its form's, store
+  no such header. rgw-go cannot tell the added header from one the client
+  sent beside its Pragma, so dropping it would drop that client's too.
 - **A request that names two framings is served, and ends its connection.**
   A request with both a Content-Length and `Transfer-Encoding: chunked` may
   end at one byte for one reader of its connection and at another for the
