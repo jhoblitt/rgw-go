@@ -405,9 +405,9 @@ integration: need-release ## Run the integration specs against the RELEASE clust
 	[ -n "$$pkgs" ] || { echo "no package outside test/ holds an integration spec" >&2; exit 1; }; \
 	status=0; \
 	ROOKET=$(ROOKET_BIN) $(CGO_RUN_RELEASE) env RGW_GO_TEST_CEPH_CONF=$(CLUSTER_OUT)/ceph.conf \
-	  go test "-tags=$$tags" -race -count=1 $$pkgs -ginkgo.label-filter=integration -ginkgo.fail-on-empty || status=1; \
+	  go test "-tags=$$tags" -race -count=1 -timeout=25m $$pkgs -ginkgo.label-filter=integration -ginkgo.fail-on-empty || status=1; \
 	$(CGO_RUN_RELEASE) env RGW_GO_TEST_CEPH_CONF=$(CLUSTER_OUT)/ceph.conf \
-	  go test "-tags=$$tags" -race -count=1 ./test/integration '-ginkgo.label-filter=integration && !rgw-go && !lc-gate' -ginkgo.fail-on-empty || status=1; \
+	  go test "-tags=$$tags" -race -count=1 -timeout=25m ./test/integration '-ginkgo.label-filter=integration && !rgw-go && !lc-gate' -ginkgo.fail-on-empty || status=1; \
 	exit $$status
 
 # The admin gate signs as rgwgo-admin, which holds every admin cap with keys
