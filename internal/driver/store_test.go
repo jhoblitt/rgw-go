@@ -18,6 +18,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
+	"github.com/jhoblitt/rgw-go/internal/radosclient/goceph"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
@@ -98,6 +99,17 @@ var _ = Describe("the driver", cephtest.CheckCluster, func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(s.Release()).To(Equal(cephlink.Release()))
 			Expect(cluster.releaseReads).To(BeZero())
+		})
+
+		It("fails when the required release cannot be read", func(ctx SpecContext) {
+			gone, err := goceph.Connect(ctx, cephlink.Config())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(gone.Close()).To(Succeed())
+			cluster = &countingCluster{Cluster: gone}
+			_, err = open(ctx, opts, driver.Options{})
+			Expect(err).To(MatchError(radosclient.ErrClosed))
+			Expect(err).To(MatchError(ContainSubstring("reading the required osd release")))
+			Expect(cluster.releaseReads).To(Equal(1))
 		})
 
 		DescribeTable("fails when an option naming the zone or its root pools cannot be read",

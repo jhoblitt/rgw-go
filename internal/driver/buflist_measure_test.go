@@ -1,4 +1,4 @@
-//go:build measure
+//go:build integration && measure
 
 package driver_test
 
@@ -10,6 +10,7 @@ import (
 	"os"
 	"runtime/debug"
 	rtmetrics "runtime/metrics"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,10 +19,11 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // heapSample is the heap at one moment after the burst began: in use
@@ -84,18 +86,31 @@ func (h heapSample) row(label string) string {
 	return fmt.Sprintf("| %s | %.1f s | %s | %s | %s | %s | %s |\n", label, h.at.Seconds(), mib(h.inUse), mib(h.free), mib(h.released), mib(h.rss), idle)
 }
 
-// The free list's measurement, which make check does not run:
+// measureOut names the file the free list's measurement goes to. Without it
+// no run on a cluster takes the spec.
+var measureOut = os.Getenv("RGW_GO_MEASURE_OUT")
+
+func measureLabels() Labels {
+	if measureOut == "" {
+		return Label("measure")
+	}
+	return slices.Concat(Label("measure"), cephtest.CheckCluster)
+}
+
+// The free list's measurement, which neither make check nor make check-cluster
+// runs unless it is asked for:
 //
-//	go test -tags=ceph_preview,measure ./internal/driver -ginkgo.label-filter=measure
+//	RGW_GO_MEASURE_OUT=/path/rows.md make check-cluster RELEASE=tentacle PROCS=1 \
+//	  PKGS=./internal/driver FOCUS="the free list's memory"
 //
 // It drives a burst of whole-object GETs, each a 4 MiB head prefetch and
-// 4 MiB read pieces, through fakerados under a 2 GiB pod's Go memory limit,
+// 4 MiB read pieces, from a cluster under a 2 GiB pod's Go memory limit,
 // then idles past the free list's trim. It appends the heap at the burst's
 // peak, just before the trim and after it to the file RGW_GO_MEASURE_OUT,
 // and every sample to that file with .tsv added. RGW_GO_MEASURE_TRIM_AT, in
 // seconds after the burst ends, is when to take the before and after
 // samples on a Store without the list, which has no trim to find.
-var _ = Describe("the free list's memory over a burst and an idle trim", Label("measure"), func() {
+var _ = Describe("the free list's memory over a burst and an idle trim", measureLabels(), func() {
 	It("records the heap at the burst's peak, before the trim and after it", func(ctx SpecContext) {
 		const (
 			limit   = 1434 << 20 // GOMEMLIMIT at a 2 GiB pod's memory-limit ratio of 0.7
@@ -105,8 +120,7 @@ var _ = Describe("the free list's memory over a burst and an idle trim", Label("
 			idleFor = 330 * time.Second
 			poll    = 250 * time.Millisecond
 		)
-		out := os.Getenv("RGW_GO_MEASURE_OUT")
-		Expect(out).NotTo(BeEmpty(), "RGW_GO_MEASURE_OUT names the file the rows go to")
+		Expect(measureOut).NotTo(BeEmpty(), "RGW_GO_MEASURE_OUT names the file the rows go to")
 		var trimAt time.Duration
 		if v := os.Getenv("RGW_GO_MEASURE_TRIM_AT"); v != "" {
 			secs, err := strconv.ParseFloat(v, 64)
@@ -116,16 +130,18 @@ var _ = Describe("the free list's memory over a burst and an idle trim", Label("
 		prev := debug.SetMemoryLimit(limit)
 		DeferCleanup(func() { debug.SetMemoryLimit(prev) })
 
-		c := newPutCluster()
+		c := newPutSite(ctx)
 		editRoot(c, meta.PeriodOID("period-ceph-objectstore", 1), meta.DecodePeriod, func(p *meta.Period) {
 			p.PeriodConfig.BucketQuota = meta.Quota{MaxSize: -1, MaxObjects: -1}
 		})
 		rec := testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
-		rel := denc.Squid
-		s, err := driver.Open(ctx, c, conf(nil), driver.Options{Release: &rel, MemoryLimit: limit})
+		// Past the site's tap, whose records would keep a buffer the length of
+		// each read.
+		s, err := driver.Open(ctx, cephlink.Cluster(), c.options(nil), driver.Options{MemoryLimit: limit})
 		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { Expect(s.Close()).To(Succeed()) })
 		s.SetRandForTest(uniqueRand())
 		key := meta.ObjKey{Name: "burst"}
 		_, err = s.PutObject(ctx, rec, key, bytes.NewReader(mibPattern(objLen>>20)),
@@ -212,14 +228,14 @@ var _ = Describe("the free list's memory over a burst and an idle trim", Label("
 		if peak.idle < 0 {
 			variant = "sync.Pool"
 		}
-		f, err := os.OpenFile(out, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		f, err := os.OpenFile(measureOut, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(f.Close)
 		fmt.Fprintf(f, "\n%s: %d clients x %d whole GETs of %d MiB in %.1f s, budget %d MiB, trim at %.1f s after the burst\n\n",
 			variant, clients, rounds, objLen>>20, burst.Seconds(), s.MemoryBudgetStats().Size>>20, trimAt.Seconds())
 		fmt.Fprint(f, "| moment | after burst | heap in use MiB | heap free MiB | heap released MiB | VmRSS MiB | idle 4 MiB blocks |\n|---|---|---|---|---|---|---|\n")
 		fmt.Fprint(f, peak.row("peak"), before.row("before trim"), after.row("after trim"), samples[len(samples)-1].row("end"))
-		tsv, err := os.OpenFile(out+".tsv", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		tsv, err := os.OpenFile(measureOut+".tsv", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(tsv.Close)
 		for _, h := range samples {

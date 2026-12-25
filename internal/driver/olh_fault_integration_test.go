@@ -9,16 +9,15 @@ import (
 	. "github.com/onsi/gomega"
 
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("the integration build's fault point after a versioned link", Label("integration"), func() {
+var _ = Describe("the integration build's fault point after a versioned link", cephtest.CheckCluster, func() {
 	It("stops the writer before its replay, leaving its pending attr and log entry for the next reader", func(ctx SpecContext) {
-		c := newPutCluster()
-		rel := denc.Squid
-		s, err := driver.Open(ctx, c, conf(nil), driver.Options{Release: &rel})
+		c := newPutSite(ctx)
+		s, err := openOn(ctx, c, nil, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
 		rec := testBucket(putBucketID, 11)
 		seedShards(c, rec)
