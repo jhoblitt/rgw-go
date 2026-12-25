@@ -293,7 +293,12 @@ a way a correct client meets, rgw-go does the correct thing for the S3 API
 as long as the RADOS state it writes stays compatible. It reads correctly
 whatever state the defect leaves behind, or states why it is unaffected.
 Where a radosgw defect could corrupt data the two gateways share, rgw-go
-acts to prevent the corruption, even though radosgw allows it. A serious
+acts to prevent the corruption, even though radosgw allows it. Where Ceph
+has merged a fix, rgw-go implements the whole of it on both releases, whether
+or not Squid or Tentacle has it, and also where the fix refuses a request
+that they serve. It does not weaken the fix to keep such a request working,
+and does not wait for its oldest supported release to carry it. Only the
+owner decides to depart from a merged fix (owner, 2026-12-25). A serious
 defect is reported upstream once a running release reproduces it. Where
 rgw-go's correct behaviour differs from radosgw's at the S3 API, the
 difference is an exclusion, and the parity check's known-differences file
