@@ -3,21 +3,91 @@
 package driver_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
+
+// syncBuffer is a log sink the completion goroutines write while a spec
+// reads it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// completeOps records the bucket_complete_op requests that gateways send, in
+// order.
+type completeOps struct {
+	mu  sync.Mutex
+	ops []rgwcls.CompleteOp
+}
+
+func (r *completeOps) record(steps []radosclient.Step) {
+	for _, st := range steps {
+		if e, ok := st.(*radosclient.ExecStep); ok && e.Method == "bucket_complete_op" {
+			r.mu.Lock()
+			r.ops = append(r.ops, rgwcls.DecodeCompleteOp(denc.NewDecoder(e.In)))
+			r.mu.Unlock()
+		}
+	}
+}
+
+func (r *completeOps) all() []rgwcls.CompleteOp {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]rgwcls.CompleteOp(nil), r.ops...)
+}
+
+// runStore starts s's workers until the returned stop is called, and stop
+// reports what Run returned.
+func runStore(ctx context.Context, s *driver.Store) (stop func() error) {
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- s.Run(runCtx) }()
+	return func() error {
+		cancel()
+		var err error
+		Eventually(done).WithTimeout(10 * time.Second).Should(Receive(&err))
+		return err
+	}
+}
+
+// nameOnShard is the first of o0, o1, ... whose shard of rec is oid when
+// same, and another when not.
+func nameOnShard(rec *op.BucketRecord, oid string, same bool) string {
+	for i := 0; ; i++ {
+		if name := fmt.Sprintf("o%d", i); (indexShardOID(rec, name) == oid) == same {
+			return name
+		}
+	}
+}
 
 // bucketShardOIDs is every index shard object of rec's current layout.
 func bucketShardOIDs(rec *op.BucketRecord) []string {

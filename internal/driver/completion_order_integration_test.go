@@ -25,6 +25,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
+// sendFunc sends a write op as its pool would.
+type sendFunc = func() (uint64, error)
+
 // aroundOps is a cluster whose every write goes through around, and that runs
 // beforeRead, when it is set, before every read.
 type aroundOps struct {
