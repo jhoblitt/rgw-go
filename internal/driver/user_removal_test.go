@@ -543,10 +543,10 @@ var _ = Describe("taking a user's keys away", cephtest.CheckCluster, func() {
 				works()
 			})
 
-			DescribeTable("leaves every index and holder entry with the user who holds the key, whatever comes in at whatever step of a removal",
-				func(ctx SpecContext, comes func(ctx context.Context) error) {
-					ran := 0
-					for _, kind := range []string{"read", "write", "after a write"} {
+			for _, kind := range []string{"read", "write", "after a write"} {
+				DescribeTable("leaves every index and holder entry with the user who holds the key, whatever comes in at whatever step of a removal, "+kind,
+					func(ctx SpecContext, comes func(ctx context.Context) error) {
+						ran := 0
 						for _, o := range objects() {
 							create(ctx, other)
 							c.Put(rookMetaPool, uidNS, "alice.buckets", nil)
@@ -568,26 +568,26 @@ var _ = Describe("taking a user's keys away", cephtest.CheckCluster, func() {
 							Expect(disagree()).To(BeEmpty(), "%s, alice removed again", where)
 							gone()
 						}
-					}
-					Expect(ran).To(BeNumerically(">=", 20))
-				},
-				Entry("a write of the user", func(ctx context.Context) error { return try(ctx, other, alice, rename) }),
-				Entry("a write that gives up a key, then another user's that takes it", func(ctx context.Context) error {
-					return errors.Join(try(ctx, other, alice, drop("AKONE")), try(ctx, other, bob, give("AKONE", true)))
-				}),
-				Entry("another user's write that wants a key", func(ctx context.Context) error { return try(ctx, other, bob, give("AKOFF", true)) }),
-				Entry("another user's write that wants the email", func(ctx context.Context) error {
-					return try(ctx, other, bob, func(u *meta.UserInfo) { u.Email = "alice@example.com" })
-				}),
-				Entry("a second removal", func(ctx context.Context) error {
-					return other.RemoveUser(ctx, &op.UserRecord{Info: meta.UserInfo{UserID: alice}})
-				}),
-				Entry("a second removal, and the user made again", func(ctx context.Context) error {
-					err := other.RemoveUser(ctx, &op.UserRecord{Info: meta.UserInfo{UserID: alice}})
-					create(ctx, other)
-					return err
-				}),
-			)
+						Expect(ran).To(BeNumerically(">=", 7))
+					},
+					Entry("a write of the user", func(ctx context.Context) error { return try(ctx, other, alice, rename) }),
+					Entry("a write that gives up a key, then another user's that takes it", func(ctx context.Context) error {
+						return errors.Join(try(ctx, other, alice, drop("AKONE")), try(ctx, other, bob, give("AKONE", true)))
+					}),
+					Entry("another user's write that wants a key", func(ctx context.Context) error { return try(ctx, other, bob, give("AKOFF", true)) }),
+					Entry("another user's write that wants the email", func(ctx context.Context) error {
+						return try(ctx, other, bob, func(u *meta.UserInfo) { u.Email = "alice@example.com" })
+					}),
+					Entry("a second removal", func(ctx context.Context) error {
+						return other.RemoveUser(ctx, &op.UserRecord{Info: meta.UserInfo{UserID: alice}})
+					}),
+					Entry("a second removal, and the user made again", func(ctx context.Context) error {
+						err := other.RemoveUser(ctx, &op.UserRecord{Info: meta.UserInfo{UserID: alice}})
+						create(ctx, other)
+						return err
+					}),
+				)
+			}
 
 			It("keeps the keys of a user made again at any step after the user went", func(ctx SpecContext) {
 				ran := 0

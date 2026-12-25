@@ -446,12 +446,38 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 				Expect(listed()).To(Equal([]string{"v2", "v1"}))
 			},
 			Entry("another tag, on squid", cephtest.On(denc.Squid), denc.Squid, func() *op.ObjectState {
-				return &op.ObjectState{Attrs: map[string][]byte{meta.AttrIDTag: []byte("idtag-other")}}
+				return &op.ObjectState{Exists: true, Attrs: map[string][]byte{meta.AttrIDTag: []byte("idtag-other")}}
 			}),
 			Entry("another tag, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, func() *op.ObjectState {
-				return &op.ObjectState{Attrs: map[string][]byte{meta.AttrIDTag: []byte("idtag-other")}}
+				return &op.ObjectState{Exists: true, Attrs: map[string][]byte{meta.AttrIDTag: []byte("idtag-other")}}
 			}),
-			Entry("no tag, which reads as empty", cephtest.On(denc.Squid), denc.Squid, func() *op.ObjectState { return &op.ObjectState{} }),
+			Entry("no tag, which reads as empty", cephtest.On(denc.Squid), denc.Squid, func() *op.ObjectState { return &op.ObjectState{Exists: true} }),
+		)
+
+		// The delete's own replay compares the write tag too, but a radosgw's
+		// compares nothing: were the unlink sent, a request that follows the key
+		// would remove what was written since, and the delete would succeed.
+		DescribeTable("sends no unlink of a version written since it was judged, which a radosgw's replay would remove",
+			func(ctx SpecContext, write func(ctx context.Context)) {
+				put(ctx, "v1")
+				put(ctx, "v2")
+				_, client := startRadosgw(ctx, c, rec)
+				clock.Store(time.Now().UnixNano())
+				expect := head(ctx, "v1")
+				write(ctx)
+				unlinks := writes(calls("bucket_unlink_instance")).MayTakeNone().After(just(func() {
+					_, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(rec.Info.Bucket.Name), Key: aws.String("k")})
+					GinkgoWriter.Println("radosgw's GET of k after the unlink:", err)
+				})).Send()
+				_, err := del(ctx, "v1", op.DeleteParams{Expect: expect})
+				settle(s)
+				Expect(versionHead("v1")).NotTo(BeNil(), "v1, written since it was judged")
+				concurrent(err)
+				Expect(unlinks.Hits()).To(BeZero(), "unlinks sent")
+				Expect(listed()).To(Equal([]string{"v2", "v1"}))
+			},
+			Entry("an ACL", func(ctx context.Context) { attrWrite(ctx, "v1") }),
+			Entry("a legal hold", func(ctx context.Context) { holdWrite(ctx, "v1") }),
 		)
 
 		DescribeTable("identifies a delete marker by its entry's versioned_epoch and mtime, which its state read by its version carries",
