@@ -357,7 +357,7 @@ func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver 
 	if err = x.completeSync(ctx, ver, m); err != nil {
 		answer := x.endedPrepare(ctx, hw.key, err)
 		if in != nil {
-			s.olhCancelModification(context.WithoutCancel(ctx), in.left, in.opTag)
+			s.olhCancelModification(context.WithoutCancel(ctx), s.newOLHIndex(hw.rec, hw.key), in.left, in.opTag)
 		}
 		switch {
 		case outcomeUnknown(err):
@@ -541,7 +541,7 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 	idx := s.newOLHIndex(rec, key)
 	cancelInited := func() {
 		if l.Inited != nil {
-			s.olhCancelModification(context.WithoutCancel(ctx), l.Inited.head, l.Inited.opTag)
+			s.olhCancelModification(context.WithoutCancel(ctx), idx, l.Inited.head, l.Inited.opTag)
 		}
 	}
 	var w removalWait
@@ -653,12 +653,12 @@ var errTransitionGaveWay = fmt.Errorf("%w: a delete's removal of the version is 
 // removal leaves it, its rewritten head and tails going to no removal, until
 // lifecycle or a bucket delete acts on that record (settleUnlisted).
 func (s *Store) linkTransition(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, tag string, olhTag []byte, l olhLink) error {
+	idx := s.newOLHIndex(rec, key)
 	cancelInited := func() {
 		if l.Inited != nil {
-			s.olhCancelModification(context.WithoutCancel(ctx), l.Inited.head, l.Inited.opTag)
+			s.olhCancelModification(context.WithoutCancel(ctx), idx, l.Inited.head, l.Inited.opTag)
 		}
 	}
-	idx := s.newOLHIndex(rec, key)
 	gone, err := s.dataGone(ctx, rec, key)
 	switch {
 	case err != nil:

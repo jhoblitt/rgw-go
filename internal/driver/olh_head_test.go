@@ -1642,7 +1642,7 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 		It("rewrites olh.idtag and olh.info from the index's OLH entry under the old tag's guard", func(ctx SpecContext) {
 			olhHead("5", info("v1", false), nil)
 			st := state()
-			idx.OLH = rgwcls.OLHEntry{Key: rgwcls.ObjKey{Name: "k", Instance: "v2"}, DeleteMarker: true, Tag: "indextag", Epoch: 6}
+			idx.OLH = rgwcls.OLHEntry{Key: rgwcls.ObjKey{Name: "k", Instance: "v2"}, DeleteMarker: true, Exists: true, Tag: "indextag", Epoch: 6}
 			Expect(s.RepairOLHForTest(ctx, idx, st)).To(Succeed())
 			Expect(idx.Methods()).To(Equal([]string{"getOLH"}))
 			Expect(idx.Calls[0].Head).To(BeIdenticalTo(st))
@@ -1661,7 +1661,7 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 			olhHead("5", info("", false), nil)
 			st := state()
 			later := nullWrite()
-			idx.OLH = rgwcls.OLHEntry{Key: rgwcls.ObjKey{Name: "k"}, Tag: "indextag", Epoch: 6}
+			idx.OLH = rgwcls.OLHEntry{Key: rgwcls.ObjKey{Name: "k"}, Exists: true, Tag: "indextag", Epoch: 6}
 			Expect(s.RepairOLHForTest(ctx, idx, st)).To(Succeed(), "the null write keeps the OLH tag, which is all the rewrite guards")
 			Expect(head().Mtime).To(Equal(later), "the null write's mtime, not the one the repair read")
 		})

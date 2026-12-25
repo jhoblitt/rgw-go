@@ -17651,6 +17651,67 @@ does the following.
       write refused beside another write takes its version back, and the key
       then reads as an older version, not as the other write, which answered
       200.
+- **A versioned write to a key whose OLH head is gone takes the key over.**
+  A key can have an OLH entry, not marked for removal, and no OLH head. The class
+  refuses the link of any head whose OLH tag is not the entry's
+  ([cls_rgw.cc:1768-1777](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1768-L1777),
+  [cls_rgw.cc:1909-1918](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1909-L1918)).
+  radosgw's `set_olh` then cancels its modification, which removes the head it
+  made, before `repair_olh` would give that head the entry's tag
+  ([rgw_rados.cc:8717-8725](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8717-L8725),
+  [rgw_rados.cc:9463-9471](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9463-L9471)).
+  So radosgw answers every PUT of the key 404 (docs/ceph-upstream-bugs.md,
+  "[radosgw's cancelled link removes an OLH head the index still names, and
+  every later PUT of the key is
+  404](ceph-upstream-bugs.md#radosgws-cancelled-link-removes-an-olh-head-the-index-still-names-and-every-later-put-of-the-key-is-404)").
+  - rgw-go repairs the head first, and the op that does so also removes the
+    refused link's pending attr (`repairRefused`, `internal/driver/olh.go`). The
+    next attempt links, the key reads as written, and radosgw's writes succeed
+    again. A gateway that stops between the two leaves the key reading as the
+    version its entry names, as a replay of the entry's log would.
+  - rgw-go's cancel does not remove a head whose tag the entry carries, so its
+    own failed writes do not bring a key there (`olhEntryStands`,
+    `internal/driver/olh_head.go`). It reads the entry once for that, where the
+    head it read had no `olh.info`: after a failed link or unlink of a key's
+    first version, or of a key no replay has written. An entry it cannot read
+    keeps the head.
+  - The class's unlink compares no tag, so a DELETE by version id lands on such
+    a key, and radosgw answers 204 with the version's data left, the key
+    reading 404 whatever other versions it has. rgw-go's gives the head the
+    entry's tag after the unlink and replays the log (`takeEntryTag`,
+    `internal/driver/olh.go`), so the data goes and the key reads as the next
+    version. It leaves both to the key's next write where the head has an
+    `olh.info`, as an object written without versioning does once a versioned
+    write meets it, or the pending attr of a write not yet linked. That write
+    links under the tag it read, which the class accepts once the last version
+    is gone, and a radosgw would then find the head under another tag and leave
+    its own PUT reading 404.
+  - A write of rgw-go's that finds its link under one tag and the head under
+    another, a repair and a delete of the last version having come between its
+    init and its link, gives the head the entry's tag and replays again. The
+    same function does it, at a read of the head and one of the entry.
+  - A GET of such a key is 404, as radosgw's is.
+  - Three states stay open, on both releases, until the key's next versioned
+    write. A write of either gateway ends the first and the third. Only
+    rgw-go's ends the second, where a radosgw's PUT is still answered 404 and
+    its plain DELETE again writes no marker.
+    - A null PUT over such a key and then a DELETE of its last version by id
+      are answered 200 and 204. The null object, readable until then, reads
+      404. The version's data stays, in no listing but in the bucket's stats,
+      and the bucket's removal answers BucketNotEmpty. A further DELETE is 204
+      and changes nothing. Phase 2 Task V80 is to end that.
+    - A radosgw's plain DELETE of such a key is 204 and writes no marker. The
+      key reads 404 until any repair of rgw-go's: a DELETE of one of its
+      versions by id, or a PUT that its `If-None-Match` then refuses, makes it
+      read as the version its listing shows current.
+    - A radosgw's PUT stops between its init and its link while rgw-go takes
+      the key over and deletes its last version. The PUT is then answered 200
+      and listed, and the key reads 404, also once the PUT's pending attr has
+      expired. A DELETE waits for such a writer, as above; a write's repair does
+      not.
+  - A DELETE by version id still removes nothing where the version listed below
+    has no instance entry, as after a lost OLH entry. Phase 2 Task C21 is to end
+    that.
 - **A replay carries out a removal over a stale listing.** Where a delete by
   version id found the OLH entry gone, the version stays listed: at an epoch
   above the entry the class made for the delete, or beside an entry that

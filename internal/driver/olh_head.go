@@ -231,16 +231,17 @@ func olhTagged(head *op.ObjectState) bool {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8417-L8460 at v20.2.4):
 // it removes opTag's pending attr under the OLH tag guard, keeping the head's
 // mtime (keepHeadMtime), and then, when head was read without olh.info,
-// removes the head unless it has gained one or a pending attr remains. It is
-// best effort: a failure is logged, and the pending attr expires.
-func (s *Store) olhCancelModification(ctx context.Context, head *op.ObjectState, opTag string) {
+// removes the head unless it has gained one or a pending attr remains, or the
+// name's OLH entry stands under its tag (olhEntryStands). It is best effort: a
+// failure is logged, and the pending attr expires.
+func (s *Store) olhCancelModification(ctx context.Context, idx olhIndex, head *op.ObjectState, opTag string) {
 	w := radosclient.NewWriteOp()
 	guardOLHTag(w, head)
 	keepHeadMtime(w)
 	w.RmXattr(meta.AttrOLHPendingPrefix + opTag)
 	err := s.writeOLHHead(ctx, head, w)
 	if err == nil {
-		if _, ok := head.Attrs[meta.AttrOLHInfo]; !ok {
+		if _, ok := head.Attrs[meta.AttrOLHInfo]; !ok && !s.olhEntryStands(ctx, idx, head) {
 			rm := radosclient.NewWriteOp()
 			guardOLHTag(rm, head)
 			rm.CmpXattr(meta.AttrOLHInfo, radosclient.CmpEQ, nil)
@@ -253,6 +254,28 @@ func (s *Store) olhCancelModification(ctx context.Context, head *op.ObjectState,
 		slog.WarnContext(ctx, "olh modification cancel failed; its pending attr is left to expire",
 			slog.String("bucket", head.Bucket.Info.Bucket.Name), slog.String("key", head.Key.Name), slog.String("op_tag", opTag), slog.Any("error", err))
 	}
+}
+
+// olhEntryStands reports whether the index's OLH entry of head's name carries
+// head's tag and is not marked for removal, or cannot be read. The class then
+// refuses the link of any other head
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1768-L1777 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1909-L1918 at v20.2.4),
+// so head must stay. It has no olh.info when no replay has taken the entry's
+// link, whose writer died, say, and whose pending attr has expired since. A
+// link that lands after the read has its writer's pending attr on head, which
+// keeps it.
+func (s *Store) olhEntryStands(ctx context.Context, idx olhIndex, head *op.ObjectState) bool {
+	e, err := idx.getOLH(ctx, head)
+	switch {
+	case errors.Is(err, radosclient.ErrNotFound), errors.Is(err, op.ErrNoSuchKey): // no entry, or no bucket
+		return false
+	case err != nil:
+		slog.WarnContext(ctx, "could not read the olh entry of a head without a version; the head is kept",
+			slog.String("bucket", head.Bucket.Info.Bucket.Name), slog.String("key", head.Key.Name), slog.Any("error", err))
+		return true
+	}
+	return !e.PendingRemoval && e.Tag == headOLHTag(head)
 }
 
 // checkPendingOLHEntries is check_pending_olh_entries
@@ -900,22 +923,50 @@ func (s *Store) clearOLHHead(ctx context.Context, idx olhIndex, head *op.ObjectS
 // defect once left heads (https://tracker.ceph.com/issues/37792): unless the
 // index's OLH entry already carries head's tag, it rewrites olh.idtag and
 // olh.info from that entry under the old tag's guard, keeping the head's
-// mtime (keepHeadMtime).
-func (s *Store) repairOLH(ctx context.Context, idx olhIndex, head *op.ObjectState) error {
+// mtime (keepHeadMtime), and in the same op removes the pending attr of opTag,
+// when not "". head then carries both. An entry that holds no version gives the
+// head its tag alone. It reports whether it wrote the head.
+func (s *Store) repairOLH(ctx context.Context, idx olhIndex, head *op.ObjectState, opTag string) (bool, error) {
 	e, err := idx.getOLH(ctx, head)
 	if err != nil {
-		return fmt.Errorf("repairing the olh of %s/%s: reading its index entry: %w", head.Bucket.Info.Bucket.Name, head.Key.Name, err)
+		return false, fmt.Errorf("repairing the olh of %s/%s: reading its index entry: %w", head.Bucket.Info.Bucket.Name, head.Key.Name, err)
 	}
 	if e.Tag == rgwBlStr(head.Attrs[meta.AttrOLHIDTag]) {
-		return nil
+		return false, nil
 	}
+	if err := s.tagOLHHead(ctx, head, e, opTag, 0); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// tagOLHHead is repairOLH's op: it gives head e's OLH tag and version, and
+// removes opTag's pending attr when not "". A version other than 0 is the object
+// version the op requires of the head.
+func (s *Store) tagOLHHead(ctx context.Context, head *op.ObjectState, e rgw.OLHEntry, opTag string, version uint64) error {
 	w := radosclient.NewWriteOp()
+	if version != 0 {
+		w.AssertVersion(version)
+	}
 	guardOLHTag(w, head)
 	keepHeadMtime(w)
 	w.SetXattr(meta.AttrOLHIDTag, []byte(e.Tag))
-	info := meta.OLHInfo{Target: meta.Obj{Bucket: head.Bucket.Info.Bucket, Key: indexToObjKey(e.Key)}, Removed: e.DeleteMarker}
-	w.SetXattr(meta.AttrOLHInfo, encodeAt(info, s.release))
-	return s.writeOLHHead(ctx, head, w)
+	var info []byte
+	if e.Exists {
+		info = encodeAt(meta.OLHInfo{Target: meta.Obj{Bucket: head.Bucket.Info.Bucket, Key: indexToObjKey(e.Key)}, Removed: e.DeleteMarker}, s.release)
+		w.SetXattr(meta.AttrOLHInfo, info)
+	}
+	if opTag != "" {
+		w.RmXattr(meta.AttrOLHPendingPrefix + opTag)
+	}
+	if err := s.writeOLHHead(ctx, head, w); err != nil {
+		return err
+	}
+	head.Attrs[meta.AttrOLHIDTag] = []byte(e.Tag)
+	if info != nil {
+		head.Attrs[meta.AttrOLHInfo] = info
+	}
+	return nil
 }
 
 // guardOLHTag is bucket_index_guard_olh_op

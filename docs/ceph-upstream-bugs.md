@@ -45024,8 +45024,10 @@ Every new entry adds its row to this table, in document order.
   and the same order
   ([rgw_rados.cc:10609-10617](https://github.com/ceph/ceph/blob/95c0b26c378635df3fa308071382a73335e4fd2c/src/rgw/driver/rados/rgw_rados.cc#L10609-L10617)),
   read, not run.
-- **rgw-go:** the same defect today. Phase 2 Task V75 repairs the head before
-  it cancels, which frees such a key.
+- **rgw-go:** unaffected. It repairs the head before it cancels, so its write
+  frees such a key for both gateways, and its own cancel keeps a head whose tag
+  the entry carries (docs/differences.md, "A versioned write to a key whose OLH
+  head is gone takes the key over").
 - **Upstream:** none found. Searches of tracker.ceph.com's full text for
   `olh_cancel_modification`, `repair_olh`, `olh head is missing`, `set_olh
   ECANCELED NoSuchKey` and `bucket_index_link_olh ECANCELED`, and of

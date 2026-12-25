@@ -210,7 +210,7 @@ func (s *Store) loseHold(ctx context.Context, hw *headWrite, x *indexOp, st *op.
 		s.undoHead(ctx, hw, x, st, ref, epoch)
 	}
 	if in != nil {
-		s.olhCancelModification(ctx, in.left, in.opTag)
+		s.olhCancelModification(ctx, s.newOLHIndex(hw.rec, hw.key), in.left, in.opTag)
 	}
 	if st.Manifest != nil {
 		s.completeAtomicModification(ctx, hw.rec, hw.key, st)
