@@ -2,6 +2,8 @@ package meta_test
 
 import (
 	"encoding/hex"
+	"os"
+	"path/filepath"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -179,7 +181,7 @@ var _ = Describe("UploadPartInfo", func() {
 	})
 	It("keeps a Tentacle checksum's bytes through a round trip, and drops them on Squid", func() {
 		part := newPart()
-		cksum := []byte{1, 1, 1, 2, 0, 0, 0, 7, 7}
+		cksum := []byte{1, 2, 1, 7, 0, 0, 0, 1, 0, 1, 0, 7, 4, 0}
 		v6 := encoded(func(e *denc.Encoder) {
 			beginEnd(e, 6, 2, func() {
 				partBody(e, part, denc.Tentacle)
@@ -201,7 +203,7 @@ var _ = Describe("UploadPartInfo", func() {
 					partBody(e, part, denc.Tentacle)
 					e.U32(0)
 					e.U8(flag)
-					beginEnd(e, 2, 1, func() { e.U16(1) })
+					beginEnd(e, 2, 1, func() { e.Raw([]byte{1, 0, 1, 0, 7, 4, 0}) })
 				})
 			})
 		}
@@ -241,6 +243,20 @@ var _ = Describe("UploadPartInfo", func() {
 		})
 		Expect(decodeErr(b, meta.DecodeUploadPartInfo)).To(MatchError(denc.ErrIncompatible))
 	})
+	It("refuses a checksum whose struct ends before its digest does, or before its flags", func() {
+		part := newPart()
+		for _, body := range [][]byte{{1, 0, 4, 0, 0xaa, 0xbb}, {1, 0, 1, 0, 7}} {
+			b := encoded(func(e *denc.Encoder) {
+				beginEnd(e, 6, 2, func() {
+					partBody(e, part, denc.Tentacle)
+					e.U32(0)
+					e.U8(1)
+					beginEnd(e, 2, 1, func() { e.Raw(body) })
+				})
+			})
+			Expect(decodeErr(b, meta.DecodeUploadPartInfo)).To(HaveOccurred())
+		}
+	})
 	It("re-encodes a corpus part info as the Tentacle dencoder does", func() {
 		cs, err := loadGoldens("RGWUploadPartInfo")
 		Expect(err).NotTo(HaveOccurred())
@@ -258,6 +274,35 @@ var _ = Describe("UploadPartInfo", func() {
 		Expect(decodeWhole(want, meta.DecodeUploadPartInfo)).To(Equal(info), "v6 decodes to what v5 did")
 	})
 })
+
+// Cksum::decode gives a version 1 record the flags 0, and Cksum::encode writes
+// version 2 whatever version it read
+// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cksum.h#L258-L281 at v20.2.4),
+// so radosgw writes a part whose checksum is version 1 back with one of
+// version 2.
+//
+// testdata/partcksum holds, for each case, <case>.bin, tentaclePartInfo with a
+// CRC32 checksum at that version, and <case>.<tag>.reenc, what ceph-dencoder
+// in quay.io/ceph/ceph:<tag> made of it: `ceph-dencoder type RGWUploadPartInfo
+// import <case>.bin decode encode export`. Squid's RGWUploadPartInfo has no
+// checksum.
+var _ = DescribeTable("a stored part's checksum, re-encoded as each release's dencoder does",
+	func(name string, flags byte) {
+		read := func(file string) []byte {
+			GinkgoHelper()
+			b, err := os.ReadFile(filepath.Join("testdata", "partcksum", file))
+			Expect(err).NotTo(HaveOccurred())
+			return b
+		}
+		part := decodeWhole(read(name+".bin"), meta.DecodeUploadPartInfo)
+		Expect(encodeWith(denc.Squid, part.Encode)).To(Equal(read(name + ".v19.2.7.reenc")))
+		Expect(encodeWith(denc.Tentacle, part.Encode)).To(Equal(read(name + ".v20.2.4.reenc")))
+		Expect(part.Cksum).To(Equal([]byte{1, 2, 1, 10, 0, 0, 0, 1, 0, 4, 0, 0xaa, 0xbb, 0xcc, 0xdd, flags, 0}))
+	},
+	Entry("version 1, which has no flags: 0", "v1", byte(0)),
+	Entry("version 2, FULL_OBJECT", "v2", byte(4)),
+	Entry("version 3, two bytes past the flags: dropped", "v3", byte(4)),
+)
 
 // tentacleUploadInfo is ceph-dencoder v20.2.4's re-encoding of the corpus
 // object multipart_upload_info/19.2.0-404-g78ddc7f9027/56240006220616a0e147f23db9c1a51e:
