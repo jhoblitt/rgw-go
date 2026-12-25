@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -10,10 +12,10 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -26,140 +28,168 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/objectlock"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// dyingCluster is a gateway's view of a cluster, whose every op fails once
-// left writes were made, as those of a gateway that dies then: none of them
-// reaches the cluster.
-type dyingCluster struct {
-	*fakerados.Cluster
-	left atomic.Int64
-	died atomic.Bool
-}
-
-func (c *dyingCluster) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
-	p, err := c.Cluster.Pool(ctx, pool, namespace)
-	return dyingPool{p, c}, err
-}
-
-type dyingPool struct {
-	radosclient.Pool
-	c *dyingCluster
-}
-
-func (p dyingPool) WithLocator(loc string) radosclient.Pool {
-	return dyingPool{p.Pool.WithLocator(loc), p.c}
-}
-
-func (p dyingPool) Read(ctx context.Context, oid string, rop *radosclient.ReadOp, flags radosclient.OpFlags) (uint64, error) {
-	if p.c.died.Load() {
-		return 0, radosclient.ErrClosed
-	}
-	return p.Pool.Read(ctx, oid, rop, flags)
-}
-
-func (p dyingPool) Write(ctx context.Context, oid string, w *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
-	if p.c.left.Add(-1) < 0 {
-		p.c.died.Store(true)
-		return 0, radosclient.ErrClosed
-	}
-	return p.Pool.Write(ctx, oid, w, flags)
-}
-
-// reshardedCluster is a gateway's view of a cluster in which a reshard has
-// copied an index shard and not switched to it yet, and after which nothing of
-// the lost-th op that writes the shard's omap raw stays but what the class
-// wrote in it, all that the reshard log records.
-type reshardedCluster struct {
-	*fakerados.Cluster
-	pool, shard string
-	lost        int
-	seen        atomic.Int64
-}
-
-func (c *reshardedCluster) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
-	p, err := c.Cluster.Pool(ctx, pool, namespace)
-	if pool != c.pool {
-		return p, err
-	}
-	return reshardedPool{p, c}, err
-}
-
-type reshardedPool struct {
-	radosclient.Pool
-	c *reshardedCluster
-}
-
-func (p reshardedPool) WithLocator(loc string) radosclient.Pool {
-	return reshardedPool{p.Pool.WithLocator(loc), p.c}
-}
-
-func (p reshardedPool) Write(ctx context.Context, oid string, w *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
-	raw := false
-	logged := radosclient.NewWriteOp()
-	for _, st := range w.Steps() {
-		switch st := st.(type) {
-		case *radosclient.OmapSetStep, *radosclient.OmapRmKeysStep:
-			raw = true
-		case *radosclient.ExecStep:
-			logged.Exec(st.Class, st.Method, st.In)
-		}
-	}
-	if oid != p.c.shard || !raw || p.c.seen.Add(1) != int64(p.c.lost) {
-		return p.Pool.Write(ctx, oid, w, flags)
-	}
-	o := p.c.Object(p.c.pool, "", oid)
-	omap, hdr := maps.Clone(o.Omap), slices.Clone(o.OmapHdr)
-	ver, err := p.Pool.Write(ctx, oid, w, flags)
-	if err != nil {
-		return ver, err
-	}
-	o = p.c.Object(p.c.pool, "", oid)
-	o.Omap, o.OmapHdr = omap, hdr
-	if len(logged.Steps()) == 0 {
-		return ver, nil
-	}
-	return p.Pool.Write(ctx, oid, logged, flags)
-}
 
 // nullStarts are the instances a key is written at, in order, for each state a
 // null version is removed from.
 var nullStarts = [][]string{{""}, {"null"}, {"v1", ""}, {"v1", "null"}, {"", "v1"}, {"v1", "", "null"}, {"v1", "null", ""}}
 
-var _ = Describe("the removal of the null version of a key with versions, on a bucket never versioned", func() {
+// level writes the older of two heads again until RADOS counts one version for
+// both, as it may for two objects of two placement groups. It reports false
+// once it takes them for objects of one group, which never have one version.
+func level(ctx context.Context, c *site, oids [2]string) bool {
+	GinkgoHelper()
+	p, err := c.Pool(ctx, testDataPool, "")
+	Expect(err).NotTo(HaveOccurred())
+	vers := [2]uint64{c.Object(testDataPool, "", oids[0]).Version, c.Object(testDataPool, "", oids[1]).Version}
+	last := -1
+	for passes := 0; vers[0] != vers[1]; {
+		older := 0
+		if vers[1] < vers[0] {
+			older = 1
+		}
+		if older != last {
+			if passes++; passes > 20 {
+				return false
+			}
+		}
+		last = older
+		w := radosclient.NewWriteOp()
+		w.SetXattr("level", []byte("1"))
+		vers[older], err = p.Write(ctx, oids[older], w, radosclient.OpFlagNone)
+		Expect(err).NotTo(HaveOccurred())
+	}
+	return true
+}
+
+// losesRaw has a reshard lose the n-th op of g that writes the index shard's
+// omap raw: it has copied the shard and not switched to it yet, so nothing of
+// the op stays but what the class wrote in it, all that the reshard log
+// records.
+func losesRaw(g *cephsite.Gateway, c *site, shard string, n int) *cephtap.Arm {
+	raw := func(o cephtap.Op) bool {
+		return cephtap.Has[*radosclient.OmapSetStep](o) || cephtap.Has[*radosclient.OmapRmKeysStep](o)
+	}
+	var was *cephstate.Object
+	var hdr rgwcls.DirHeader
+	return g.Tap.On(cephtap.Writes, c.At(rookIndexPool, "", shard), raw).Skip(n - 1).MayTakeNone().
+		Before(func(context.Context, cephtap.Op) {
+			was, hdr = c.Object(rookIndexPool, "", shard), c.Header(rookIndexPool, "", shard)
+		}).
+		After(func(_ context.Context, o cephtap.Op) {
+			if o.Err != nil {
+				return
+			}
+			c.Edit(rookIndexPool, "", shard, func(o *cephstate.Object) { o.Omap = was.Omap })
+			c.PutHeader(rookIndexPool, "", shard, rgwcls.DirHeader{Ver: c.Header(rookIndexPool, "", shard).Ver, Stats: hdr.Stats})
+			var calls []*radosclient.ExecStep
+			for _, st := range o.Steps() {
+				if x, ok := st.(*radosclient.ExecStep); ok {
+					calls = append(calls, x)
+				}
+			}
+			if len(calls) == 0 {
+				return
+			}
+			c.Apply(rookIndexPool, "", shard, func(w *radosclient.WriteOp, _ denc.Release) {
+				for _, x := range calls {
+					w.Exec(x.Class, x.Method, x.In)
+				}
+			})
+		}).Send()
+}
+
+var _ = Describe("the removal of the null version of a key with versions, on a bucket never versioned", cephtest.CheckCluster, func() {
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		clk   *specClock
 		s     *driver.Store
 		rec   *op.BucketRecord
 		rel   denc.Release
 		shard string
+		small *stored // the head of a plain PutObject of "radosgw's"
+		puts  int     // of radosgw's
+		peer  *kRadosgw
+		ends  []func() // what ends the last site
 	)
-	// gateway is a store on cl, with write tags and tail names of its own.
-	gateway := func(ctx context.Context, cl radosclient.Cluster) *driver.Store {
+	kv := func() map[string]string {
+		return map[string]string{"rgw_cache_enabled": "false", "rgw_max_chunk_size": "4096", "rgw_obj_stripe_size": "4096"}
+	}
+	// mortal is a gateway with a connection of its own, which it dies by, and
+	// write tags and tail names of its own. gateway is its store.
+	mortal := func(ctx context.Context) *cephsite.Gateway {
 		GinkgoHelper()
-		kv := map[string]string{"rgw_cache_enabled": "false", "rgw_max_chunk_size": "4096", "rgw_obj_stripe_size": "4096"}
-		g, err := driver.Open(ctx, cl, conf(kv), driver.Options{Release: &rel})
-		Expect(err).NotTo(HaveOccurred())
-		driver.SetClock(g, clk.Now)
+		g := c.gateway(ctx, kv())
+		driver.SetClock(g.Store.Store, clk.Now)
 		return g
 	}
+	gateway := func(ctx context.Context) *driver.Store {
+		GinkgoHelper()
+		return mortal(ctx).Store.Store
+	}
+	// diesAfter has g die at the write that follows its next n: neither that
+	// one nor any op after it reaches the cluster.
+	diesAfter := func(g *cephsite.Gateway, n int) *cephtap.Arm {
+		return g.Tap.On(cephtap.Writes).Skip(n).MayTakeNone().
+			Before(func(context.Context, cephtap.Op) { Expect(g.Tap.Direct.Close()).To(Succeed()) }).Send()
+	}
+	// leave ends the site there is, with its gateways and their connections.
+	leave := func() {
+		GinkgoHelper()
+		if len(ends) == 0 {
+			return
+		}
+		for _, end := range ends {
+			defer end() // the last first, each though another fails
+		}
+		ends, peer = nil, nil
+		settle(s)
+	}
+	// open makes a new site, or wipes the one there is when it has a radosgw.
 	open := func(ctx context.Context, r denc.Release) {
-		rel, c, clk = r, newPutCluster(), &specClock{t: time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)}
-		c.SetClock(clk.Now)
-		s = gateway(ctx, c)
-		rec = testBucket(putBucketID, 11)
+		GinkgoHelper()
+		if peer != nil {
+			settle(s)
+			if peer.wipe() {
+				rec, puts = kBucket(), 0
+				clk.Advance(time.Since(clk.Now()))
+				return
+			}
+		}
+		leave()
+		// The OSD stamps a pending op with its own time.
+		rel, clk, puts = r, &specClock{t: time.Now().UTC()}, 0
+		c = &site{cephsite.Empty(ctx, cephsite.Config{Release: &rel, Cleanup: func(end func()) { ends = append(ends, end) }})}
+		seedRookZone(c, "ceph-objectstore", true)
+		stagePut(c)
+		var err error
+		s, err = openOn(ctx, c, kv(), driver.Options{Release: &rel})
+		Expect(err).NotTo(HaveOccurred())
+		driver.SetClock(s, clk.Now)
+		rec = kBucket()
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
 		shard = indexShardOID(rec, "k")
+		// The write leaves nothing but the head radosgwPut takes.
+		Expect(s.PutObject(ctx, rec, plainKey, strings.NewReader("radosgw's"), op.PutParams{Attrs: attrsWithACL(initiator), Size: 9})).Error().NotTo(HaveOccurred())
+		settle(s)
+		small = c.stored(testDataPool, "", olhHeadOID(plainKey))
+		c.Remove(testDataPool, "", olhHeadOID(plainKey))
+		c.Remove(rookIndexPool, "", shard)
+		seedShardHeader(c, rookIndexPool, shard, rgwcls.DirHeader{Stats: map[uint8]rgwcls.CategoryStats{}})
 	}
-	// bury closes the store of a gateway that died, whose close may fail too.
-	bury := func(dead *driver.Store) {
-		settle(dead)
-		if err := dead.Close(); err != nil {
-			GinkgoWriter.Println("closing a dead gateway's store:", err)
+	// radosgw is the site's radosgw, one a site, which the first call starts.
+	radosgw := func(ctx context.Context) *kRadosgw {
+		GinkgoHelper()
+		if peer == nil {
+			peer = startKRadosgw(ctx, c, rec)
+			ends = append(ends, peer.Kill)
 		}
+		return peer
 	}
 	key := func(instance string) meta.ObjKey { return meta.ObjKey{Name: "k", Instance: instance} }
 	body := func(what string) []byte { return bytes.Repeat([]byte(what), 10000/len(what)) }
@@ -182,7 +212,14 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 		settle(s)
 		return err
 	}
-	head := func() *fakerados.Object { return c.Object(testDataPool, "", olhHeadOID(plainKey)) }
+	// editHead changes k's head as stored.
+	editHead := func(fn func(o *cephstate.Object)) {
+		GinkgoHelper()
+		c.Edit(testDataPool, "", olhHeadOID(plainKey), fn)
+	}
+	// queued is the objects queued to the GC, whose queue is one shard here.
+	queued := func() []string { return chainOIDs(c.GCEntries(gcPoolName, gcNS, "gc.0")) }
+	head := func() *cephstate.Object { return c.Object(testDataPool, "", olhHeadOID(plainKey)) }
 	// listed is the versions listed, a delete marker's instance marked.
 	listed := func() []string {
 		out := []string{}
@@ -207,11 +244,11 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 		Expect(st.Manifest).NotTo(BeNil(), "k is served with no data")
 		stripes, err := st.Manifest.Stripes()
 		Expect(err).NotTo(HaveOccurred())
-		queued := chainOIDs(allGCEntries(c))
+		gone := queued()
 		var b []byte
 		for i := range stripes {
 			oid := stripes[i].OID()
-			Expect(queued).NotTo(ContainElement(oid), "its tail is queued to the GC")
+			Expect(gone).NotTo(ContainElement(oid), "its tail is queued to the GC")
 			o := c.Object(testDataPool, "", oid)
 			Expect(o).NotTo(BeNil())
 			b = append(b, o.Data...)
@@ -262,50 +299,49 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 		}
 		Expect(c.Object(rookIndexPool, "", shard).Omap).To(BeEmpty())
 	}
-	// radosgwPut is a radosgw's PutObject of k at instance, of data with no
-	// tail.
+	// radosgwPut is the steps of a radosgw's PutObject of k at instance, of
+	// data with no tail, for the state it leaves when it stops between two. Its
+	// head is the one rgw-go writes for that data, under a tag of the write's
+	// own.
 	radosgwPut := func(ctx context.Context, instance string) *rgwNullWriter {
 		GinkgoHelper()
-		scratch := newPutCluster()
-		seedShards(scratch, rec)
-		seedRecordInstance(scratch, rec)
-		g := gateway(ctx, scratch)
-		Expect(g.PutObject(ctx, rec, plainKey, strings.NewReader("radosgw's"), op.PutParams{Attrs: attrsWithACL(initiator), Size: 9})).Error().NotTo(HaveOccurred())
-		settle(g)
-		Expect(g.Close()).To(Succeed())
+		puts++
+		o := *small
+		o.Xattrs = maps.Clone(small.Xattrs)
+		for _, name := range []string{meta.AttrIDTag, meta.AttrTailTag} {
+			o.Xattrs[name] = append([]byte(strconv.Itoa(puts)), o.Xattrs[name]...)
+		}
 		w := newRGWWriter(c, s, rec, rel, instance)
 		w.tag = "radosgws-put"
-		return &rgwNullWriter{rgwWriter: w, o: storedOn(scratch, testDataPool, "", olhHeadOID(plainKey))}
+		return &rgwNullWriter{rgwWriter: w, o: &o}
 	}
-	// expectServed checks that w's write, acknowledged, is what both gateways
-	// serve and list.
-	expectServed := func(ctx context.Context, w *rgwNullWriter) {
+	// expectServed checks that radosgw's write, acknowledged, is what both
+	// gateways serve and list.
+	expectServed := func(ctx context.Context) {
 		GinkgoHelper()
-		Expect(readAsRadosgw(ctx, w.rgwWriter)).To(Equal("radosgw's"))
-		Expect(data(ctx)).To(Equal("radosgw's"))
+		Expect(radosgw(ctx).get(ctx)).To(Equal(radosgwBody))
+		Expect(data(ctx)).To(Equal(radosgwBody))
 		res, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.Entries).To(HaveLen(1))
-		// The listing takes a pending entry's metadata from the head.
-		fromHead := md5.Sum([]byte("radosgw's"))
-		Expect(res.Entries[0].ETag).To(BeElementOf(versionMeta(w.key).ETag, hex.EncodeToString(fromHead[:])), "the write's own entry is the one listed")
+		sum := md5.Sum([]byte(radosgwBody))
+		Expect(res.Entries[0].ETag).To(Equal(hex.EncodeToString(sum[:])), "the write's own entry is the one listed")
 	}
 	// noRemovalLogged checks after every write of the index that k's OLH log
-	// names no removal that takes the OLH head's data in whoever's replay. A
-	// listing's suggestion may still write the shard once the spec has opened
-	// the next cluster.
+	// names no removal that takes the OLH head's data in whoever's replay.
 	noRemovalLogged := func() {
-		cl, sh := c, shard
-		cl.AfterWrite(rookIndexPool, "", sh, func() {
-			defer GinkgoRecover()
-			e, _ := cl.OLHEntry(rookIndexPool, "", sh, "k")
+		c.After(func(_ context.Context, o cephtap.Op) {
+			if o.Err != nil {
+				return
+			}
+			e, _ := c.OLHEntry(rookIndexPool, "", shard, "k")
 			for _, log := range e.PendingLog {
 				for _, en := range log {
 					Expect(en.Op).NotTo(Equal(rgwcls.OLHOpUnlinkOLH))
 					Expect(en.Op == rgwcls.OLHOpRemoveInstance && en.Key.Instance != "v1").To(BeFalse())
 				}
 			}
-		})
+		}, cephtap.Writes, c.At(rookIndexPool, "", shard))
 	}
 	// ghost leaves k's null version as radosgw's delete does: the head
 	// without its data, the version's entry gone and its list entry not.
@@ -313,25 +349,25 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 		GinkgoHelper()
 		x := s.NewIndexOpForTest(rec, plainKey, "radosgws-delete")
 		Expect(x.Prepare(ctx, rgwcls.OpDel)).To(Succeed())
-		o := head()
-		o.Data = nil
-		maps.DeleteFunc(o.Xattrs, func(name string, _ []byte) bool { return !strings.HasPrefix(name, meta.AttrOLHPrefix) })
-		o.Version++
-		x.CompleteDel(rgwcls.EntryVer{Pool: c.PoolID(testDataPool), Epoch: o.Version}, clk.Now())
+		editHead(func(o *cephstate.Object) {
+			o.Data = nil
+			maps.DeleteFunc(o.Xattrs, func(name string, _ []byte) bool { return !strings.HasPrefix(name, meta.AttrOLHPrefix) })
+		})
+		x.CompleteDel(rgwcls.EntryVer{Pool: c.PoolID(testDataPool), Epoch: head().Version}, clk.Now())
 		settle(s)
 	}
 
 	for _, r := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+r.String(), func() {
+		Describe("on "+r.String(), cephtest.On(r), func() {
 			BeforeEach(func(ctx SpecContext) { open(ctx, r) })
-			AfterEach(func() { settle(s) })
+			AfterEach(func() { leave() })
 
 			for _, versions := range nullStarts {
 				v1 := slices.Contains(versions, "v1")
 				It(fmt.Sprintf("logs no removal of the null version, over %q", versions), func(ctx SpecContext) {
 					start(ctx, versions...)
 					if len(versions) == 1 && versions[0] == "" {
-						head().Xattrs[meta.AttrOLHVer] = []byte("1")
+						editHead(func(o *cephstate.Object) { o.Xattrs[meta.AttrOLHVer] = []byte("1") })
 					}
 					noRemovalLogged()
 					Expect(del(ctx, "")).To(Succeed())
@@ -344,154 +380,152 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 				// Each next writer meets what a gateway that died at each write of
 				// the delete left, first at once and then once the index takes
 				// the dead gateway's pending ops for dead.
-				DescribeTable(fmt.Sprintf("loses no write that follows a delete stopped at any of its writes, over %q", versions),
-					func(ctx SpecContext, next string) {
-						for n := int64(0); ; n++ {
-							By(fmt.Sprintf("stopping after %d writes", n))
-							open(ctx, r)
-							start(ctx, versions...)
-							noRemovalLogged()
-							dc := &dyingCluster{Cluster: c}
-							dc.left.Store(1 << 40)
-							dying := gateway(ctx, dc)
-							dc.left.Store(n)
-							_, err := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
-							settle(dying)
-							stopped := dc.died.Load()
-							bury(dying)
-							if !stopped {
-								Expect(err).NotTo(HaveOccurred())
-								Expect(n).To(BeNumerically(">=", 4))
-								expectDeleted(ctx, v1)
-								return
-							}
-							expectOLHWhole()
-							// The null version's data is served whole or not at all.
-							Expect(readAsRadosgw(ctx, newRGWWriter(c, s, rec, rel, ""))).NotTo(BeEmpty())
-							if instance, ok := strings.CutPrefix(next, "radosgw "); ok {
-								w := radosgwPut(ctx, instance)
-								for _, step := range w.Steps() {
-									step(ctx)
+				for _, sh := range shares(3) {
+					DescribeTable(fmt.Sprintf("loses no write that follows a delete stopped at any of its writes, over %q, %s", versions, sh),
+						func(ctx SpecContext, next string) {
+							for n := sh.first; ; n += sh.of {
+								By(fmt.Sprintf("stopping after %d writes", n))
+								open(ctx, r)
+								start(ctx, versions...)
+								noRemovalLogged()
+								dying := mortal(ctx)
+								death := diesAfter(dying, n)
+								_, err := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
+								settle(dying.Store.Store)
+								if death.Hits() == 0 {
+									Expect(err).NotTo(HaveOccurred())
+									Expect(n).To(BeNumerically(">=", 4))
+									expectDeleted(ctx, v1)
+									return
 								}
-								if instance == "" {
-									Expect(w.acked).To(BeTrue())
-								}
-								if w.acked {
-									expectServed(ctx, w)
-									expectOLHWhole()
-								}
-								clk.Advance(5 * time.Minute)
-							} else if instance, ok := strings.CutPrefix(next, "put "); ok {
-								perr := putAs(ctx, s, instance, "new")
-								if perr != nil {
-									// It gave way to the dead gateway's removal, which the
-									// pass over the versions such writes record cancels.
-									Expect(perr).To(MatchError(op.ErrSlowDown), "no write is acknowledged and lost")
-									clk.Advance(10 * time.Minute)
-									Expect(s.RelistUnlisted(ctx, rec)).Error().NotTo(HaveOccurred())
+								expectOLHWhole()
+								// The null version's data is served whole or not at all.
+								Expect(radosgw(ctx).get(ctx)).NotTo(BeEmpty())
+								if instance, ok := strings.CutPrefix(next, "radosgw "); ok {
+									_, werr := radosgw(ctx).put(ctx, instance)
+									if instance == "" {
+										Expect(werr).NotTo(HaveOccurred())
+									}
+									if werr == nil {
+										expectServed(ctx)
+										expectOLHWhole()
+									}
+									clk.Advance(5 * time.Minute)
+								} else if instance, ok := strings.CutPrefix(next, "put "); ok {
+									perr := putAs(ctx, s, instance, "new")
+									if perr != nil {
+										// It gave way to the dead gateway's removal, which the
+										// pass over the versions such writes record cancels.
+										Expect(perr).To(MatchError(op.ErrSlowDown), "no write is acknowledged and lost")
+										clk.Advance(10 * time.Minute)
+										Expect(s.RelistUnlisted(ctx, rec)).Error().NotTo(HaveOccurred())
+										settle(s)
+										perr = putAs(ctx, s, instance, "new")
+									}
+									Expect(perr).NotTo(HaveOccurred())
+									Expect(data(ctx)).To(Equal(string(body("new"))))
+									Expect(s.UpdateOLH(ctx, rec, plainKey)).To(Succeed())
 									settle(s)
-									perr = putAs(ctx, s, instance, "new")
+									Expect(data(ctx)).To(Equal(string(body("new"))))
+									Expect(listed()).To(ContainElement(instance))
+									clk.Advance(5 * time.Minute)
 								}
-								Expect(perr).NotTo(HaveOccurred())
-								Expect(data(ctx)).To(Equal(string(body("new"))))
-								Expect(s.UpdateOLH(ctx, rec, plainKey)).To(Succeed())
-								settle(s)
-								Expect(data(ctx)).To(Equal(string(body("new"))))
-								Expect(listed()).To(ContainElement(instance))
-								clk.Advance(5 * time.Minute)
+								Expect(del(ctx, "")).To(Succeed())
+								expectDeleted(ctx, v1)
 							}
-							Expect(del(ctx, "")).To(Succeed())
-							expectDeleted(ctx, v1)
-						}
-					},
-					Entry("a PUT", "put "),
-					Entry("a PUT at null", "put null"),
-					Entry("a radosgw's PUT", "radosgw "),
-					Entry("a radosgw's PUT naming null", "radosgw null"),
-					Entry("another DELETE", "delete"),
-				)
+						},
+						Entry("a PUT", "put "),
+						Entry("a PUT at null", "put null"),
+						Entry("a radosgw's PUT", "radosgw "),
+						Entry("a radosgw's PUT naming null", "radosgw null"),
+						Entry("another DELETE", "delete"),
+					)
+				}
 			}
 
 			// The key has been linked past epoch 2, where the class starts the
 			// OLH of a key it knows nothing of.
 			for _, versions := range [][]string{{"null"}, {"null", "null"}, {"null", ""}, {"null", "null", "null", ""}, {"v1", ""}, {"v1", "null", ""}} {
 				for _, instance := range []string{"", "null"} {
-					It(fmt.Sprintf("loses no write a radosgw makes at %q at any point of the delete, over %q", instance, versions), func(ctx SpecContext) {
-						for n := int64(1); ; n++ {
-							By(fmt.Sprintf("writing before write %d of the delete", n))
-							open(ctx, r)
-							start(ctx, versions...)
-							w := radosgwPut(ctx, instance)
-							var seen atomic.Int64
-							var wrote atomic.Bool
-							write := func(*fakerados.Object) {
-								if seen.Add(1) != n {
-									return
-								}
-								wrote.Store(true)
-								for _, step := range w.Steps() {
-									step(ctx)
-								}
-							}
-							c.BeforeWrite(rookIndexPool, "", shard, write)
-							c.BeforeWrite(testDataPool, "", olhHeadOID(plainKey), write)
-							derr := del(ctx, "")
-							c.BeforeWrite(rookIndexPool, "", shard, nil)
-							c.BeforeWrite(testDataPool, "", olhHeadOID(plainKey), nil)
-							if !wrote.Load() {
-								Expect(derr).NotTo(HaveOccurred())
-								Expect(n).To(BeNumerically(">", 4))
-								return
-							}
-							if derr != nil {
-								Expect(derr).To(Or(MatchError(op.ErrConcurrentModification), MatchError(op.ErrSlowDown)))
-							}
-							expectOLHWhole()
-							if w.acked {
-								expectServed(ctx, w)
-							}
-							clk.Advance(5 * time.Minute)
-							Expect(del(ctx, "")).To(Succeed())
-							expectDeleted(ctx, slices.Contains(versions, "v1"))
-						}
-					})
-
-					It(fmt.Sprintf("loses no write a radosgw at %q has begun, stopped at any of its writes, over %q", instance, versions), func(ctx SpecContext) {
-						for m := range 8 {
-							for n := int64(0); ; n++ {
-								By(fmt.Sprintf("stopping after %d writes, at step %d of the PUT", n, m))
+					for _, sh := range shares(3) {
+						It(fmt.Sprintf("loses no write a radosgw makes at %q at any point of the delete, over %q, %s", instance, versions, sh), func(ctx SpecContext) {
+							for n := int64(sh.first) + 1; ; n += int64(sh.of) {
+								By(fmt.Sprintf("writing before write %d of the delete", n))
 								open(ctx, r)
 								start(ctx, versions...)
-								w := radosgwPut(ctx, instance)
-								steps := w.Steps()
-								for _, step := range steps[:m] {
-									step(ctx)
+								theirs := radosgw(ctx)
+								var seen atomic.Int64
+								var wrote atomic.Bool
+								var werr error
+								write := func(*cephstate.Object) {
+									if seen.Add(1) != n {
+										return
+									}
+									wrote.Store(true)
+									_, werr = theirs.put(ctx, instance)
 								}
-								dc := &dyingCluster{Cluster: c}
-								dc.left.Store(1 << 40)
-								dying := gateway(ctx, dc)
-								dc.left.Store(n)
-								_, err := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
-								settle(dying)
-								stopped := dc.died.Load()
-								bury(dying)
-								for _, step := range steps[m:] {
-									step(ctx)
+								c.BeforeWrite(rookIndexPool, "", shard, write)
+								c.BeforeWrite(testDataPool, "", olhHeadOID(plainKey), write)
+								derr := del(ctx, "")
+								c.BeforeWrite(rookIndexPool, "", shard, nil)
+								c.BeforeWrite(testDataPool, "", olhHeadOID(plainKey), nil)
+								if !wrote.Load() {
+									Expect(derr).NotTo(HaveOccurred())
+									Expect(n).To(BeNumerically(">", 4))
+									return
+								}
+								if derr != nil {
+									Expect(derr).To(Or(MatchError(op.ErrConcurrentModification), MatchError(op.ErrSlowDown)))
 								}
 								expectOLHWhole()
+								if werr == nil {
+									expectServed(ctx)
+								}
+								clk.Advance(5 * time.Minute)
+								Expect(del(ctx, "")).To(Succeed())
+								expectDeleted(ctx, slices.Contains(versions, "v1"))
+							}
+						})
+					}
+				}
+			}
+
+			for _, versions := range [][]string{{"null"}, {"null", "null"}, {"null", ""}, {"null", "null", "null", ""}, {"v1", ""}, {"v1", "null", ""}} {
+				for _, instance := range []string{"", "null"} {
+					var held []TableEntry
+					for _, step := range kNullPutSteps[:len(kNullPutSteps)-1] {
+						for _, sh := range shares(2) {
+							held = append(held, Entry(fmt.Sprintf("held before %s, %s", step, sh), step, sh))
+						}
+					}
+					DescribeTable(fmt.Sprintf("loses no write a radosgw at %q has begun, stopped at any of its writes, over %q", instance, versions),
+						func(ctx SpecContext, step kStep, sh share) {
+							for n := sh.first; ; n += sh.of {
+								By(fmt.Sprintf("stopping after %d writes", n))
+								open(ctx, r)
+								start(ctx, versions...)
+								theirs := radosgw(ctx)
+								w := theirs.begin(ctx, theirs.aPut(instance), step)
+								dying := mortal(ctx)
+								death := diesAfter(dying, n)
+								_, err := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
+								settle(dying.Store.Store)
+								_, werr := w.end(ctx)
+								expectOLHWhole()
 								// A delete that took the write's data came after it.
-								if w.acked && len(head().Data) > 0 {
-									expectServed(ctx, w)
+								if werr == nil && len(head().Data) > 0 {
+									expectServed(ctx)
 								}
 								clk.Advance(5 * time.Minute)
 								Expect(del(ctx, "")).To(Succeed(), "after %v", err)
 								expectDeleted(ctx, slices.Contains(versions, "v1"))
-								if !stopped {
-									break
+								if death.Hits() == 0 {
+									return
 								}
 							}
-						}
-					})
+						},
+						held,
+					)
 				}
 			}
 
@@ -507,25 +541,20 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 							By(fmt.Sprintf("missing index write %d", n))
 							open(ctx, r)
 							start(ctx, versions...)
-							rc := &reshardedCluster{Cluster: c, pool: rookIndexPool, shard: shard, lost: n}
-							g := gateway(ctx, rc)
+							g := mortal(ctx)
+							lost := losesRaw(g, c, shard, n)
 							_, derr := g.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
-							settle(g)
-							Expect(g.Close()).To(Succeed())
-							seen := int(rc.seen.Load())
-							if seen < n {
+							settle(g.Store.Store)
+							if lost.Hits() == 0 {
 								Expect(derr).NotTo(HaveOccurred())
+								Expect(n).To(BeNumerically(">=", 2), "a write was missed")
 								return
 							}
 							expectOLHWhole()
 							clk.Advance(5 * time.Minute)
 							for range 2 {
-								w := radosgwPut(ctx, "")
-								for _, step := range w.Steps() {
-									step(ctx)
-								}
-								Expect(w.acked).To(BeTrue())
-								expectServed(ctx, w)
+								radosgw(ctx).mustPut(ctx)
+								expectServed(ctx)
 							}
 							if purge {
 								Expect(op.PurgeObjects(ctx, s.Env(), heldAs(rec))).To(Succeed())
@@ -566,9 +595,9 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 			}
 			// lateUpdate lands over k's version marker the update made while k was a
 			// plain object.
-			lateUpdate := func(ctx context.Context) {
+			lateUpdate := func() {
 				GinkgoHelper()
-				landLateUpdate(ctx, c, shard, lateRepair(0), rel)
+				landUpdateOn(c, shard, lateRepair(0))
 			}
 			expectMarked := func() {
 				GinkgoHelper()
@@ -588,25 +617,19 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 							Expect(del(ctx, "")).To(Succeed())
 						}
 						if repair == rgwcls.SuggestUpdate {
-							landLateUpdate(ctx, c, shard, lateRepair(flags), rel)
+							landUpdateOn(c, shard, lateRepair(flags))
 						} else {
-							p, err := c.Pool(ctx, rookIndexPool, "")
-							Expect(err).NotTo(HaveOccurred())
-							w := radosclient.NewWriteOp()
-							rgwcls.SuggestChanges(w, []rgwcls.Suggestion{{Op: repair, Entry: lateRepair(flags)}}, rel)
-							Expect(p.Write(ctx, shard, w, radosclient.OpFlagNone)).Error().NotTo(HaveOccurred())
+							c.Apply(rookIndexPool, "", shard, func(w *radosclient.WriteOp, r denc.Release) {
+								rgwcls.SuggestChanges(w, []rgwcls.Suggestion{{Op: repair, Entry: lateRepair(flags)}}, r)
+							})
 							Expect(c.Object(rookIndexPool, "", shard).Omap).NotTo(HaveKey("k"))
 						}
 						noRemovalLogged()
 						Expect(del(ctx, "")).To(Succeed())
 						expectDeleted(ctx, slices.Contains(versions, "v1"))
 						expectMarked()
-						w := radosgwPut(ctx, "")
-						for _, step := range w.Steps() {
-							step(ctx)
-						}
-						Expect(w.acked).To(BeTrue(), "the key takes a null write as before")
-						expectServed(ctx, w)
+						radosgw(ctx).mustPut(ctx) // the key takes a null write as before
+						expectServed(ctx)
 						Expect(del(ctx, "")).To(Succeed())
 						expectDeleted(ctx, slices.Contains(versions, "v1"))
 					},
@@ -618,21 +641,17 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 					Entry("a removal that lands after a DELETE", true, uint16(0), rgwcls.SuggestRemove),
 				)
 				It(fmt.Sprintf("finishes a delete that met a late update of radosgw's and stopped at any of its writes, over %q", versions), func(ctx SpecContext) {
-					for n := int64(0); ; n++ {
+					for n := 0; ; n++ {
 						By(fmt.Sprintf("stopping after %d writes", n))
 						open(ctx, r)
 						start(ctx, versions...)
-						lateUpdate(ctx)
+						lateUpdate()
 						noRemovalLogged()
-						dc := &dyingCluster{Cluster: c}
-						dc.left.Store(1 << 40)
-						dying := gateway(ctx, dc)
-						dc.left.Store(n)
+						dying := mortal(ctx)
+						death := diesAfter(dying, n)
 						_, err := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
-						settle(dying)
-						stopped := dc.died.Load()
-						bury(dying)
-						if !stopped {
+						settle(dying.Store.Store)
+						if death.Hits() == 0 {
 							Expect(err).NotTo(HaveOccurred())
 							Expect(n).To(BeNumerically(">=", 4))
 							return
@@ -649,7 +668,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 			for _, versions := range [][]string{{"v1"}, {"v1", ""}, {"v1", "null", ""}} {
 				It(fmt.Sprintf("waits for a write on the entry a late update of radosgw's left, until the index takes it for dead, over %q", versions), func(ctx SpecContext) {
 					start(ctx, versions...)
-					lateUpdate(ctx)
+					lateUpdate()
 					noRemovalLogged()
 					Expect(s.NewIndexOpForTest(rec, plainKey, "a-dead-put").Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
 					err := del(ctx, "")
@@ -660,7 +679,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 					en, ok := c.Entry(rookIndexPool, "", shard, "k")
 					Expect(ok).To(BeTrue())
 					Expect(en.PendingMap).To(HaveLen(1), "the write can still complete")
-					clk.Advance(5 * time.Minute)
+					datePendingBack(c, shard, "k")
 					Expect(del(ctx, "")).To(Succeed())
 					expectDeleted(ctx, true)
 					expectMarked()
@@ -668,98 +687,111 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 			}
 			It("logs the removal of a late update of radosgw's in a zone that logs data", func(ctx SpecContext) {
 				start(ctx, "v1") // with null data, the removal of that takes the entry
-				lateUpdate(ctx)
-				logData(c)
-				g := gateway(ctx, c)
-				DeferCleanup(g.Close)
+				lateUpdate()
+				logDataOn(c)
+				g := gateway(ctx)
 				Expect(g.Zone().LogData).To(BeTrue())
 				Expect(g.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})).Error().NotTo(HaveOccurred())
 				settle(g)
 				expectDeleted(ctx, true)
-				sent := c.Suggestions(rookIndexPool, "", shard)
+				sent := suggestionsTo(c, shard)
 				Expect(sent[len(sent)-1]).To(And(HaveField("Op", rgwcls.SuggestRemove), HaveField("Log", true)))
 			})
 
 			// The PUT meets the key without its version marker, as the marker goes
 			// back and with it there.
 			for _, versions := range [][]string{{"null"}, {"v1", ""}, {"v1", "null", ""}} {
-				It(fmt.Sprintf("loses no acknowledged write that meets a delete over a late update of radosgw's, over %q", versions), func(ctx SpecContext) {
-					// meet runs the first n steps of a PUT before index write from of a
-					// delete, and the others once it wrote the index upTo times more, or
-					// is over. It reports whether the delete made write from.
-					meet := func(from, upTo int64, n int) bool {
-						By(fmt.Sprintf("%d steps of a PUT before index write %d of the delete, and the others %d writes on", n, from, upTo))
-						open(ctx, r)
-						driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error { return nil })
-						start(ctx, versions...)
-						lateUpdate(ctx)
-						w := radosgwPut(ctx, "")
-						steps := w.Steps()
-						run := func(steps []func(context.Context)) {
-							for _, step := range steps {
-								step(ctx)
-							}
+				v1 := slices.Contains(versions, "v1")
+				// meet has a radosgw's PUT come as far as step before index write from
+				// of a delete, and end once the delete wrote the index upTo times
+				// more, or is over. It reports whether the delete made write from, and
+				// whether it wrote as often after it.
+				meet := func(ctx context.Context, step kStep, from, upTo int64) (met, ended bool) {
+					By(fmt.Sprintf("the PUT meeting index write %d of the delete, and ending %d writes on", from, upTo))
+					open(ctx, r)
+					driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error { return nil })
+					start(ctx, versions...)
+					lateUpdate()
+					noRemovalLogged()
+					theirs := radosgw(ctx)
+					var w *kBegun
+					var werr error
+					end := func() { _, werr = w.end(ctx) }
+					var seen, since atomic.Int64
+					c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
+						if seen.Add(1) != from {
+							return
 						}
-						var seen, since atomic.Int64
-						met, finished := false, false
-						c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
-							if seen.Add(1) != from {
-								return
+						met = true
+						w = theirs.begin(ctx, theirs.aPut(""), step)
+						c.AfterWrite(rookIndexPool, "", shard, func() {
+							if since.Add(1) == upTo {
+								ended = true
+								end()
 							}
-							met = true
-							run(steps[:n])
-							c.AfterWrite(rookIndexPool, "", shard, func() {
-								if since.Add(1) == upTo {
-									finished = true
-									noRemovalLogged()
-									run(steps[n:])
-								}
-							})
 						})
-						err := del(ctx, "")
-						c.BeforeWrite(rookIndexPool, "", shard, nil)
-						noRemovalLogged()
-						if !met {
-							Expect(err).NotTo(HaveOccurred())
-							return false
-						}
-						if err != nil {
-							Expect(err).To(Or(MatchError(op.ErrSlowDown), MatchError(op.ErrConcurrentModification)))
-						}
-						if !finished {
-							run(steps[n:])
-						}
-						if w.acked && len(head().Data) > 0 {
-							// The PUT leaves the version it wrote over listed, and counted,
-							// when it found the entry the late update left.
-							Expect(readAsRadosgw(ctx, w.rgwWriter)).To(Equal("radosgw's"))
-							Expect(data(ctx)).To(Equal("radosgw's"))
-							Expect(listed()).To(ContainElement(""))
-							en, ok := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k"})
-							Expect(ok).To(BeTrue(), "the write's entry is gone")
-							Expect(en.Tag).To(Equal(w.tag))
-							Expect(en.Exists).To(BeTrue())
-						}
-						clk.Advance(5 * time.Minute)
-						Expect(del(ctx, "")).To(Succeed())
-						if slices.Contains(versions, "v1") {
-							Expect(listed()).To(Equal([]string{"v1"}))
-							Expect(data(ctx)).To(Equal(string(body("old v1"))))
-						} else {
-							Expect(listed()).To(BeEmpty())
-							Expect(data(ctx)).To(BeEmpty())
-						}
-						expectMarked()
-						return true
+						c.MayNotRun(rookIndexPool, "", shard) // after the delete's last write there
+					})
+					err := del(ctx, "")
+					c.BeforeWrite(rookIndexPool, "", shard, nil)
+					c.AfterWrite(rookIndexPool, "", shard, nil)
+					if !met {
+						Expect(err).NotTo(HaveOccurred())
+						return met, ended
 					}
-					for from := int64(1); meet(from, 1, 0); from++ {
-						for n := 1; n < 9; n++ {
+					if err != nil {
+						Expect(err).To(Or(MatchError(op.ErrSlowDown), MatchError(op.ErrConcurrentModification)))
+					}
+					if !ended {
+						end()
+					}
+					// A delete that took the write's data came after it.
+					if werr == nil && len(head().Data) > 0 {
+						// The PUT leaves the version it wrote over listed, and counted,
+						// when it found the entry the late update left.
+						Expect(theirs.get(ctx)).To(Equal(radosgwBody))
+						Expect(data(ctx)).To(Equal(radosgwBody))
+						Expect(listed()).To(ContainElement(""))
+						en, ok := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k"})
+						Expect(ok).To(BeTrue(), "the write's entry is gone")
+						Expect(en.Meta.ETag).To(Equal(md5hex(radosgwBody)))
+						Expect(en.Exists).To(BeTrue())
+					}
+					clk.Advance(5 * time.Minute)
+					Expect(del(ctx, "")).To(Succeed())
+					if v1 {
+						Expect(listed()).To(Equal([]string{"v1"}))
+						Expect(data(ctx)).To(Equal(string(body("old v1"))))
+					} else {
+						Expect(listed()).To(BeEmpty())
+						Expect(data(ctx)).To(BeEmpty())
+					}
+					expectMarked()
+					return met, ended
+				}
+				var at []TableEntry
+				for _, step := range kNullPutSteps {
+					for _, sh := range shares(5) {
+						at = append(at, Entry(fmt.Sprintf("held before %s, %s", step, sh), step, sh))
+					}
+				}
+				DescribeTable(fmt.Sprintf("loses no acknowledged write that meets a delete over a late update of radosgw's, over %q", versions),
+					func(ctx SpecContext, step kStep, sh share) {
+						for from := int64(sh.first) + 1; ; from += int64(sh.of) {
 							for _, upTo := range []int64{1, 2, 4, 100} {
-								meet(from, upTo, n)
+								met, ended := meet(ctx, step, from, upTo)
+								if !met {
+									Expect(from).To(BeNumerically(">", 2))
+									return
+								}
+								if !ended || step == kStepAnswer {
+									break // the later cases are this one
+								}
 							}
 						}
-					}
-				})
+					},
+					at,
+				)
 			}
 
 			// clears removes k's head as a radosgw's clear_olh does, once a delete
@@ -782,12 +814,8 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 				Expect(del(ctx, "")).To(Succeed())
 				Expect(head()).To(BeNil())
 				Expect(c.Object(rookIndexPool, "", shard).Omap).To(BeEmpty())
-				w := radosgwPut(ctx, "")
-				for _, step := range w.Steps() {
-					step(ctx)
-				}
-				Expect(w.acked).To(BeTrue())
-				expectServed(ctx, w)
+				radosgw(ctx).mustPut(ctx)
+				expectServed(ctx)
 			})
 
 			It("lists a write that found no head, once a radosgw cleared it, over a late update of radosgw's", func(ctx SpecContext) {
@@ -795,17 +823,15 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 					By(fmt.Sprintf("the write going on after index write %d of the delete since the clear", n))
 					open(ctx, r)
 					start(ctx, "null", "null")
-					lateUpdate(ctx)
-					w := radosgwPut(ctx, "")
-					steps := w.Steps()
+					lateUpdate()
+					theirs := radosgw(ctx)
+					var w *kBegun
 					var writes atomic.Int64
 					clears(ctx, func() {
-						steps[0](ctx)
+						w = theirs.begin(ctx, theirs.aPut(""), kStepPrepare)
 						c.AfterWrite(rookIndexPool, "", shard, func() {
 							if writes.Add(1) == n {
-								for _, step := range steps[1:] {
-									step(ctx)
-								}
+								w.mustEnd(ctx)
 							}
 						})
 					})
@@ -814,33 +840,26 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 						Expect(n).To(BeNumerically(">", 2))
 						return
 					}
-					Expect(w.acked).To(BeTrue())
-					expectServed(ctx, w)
+					expectServed(ctx)
 				}
 			})
 
 			It("lists a write that prepared its entry behind the version marker since a radosgw cleared the head", func(ctx SpecContext) {
 				start(ctx, "null", "null")
-				w := radosgwPut(ctx, "")
-				steps := w.Steps()
-				clears(ctx, func() {
-					steps[0](ctx)
-					steps[1](ctx)
-				})
+				theirs := radosgw(ctx)
+				var w *kBegun
+				clears(ctx, func() { w = theirs.begin(ctx, theirs.aPut(""), kStepCreate) })
 				Expect(del(ctx, "")).To(Succeed())
 				omap := c.Object(rookIndexPool, "", shard).Omap
 				Expect(slices.Collect(maps.Keys(omap))).To(Equal([]string{"k"}), "the write's pending entry, at the plain key")
-				for _, step := range steps[2:] {
-					step(ctx)
-				}
-				Expect(w.acked).To(BeTrue())
-				expectServed(ctx, w)
+				w.mustEnd(ctx)
+				expectServed(ctx)
 				Expect(slices.Collect(maps.Keys(c.Object(rookIndexPool, "", shard).Omap))).To(Equal([]string{"k"}))
 			})
 
 			It("keeps the head of an OLH linked and emptied since the delete read the index", func(ctx SpecContext) {
 				start(ctx, "")
-				head().Xattrs[meta.AttrOLHVer] = []byte("1")
+				editHead(func(o *cephstate.Object) { o.Xattrs[meta.AttrOLHVer] = []byte("1") })
 				var raced atomic.Bool
 				c.BeforeRead(testDataPool, "", olhHeadOID(plainKey), func() {
 					// The step that finds no entry is the last.
@@ -859,16 +878,15 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 			It("serves a write that lands as the head of a version radosgw's delete left is marked", func(ctx SpecContext) {
 				start(ctx, "null", "null")
 				ghost(ctx)
-				w := radosgwPut(ctx, "")
-				c.BeforeWrite(testDataPool, "", olhHeadOID(plainKey), func(*fakerados.Object) {
+				theirs, wrote := radosgw(ctx), false
+				c.BeforeWrite(testDataPool, "", olhHeadOID(plainKey), func(*cephstate.Object) {
 					c.BeforeWrite(testDataPool, "", olhHeadOID(plainKey), nil)
-					for _, step := range w.Steps() {
-						step(ctx)
-					}
+					theirs.mustPut(ctx)
+					wrote = true
 				})
 				Expect(del(ctx, "")).To(Succeed())
-				Expect(w.acked).To(BeTrue())
-				expectServed(ctx, w)
+				Expect(wrote).To(BeTrue())
+				expectServed(ctx)
 				expectOLHWhole()
 			})
 
@@ -876,12 +894,12 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 			// the class takes any completion for newer.
 			for _, versions := range [][]string{{"null"}, {"v1", ""}, {"v1", "null", ""}} {
 				It(fmt.Sprintf("keeps the entry of a write that lands once the data is gone and another delete cancels on, over %q", versions), func(ctx SpecContext) {
-					for n := range 9 {
-						By(fmt.Sprintf("reading the entries after %d steps of the PUT", n))
+					for _, step := range kNullPutSteps {
+						By("reading the entries before " + string(step))
 						open(ctx, r)
 						start(ctx, versions...)
-						w := radosgwPut(ctx, "")
-						steps := w.Steps()
+						theirs := radosgw(ctx)
+						var w *kBegun
 						other := s.NewIndexOpForTest(rec, plainKey, "another-delete")
 						var entries, landed atomic.Bool
 						c.BeforeRead(rookIndexPool, "", shard, func() {
@@ -889,16 +907,12 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 								return
 							}
 							Expect(other.Prepare(ctx, rgwcls.OpDel)).To(Succeed())
-							for _, step := range steps[:n] {
-								step(ctx)
-							}
+							w = theirs.begin(ctx, theirs.aPut(""), step)
 							c.BeforeRead(testDataPool, "", olhHeadOID(plainKey), func() {
 								if !landed.CompareAndSwap(false, true) {
 									return
 								}
-								for _, step := range steps[n:] {
-									step(ctx)
-								}
+								w.mustEnd(ctx)
 								other.Cancel()
 								settle(s)
 							})
@@ -907,8 +921,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 						c.BeforeRead(rookIndexPool, "", shard, nil)
 						c.BeforeRead(testDataPool, "", olhHeadOID(plainKey), nil)
 						Expect(landed.Load()).To(BeTrue())
-						Expect(w.acked).To(BeTrue())
-						expectServed(ctx, w)
+						expectServed(ctx)
 						en, ok := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k"})
 						Expect(ok).To(BeTrue(), "the write's entry is gone")
 						Expect(en.Exists).To(BeTrue())
@@ -924,37 +937,37 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 			// key, and a later PUT takes the head after the delete's next op there.
 			for _, versions := range [][]string{{"null"}, {"v1", "null"}, {"v1", ""}} {
 				It(fmt.Sprintf("leaves no list entry without its version when a link lands inside its read of the key, over %q", versions), func(ctx SpecContext) {
-					for read := int64(1); read <= 10; read++ {
+					for read := int64(1); ; read++ {
 						By(fmt.Sprintf("the link landing before read %d of the index after the data is gone", read))
 						open(ctx, r)
 						start(ctx, versions...)
-						first, second := radosgwPut(ctx, ""), radosgwPut(ctx, "")
-						second.tag = "another-put"
-						steps := first.Steps()
-						for _, step := range steps[:3] {
-							step(ctx)
-						}
+						theirs := radosgw(ctx)
+						first := theirs.begin(ctx, theirs.aPut(""), kStepComplete)
 						var reads atomic.Int64
+						var second bool
 						c.BeforeRead(rookIndexPool, "", shard, func() {
 							if len(head().Data) > 0 || reads.Add(1) != read {
 								return
 							}
-							for _, step := range steps[3:] {
-								step(ctx)
-							}
+							_, err := first.end(ctx)
+							GinkgoWriter.Println("the PUT whose data the delete took:", err)
 							c.AfterWrite(rookIndexPool, "", shard, func() {
 								c.AfterWrite(rookIndexPool, "", shard, nil)
-								for _, step := range second.Steps() {
-									step(ctx)
-								}
+								theirs.mustPut(ctx)
+								second = true
 							})
+							c.MayNotRun(rookIndexPool, "", shard) // after the delete's last write there
 						})
 						Expect(del(ctx, "")).To(Succeed())
 						c.BeforeRead(rookIndexPool, "", shard, nil)
 						c.AfterWrite(rookIndexPool, "", shard, nil)
+						if reads.Load() < read {
+							Expect(read).To(BeNumerically(">", 2), "the delete reads the index again once the data is gone")
+							return
+						}
 						if len(head().Data) > 0 {
-							Expect(second.acked).To(BeTrue())
-							expectServed(ctx, second)
+							Expect(second).To(BeTrue())
+							expectServed(ctx)
 						}
 						Expect(putAs(ctx, s, "v2", "new")).To(Succeed())
 						Expect(slices.Compact(listed())).To(HaveLen(len(listed())))
@@ -967,105 +980,98 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 			// second delete prepares on. The class drops an entry that does not
 			// exist with the last op pending on it, a cancel's.
 			for _, versions := range [][]string{{"null"}, {"v1", "null"}, {"v1", "null", ""}} {
-				It(fmt.Sprintf("keeps the marker another delete made, which its own cancel would drop, over %q", versions), func(ctx SpecContext) {
-					for read := range int64(4) { // 0 is before its prepare
-						for _, left := range []int64{2, 5, 6, 7, 20} {
-							for _, step := range []int{0, 3, 8} {
-								By(fmt.Sprintf("another delete stopping after %d writes at read %d of the index, and a PUT after %d steps", left, read, step))
-								open(ctx, r)
-								start(ctx, versions...)
-								driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error { return nil })
-								dc := &dyingCluster{Cluster: c}
-								dc.left.Store(1 << 40)
-								dying := gateway(ctx, dc)
-								dc.left.Store(left)
-								w := radosgwPut(ctx, "")
-								steps := w.Steps()
-								var reads atomic.Int64
-								var landed atomic.Bool
-								rival := func() {
-									_, rerr := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
-									GinkgoWriter.Println("the other delete:", rerr)
-									settle(dying)
-									c.BeforeWrite(testDataPool, "", olhHeadOID(plainKey), func(*fakerados.Object) {
-										if landed.CompareAndSwap(false, true) {
-											for _, s := range steps[:step] {
-												s(ctx)
+				for _, sh := range shares(8) {
+					It(fmt.Sprintf("keeps the marker another delete made, which its own cancel would drop, over %q, %s", versions, sh), func(ctx SpecContext) {
+						mine := sh.cases()
+						for read := range int64(4) { // 0 is before its prepare
+							for _, left := range []int{2, 5, 6, 7, 20} {
+								for _, step := range []kStep{kStepPrepare, kStepComplete, kStepAnswer} {
+									if !mine() {
+										continue
+									}
+									By(fmt.Sprintf("another delete stopping after %d writes at read %d of the index, and a PUT before %s", left, read, step))
+									open(ctx, r)
+									start(ctx, versions...)
+									driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error { return nil })
+									theirs, dying := radosgw(ctx), mortal(ctx)
+									death := diesAfter(dying, left)
+									var w *kBegun
+									var reads atomic.Int64
+									rival := func() {
+										_, rerr := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
+										settle(dying.Store.Store)
+										GinkgoWriter.Println("the other delete:", rerr, "stopped:", death.Hits() > 0)
+										c.BeforeWrite(testDataPool, "", olhHeadOID(plainKey), func(*cephstate.Object) {
+											if w == nil {
+												w = theirs.begin(ctx, theirs.aPut(""), step)
 											}
+										})
+									}
+									c.BeforeRead(rookIndexPool, "", shard, func() {
+										if reads.Add(1) == read {
+											rival()
 										}
 									})
-								}
-								c.BeforeRead(rookIndexPool, "", shard, func() {
-									if reads.Add(1) == read {
-										rival()
+									if read == 0 {
+										c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
+											c.BeforeWrite(rookIndexPool, "", shard, nil)
+											rival()
+										})
 									}
-								})
-								if read == 0 {
-									c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
-										c.BeforeWrite(rookIndexPool, "", shard, nil)
-										rival()
-									})
-								}
-								derr := del(ctx, "")
-								settle(s) // its cancel lands before the PUT's link
-								if derr != nil {
-									Expect(derr).To(MatchError(op.ErrConcurrentModification))
-								}
-								c.BeforeRead(rookIndexPool, "", shard, nil)
-								c.BeforeWrite(rookIndexPool, "", shard, nil)
-								c.BeforeWrite(testDataPool, "", olhHeadOID(plainKey), nil)
-								bury(dying)
-								n := 0
-								if landed.Load() {
-									n = step
-								}
-								for _, s := range steps[n:] {
-									s(ctx)
-								}
-								if len(head().Data) > 0 {
-									Expect(w.acked).To(BeTrue(), "the PUT is refused with its data on the head")
-									expectServed(ctx, w)
-								}
-								clk.Advance(5 * time.Minute)
-								if perr := putAs(ctx, s, "", "new"); perr != nil {
-									// The other delete stopped with its removal prepared.
-									Expect(perr).To(MatchError(op.ErrSlowDown), "a later write")
+									derr := del(ctx, "")
+									settle(s) // its cancel lands before the PUT's link
+									if derr != nil {
+										Expect(derr).To(MatchError(op.ErrConcurrentModification))
+									}
+									c.BeforeRead(rookIndexPool, "", shard, nil)
+									c.BeforeWrite(rookIndexPool, "", shard, nil)
+									c.BeforeWrite(testDataPool, "", olhHeadOID(plainKey), nil)
+									if w == nil {
+										w = theirs.begin(ctx, theirs.aPut(""), kStepAnswer)
+									}
+									_, werr := w.end(ctx)
+									if len(head().Data) > 0 {
+										Expect(werr).NotTo(HaveOccurred(), "the PUT is refused with its data on the head")
+										expectServed(ctx)
+									}
+									clk.Advance(5 * time.Minute)
+									if perr := putAs(ctx, s, "", "new"); perr != nil {
+										// The other delete stopped with its removal prepared.
+										Expect(perr).To(MatchError(op.ErrSlowDown), "a later write")
+										Expect(del(ctx, "")).To(Succeed())
+										Expect(putAs(ctx, s, "", "new")).To(Succeed(), "a later write")
+									}
+									Expect(data(ctx)).To(Equal(string(body("new"))))
+									Expect(putAs(ctx, s, "v2", "newer")).To(Succeed(), "a later named version")
 									Expect(del(ctx, "")).To(Succeed())
-									Expect(putAs(ctx, s, "", "new")).To(Succeed(), "a later write")
+									Expect(slices.DeleteFunc(listed(), func(in string) bool { return in == "v1" })).To(Equal([]string{"v2"}))
 								}
-								Expect(data(ctx)).To(Equal(string(body("new"))))
-								Expect(putAs(ctx, s, "v2", "newer")).To(Succeed(), "a later named version")
-								Expect(del(ctx, "")).To(Succeed())
-								Expect(slices.DeleteFunc(listed(), func(in string) bool { return in == "v1" })).To(Equal([]string{"v2"}))
 							}
 						}
-					}
-				})
+					})
+				}
 			}
 
-			It("ends by a DELETE the refusals that a radosgw's canceled write at null leaves behind a marker", func(ctx SpecContext) {
+			// The canceled write is rgw-go's, whose write at null compares the
+			// head's tag. radosgw's compares none, and is never canceled for it.
+			It("ends by a DELETE the refusals that a canceled write at null leaves behind a marker", func(ctx SpecContext) {
 				start(ctx, "v1", "null")
-				refused, w := radosgwPut(ctx, "null"), radosgwPut(ctx, "")
-				w.tag = "another-put"
+				theirs, other := radosgw(ctx), gateway(ctx)
 				nullKey := rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: meta.NullInstance}, false)
-				steps := refused.Steps()
-				steps[0](ctx) // it reads the head before the delete takes the data
+				refused := other.NewIndexOpForTest(rec, meta.ObjKey{Name: "k", Instance: meta.NullInstance}, "another-put")
 				var raced atomic.Bool
+				var w *kBegun
 				c.AfterWrite(rookIndexPool, "", shard, func() {
 					if !slices.Contains(listed(), "null (marker)") || !raced.CompareAndSwap(false, true) {
 						return
 					}
-					steps[1](ctx)
-					for _, step := range w.Steps()[:3] {
-						step(ctx)
-					}
-					for _, step := range steps[2:] {
-						step(ctx)
-					}
+					Expect(refused.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+					w = theirs.begin(ctx, theirs.aPut(""), kStepComplete)
+					refused.Cancel()
+					settle(other)
 				})
 				Expect(del(ctx, "")).To(Succeed())
-				Expect(raced.Load()).To(BeTrue())
-				Expect(refused.acked).To(BeFalse())
+				Expect(w).NotTo(BeNil())
 				Expect(c.Object(rookIndexPool, "", shard).Omap).NotTo(HaveKey(nullKey), "the marker's entry")
 				Expect(putAs(ctx, s, "", "new")).To(MatchError(op.ErrNoSuchKey))
 				Expect(putAs(ctx, s, "v2", "new")).To(MatchError(op.ErrNoSuchKey))
@@ -1077,29 +1083,23 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 
 			It("keeps the marker's entry a write at null prepares, over a PUT not yet linked, just before the unlink", func(ctx SpecContext) {
 				start(ctx, "v1", "null")
-				first, second := radosgwPut(ctx, ""), radosgwPut(ctx, "null")
-				second.tag = "another-put"
-				var raced atomic.Bool
-				c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
-					if !slices.Contains(listed(), "null (marker)") || !raced.CompareAndSwap(false, true) {
+				theirs := radosgw(ctx)
+				var first, second *kBegun
+				c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
+					if !slices.Contains(listed(), "null (marker)") || second != nil {
 						return
 					}
-					for _, step := range first.Steps()[:3] {
-						step(ctx)
-					}
-					for _, step := range second.Steps()[:2] {
-						step(ctx)
-					}
+					first = theirs.begin(ctx, theirs.aPut(""), kStepComplete)
+					second = theirs.begin(ctx, theirs.aPut("null"), kStepCreate)
 				})
 				Expect(del(ctx, "")).To(Succeed())
-				Expect(raced.Load()).To(BeTrue())
+				Expect(second).NotTo(BeNil())
 				nullKey := rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: meta.NullInstance}, false)
 				Expect(c.Object(rookIndexPool, "", shard).Omap).To(HaveKey(nullKey), "the entry the write prepared on")
-				for _, step := range second.Steps()[2:] {
-					step(ctx)
-				}
-				Expect(second.acked).To(BeTrue())
-				expectServed(ctx, second)
+				second.mustEnd(ctx)
+				expectServed(ctx)
+				first.mustEnd(ctx)
+				expectServed(ctx)
 			})
 
 			It("clears a removal that stopped after its prepare once the index takes it for dead, and not before", func(ctx SpecContext) {
@@ -1130,7 +1130,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 				start(ctx, "v1", "null")
 				nullKey := rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: meta.NullInstance}, false)
 				var n atomic.Int64
-				c.BeforeWrite(rookIndexPool, "", shard, func(o *fakerados.Object) {
+				c.BeforeWrite(rookIndexPool, "", shard, func(o *cephstate.Object) {
 					en := rgwcls.DecodeDirEntry(denc.NewDecoder(o.Omap[nullKey]))
 					en.IndexVer = uint64(n.Add(1)) + 1000
 					o.Omap[nullKey] = encodeAt(en, rel)
@@ -1144,7 +1144,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 			// filed unlisted, and a PUT takes the head before the delete that took
 			// the write's data completes its removal there.
 			DescribeTable("ends its removal of an unlisted entry under another write's data",
-				func(ctx SpecContext, meanwhile func(ctx context.Context, o *fakerados.Object, nullKey string)) {
+				func(ctx SpecContext, meanwhile func(ctx context.Context, o *cephstate.Object, nullKey string)) {
 					start(ctx, "v1", "")
 					first := radosgwPut(ctx, "null")
 					for _, step := range first.Steps()[:4] {
@@ -1152,17 +1152,14 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 					}
 					nullKey := rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: meta.NullInstance}, false)
 					Expect(c.Object(rookIndexPool, "", shard).Omap).To(HaveKey(nullKey))
-					w := radosgwPut(ctx, "")
-					w.tag = "another-put"
+					theirs := radosgw(ctx)
 					var landed, met atomic.Bool
 					c.BeforeRead(rookIndexPool, "", shard, func() {
 						if len(head().Data) > 0 || !landed.CompareAndSwap(false, true) {
 							return
 						}
-						for _, step := range w.Steps() {
-							step(ctx)
-						}
-						c.BeforeWrite(rookIndexPool, "", shard, func(o *fakerados.Object) {
+						theirs.mustPut(ctx)
+						c.BeforeWrite(rookIndexPool, "", shard, func(o *cephstate.Object) {
 							en := rgwcls.DecodeDirEntry(denc.NewDecoder(o.Omap[nullKey]))
 							if len(en.PendingMap) > 0 && met.CompareAndSwap(false, true) {
 								meanwhile(ctx, o, nullKey)
@@ -1171,19 +1168,18 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 					})
 					Expect(del(ctx, "")).To(Succeed())
 					Expect(met.Load()).To(BeTrue())
-					Expect(w.acked).To(BeTrue())
-					expectServed(ctx, w)
+					expectServed(ctx)
 					if b := c.Object(rookIndexPool, "", shard).Omap[nullKey]; b != nil {
 						Expect(rgwcls.DecodeDirEntry(denc.NewDecoder(b)).PendingMap).To(BeEmpty(), "no removal stays pending")
 					}
 					Expect(putAs(ctx, s, "null", "new")).To(Succeed(), "a link meets no pending removal")
 				},
-				Entry("again once its entries changed", func(_ context.Context, o *fakerados.Object, _ string) {
+				Entry("again once its entries changed", func(_ context.Context, o *cephstate.Object, _ string) {
 					olh := rgwcls.DecodeOLHEntry(denc.NewDecoder(o.Omap[rgwcls.OLHDataKey("k")]))
 					olh.Epoch++
 					o.Omap[rgwcls.OLHDataKey("k")] = encodeAt(olh, rel)
 				}),
-				Entry("with success when another writer dropped the pending removal", func(_ context.Context, o *fakerados.Object, nullKey string) {
+				Entry("with success when another writer dropped the pending removal", func(_ context.Context, o *cephstate.Object, nullKey string) {
 					en := rgwcls.DecodeDirEntry(denc.NewDecoder(o.Omap[nullKey]))
 					en.PendingMap = nil
 					o.Omap[nullKey] = encodeAt(en, rel)
@@ -1207,6 +1203,10 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 					if versions[len(versions)-1] != "v1" {
 						Expect(data(ctx)).To(BeEmpty())
 					}
+					if o := head(); o != nil {
+						Expect(meta.DecodeOLHInfo(denc.NewDecoder(o.Xattrs[meta.AttrOLHInfo])).Target.Key.Instance).
+							NotTo(Equal(meta.NullInstance), "a replay leaves out a link of \"null\" over it at no newer epoch")
+					}
 					Expect(slices.DeleteFunc(listed(), func(in string) bool { return in == "v1" })).To(BeEmpty())
 					if v1 {
 						Expect(count()).To(BeEquivalentTo(1))
@@ -1217,12 +1217,8 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 					}
 					Expect(putAs(ctx, s, "", "new")).To(Succeed())
 					Expect(data(ctx)).To(Equal(string(body("new"))))
-					next := radosgwPut(ctx, "")
-					for _, step := range next.Steps() {
-						step(ctx)
-					}
-					Expect(next.acked).To(BeTrue())
-					Expect(readAsRadosgw(ctx, next.rgwWriter)).To(Equal("radosgw's"))
+					radosgw(ctx).mustPut(ctx)
+					Expect(radosgw(ctx).get(ctx)).To(Equal(radosgwBody))
 					Expect(del(ctx, "")).To(Succeed())
 					Expect(slices.DeleteFunc(listed(), func(in string) bool { return in == "v1" })).To(BeEmpty())
 				})
@@ -1239,15 +1235,13 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 						cw := newRGWWriter(c, s, rec, rel, "")
 						cw.ReadHead(ctx)
 						Expect(cw.ClearIndex(ctx)).To(Succeed())
-						w := radosgwPut(ctx, "")
+						theirs := radosgw(ctx)
 						var writes atomic.Int64
-						c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+						c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
 							if len(head().Data) > 0 || writes.Add(1) != n {
 								return
 							}
-							for _, step := range w.Steps() {
-								step(ctx)
-							}
+							theirs.mustPut(ctx)
 						})
 						Expect(del(ctx, "")).To(Succeed())
 						c.BeforeWrite(rookIndexPool, "", shard, nil)
@@ -1255,10 +1249,9 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 							Expect(n).To(BeNumerically(">", 1))
 							break
 						}
-						Expect(w.acked).To(BeTrue())
 						_, ok := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k"})
 						Expect(ok).To(BeTrue(), "the entry of the PUT's version")
-						Expect(data(ctx)).To(Equal("radosgw's"))
+						Expect(data(ctx)).To(Equal(radosgwBody))
 						Expect(putAs(ctx, s, "v2", "newer")).To(Succeed())
 					}
 				})
@@ -1278,64 +1271,52 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 				}
 				return tags
 			}
+			// atIndex takes the key's index shard's ops once the head's data is
+			// gone.
+			atIndex := func() []cephtap.Match {
+				return []cephtap.Match{c.At(rookIndexPool, "", shard), func(cephtap.Op) bool { return len(head().Data) == 0 }}
+			}
 			// moves has another write change the key's version marker before each
-			// write of the index once the head's data is gone. It is a write of
-			// its own: the delete's cancels run beside each other.
-			moves := func(ctx context.Context) {
-				GinkgoHelper()
-				p, err := c.Pool(ctx, rookIndexPool, "")
-				Expect(err).NotTo(HaveOccurred())
+			// write of the index once the head's data is gone.
+			moves := func() (stop func()) {
 				var n atomic.Uint64
-				var moving atomic.Bool
-				c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
-					defer GinkgoRecover()
-					if len(head().Data) > 0 || !moving.CompareAndSwap(false, true) {
-						return
-					}
-					defer moving.Store(false)
-					en := rgwcls.DecodeDirEntry(denc.NewDecoder(c.Object(rookIndexPool, "", shard).Omap["k"]))
+				return c.Before(func(context.Context, cephtap.Op) {
+					en, ok := c.Entry(rookIndexPool, "", shard, "k")
+					Expect(ok).To(BeTrue())
 					en.IndexVer = 1000 + n.Add(1)
-					w := radosclient.NewWriteOp()
-					w.OmapSet(map[string][]byte{"k": encodeAt(en, rel)})
-					Expect(p.Write(ctx, shard, w, radosclient.OpFlagNone)).Error().NotTo(HaveOccurred())
-				})
+					c.PutEntry(rookIndexPool, "", shard, "k", en)
+				}, append(atIndex(), cephtap.Writes)...)
 			}
 			// refuses has every write of the index fail once the head's data is
 			// gone, the first of them alone if once is set.
-			refuses := func(once bool) {
-				var n atomic.Int64
-				refuse := func() {
-					if len(head().Data) == 0 && (n.Add(1) == 1 || !once) {
-						c.FailNextWrite(rookIndexPool, "", shard, syscall.EIO)
-					}
-				}
-				c.BeforeRead(rookIndexPool, "", shard, refuse)
+			refuses := func(once bool) (stop func()) {
+				p := c.On(append(atIndex(), cephtap.Writes)...)
 				if !once {
-					c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) { refuse() })
+					p = p.Every()
 				}
+				return p.Refuse(cephtap.EIO).Disarm
 			}
 			for _, versions := range [][]string{{"null"}, {"v1", ""}, {"v1", "null", ""}} {
 				DescribeTable(fmt.Sprintf("cancels its own removal when it gives up with the data gone, over %q", versions),
-					func(ctx SpecContext, meet func(ctx context.Context), want error) {
+					func(ctx SpecContext, meet func() (stop func()), want error) {
 						start(ctx, versions...)
 						Expect(s.NewIndexOpForTest(rec, meta.ObjKey{Name: "k", Instance: versions[len(versions)-1]}, "another-delete").Prepare(ctx, rgwcls.OpDel)).To(Succeed())
-						meet(ctx)
+						stop := meet()
 						Expect(del(ctx, "")).To(MatchError(want))
-						c.BeforeWrite(rookIndexPool, "", shard, nil)
-						c.BeforeRead(rookIndexPool, "", shard, nil)
+						stop()
 						Expect(head().Data).To(BeEmpty())
 						Expect(ownRemovals()).To(Equal([]string{"another-delete"}))
 						Expect(del(ctx, "")).To(Succeed())
 					},
 					Entry("under other writes", moves, op.ErrSlowDown),
-					Entry("on a failure of the index", func(context.Context) { refuses(true) }, op.ErrUnknown),
+					Entry("on a failure of the index", func() func() { return refuses(true) }, op.ErrUnknown),
 				)
 
 				It(fmt.Sprintf("lets the next write of the null version through after it gives up, over %q", versions), func(ctx SpecContext) {
 					start(ctx, versions...)
-					moves(ctx)
+					stop := moves()
 					Expect(del(ctx, "")).To(MatchError(op.ErrSlowDown))
-					c.BeforeWrite(rookIndexPool, "", shard, nil)
+					stop()
 					Expect(ownRemovals()).To(BeEmpty())
 					Expect(putAs(ctx, s, "", "new")).To(Succeed())
 					Expect(data(ctx)).To(Equal(string(body("new"))))
@@ -1345,10 +1326,9 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 
 				It(fmt.Sprintf("leaves its removal to the first delete past the tag timeout when its cancel fails too, over %q", versions), func(ctx SpecContext) {
 					start(ctx, versions...)
-					refuses(false)
+					stop := refuses(false)
 					Expect(del(ctx, "")).To(MatchError(op.ErrUnknown))
-					c.BeforeWrite(rookIndexPool, "", shard, nil)
-					c.BeforeRead(rookIndexPool, "", shard, nil)
+					stop()
 					Expect(ownRemovals()).NotTo(BeEmpty())
 					clk.Advance(5 * time.Minute)
 					Expect(del(ctx, "")).To(Succeed())
@@ -1384,7 +1364,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 
 			It("serves a named version that becomes current as the null version's data goes", func(ctx SpecContext) {
 				start(ctx, "v1", "")
-				c.BeforeWrite(testDataPool, "", olhHeadOID(plainKey), func(*fakerados.Object) {
+				c.BeforeWrite(testDataPool, "", olhHeadOID(plainKey), func(*cephstate.Object) {
 					c.BeforeWrite(testDataPool, "", olhHeadOID(plainKey), nil)
 					Expect(putAs(ctx, s, "v2", "new")).To(Succeed())
 				})
@@ -1402,12 +1382,12 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 				Expect(listed()).To(ConsistOf("", "v1"), "a named version's own removal leaves it listed (plan task V37)")
 				noRemovalLogged()
 				var gone atomic.Bool
-				c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+				c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
 					if len(head().Data) > 0 || !gone.CompareAndSwap(false, true) {
 						return
 					}
 					// The completion marks the version, and the unlink follows.
-					c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+					c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
 						c.BeforeWrite(rookIndexPool, "", shard, nil)
 						n, err := s.RemoveDamagedVersions(ctx, rec, plainKey)
 						Expect(err).NotTo(HaveOccurred())
@@ -1449,32 +1429,19 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 
 			DescribeTable("leaves one entry, counted once, for a write landing while it runs",
 				func(ctx SpecContext, versions []string, instance string) {
-					// The write runs whole before the nth write of the index.
+					// The write runs whole after the nth write of the index.
 					for n := 1; ; n++ {
 						By(fmt.Sprintf("writing at index write %d", n))
 						open(ctx, r)
 						start(ctx, versions...)
-						seen, raced := 0, false
-						c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
-							if seen++; seen != n || raced {
-								return
-							}
-							raced = true
-						})
 						var perr error
-						c.AfterWrite(rookIndexPool, "", shard, func() {
-							if raced && perr == nil {
-								raced = false
-								c.AfterWrite(rookIndexPool, "", shard, nil)
-								c.BeforeWrite(rookIndexPool, "", shard, nil)
-								perr = putAs(ctx, s, instance, "new")
-								seen = -1
-							}
-						})
+						raced := c.On(cephtap.Writes, c.At(rookIndexPool, "", shard)).Skip(n - 1).MayTakeNone().
+							After(func(context.Context, cephtap.Op) { perr = putAs(ctx, s, instance, "new") }).Send()
 						_, derr := s.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
 						settle(s)
-						if seen >= 0 {
+						if raced.Hits() == 0 {
 							Expect(derr).NotTo(HaveOccurred())
+							Expect(n).To(BeNumerically(">=", 5), "the index writes raced")
 							return
 						}
 						if derr != nil {
@@ -1506,7 +1473,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 			// The write's link fails on a key whose current version has no entry.
 			It("waits for the link of a write at null whose data is on the head, and then leaves its version alone", func(ctx SpecContext) {
 				start(ctx, "v1", "")
-				rival := gateway(ctx, c)
+				rival := gateway(ctx)
 				landed, linked, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 				var started, atHead atomic.Bool
 				var link sync.Once
@@ -1609,7 +1576,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 					if cleared {
 						clearOLH(ctx)
 					}
-					rival := gateway(ctx, c)
+					rival := gateway(ctx)
 					var derr error
 					var raced, met atomic.Bool
 					// The write's prepare lands once the delete has made its marker, and
@@ -1659,13 +1626,13 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 			It("keeps the entry of a PUT that began the key anew, over a cleared olh entry", func(ctx SpecContext) {
 				start(ctx, "null", "")
 				clearOLH(ctx)
-				refuses(true)
+				stop := refuses(true)
 				Expect(del(ctx, "")).To(MatchError(op.ErrUnknown))
-				c.BeforeRead(rookIndexPool, "", shard, nil)
+				stop()
 				Expect(head().Data).To(BeEmpty())
 				// This delete finishes that one, and prepares its removal at no
 				// version. A third ends the key before it goes on.
-				rival := gateway(ctx, c)
+				rival := gateway(ctx)
 				var raced atomic.Bool
 				c.AfterWrite(rookIndexPool, "", shard, func() {
 					defer GinkgoRecover()
@@ -1715,10 +1682,9 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 				}
 				Expect(plain().Exists).To(BeTrue())
 				Expect(string(head().Data)).To(Equal("radosgw's"))
-				refuses(false)
+				stop := refuses(false)
 				Expect(del(ctx, "")).To(MatchError(op.ErrUnknown))
-				c.BeforeWrite(rookIndexPool, "", shard, nil)
-				c.BeforeRead(rookIndexPool, "", shard, nil)
+				stop()
 				Expect(plain().Exists).To(BeTrue())
 				Expect(del(ctx, "")).To(Succeed())
 				Expect(plain().Exists).To(BeFalse())
@@ -1730,10 +1696,9 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 				It(fmt.Sprintf("leaves its removal to the first delete past the tag timeout when its cancel fails too, over a cleared olh entry and %q", versions), func(ctx SpecContext) {
 					start(ctx, versions...)
 					clearOLH(ctx)
-					refuses(false)
+					stop := refuses(false)
 					Expect(del(ctx, "")).To(MatchError(op.ErrUnknown))
-					c.BeforeWrite(rookIndexPool, "", shard, nil)
-					c.BeforeRead(rookIndexPool, "", shard, nil)
+					stop()
 					Expect(plain().PendingMap).NotTo(BeEmpty())
 					clk.Advance(5 * time.Minute)
 					Expect(del(ctx, "")).To(Succeed())
@@ -1782,7 +1747,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 			It("keeps the list entry of a write it gives way to when it drops its own marker, over a cleared olh entry", func(ctx SpecContext) {
 				start(ctx, "null", "")
 				clearOLH(ctx)
-				rival := gateway(ctx, c)
+				rival := gateway(ctx)
 				var raced atomic.Bool
 				c.AfterWrite(rookIndexPool, "", shard, func() {
 					if !slices.Contains(listed(), " (marker)") || !raced.CompareAndSwap(false, true) {
@@ -1799,7 +1764,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 
 			It("keeps the marker it made while a write at null is pending on it", func(ctx SpecContext) {
 				start(ctx, "v1", "null")
-				rival := gateway(ctx, c)
+				rival := gateway(ctx)
 				c.AfterWrite(rookIndexPool, "", shard, func() {
 					if slices.Contains(listed(), "null (marker)") {
 						c.AfterWrite(rookIndexPool, "", shard, nil)
@@ -1815,9 +1780,9 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 			DescribeTable("succeeds when another delete finishes the removal it began",
 				func(ctx SpecContext, instance string, marked bool) {
 					start(ctx, "v1", instance)
-					rival := gateway(ctx, c)
+					rival := gateway(ctx)
 					finished := false
-					c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+					c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
 						if len(head().Data) > 0 || marked && !slices.Contains(listed(), instance+" (marker)") {
 							return
 						}
@@ -1837,17 +1802,15 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 
 			It("removes a version whose own removal was logged and never replayed, with the last of the key", func(ctx SpecContext) {
 				start(ctx, "v1", "")
-				dc := &dyingCluster{Cluster: c}
-				dc.left.Store(1 << 40)
-				dying := gateway(ctx, dc)
-				c.AfterWrite(rookIndexPool, "", shard, func() {
-					if e, _ := c.OLHEntry(rookIndexPool, "", shard, "k"); len(e.PendingLog) > 0 {
-						dc.died.Store(true)
-					}
-				})
+				dying := mortal(ctx)
+				dying.Tap.On(cephtap.Writes, c.At(rookIndexPool, "", shard), cephtap.Calls("bucket_unlink_instance")).
+					After(func(context.Context, cephtap.Op) {
+						e, _ := c.OLHEntry(rookIndexPool, "", shard, "k")
+						Expect(e.PendingLog).NotTo(BeEmpty())
+						Expect(dying.Tap.Direct.Close()).To(Succeed())
+					}).Send()
 				Expect(dying.UnlinkObjInstanceForTest(ctx, rec, key("v1"), driver.OLHUnlink{})).NotTo(Succeed())
-				c.AfterWrite(rookIndexPool, "", shard, nil)
-				bury(dying)
+				settle(dying.Store.Store)
 				Expect(listed()).To(Equal([]string{""}))
 				Expect(c.Object(testDataPool, "", instanceHeadOID(key("v1")))).NotTo(BeNil())
 				clk.Advance(5 * time.Minute)
@@ -1859,7 +1822,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 
 			It("keeps the OLH and the entry of a write that prepares it just before the key's entries go", func(ctx SpecContext) {
 				start(ctx, "null")
-				c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+				c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
 					if !slices.Equal(listed(), []string{"null (marker)"}) {
 						return
 					}
@@ -1879,7 +1842,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 				nullKey := rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: meta.NullInstance}, false)
 				Expect(c.Object(rookIndexPool, "", shard).Omap).NotTo(HaveKey(nullKey))
 				var raced atomic.Bool
-				c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+				c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
 					if l := listed(); len(l) != 1 || !strings.Contains(l[0], "(marker)") || !raced.CompareAndSwap(false, true) {
 						return
 					}
@@ -1922,7 +1885,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 			DescribeTable("takes the head for the null version's by either sign of its data",
 				func(ctx SpecContext, attr string) {
 					start(ctx, "v1", "")
-					delete(head().Xattrs, attr)
+					editHead(func(o *cephstate.Object) { delete(o.Xattrs, attr) })
 					Expect(del(ctx, "")).To(Succeed())
 					expectDeleted(ctx, true)
 				},
@@ -1943,14 +1906,22 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 
 			DescribeTable("checks the object lock of the null version, not of the version current",
 				func(ctx SpecContext, held string) {
-					start(ctx, "", "v1")
 					oid := olhHeadOID(plainKey)
 					if held == "v1" {
 						oid = instanceHeadOID(key("v1"))
 					}
-					c.Object(testDataPool, "", oid).Xattrs[meta.AttrObjectLegalHold] = objectlock.EncodeLegalHold(meta.ObjectLegalHold{Status: "ON"})
-					// The two heads' RADOS versions, of two objects, may be equal.
-					c.Object(testDataPool, "", instanceHeadOID(key("v1"))).Version = head().Version
+					for tries := 1; ; tries++ {
+						start(ctx, "", "v1")
+						c.Edit(testDataPool, "", oid, func(o *cephstate.Object) {
+							o.Xattrs[meta.AttrObjectLegalHold] = objectlock.EncodeLegalHold(meta.ObjectLegalHold{Status: "ON"})
+						})
+						// The two heads' RADOS versions, of two objects, may be equal.
+						if level(ctx, c, [2]string{olhHeadOID(plainKey), instanceHeadOID(key("v1"))}) {
+							break
+						}
+						Expect(tries).To(BeNumerically("<", 10))
+						open(ctx, r)
+					}
 					rec.Info.Flags |= meta.BucketObjLockEnabled
 					seedRecordInstance(c, rec)
 					env := s.Env()
@@ -1976,29 +1947,28 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 			)
 
 			for _, versions := range nullStarts {
+				var ghosts []TableEntry
+				if len(versions) > 1 { // radosgw's delete leaves no ghost of a plain object
+					ghosts = append(ghosts, Entry("after radosgw's delete", "ghost"))
+				}
 				DescribeTable(fmt.Sprintf("a purge leaves nothing of the null version, over %q", versions),
 					func(ctx SpecContext, how string) {
 						start(ctx, versions...)
 						switch how {
 						case "ghost":
-							if len(versions) == 1 {
-								Skip("radosgw's delete leaves no ghost of a plain object")
-							}
 							ghost(ctx)
 						case "stopped":
-							dc := &dyingCluster{Cluster: c}
-							dc.left.Store(1 << 40)
-							dying := gateway(ctx, dc)
+							dying := mortal(ctx)
 							// Its head is the last write to land.
-							dc.left.Store(3)
+							writes := 3
 							if slices.Equal(versions, []string{""}) {
-								dc.left.Store(2) // a plain object's delete
+								writes = 2 // a plain object's delete
 							}
+							death := diesAfter(dying, writes)
 							_, err := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
-							settle(dying)
-							Expect(dc.died.Load()).To(BeTrue(), "%v", err)
+							settle(dying.Store.Store)
+							Expect(death.Hits()).To(Equal(1), "%v", err)
 							Expect(head()).To(Or(BeNil(), HaveField("Data", BeEmpty())))
-							bury(dying)
 							clk.Advance(5 * time.Minute)
 						}
 						Expect(op.PurgeObjects(ctx, s.Env(), heldAs(rec))).To(Succeed())
@@ -2009,15 +1979,15 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 						if how != "" {
 							return // the dead gateway queued no tails to the GC
 						}
-						queued := chainOIDs(allGCEntries(c))
+						gone := queued()
 						for oid, o := range c.Objects(testDataPool, "") {
 							if len(o.Data) > 0 {
-								Expect(queued).To(ContainElement(oid))
+								Expect(gone).To(ContainElement(oid))
 							}
 						}
 					},
+					ghosts,
 					Entry("as written", ""),
-					Entry("after radosgw's delete", "ghost"),
 					Entry("after a delete that stopped", "stopped"),
 				)
 			}
