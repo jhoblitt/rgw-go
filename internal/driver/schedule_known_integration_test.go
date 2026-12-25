@@ -136,6 +136,7 @@ var knownDefects = []defect{
 	{"V46", []string{listedNoData, olhMissing, keyServes, servedOther}, (*schedEnv).linkedOverNothing},
 	{"V46", []string{wrongAnswer}, (*schedEnv).refusedForDelete},
 	{"V48", []string{tailsLeft}, (*schedEnv).partOfLoser},
+	{"V50", []string{tailsQueued, tailsGone, unreadable, copyBroken}, (*schedEnv).landedTwice},
 	{"V52", []string{strayHead, listedNoData, unreadable, servedOther, keyServes, olhMissing}, (*schedEnv).wroteEmptyHead},
 	{"V52", []string{keyServes, servedOther}, (*schedEnv).servedEmptyHead},
 	{"V52", []string{logLeft}, (*schedEnv).wroteOverRefusedClear},
@@ -144,6 +145,7 @@ var knownDefects = []defect{
 	{"V69", []string{tailsLeft}, (*schedEnv).landedOnUnread},
 	{"V70", []string{tailsLeft}, (*schedEnv).clearedWithData},
 	{"V70", []string{entryStuck}, (*schedEnv).clearedBeforeEntry},
+	{"V70", []string{stats}, (*schedEnv).clearedBeforeCount},
 	{"V71", []string{deleteKept}, (*schedEnv).refusedForRewrite},
 	{"V60", []string{entryOther}, (*schedEnv).entryWentBackAwaited},
 	{"V64", []string{entryOther}, (*schedEnv).entryWentBackInOne},
@@ -545,6 +547,18 @@ func (e *schedEnv) clearedWithData(f *found) bool {
 func (e *schedEnv) clearedBeforeEntry(f *found) bool {
 	head := e.headSteps()
 	return f.about == nullData && slices.ContainsFunc(head, func(h headStep) bool { return h.clears() && !e.noData(head, h.At) })
+}
+
+// clearedBeforeCount: the next write of the key, which found no head after such
+// a clear, took the place of the entry left behind, and the entry is still counted.
+func (e *schedEnv) clearedBeforeCount(*found) bool {
+	head := e.headSteps()
+	for i := range head {
+		if head[i].clears() && !e.noData(head, head[i].At) {
+			return slices.ContainsFunc(head[i+1:], func(h headStep) bool { return h.stores })
+		}
+	}
+	return false
 }
 
 // wentBack is the completions of the null version's entry of which the class

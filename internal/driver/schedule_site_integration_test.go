@@ -188,10 +188,14 @@ type schedEnv struct {
 	attrs    map[string][]byte
 	// requests are the schedule's, and what was there before them.
 	requests []*request
+	// unjudged are the kinds of fault that the family leaves out.
+	unjudged []string
 	// uploadIDs are the uploads whose abort queues their parts, though a
 	// request that took the completed head away may have before it. They are
 	// not removed twice.
 	uploadIDs []string
+	// kept are the keys of the other bucket that the schedule copies k to.
+	kept []string
 	// keeps says that the key has the version v1, which nothing here changes.
 	keeps bool
 	// small has every object fit in its head, without a tail.

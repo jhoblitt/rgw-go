@@ -47,6 +47,7 @@ const (
 	strayHead        = "HEAD-WITHOUT-OBJECT"
 	keyServes        = "KEY-SERVES-ANOTHER-VERSION"
 	otherVersion     = "OTHER-VERSION-CHANGED"
+	copyBroken       = "COPY-BROKEN"
 	// Those below are about what the requests were answered.
 	writeLost     = "ACKED-WRITE-LOST"
 	writeHidden   = "ACKED-WRITE-NOT-CURRENT"
@@ -105,6 +106,8 @@ type keyState struct {
 	loose []placed
 	// uploadIDs are schedEnv's.
 	uploadIDs []string
+	// kept are the copies of k in the other bucket, by their key.
+	kept map[string]*headVersion
 	// refused says that the null version is of a write answered an error.
 	refused bool
 	// died are the tags of the index operations of requests that died.
@@ -123,10 +126,15 @@ type tailRefs struct {
 // the collector calls it
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/refcount/cls_refcount.cc#L88-L139 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/cls/refcount/cls_refcount.cc#L88-L139 at v20.2.4).
-// Nothing left is the object's end.
-func sweep(refs map[string]bool, tags []string) map[string]bool {
+// Nothing left is the object's end. A tag that is among retired has given its
+// reference back before, and gives back no other.
+func sweep(refs map[string]bool, retired, tags []string) map[string]bool {
 	left := maps.Clone(refs)
 	for _, tag := range tags {
+		if slices.Contains(retired, tag) {
+			continue
+		}
+		retired = append(slices.Clip(retired), tag)
 		if !left[tag] {
 			tag = ""
 		}
@@ -167,7 +175,7 @@ func schedDecode[T any](what string, b []byte, dec func(*denc.Decoder) T) T {
 
 // state reads k, whose versions besides the null one are of instances.
 func (e *schedEnv) state(instances ...string) *keyState {
-	st := &keyState{versions: map[string]*headVersion{}, entries: map[string]rgwcls.DirEntry{}, queued: map[placed][]string{}, refs: map[placed]tailRefs{}, uploadIDs: e.uploadIDs, died: map[string]bool{}}
+	st := &keyState{versions: map[string]*headVersion{}, entries: map[string]rgwcls.DirEntry{}, queued: map[placed][]string{}, refs: map[placed]tailRefs{}, kept: map[string]*headVersion{}, uploadIDs: e.uploadIDs, died: map[string]bool{}}
 	heads := map[string]bool{}
 	named := map[placed]bool{}
 	for _, in := range append([]string{""}, instances...) {
@@ -187,6 +195,19 @@ func (e *schedEnv) state(instances ...string) *keyState {
 		v := &headVersion{attrs: x.Xattrs}
 		v.data = e.dataOf(schedDecode("a manifest", raw, meta.DecodeManifest), d.Data, v)
 		st.versions[in] = v
+		for _, t := range v.tails {
+			named[t] = true
+		}
+	}
+	for _, name := range e.kept {
+		o := radosclient.NewReadOp()
+		x, d := o.GetXattrs(), o.Read(0, readAll)
+		if !e.get(schedData, keptOID(name), o) {
+			continue
+		}
+		v := &headVersion{attrs: x.Xattrs}
+		v.data = e.dataOf(schedDecode("a manifest", x.Xattrs[meta.AttrManifest], meta.DecodeManifest), d.Data, v)
+		st.kept[name] = v
 		for _, t := range v.tails {
 			named[t] = true
 		}
@@ -317,10 +338,12 @@ func (e *schedEnv) readRefs(st *keyState) {
 			continue
 		}
 		r := tailRefs{now: map[string]bool{"": true}}
+		var retired []string
 		if b, ok := x.Xattrs[refcount.XattrName]; ok {
-			r.now, r.shared = schedDecode("a tail's references", b, refcount.DecodeRefcount).Refs, true
+			held := schedDecode("a tail's references", b, refcount.DecodeRefcount)
+			r.now, retired, r.shared = held.Refs, held.RetiredRefs, true
 		}
-		r.swept = sweep(r.now, tags)
+		r.swept = sweep(r.now, retired, tags)
 		st.refs[at] = r
 	}
 }
@@ -494,6 +517,14 @@ func (st *keyState) tailFaults(out *verdict) {
 		for _, t := range v.tails {
 			r, ok := st.refs[t]
 			out.add(ok && !r.holds(v), tailsQueued, in, "the head of %s names %s, which is queued for garbage collection under %q", shown(in), t, st.queued[t])
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(st.kept)) {
+		v := st.kept[name]
+		out.add(len(v.gone) > 0, copyBroken, name, "the copy %s names %v, which there are none of", name, v.gone)
+		for _, t := range v.tails {
+			r, ok := st.refs[t]
+			out.add(ok && !r.holds(v), copyBroken, name, "the copy %s names %s, whose reference is queued for garbage collection under %q", name, t, st.queued[t])
 		}
 	}
 	for _, t := range st.loose {
@@ -672,7 +703,7 @@ func (e *schedEnv) serves(out *verdict, what string, key meta.ObjKey, instance s
 func (e *schedEnv) judge(st *keyState, more verdict) cephsched.Outcome {
 	out := cephsched.Outcome{Line: fmt.Sprintf("%s; %v holds the null version, %d listed", e.answers(), e.holder(st).name(), len(st.listed))}
 	for _, f := range slices.Concat(st.faults(), e.answerFaults(st), more, e.serveFaults(st)) {
-		if e.leftByTheDead(&f) {
+		if slices.Contains(e.unjudged, f.Kind) || e.leftByTheDead(&f) {
 			continue
 		}
 		f.Known = e.known(&f)

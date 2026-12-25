@@ -116,6 +116,20 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 		}
 	})
 
+	It("finds nothing wrong in tails whose reference is given back a second time", func() {
+		report := judged(nil, now(func(e *schedEnv, _ *keyState) {
+			share(e)
+			e.copiesOut("away")
+			ctx := context.Background()
+			schedMust("removing the null version", e.remove(ctx, 0, meta.NullInstance))
+			e.requests = append(e.requests, &request{Actor: after("removal", math.MaxInt), removes: true})
+			e.settled()
+			schedMust("collecting the garbage", e.gateways[0].GCProcessForTest(ctx, false))
+			e.queueTails("tag-shared\x00", e.state("v1").versions["v1"].tails...)
+		}))
+		Expect(report.Kinds()).To(BeEmpty(), "%v", report)
+	})
+
 	// The client sends an operation again when a connection breaks, and an OSD
 	// that lost its record of the first carries it out twice (plan task V50).
 	It("finds a head in place whose tails a delete queued between the two landings of the head's write", func() {
@@ -136,7 +150,7 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 			}
 			return e.judge(e.state(), nil)
 		})
-		Expect(report.Kinds()).To(HaveKeyWithValue(tailsQueued, report.Schedules), "%v%v", report, report.Last)
+		Expect(report.Known()).To(HaveKeyWithValue("V50 "+tailsQueued, report.Schedules), "%v%v", report, report.Last)
 	})
 
 	DescribeTable("finds, after a removal that stopped,", func(kinds []string, plant func(e *stopped, d *request)) {
@@ -292,6 +306,14 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 			e.queueTails("tag-shared\x00", e.state("v1").versions[""].tails...)
 			e.takeOff(schedData, e.headOID(""))
 			e.takeOff(schedData, e.headOID("v1"))
+		})),
+		Entry("a copy one of whose tails is gone", copyBroken, nil, now(func(e *schedEnv, st *keyState) {
+			e.copiesOut("away")
+			e.takeOff(schedData, st.versions[""].tails[0].oid)
+		})),
+		Entry("a copy whose reference to shared tails is queued", copyBroken, nil, now(func(e *schedEnv, st *keyState) {
+			e.copiesOut("away")
+			e.queueTails("tag-away\x00", st.versions[""].tails...)
 		})),
 		Entry("a head in place one of whose tails is gone", tailsGone, nil, now(func(e *schedEnv, st *keyState) {
 			e.takeOff(schedData, st.versions[""].tails[0].oid)

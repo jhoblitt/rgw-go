@@ -507,7 +507,8 @@ The check is in the harness's successor, the schedules of `internal/driver` on a
 head's manifest and the references each of them holds, and compares them with what the collector's
 queue will give up. Two of its self-test's specs make it fire with requests or writes of their own: a
 head write that lands twice with a delete between (V50), and a queued tail that a head still names.
-It covers every family there is: V33's, V44's and V45's, and V43's with T-10's. V25's invariant, over a recorded completion, is
+It covers every family there is: V33's, V44's and V45's, V43's and T-10's, and V50's, which takes
+the copies in another bucket into account too. V25's invariant, over a recorded completion, is
 checked by T-10's. V25's own schedules, of a named version, are still to move.
 
 Found by the controller reading the newly committed schedule harness against the reviews that cite

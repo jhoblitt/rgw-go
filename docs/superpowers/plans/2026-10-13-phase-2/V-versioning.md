@@ -5328,6 +5328,10 @@ success. With the write sent once, none of 4,133 did.
     reference. Both releases and all three bucket kinds. A copy onto itself and a transition are refused.
   - radosgw's `~RadosWriter` also removes tails outright, by reading.
 - **How often:** the OSD must have forgotten the op's request id, so very rarely. The result is lost data.
+- **Drawn on a cluster:** `sentTwice` in `internal/driver/schedule_twice_integration_test.go`, for each of the
+  five writers. Its faults are excused by V50's line in `knownDefects`
+  (`internal/driver/schedule_known_integration_test.go`), which this task takes out. It then has the self-test "finds a head
+  in place whose tails a delete queued" find something else to show the check with.
 - **Behaviour:**
   1. A write that frees its tails drops its own reference (`refcount.Put`, implicit, under its tail tag), as the GC
      does, so tails another key references stay.
@@ -6309,6 +6313,7 @@ state as it is: the same seeds end alike on its branch.
   and answers 503. The replay goes on and clears the key's OLH. The clear is guarded on the OLH and on no pending attr,
   and compares the write tag only where the replay had read null data. So it removes the head with the PUT's data, and
   the tails stay in the data pool, named by nothing. The PUT's index entry stays too, counted and listed nowhere.
+  The next PUT of the key takes that entry's place, and the shard still counts the one before it.
   Nothing acknowledged is lost. A clear that takes null data knowingly, that of a write whose completion failed, leaves
   its tails as well. radosgw's clear compares no more (registry, "radosgw's clear_olh removes the data of a null
   PutObject that has not linked yet"). The leak is rgw-go's alone: radosgw's PUT fails there with 404 and removes its own

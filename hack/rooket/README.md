@@ -280,8 +280,9 @@ known: V46 LISTED-NO-DATA in 5 schedules, the first seed 1527
 
 The families are a null write against a removal of the null version, several
 replays of one logged removal, many writes of one key, copies of a key onto
-itself, and a removal that stopped after its prepare with the passes that settle
-it, alone and beside a multipart completion.
+itself, a removal that stopped after its prepare and the passes that settle it,
+alone and beside a multipart completion, and a head's write that the OSD carries
+out twice.
 
 The defects are listed with their steps in
 `internal/driver/schedule_known_integration_test.go`. A task that mends one takes
