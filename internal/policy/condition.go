@@ -553,7 +553,7 @@ func (c Condition) evalTyped(s string, sem Semantics) bool {
 // for a string or ARN operator whose values hold ${*}, ${?} or ${$}, a
 // variable whose key the request holds several values for, under one name or
 // several that differ in case, a variable written in a form
-// substituteVariables does not read as one, or, under a Like or ARN operator,
+// text.set does not read as one, or, under a Like or ARN operator,
 // a variable whose value, or whose default where the request has no value,
 // holds a wildcard; and for an ARN operator over a value or a pattern of fewer
 // than six colon-delimited components.
@@ -573,6 +573,7 @@ func (c Condition) amazonAnswer(env Env) (holds, defined bool) {
 	}
 	if match, form, ok := variableForm(c.Op); ok {
 		ds := newConditionTexts(env, c.Values)
+		defer ds.release()
 		for _, d := range c.Values {
 			if !variablesDefined(&ds.values, d, c.Op.matchesPatterns()) {
 				return false, false
@@ -600,7 +601,10 @@ func (c Condition) amazonAnswer(env Env) (holds, defined bool) {
 		// does not say which letters have a case, or how two are compared:
 		// radosgw folds ASCII's, Unicode's simple folding every letter's, and
 		// a comparison by case mapping differs from both.
-		if c.Op.ignoresCase() && (form(vs, ds, textSimpleFold) != holds || form(vs, ds, textCaseMapped) != holds) {
+		//
+		// Over ASCII alone the three are one.
+		if c.Op.ignoresCase() && (slices.ContainsFunc(vs, notASCII) || slices.ContainsFunc(c.Values, notASCII) ||
+			ds.values.notASCII()) && (form(vs, ds, textSimpleFold) != holds || form(vs, ds, textCaseMapped) != holds) {
 			return false, false
 		}
 		return holds, true
@@ -1113,14 +1117,25 @@ func amazonRange(d string) (netip.Prefix, bool) {
 // escapes too. A character is a code point here; amazonLikeUnits is the other
 // reading.
 func amazonLike(v string, d *text) bool {
+	d, v, ok := afterLikeLiteral(d, v)
+	if !ok {
+		return false
+	}
 	star, from := -1, 0
 	i, j := 0, d.lo
+	// The tries take a limit of steps before the segment is measured, and then
+	// as many as likeLong costs, as fnmatcher's do.
+	steps, limit, measured := 0, 0, false
 	for i < len(v) {
 		if j < d.end {
 			c := d.at(j)
 			switch c {
 			case '*':
+				if j+1 == d.end {
+					return true
+				}
 				star, from = j, i
+				steps, limit, measured = 0, tryBudget(len(v)-i), false
 				j++
 				continue
 			case '?':
@@ -1140,6 +1155,40 @@ func amazonLike(v string, d *text) bool {
 		}
 		_, n := utf8.DecodeRuneInString(v[from:])
 		from += n
+		steps += j - star
+		if steps > limit && !measured {
+			left := len(v) - from
+			most := measureLimit(left, steps)
+			s, ok := newLikeSegment(d, star+1, most)
+			if s.size > left {
+				return false
+			}
+			if s.more && most < left {
+				i, j, limit = from, star+1, 4*steps
+				continue
+			}
+			measured, limit = true, steps+passCost(left, s.size)
+			if ok {
+				if s.last {
+					return s.matchesEnd(v[from:], d, false)
+				}
+				if lit, ok := s.literal(d); ok {
+					at := strings.Index(v[from:], lit)
+					if at < 0 {
+						return false
+					}
+					i, j = from+at+s.size, s.end
+					continue
+				}
+			}
+		}
+		if steps > limit {
+			var ok bool
+			if ok, star, from = likeLong(v, d, star+1, from); !ok || star < 0 {
+				return ok
+			}
+			steps, limit, measured = 0, tryBudget(len(v)-from), false
+		}
 		i, j = from, star+1
 	}
 	for j < d.end && d.at(j) == '*' {
@@ -1185,15 +1234,24 @@ func arnComponentsLike(v string, d *text, like textMatch) bool {
 // Guide's "single-character" does not say which a character is, and a
 // condition the two readings answer differently has no Amazon S3 answer.
 func amazonLikeUnits(v string, d *text) bool {
+	d, v, ok := afterLikeLiteral(d, v)
+	if !ok {
+		return false
+	}
 	in := plainText(v)
 	star, from := unitAt{at: -1}, unitAt{}
 	i, j := unitAt{}, unitAt{at: d.lo}
+	steps, limit, measured := 0, 0, false
 	for i.at < in.end {
 		x, nextI := i.read(&in)
 		if j.at < d.end {
 			y, nextJ := j.read(d)
 			if y == '*' {
+				if nextJ.at == d.end {
+					return true
+				}
 				star, from = nextJ, i
+				steps, limit, measured = 0, tryBudget(len(v)-i.at), false
 				j = nextJ
 				continue
 			}
@@ -1206,6 +1264,32 @@ func amazonLikeUnits(v string, d *text) bool {
 			return false
 		}
 		_, from = from.read(&in)
+		steps += 1 + j.at - star.at
+		if steps > limit && !measured {
+			left := len(v) - from.at
+			most := measureLimit(left, steps)
+			s, ok := newLikeSegment(d, star.at, most)
+			if s.size > left {
+				return false
+			}
+			if s.more && most < left {
+				i, j, limit = from, star, 4*steps
+				continue
+			}
+			measured, limit = true, steps+passCost(unitBytes*left, unitBytes*s.size)
+			if ok && s.last {
+				// From the second half of a character: a try at its first
+				// half has failed.
+				return s.matchesEnd(v[from.at:], d, true)
+			}
+		}
+		if steps > limit {
+			var ok, more bool
+			if ok, more, star, from = likeUnitsLong(&in, d, star, from); !ok || !more {
+				return ok
+			}
+			steps, limit, measured = 0, tryBudget(len(v)-from.at), false
+		}
 		i, j = from, star
 	}
 	for j.at < d.end && d.at(j.at) == '*' {
@@ -1266,11 +1350,11 @@ func variablesDefined(values *foldedValues, d string, patterns bool) bool {
 		case strings.ContainsAny(name, "',{} "):
 			return false
 		}
-		vals := values.of(name)
-		if len(vals) > 1 || (patterns && len(vals) == 1 && strings.ContainsAny(vals[0], "*?")) {
-			return false
-		}
-		if patterns && len(vals) == 0 && hasDefault && strings.ContainsAny(def, "*?") {
+		if v := values.of(name); v != nil {
+			if patterns && v.wildcard() {
+				return false
+			}
+		} else if len(values.all(name)) > 1 || patterns && hasDefault && strings.ContainsAny(def, "*?") {
 			return false
 		}
 		d = d[i+2+n+1:]
@@ -1337,34 +1421,42 @@ func (c Condition) holdsOverVariables(env Env, vs []string) bool {
 		return false
 	}
 	ds := newConditionTexts(env, c.Values)
+	defer ds.release()
 	if c.Op.negated() {
 		return slices.ContainsFunc(vs, func(v string) bool { return holds([]string{v}, ds, match) })
 	}
 	return holds(vs, ds, match)
 }
 
-// valuesByFoldedKey is the values env holds for each key name, the names
+// addFoldedKeys adds to m the values env holds for each key name, the names
 // folded to ASCII lower case and the values of names that differ only in case
 // together: "Key names are case-insensitive"
 // (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_variables.md?plain=1#L55).
 // A Deny's own condition key is found under the same fold, Env.keysFolding,
 // but EvalFor never takes the values of several spellings together.
-func valuesByFoldedKey(env Env) map[string][]string {
-	m := make(map[string][]string, len(env.keys))
+func addFoldedKeys(m map[string][]string, env Env) {
 	for key, v := range env.keys {
 		folded := asciiLowerString(key)
-		m[folded] = append(m[folded], v.added...)
+		if vals, ok := m[folded]; ok {
+			m[folded] = append(vals, v.added...)
+		} else {
+			m[folded] = slices.Clip(v.added)
+		}
 	}
-	return m
 }
 
 // asciiLowerString is s with its ASCII letters in lower case.
 func asciiLowerString(s string) string {
-	b := []byte(s)
-	for i, c := range b {
-		b[i] = asciiLower(c)
+	for i := range len(s) {
+		if asciiLower(s[i]) != s[i] {
+			b := []byte(s)
+			for i, c := range b {
+				b[i] = asciiLower(c)
+			}
+			return string(b)
+		}
 	}
-	return string(b)
+	return s
 }
 
 // runtimeKey is the key a runtime condition's string and ARN operators read:

@@ -1743,10 +1743,64 @@ Found by the reviews of S30 and S31 on 2026-12-22, on main, and numbered here (P
   - 3.2 s for the same with 4000 `?` after the first `a`;
   - 416 ms for many resources `*[a][a]...N`, 300 `[a]` each, on a key of 1024 bytes of `a`.
 
+  The worst is a bracket expression that repeats a variable, found by the memory commit's review: its
+  length is the policy's times the request's, and it was walked at each place of another header.
+  `StringLike` on `aws:UserAgent` with one value, `*[${aws:Referer}${aws:Referer}...]`, one evaluation
+  of a Deny:
+
+  | Policy value | Referer | User-Agent | Processor time |
+  |---|---|---|---|
+  | 1 KiB | 4000 bytes | 500 bytes | 0.45 s |
+  | 4 KiB | 8000 bytes | 1000 bytes | 7.0 s |
+
+  The time grows with the product of the three lengths, which gives about four hours for 1 MiB with two
+  headers of 8000 bytes (extrapolated).
+
   S31's review measured a 1 MiB policy of one condition, 45,000 `StringNotLikeIfExists` values
   `*aaa...b`, on a request that holds the key in ten spellings of 250 `a` each: 4.3 s for a Deny on
   main, and with S31 1.9 s for an Allow, 110 ns on main. That is `amazonLike` and `stringLike`, for
   each value and each spelling, and not the folded values, which are built about once a spelling there.
+- **Left by the matching's first PR**, measured on 2026-12-23. That PR bounds one long pattern against a
+  value the headers or the URL hold, with repeated variables in one bracket expression or in many: such a
+  document of 1 MiB takes 0.1 to 0.4 s against one value of the key, and an evaluation holds about 10 MB at
+  once. It does not bound one against a key of a DeleteObjects, which the request's body holds and nothing
+  limits to 1024 bytes. One check of one `Resource` pattern, `*`, then `a?` or `[a]` repeated, then `N*`, on
+  a key of `a`, in processor time:
+
+  | Pattern | Key | `a?` | `[a]` |
+  |---|---|---|---|
+  | 128 KiB | 250 KB | 1.7 s | 1.0 s |
+  | 500 KB | 1 MB | 26 s | 17 s |
+  | 1 MB | 1.04 MB | 57 s | 31 s |
+
+  The next PR bounds it. A list of many short patterns that hold a `?` or a bracket expression between two
+  stars still costs each pattern a pass over the request's value. One condition of a Deny of 1 MiB,
+  evaluated once for a request without credentials and with 16,000 bytes of headers, about the frontend's
+  default limit, in processor time on a busy host:
+
+  | Each value of the list | Headers | Time |
+  |---|---|---|
+  | `*${aws:Referer}?N*`, the key as the policy spells it or in another case | Referer 5333, key 10,667 bytes | about 370 s (23 s at 64 KiB, extrapolated) |
+  | `*a?N*`, the key in another case, with an emoji in the value | key 16,000 bytes | about 105 s (6.6 s at 64 KiB, extrapolated) |
+  | `*[a]N*` | key 16,000 bytes | 46 s |
+  | `*a?N*`, the key in another case | key 16,000 bytes | 25 s |
+  | `*a?N*` | key 16,000 bytes | 44 s |
+  | `*[${aws:Referer}` | 8000 bytes each | 11 s |
+  | `*[${aws:Referer}]N*` | 8000 bytes each | 19 s |
+  | seven `*[${aws:Referer}]`, then `N*` | 8000 bytes each | 5.6 s |
+
+  One long bracket expression that repeats a variable takes 16.6 s and allocates 400 MB in all against
+  100 values of the key, since each value reads the expression again. One request can cost several times
+  these figures. A Deny can be judged twice because a header radosgw adds was not sent, and once more
+  for each other spelling of the key. With S34 an anonymous request has a second reading, on which a
+  condition is judged where one of its values names `aws:username`: that took the first list, at 16 KiB,
+  from 8.0 s for the whole request to 15.0 s. The long documents stay under 0.4 s with it.
+
+  At 64 KiB each of these lists costs about what it did before that PR, or less. The PR tries a pattern
+  at each place for longer than it needs to, so that no document costs much more than before.
+  An index of the request's value by position, the set of the places that hold each byte or character,
+  is to bound them: a segment of fixed width is then a few word operations for each 64 places of the
+  value, and a repeated variable counts as one element.
 - **Why: the folded values.** `valuesByFoldedKey` is built again for each condition, and for each
   spelling of its key. S31's review measured a 1 MiB policy of 5500 statements on another spelling of a
   key, with a policy variable, and a request with ten tags: 205 ms for a Deny on main; with S31 an
@@ -1756,9 +1810,12 @@ Found by the reviews of S30 and S31 on 2026-12-22, on main, and numbered here (P
   parse, since each is matched against each name by itself.
 - **Decision:** a stored policy that radosgw accepts is evaluated whole: a limit on the document, or on a
   pattern, is not an answer.
-- **PRs:** two, in this order. The first needs S30 alone and does not wait for S31.
-  1. The memory of a variable's replacement, and the matching: behaviours 1 to 6 and 8.
-  2. The folded values: behaviours 7 and 8. It needs S31, which changes the same conditions.
+- **PRs:** four, in this order.
+  1. The memory of a variable's replacement: behaviour 1.
+  2. The matching of one long pattern: behaviours 2, 3 and 8, and 4 but for the lists above.
+  3. The matching of many short patterns, the parse of action patterns, and the bounds: behaviours 4 to
+     6 and 8.
+  4. The folded values: behaviours 7 and 8. It needs S31, which changes the same conditions.
 - **Behaviour:**
   1. A condition value that names variables is compared without being built whole, or its memory is
      bounded some other way, with the answers main gives: for equality, for equality without regard to
@@ -1796,7 +1853,7 @@ Found by the reviews of S30 and S31 on 2026-12-22, on main, and numbered here (P
 - **Exclusions and registry:** the `docs/differences.md` entry on the cost of a parse;
   `docs/ceph-upstream-bugs.md` if radosgw, which gives fnmatch(3) the same strings, is shown to cost as
   much. The registry already says that radosgw does not replace a variable inside a value.
-- **Depends on:** S30 for the first PR, S30 and S31 for the second. **Brief:** about 75 lines.
+- **Depends on:** S30, and S31 for the last PR. **Brief:** about 75 lines.
 
 ### Task S33: a Deny reads the object tags its policy variables name
 
@@ -2117,7 +2174,7 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
    - S29, numbered on 2026-12-22 from S20's review, waits for S20 and V42.
    - S30, numbered on 2026-12-22 from S22's measurements, waits for S22.
    - S31, numbered on 2026-12-22 from S27's review, waits for S27.
-   - S32, numbered on 2026-12-23 from S30's and S31's reviews, ships as two PRs: the first waits for S30, the second for S31 too.
+   - S32, numbered on 2026-12-23 from S30's and S31's reviews, ships as four PRs: the first waits for S30, the last for S31 too.
    - S33, S34 and S35, numbered on 2026-12-23 from S31's review, wait for S31. S35 waits for S34 too.
    - S36, numbered on 2026-12-23 from S34's review, waits for S34.
    - S38, WP-52 and T-12, added by the owner on 2026-12-23. S38 waits for nothing, WP-52 for WP-14, and T-12's moves for the owner's look at its plan. V40 waits for T-12.

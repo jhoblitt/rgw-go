@@ -7784,6 +7784,16 @@ rgw-go does the following.
   last line, `ignored more policy principals`, holds their number as `more`.
   A principal is only ever a quoted value in its line. What the policy holds
   is the same.
+- **A long pattern is not walked again at each place of a request's value.**
+  radosgw gives a policy's patterns to fnmatch(3), which starts again at each
+  place after a `*`
+  ([rgw_string.cc:7-22](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_string.cc#L7-L22),
+  [rgw_string.cc:7-22](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_string.cc#L7-L22)).
+  rgw-go decides a bracket expression once for each byte value, tries what
+  follows the last `*` at its one place, and compares what stands between two
+  `*` with 64 places of the pattern at once. In a bracket expression, a policy
+  variable's value is walked once, and each repetition of the variable then
+  costs a few steps. The answers are the same.
 - **A policy ARN of any length is read.** radosgw's ARN expression uses stack
   for each character, and one that is long enough ends the process: 874
   characters in a Resource do on v20.2.6 (`docs/ceph-upstream-bugs.md`,

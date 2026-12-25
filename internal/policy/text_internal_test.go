@@ -31,11 +31,17 @@ var textKeys = []string{"aws:Referer", "aws:referer", "aws:PrincipalTag/a", "aws
 
 // sameAnswers compares c's answers over texts with the ones over whole values.
 func sameAnswers(c Condition, env Env) (holds, defined, same bool) {
+	defer func(p int) { patience = p }(patience)
 	vs := env.Lookup(c.Key)
-	holds = c.holdsOverVariables(env, vs)
-	answer, defined := c.amazonAnswer(env)
+	wantHolds := wholeHolds(c, env, vs)
 	wantAnswer, wantDefined := wholeAnswer(c, env)
-	return holds || answer, defined, holds == wholeHolds(c, env, vs) && answer == wantAnswer && defined == wantDefined
+	same = true
+	for patience = range 2 {
+		holds = c.holdsOverVariables(env, vs)
+		answer, ok := c.amazonAnswer(env)
+		same = same && holds == wantHolds && answer == wantAnswer && ok == wantDefined
+	}
+	return wantHolds || wantAnswer, wantDefined, same
 }
 
 // textGen makes conditions that name variables, and requests near them.
@@ -223,6 +229,43 @@ var _ = Describe("A condition value held in parts", func() {
 		Entry("no text at all", OpStringEquals, "${aws:Referer}", "", "", true),
 	)
 
+	It("sets no parts aside for a ${ that nothing closes", func() {
+		for _, d := range []string{strings.Repeat("}", 5000) + strings.Repeat("${", 5000), strings.Repeat("${", 5000) + "}"} {
+			var t text
+			t.set(new(foldedValues), d)
+			Expect(cap(t.parts)).To(BeNumerically("<", 5), "%.3s", d)
+		}
+	})
+
+	It("answers each question of a request's value apart", func() {
+		questions := []func(v *requestValue) any{
+			func(v *requestValue) any { return v.utf8() },
+			func(v *requestValue) any { return v.notStar() },
+			func(v *requestValue) any { return v.wildcard() },
+			func(v *requestValue) any { return v.nameTail() },
+			func(v *requestValue) any { return v.dotClose() },
+		}
+		for _, c := range []byte{0, ':', '?', '[', ']', 'a'} {
+			questions = append(questions, func(v *requestValue) any { return v.indexByte(c) })
+		}
+		for _, s := range []string{"b\xff", "*:a", "\x00.]", "?ab", "***", "z]", "z["} {
+			for i, first := range questions {
+				for j, then := range questions {
+					v := &requestValue{s: s}
+					first(v)
+					Expect(then(v)).To(Equal(then(&requestValue{s: s})), "question %d after %d of %q", j, i, s)
+				}
+			}
+		}
+	})
+
+	It("keeps no memory of a long pattern for the next", func() {
+		w := &matchWork{long: &segment{words: make([]uint64, 0, maxKept+1)}, classes: classReader{stops: make([]int, 0, maxKept+1)}}
+		w.reset()
+		Expect(w.long).To(BeNil())
+		Expect(w.classes.stops).To(BeNil())
+	})
+
 	// Joined, the values of each take 400 MB: the policy's 128 KiB times the
 	// request's 8000 bytes, over the variable's 14.
 	DescribeTable("takes memory of the policy's length, whatever the request's",
@@ -247,7 +290,7 @@ var _ = Describe("A condition value held in parts", func() {
 			}
 		},
 		func() []TableEntry {
-			var entries []TableEntry
+			entries := []TableEntry{Entry("a ${ that nothing closes", OpStringEquals, "${")}
 			for _, op := range variableOps {
 				entries = append(entries, Entry(op.String(), op, "${aws:Referer}"))
 				if op.matchesPatterns() {
