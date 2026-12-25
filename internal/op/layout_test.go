@@ -1,8 +1,11 @@
+//go:build integration
+
 package op_test
 
 import (
+	"bytes"
 	"context"
-	"fmt"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
@@ -12,33 +15,18 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/authz"
-	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
-	"github.com/jhoblitt/rgw-go/internal/policy"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// currentVersionHeads is an object store whose StatObject resolves a key
-// named without an instance to its current version, v2, as the driver's
-// follows a versioned key's OLH.
-type currentVersionHeads struct{ op.ObjectStore }
-
-func (c currentVersionHeads) StatObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
-	if key.Instance == "" {
-		key.Instance = "v2"
-	}
-	return c.ObjectStore.StatObject(ctx, rec, key)
-}
-
-var _ = Describe("GetObjectLayout", func() {
+var _ = Describe("GetObjectLayout", cephtest.CheckCluster, func() {
 	var (
-		store  *memstore.Store
-		env    *op.Env
-		layout *opfakes.FakeLayoutStore
-		doc    *opfakes.FakeLayoutDocument
+		store *cephsite.Store
+		env   *op.Env
 		// alice owns plain and holds no cap; carol holds admin=read and
 		// neither owns plain nor holds a grant on it.
 		alice, carol op.Identity
@@ -57,22 +45,22 @@ var _ = Describe("GetObjectLayout", func() {
 		id.Admin = true
 		return id
 	}
+	setBucket := func(ctx context.Context, f func(*op.BucketRecord)) {
+		GinkgoHelper()
+		rec, err := store.GetBucket(ctx, "", "plain")
+		Expect(err).NotTo(HaveOccurred())
+		f(rec)
+		Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
+	}
 	BeforeEach(func(ctx SpecContext) {
-		if storeless.Current() {
-			store, env, layout, doc = nil, nil, nil, nil
-			return
-		}
-		store = memstore.New(memstore.Config{Release: denc.Squid})
+		store = cephsite.New(ctx, cephsite.Config{})
 		alice = identityOf(store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll}))
 		carol = identityOf(store.AddUser(meta.UserInfo{
 			UserID: meta.UserID{ID: "carol"}, DisplayName: "Carol", OpMask: op.OpTypeAll, Caps: meta.Caps{"admin": meta.CapRead},
 		}))
-		doc = &opfakes.FakeLayoutDocument{}
-		layout = &opfakes.FakeLayoutStore{}
-		layout.ObjectLayoutReturns(doc, nil)
 		env = &op.Env{
-			Zone: store, Users: store, Buckets: store, Objects: store, Layout: layout,
-			Authz: authz.New(authz.DefaultConfig(denc.Squid)), Metrics: op.NopMetrics{},
+			Zone: store, Users: store, Buckets: store, Objects: store, Layout: store,
+			Authz: authz.New(authz.DefaultConfig(store.Release())), Metrics: op.NopMetrics{},
 		}
 		aliceACL := encodedPolicy(acl.DefaultPolicy(alice.Owner, "Alice"))
 		rec, err := store.CreateBucket(ctx, op.CreateBucketParams{
@@ -81,6 +69,11 @@ var _ = Describe("GetObjectLayout", func() {
 		})
 		Expect(err).NotTo(HaveOccurred())
 		for _, key := range []meta.ObjKey{{Name: "k"}, {Name: "v", Instance: "v1"}, {Name: "v", Instance: "v2"}} {
+			if key.Instance == "v1" {
+				setBucket(ctx, func(b *op.BucketRecord) { b.Info.Flags |= meta.BucketVersioned })
+				rec, err = store.GetBucket(ctx, "", "plain")
+				Expect(err).NotTo(HaveOccurred())
+			}
 			_, err := store.PutObject(ctx, rec, key, strings.NewReader(key.Instance), op.PutParams{
 				Size: int64(len(key.Instance)), Attrs: map[string][]byte{meta.AttrACL: aliceACL},
 			})
@@ -101,44 +94,45 @@ var _ = Describe("GetObjectLayout", func() {
 		o := &op.GetObjectLayout{}
 		return o, op.Run(ctx, o, r)
 	}
-	setBucket := func(ctx context.Context, f func(*op.BucketRecord)) {
+	// laidOut is the head object o's document names.
+	laidOut := func(o *op.GetObjectLayout) string {
+		GinkgoHelper()
+		var b bytes.Buffer
+		n, err := o.Document.WriteTo(&b)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(n).To(Equal(o.Document.Len()))
+		var doc struct {
+			Head struct{ OID string }
+		}
+		Expect(json.Unmarshal(b.Bytes(), &doc)).To(Succeed())
+		return doc.Head.OID
+	}
+	// headOf is the head object of key in plain.
+	headOf := func(ctx context.Context, key meta.ObjKey) string {
 		GinkgoHelper()
 		rec, err := store.GetBucket(ctx, "", "plain")
 		Expect(err).NotTo(HaveOccurred())
-		f(rec)
-		Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
+		_, _, oid := store.Head(rec, key)
+		return oid
 	}
-	laidOut := func() *op.ObjectState {
-		GinkgoHelper()
-		Expect(layout.ObjectLayoutCallCount()).To(Equal(1), "ObjectLayout calls")
-		_, st := layout.ObjectLayoutArgsForCall(0)
-		return st
-	}
-
-	It("is get_obj_layout, needs READ in the op mask and names no action", storeless.Spec, func() {
-		o := &op.GetObjectLayout{}
-		Expect(o.Name()).To(Equal("get_obj_layout"))
-		Expect(o.OpMask()).To(Equal(op.OpTypeRead))
-		Expect(o.Action()).To(Equal(policy.ActionNone))
-	})
 
 	It("lays out the head Init read for a holder of admin=read who neither owns the bucket nor holds a grant", func(ctx SpecContext) {
+		reads := store.Site.Record(cephtap.Reads, cephtap.Object(headOf(ctx, meta.ObjKey{Name: "k"})))
 		r := request(carol, meta.ObjKey{Name: "k"})
 		o, err := run(ctx, r)
 		Expect(err).NotTo(HaveOccurred())
-		st := laidOut()
-		Expect(st).To(BeIdenticalTo(r.ObjState), "the state Init read")
-		Expect(st.Key).To(Equal(meta.ObjKey{Name: "k"}))
-		Expect(st.Exists).To(BeTrue())
-		Expect(o.Document).To(BeIdenticalTo(doc))
+		Expect(r.ObjState.Key).To(Equal(meta.ObjKey{Name: "k"}))
+		Expect(r.ObjState.Exists).To(BeTrue())
+		Expect(reads.Ops()).To(HaveLen(1), "the read Init made of the head")
+		Expect(laidOut(o)).To(Equal(headOf(ctx, meta.ObjKey{Name: "k"})))
 	})
 
 	DescribeTable("refuses AccessDenied without admin=read, laying nothing out, as check_cap's -EPERM",
 		func(ctx SpecContext, id func() op.Identity) {
-			_, err := run(ctx, request(id(), meta.ObjKey{Name: "k"}))
+			o, err := run(ctx, request(id(), meta.ObjKey{Name: "k"}))
 			Expect(err).To(MatchError(op.ErrAccessDenied))
 			Expect(op.IsBeforeVerify(err)).To(BeFalse(), "verify_permission's refusal, which an admin's override passes")
-			Expect(layout.ObjectLayoutCallCount()).To(BeZero())
+			Expect(o.Document).To(BeNil())
 		},
 		Entry("the bucket's owner", func() op.Identity { return alice }),
 		Entry("admin=write alone", func() op.Identity { return withCaps(meta.Caps{"admin": meta.CapWrite}) }),
@@ -152,26 +146,26 @@ var _ = Describe("GetObjectLayout", func() {
 	)
 
 	It("lets an admin identity through without the cap, as rgw_process_authenticated overrides verify_permission", func(ctx SpecContext) {
-		_, err := run(ctx, request(admin(), meta.ObjKey{Name: "k"}))
+		o, err := run(ctx, request(admin(), meta.ObjKey{Name: "k"}))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(laidOut().Key).To(Equal(meta.ObjKey{Name: "k"}))
+		Expect(laidOut(o)).To(Equal(headOf(ctx, meta.ObjKey{Name: "k"})))
 	})
 
 	It("refuses an admin without READ in its op mask, which verify_op_mask decides before any override", func(ctx SpecContext) {
 		id := admin()
 		id.Caps = meta.Caps{"admin": meta.CapRead}
 		id.OpMask = op.OpTypeWrite
-		_, err := run(ctx, request(id, meta.ObjKey{Name: "k"}))
+		o, err := run(ctx, request(id, meta.ObjKey{Name: "k"}))
 		Expect(err).To(MatchError(op.ErrAccessDenied))
-		Expect(layout.ObjectLayoutCallCount()).To(BeZero())
+		Expect(o.Document).To(BeNil())
 	})
 
 	DescribeTable("answers a missing object by read_obj_policy's rule, before the cap check",
 		func(ctx SpecContext, id func() op.Identity, want error) {
-			_, err := run(ctx, request(id(), meta.ObjKey{Name: "nope"}))
+			o, err := run(ctx, request(id(), meta.ObjKey{Name: "nope"}))
 			Expect(err).To(MatchError(want))
 			Expect(op.IsBeforeVerify(err)).To(BeTrue(), "read_permissions' refusal, which no override passes")
-			Expect(layout.ObjectLayoutCallCount()).To(BeZero())
+			Expect(o.Document).To(BeNil())
 		},
 		Entry("NoSuchKey to the bucket's owner, who may list it and holds no cap", func() op.Identity { return alice }, op.ErrNoSuchKey),
 		Entry("AccessDenied to a holder of the cap who may not list the bucket", func() op.Identity { return carol }, op.ErrAccessDenied),
@@ -183,10 +177,10 @@ var _ = Describe("GetObjectLayout", func() {
 	DescribeTable("makes init_permissions' and read_permissions' refusals before the cap check",
 		func(ctx SpecContext, change func(context.Context) op.Identity, want error) {
 			id := change(ctx)
-			_, err := run(ctx, request(id, meta.ObjKey{Name: "k"}))
+			o, err := run(ctx, request(id, meta.ObjKey{Name: "k"}))
 			Expect(err).To(MatchError(want))
 			Expect(op.IsBeforeVerify(err)).To(BeTrue())
-			Expect(layout.ObjectLayoutCallCount()).To(BeZero())
+			Expect(o.Document).To(BeNil())
 		},
 		Entry("a suspended bucket", func(ctx context.Context) op.Identity {
 			setBucket(ctx, func(rec *op.BucketRecord) { rec.Info.Flags |= meta.BucketSuspended })
@@ -226,9 +220,9 @@ var _ = Describe("GetObjectLayout", func() {
 		u.GroupIDs = []string{"g1"}
 		member := carol
 		member.User = &u
-		_, err := run(ctx, request(member, meta.ObjKey{Name: "k"}))
+		o, err := run(ctx, request(member, meta.ObjKey{Name: "k"}))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(laidOut().Key).To(Equal(meta.ObjKey{Name: "k"}))
+		Expect(laidOut(o)).To(Equal(headOf(ctx, meta.ObjKey{Name: "k"})))
 		Expect(logs.String()).NotTo(ContainSubstring("refusing an iam group member"))
 	})
 
@@ -245,9 +239,9 @@ var _ = Describe("GetObjectLayout", func() {
 			})
 			Expect(err).NotTo(HaveOccurred())
 			change(ctx)
-			_, err = run(ctx, request(carol, meta.ObjKey{Name: "k"}, hdr...))
+			o, err := run(ctx, request(carol, meta.ObjKey{Name: "k"}, hdr...))
 			Expect(err).NotTo(HaveOccurred())
-			Expect(laidOut().Key).To(Equal(meta.ObjKey{Name: "k"}))
+			Expect(laidOut(o)).To(Equal(headOf(ctx, meta.ObjKey{Name: "k"})))
 		},
 		Entry("a bucket policy denying the holder s3:*", func(ctx context.Context) {
 			const deny = `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"AWS":["arn:aws:iam:::user/carol"]},` +
@@ -270,17 +264,19 @@ var _ = Describe("GetObjectLayout", func() {
 
 	DescribeTable("lays out the version StatObject resolves",
 		func(ctx SpecContext, named, want meta.ObjKey) {
-			env.Objects = currentVersionHeads{store}
-			_, err := run(ctx, request(carol, named))
+			o, err := run(ctx, request(carol, named))
 			Expect(err).NotTo(HaveOccurred())
-			Expect(laidOut().Key).To(Equal(want))
+			Expect(laidOut(o)).To(Equal(headOf(ctx, want)))
 		},
 		Entry("the current one for a key named without a versionId", meta.ObjKey{Name: "v"}, meta.ObjKey{Name: "v", Instance: "v2"}),
 		Entry("the one a versionId names", meta.ObjKey{Name: "v", Instance: "v1"}, meta.ObjKey{Name: "v", Instance: "v1"}),
 	)
 
 	It("answers the layout's error as the request's, with no document", func(ctx SpecContext) {
-		layout.ObjectLayoutReturns(nil, fmt.Errorf("%w: plain/k has no manifest to lay out", op.ErrInternalError))
+		rec, err := store.GetBucket(ctx, "", "plain")
+		Expect(err).NotTo(HaveOccurred())
+		pool, ns, oid := store.Head(rec, meta.ObjKey{Name: "k"})
+		store.Site.Edit(pool, ns, oid, func(o *cephstate.Object) { delete(o.Xattrs, meta.AttrManifest) })
 		o, err := run(ctx, request(carol, meta.ObjKey{Name: "k"}))
 		Expect(err).To(MatchError(op.ErrInternalError))
 		Expect(o.Document).To(BeNil())

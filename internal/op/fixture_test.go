@@ -17,6 +17,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/tags"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
@@ -88,6 +89,64 @@ func newWriteUsers() *writeFixture {
 	bob := meta.UserInfo{UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob", OpMask: op.OpTypeAll}
 	f.bob = op.Identity{User: &bob, Owner: meta.UserOwner(bob.UserID), OpMask: op.OpTypeAll}
 	f.aliceACL = encodedPolicy(acl.DefaultPolicy(f.alice.Owner, "Alice"))
+	return f
+}
+
+// newFakeFixture is a writeFixture for a spec that stands on generated fakes.
+// They hold alice, bob and plain, and no object. The zonegroup has no id, so
+// that plain is of a fake zone's whose zonegroup nobody set, too.
+func newFakeFixture() *writeFixture {
+	f := newWriteUsers()
+	f.rec = &op.BucketRecord{
+		Info: meta.BucketInfo{
+			Bucket: meta.BucketID{Name: "plain", Marker: "plain.1", ID: "plain.1"}, Owner: f.alice.Owner,
+			PlacementRule: meta.PlacementRule{Name: "default-placement"},
+		},
+		Attrs: map[string][]byte{meta.AttrACL: f.aliceACL},
+	}
+	zone, users, buckets := &opfakes.FakeZoneInfo{}, &opfakes.FakeUserStore{}, &opfakes.FakeBucketStore{}
+	zone.ReleaseReturns(denc.Squid)
+	zone.ZoneGroupReturns(meta.ZoneGroup{Name: "default", IsMaster: true})
+	users.GetUserCalls(func(_ context.Context, id meta.UserID) (*op.UserRecord, error) {
+		for _, who := range []op.Identity{f.alice, f.bob} {
+			if who.User.UserID == id {
+				return &op.UserRecord{Info: *who.User}, nil
+			}
+		}
+		return nil, op.ErrNoSuchUser
+	})
+	buckets.GetBucketCalls(func(_ context.Context, tenant, name string) (*op.BucketRecord, error) {
+		if tenant != "" || name != "plain" {
+			return nil, op.ErrNoSuchBucket
+		}
+		return f.rec, nil
+	})
+	instance := func(_ context.Context, b meta.BucketID) (*op.BucketRecord, error) {
+		if b.ID != f.rec.Info.Bucket.ID {
+			return nil, op.ErrNoSuchBucket
+		}
+		return f.rec, nil
+	}
+	buckets.GetBucketInstanceCalls(instance)
+	buckets.GetBucketInstanceUncachedCalls(instance)
+	f.conf["rgw_multipart_part_upload_limit"] = "10000"
+	f.env.Zone, f.env.Users, f.env.Buckets = zone, users, buckets
+	f.env.Objects, f.env.Multipart, f.env.Stats = &opfakes.FakeObjectStore{}, &opfakes.FakeMultipartStore{}, &opfakes.FakeStatsStore{}
+	return f
+}
+
+// fakeZone is the zone of a fixture that newFakeFixture made.
+func (f *writeFixture) fakeZone() *opfakes.FakeZoneInfo {
+	GinkgoHelper()
+	zone, ok := f.env.Zone.(*opfakes.FakeZoneInfo)
+	Expect(ok).To(BeTrue(), "the fixture stands on no fakes")
+	return zone
+}
+
+// on has the fakes say that they run release.
+func (f *writeFixture) on(release denc.Release) *writeFixture {
+	GinkgoHelper()
+	f.fakeZone().ReleaseReturns(release)
 	return f
 }
 

@@ -1,27 +1,34 @@
+//go:build integration
+
 package op_test
 
 import (
 	"context"
-	"errors"
+	"fmt"
+	"maps"
+	"slices"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
+	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("admin bucket ops", func() {
+var _ = Describe("admin bucket ops", cephtest.CheckCluster, func() {
 	const acct = "RGW00000000000000001"
 	var (
-		store *memstore.Store
+		store *cephsite.Store
 		env   *op.Env
 	)
 	encodeACL := func(owner meta.Owner, name string) []byte {
@@ -53,15 +60,27 @@ var _ = Describe("admin bucket ops", func() {
 		GinkgoHelper()
 		rec, err := store.GetBucket(ctx, "", bucket)
 		Expect(err).NotTo(HaveOccurred())
-		_, err = store.PutObject(ctx, rec, meta.ObjKey{Name: key}, strings.NewReader("hello"), op.PutParams{Size: 5})
-		Expect(err).NotTo(HaveOccurred())
+		store.AddObject(rec, meta.ObjKey{Name: key}, "hello", op.PutParams{})
+	}
+	// headOf matches the head of key in rec's bucket.
+	headOf := func(rec *op.BucketRecord, key meta.ObjKey) cephtap.Match { return store.Site.At(store.Head(rec, key)) }
+	// ofIndex matches what is sent to a bucket's index.
+	ofIndex := func(o cephtap.Op) bool { return strings.HasPrefix(o.OID, ".dir.") }
+	// ofObjects matches what is sent to rec's objects.
+	ofObjects := func(rec *op.BucketRecord) cephtap.Match {
+		pool, ns, _ := store.Head(rec, meta.ObjKey{Name: "k"})
+		return cephtap.In(store.Site.Place(pool, ns))
+	}
+	// lead makes the entry point of tenant/name lead to the bucket to, there or
+	// not, with attrs.
+	lead := func(tenant, name string, to meta.BucketID, attrs map[string][]byte) {
+		e := denc.NewEncoder()
+		meta.BucketEntryPoint{Bucket: to, Owner: meta.UserOwner(uid("admin")), Linked: true}.Encode(e, store.Release())
+		pool, ns, oid := store.EntryPoint(meta.BucketID{Tenant: tenant, Name: name})
+		store.Site.Store(pool, ns, oid, &cephstate.Object{Data: e.Bytes(), Xattrs: attrs})
 	}
 	BeforeEach(func(ctx SpecContext) {
-		if storeless.Current() {
-			store, env = nil, &op.Env{Metrics: op.NopMetrics{}}
-			return
-		}
-		store = memstore.New(memstore.Config{})
+		store = cephsite.New(ctx, cephsite.Config{})
 		for _, u := range []struct{ id, caps, account string }{
 			{"admin", "buckets=*;users=*", ""},
 			{"test-user1", "", ""},
@@ -125,13 +144,12 @@ var _ = Describe("admin bucket ops", func() {
 			Expect(err).NotTo(HaveOccurred())
 			rec.Info.Zonegroup = "elsewhere"
 			Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
-			fake := new(opfakes.FakeBucketAdminStore)
-			env.BucketAdmin = fake
+			index := store.Site.Record(ofIndex)
 			o := op.NewBucketInfo()
 			o.Bucket = "test"
 			Expect(run(ctx, o)).To(Succeed())
 			Expect(o.Single.HasIndex).To(BeFalse())
-			Expect(fake.IndexStatsCallCount()).To(BeZero())
+			Expect(index.Ops()).To(BeEmpty())
 		})
 		It("decodes the bucket's tags", func(ctx SpecContext) {
 			rec, err := store.GetBucket(ctx, "", "test")
@@ -211,12 +229,6 @@ var _ = Describe("admin bucket ops", func() {
 			o.UIDGiven = true
 			Expect(run(ctx, o)).To(Succeed())
 			Expect(o.Names).To(Equal([]string{"ab"}))
-		})
-		It("answers a failed listing with its error", storeless.Spec, func(ctx SpecContext) {
-			md := new(opfakes.FakeMetadataStore)
-			md.ListReturns(nil, "", false, op.ErrNotImplemented)
-			env.Metadata = md
-			Expect(run(ctx, op.NewBucketInfo())).To(MatchError(op.ErrNotImplemented))
 		})
 	})
 
@@ -336,114 +348,86 @@ var _ = Describe("admin bucket ops", func() {
 			Expect(owner(ctx)).To(Equal(meta.UserOwner(uid("test-user2"))))
 		})
 		It("refuses when another name loads the bucket's id", func(ctx SpecContext) {
-			createBucket(ctx, "other", "test-user1")
-			env.Buckets = &sameIDUnder{Store: store, name: "other", as: "test"}
+			rec, err := store.GetBucket(ctx, "", "test")
+			Expect(err).NotTo(HaveOccurred())
+			lead("", "other", rec.Info.Bucket, nil)
 			Expect(byID(ctx)).To(MatchError(op.ErrBucketAlreadyExists))
 			Expect(owner(ctx)).To(Equal(meta.UserOwner(uid("admin"))))
 		})
 		DescribeTable("refuses rather than link blind",
-			func(ctx context.Context, listErr, want error) {
-				md := new(opfakes.FakeMetadataStore)
-				md.ListReturns(nil, "", false, listErr)
-				env.Metadata = md
+			func(ctx context.Context, want error) {
+				store.Site.On(cephtap.Is(cephtap.KindList)).Refuse(cephtap.EIO)
 				Expect(byID(ctx)).To(MatchError(want))
 				Expect(owner(ctx)).To(Equal(meta.UserOwner(uid("admin"))))
 			},
-			Entry("a listing that answers an op error of the store's own, passed through unchanged", op.ErrNotImplemented, op.ErrNotImplemented),
-			Entry("a listing that fails", errors.Join(op.ErrInternalError, errors.New("rados")), op.ErrInternalError),
+			Entry("a listing that fails", op.ErrInternalError),
 		)
 		It("refuses when a listed name loads nothing", func(ctx SpecContext) {
-			md := new(opfakes.FakeMetadataStore)
-			md.ListReturns([]string{"ghost", "test"}, "test", false, nil)
-			env.Metadata = md
+			lead("", "ghost", meta.BucketID{Name: "ghost", ID: "gone.1", Marker: "gone.1"}, nil)
 			Expect(byID(ctx)).To(MatchError(op.ErrConcurrentModification))
 		})
-		DescribeTable("refuses a listing it cannot finish",
-			func(ctx context.Context, stub func(*opfakes.FakeMetadataStore), want error) {
-				md := new(opfakes.FakeMetadataStore)
-				stub(md)
-				env.Metadata = md
-				Expect(byID(ctx)).To(MatchError(want))
-				Expect(owner(ctx)).To(Equal(meta.UserOwner(uid("admin"))))
-			},
-			Entry("a section the store reports missing", func(md *opfakes.FakeMetadataStore) {
-				md.ListReturns(nil, "", false, op.ErrNotFound)
-			}, op.ErrNotFound),
-			Entry("a page that makes no progress", func(md *opfakes.FakeMetadataStore) {
-				md.ListReturns([]string{"test"}, "", true, nil)
-			}, op.ErrInternalError),
-		)
 		It("refuses when a listed bucket cannot be read", func(ctx SpecContext) {
-			env.Buckets = &failingRead{Store: store, name: "other", err: errors.Join(op.ErrInternalError, errors.New("rados"))}
-			md := new(opfakes.FakeMetadataStore)
-			md.ListReturns([]string{"other", "test"}, "test", false, nil)
-			env.Metadata = md
-			Expect(byID(ctx)).To(MatchError(op.ErrInternalError))
+			other := createBucket(ctx, "other", "test-user1")
+			store.Site.On(cephtap.Reads, store.Site.At(store.EntryPoint(other.Info.Bucket))).Refuse(cephtap.EIO)
+			Expect(byID(ctx)).To(MatchError(op.ErrUnknown))
 			Expect(owner(ctx)).To(Equal(meta.UserOwner(uid("admin"))))
 		})
 		It("refuses when the bucket's own name under another tenant loads its id", func(ctx SpecContext) {
-			env.Buckets = &sameIDUnder{Store: store, tenant: "t1", name: "test", as: "test"}
-			md := new(opfakes.FakeMetadataStore)
-			md.ListReturns([]string{"t1/test", "test"}, "test", false, nil)
-			env.Metadata = md
+			rec, err := store.GetBucket(ctx, "", "test")
+			Expect(err).NotTo(HaveOccurred())
+			lead("t1", "test", rec.Info.Bucket, nil)
 			Expect(byID(ctx)).To(MatchError(op.ErrBucketAlreadyExists))
 		})
 		It("reads every page of the listing", func(ctx SpecContext) {
-			createBucket(ctx, "other", "test-user1")
-			env.Buckets = &sameIDUnder{Store: store, name: "other", as: "test"}
-			md := new(opfakes.FakeMetadataStore)
-			md.ListReturnsOnCall(0, []string{"test"}, "test", true, nil)
-			md.ListReturnsOnCall(1, []string{"other"}, "other", false, nil)
-			env.Metadata = md
+			// A thousand names a page, and one of the second page's loads test.
+			pad := createBucket(ctx, "pad", "test-user1").Info.Bucket
+			names := make([]string, 1100)
+			for i := range names {
+				names[i] = fmt.Sprintf("pad-%04d", i)
+			}
+			atOnce(names, func(n string) { lead("", n, pad, nil) })
+			page, next, more, err := store.List(ctx, "bucket", "", 1000)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(page).To(HaveLen(1000))
+			Expect(more).To(BeTrue())
+			page, _, _, err = store.List(ctx, "bucket", next, 1000)
+			Expect(err).NotTo(HaveOccurred())
+			last := page[slices.IndexFunc(page, func(n string) bool { return strings.HasPrefix(n, "pad-") })]
+			rec, err := store.GetBucket(ctx, "", "test")
+			Expect(err).NotTo(HaveOccurred())
+			lead("", last, rec.Info.Bucket, nil)
+			lists := store.Site.Record(cephtap.Is(cephtap.KindList))
 			Expect(byID(ctx)).To(MatchError(op.ErrBucketAlreadyExists))
-			Expect(md.ListCallCount()).To(Equal(2))
+			Expect(len(lists.Ops())).To(BeNumerically(">=", 2))
 		})
 	})
 
 	Describe("admin removal of a name that loads no bucket", func() {
 		It("frees a dangling entry point through the store", func(ctx SpecContext) {
-			admin := new(opfakes.FakeBucketAdminStore)
-			env.BucketAdmin = admin
+			ghost := meta.BucketID{Name: "ghost", ID: "gone.1", Marker: "gone.1"}
+			lead("", "ghost", ghost, nil)
 			d := op.NewRemoveBucketAdmin()
 			d.Bucket = "ghost"
 			Expect(run(ctx, d)).To(Succeed())
-			Expect(admin.RemoveDanglingEntryPointCallCount()).To(Equal(1))
-			_, tenant, name := admin.RemoveDanglingEntryPointArgsForCall(0)
-			Expect([]string{tenant, name}).To(Equal([]string{"", "ghost"}))
-			admin.RemoveDanglingEntryPointReturns(op.ErrRenamePending)
+			Expect(store.Site.Object(store.EntryPoint(ghost))).To(BeNil())
+			_, err := store.GetBucket(ctx, "", "test")
+			Expect(err).NotTo(HaveOccurred(), "and nothing else")
+
+			// An unfinished rename of src reserved the name.
+			i := op.RenameIntent{SrcName: "src", DstName: "ghost", Owner: "admin"}
+			src := createBucket(ctx, "src", "admin")
+			Expect(store.PutBucketAttrs(ctx, src, map[string][]byte{op.RenameIntentAttr: i.Encode()}, nil)).To(Succeed())
+			ghost = src.Info.Bucket
+			ghost.Name = "ghost"
+			lead("", "ghost", ghost, map[string][]byte{op.RenameIntentAttr: i.Encode()})
 			Expect(run(ctx, d)).To(MatchError(op.ErrConcurrentModification))
+			Expect(store.Site.Object(store.EntryPoint(ghost))).NotTo(BeNil())
 		})
 		It("answers NoSuchBucket for a name without an entry point", func(ctx SpecContext) {
 			d := op.NewRemoveBucketAdmin()
 			d.Bucket = "ghost"
 			Expect(run(ctx, d)).To(MatchError(op.ErrNoSuchBucket))
 		})
-	})
-
-	It("answers an S3 DeleteBucket that lost its entry point after claiming the bucket with 409", storeless.Spec, func(ctx SpecContext) {
-		rec := &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "test"}}}
-		buckets := new(opfakes.FakeBucketStore)
-		buckets.DeleteBucketAuthorizedReturns(op.ErrRemovalRaced)
-		env.Buckets = buckets
-		r := &op.Request{Env: env, BucketRec: rec}
-		Expect((&op.DeleteBucket{}).Execute(ctx, r)).To(MatchError(op.ErrConcurrentModification), "the bucket stays, so not success")
-	})
-	It("answers an S3 DeleteBucket the store refuses for an unfinished rename with 409", storeless.Spec, func(ctx SpecContext) {
-		rec := &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "test"}}}
-		buckets := new(opfakes.FakeBucketStore)
-		buckets.DeleteBucketAuthorizedReturns(op.ErrRenamePending)
-		env.Buckets = buckets
-		r := &op.Request{Env: env, BucketRec: rec}
-		Expect((&op.DeleteBucket{}).Execute(ctx, r)).To(MatchError(op.ErrConcurrentModification), "not the lost race taken as success")
-	})
-
-	It("answers an S3 DeleteBucket of a bucket another name loads with 409", storeless.Spec, func(ctx SpecContext) {
-		rec := &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "test"}}}
-		buckets := new(opfakes.FakeBucketStore)
-		buckets.DeleteBucketAuthorizedReturns(op.ErrNamedElsewhere)
-		env.Buckets = buckets
-		r := &op.Request{Env: env, BucketRec: rec}
-		Expect((&op.DeleteBucket{}).Execute(ctx, r)).To(MatchError(op.ErrConcurrentModification), "not the lost race taken as success")
 	})
 
 	Describe("link to a tenanted account", func() {
@@ -569,16 +553,20 @@ var _ = Describe("admin bucket ops", func() {
 			Expect(run(ctx, d)).To(MatchError(op.ErrNoSuchBucket))
 		})
 		It("leaves the bucket when the bypass-gc data pass fails", func(ctx SpecContext) {
-			fake := new(opfakes.FakeBucketAdminStore)
-			fake.PurgeBypassGCReturns(op.ErrNotImplemented)
-			env.BucketAdmin = fake
+			putObject(ctx, "test", "k1")
+			rec, err := store.GetBucket(ctx, "", "test")
+			Expect(err).NotTo(HaveOccurred())
+			store.Site.On(cephtap.Calls("bucket_list")).Refuse(cephtap.EIO)
 			d := op.NewRemoveBucketAdmin()
 			d.Bucket = "test"
 			d.BypassGC = true
-			Expect(run(ctx, d)).To(MatchError(op.ErrNotImplemented))
-			_, err := store.GetBucket(ctx, "", "test")
+			Expect(run(ctx, d)).To(MatchError(op.ErrUnknown))
+			_, err = store.GetBucket(ctx, "", "test")
 			Expect(err).NotTo(HaveOccurred(), "remove_bypass_gc returns before remove, rgw_sal_rados.cc:483-590")
-			fake.PurgeBypassGCReturns(op.ErrNoSuchKey)
+			st, err := store.StatObject(ctx, rec, meta.ObjKey{Name: "k1"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(st.Exists).To(BeTrue())
+			store.Site.Remove(store.Shard(rec, "k1"))
 			Expect(run(ctx, d)).To(MatchError(op.ErrNoSuchBucket), "the op answers every -ENOENT as NoSuchBucket, rgw_rest_bucket.cc:245-247")
 		})
 		It("refuses another zonegroup's bucket with PermanentRedirect", func(ctx SpecContext) {
@@ -599,12 +587,11 @@ var _ = Describe("admin bucket ops", func() {
 			Expect(err).NotTo(HaveOccurred())
 			rec.Info.Zonegroup = "elsewhere"
 			Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
-			fake := new(opfakes.FakeBucketAdminStore)
-			env.BucketAdmin = fake
+			sent := store.Site.Record(ofObjects(rec))
 			d := op.NewRemoveBucketAdmin()
 			d.Bucket, d.BypassGC = "test", true
 			Expect(run(ctx, d)).To(MatchError(op.ErrPermanentRedirect))
-			Expect(fake.PurgeBypassGCCallCount()).To(BeZero(), "the data pass deletes the tails")
+			Expect(sent.Ops()).To(BeEmpty(), "the data pass deletes the tails")
 			st, err := store.StatObject(ctx, rec, meta.ObjKey{Name: "k1"})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(st.Exists).To(BeTrue(), "k1 was deleted")
@@ -624,57 +611,26 @@ var _ = Describe("admin bucket ops", func() {
 		It("completes a purge that failed partway when retried", func(ctx SpecContext) {
 			putObject(ctx, "test", "k1")
 			putObject(ctx, "test", "k2")
-			flaky := &failingDeletes{Store: store, failAfter: 1}
-			env.Objects = flaky
+			rec, err := store.GetBucket(ctx, "", "test")
+			Expect(err).NotTo(HaveOccurred())
+			first, second := headOf(rec, meta.ObjKey{Name: "k1"}), headOf(rec, meta.ObjKey{Name: "k2"})
+			store.Site.On(cephtap.Calls("obj_remove"), func(o cephtap.Op) bool { return first(o) || second(o) }).Skip(1).Refuse(cephtap.EIO)
 			d := op.NewRemoveBucketAdmin()
 			d.Bucket = "test"
 			d.PurgeObjects = true
-			Expect(run(ctx, d)).To(MatchError(errFlaky))
-			env.Objects = store
+			Expect(run(ctx, d)).To(MatchError(op.ErrUnknown))
+			res, err := store.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Entries).To(HaveLen(1), "one of the two is left")
 			Expect(run(ctx, d)).To(Succeed())
-			_, err := store.GetBucket(ctx, "", "test")
+			_, err = store.GetBucket(ctx, "", "test")
 			Expect(err).To(MatchError(op.ErrNoSuchBucket))
 		})
 		Describe("of a bucket whose versioning is or was enabled, or that has object lock", func() {
-			var (
-				x       *purgeIndex
-				buckets *opfakes.FakeBucketStore
-				objects *opfakes.FakeObjectStore
-				admin   *opfakes.FakeBucketAdminStore
-			)
-			// listed is the bucket's listing with versions: a version, a delete
-			// marker, the null version and an object written before versioning
-			// was enabled.
-			listed := func() []meta.ObjKey {
-				return []meta.ObjKey{{Name: "k", Instance: "v2"}, {Name: "k", Instance: "dm"}, {Name: "k"}, {Name: "pre"}}
+			fill := func(ctx context.Context, flags uint32) *op.BucketRecord {
+				return fillVersions(ctx, store, "test", flags)
 			}
-			// byVersion is how a purge names listed's entries on a bucket whose
-			// flags hold BUCKET_VERSIONED: each by its own version, the empty
-			// instance as null.
-			byVersion := func() []meta.ObjKey {
-				return []meta.ObjKey{
-					{Name: "k", Instance: "v2"},
-					{Name: "k", Instance: "dm"},
-					{Name: "k", Instance: meta.NullInstance},
-					{Name: "pre", Instance: meta.NullInstance},
-				}
-			}
-			// fake serves "test", with flags, from fakes: its listing and its
-			// deletes from x, holding listed.
-			fake := func(ctx context.Context, flags uint32) *op.BucketRecord {
-				GinkgoHelper()
-				rec, err := store.GetBucket(ctx, "", "test")
-				Expect(err).NotTo(HaveOccurred())
-				rec.Info.Flags |= flags
-				x = &purgeIndex{versioned: flags&meta.BucketVersioned != 0, entries: listed()}
-				buckets = purgedBucket(rec)
-				buckets.ListObjectsCalls(x.list)
-				objects = new(opfakes.FakeObjectStore)
-				objects.DeleteObjectCalls(x.del)
-				admin = new(opfakes.FakeBucketAdminStore)
-				env.Buckets, env.Objects, env.BucketAdmin = buckets, objects, admin
-				return rec
-			}
+			left := func(ctx context.Context) []meta.ObjKey { return versionsIn(ctx, store, "test") }
 			remove := func(bypass bool) *op.RemoveBucketAdmin {
 				d := op.NewRemoveBucketAdmin()
 				d.Bucket = "test"
@@ -682,86 +638,100 @@ var _ = Describe("admin bucket ops", func() {
 				return d
 			}
 			DescribeTable("removes every version by its own instance and then the bucket, reading no retention or legal hold",
-				func(ctx context.Context, flags uint32, bypass bool, want []meta.ObjKey) {
-					rec := fake(ctx, flags)
+				func(ctx context.Context, flags uint32, bypass bool) {
+					rec := fill(ctx, flags)
+					Expect(left(ctx)).To(HaveLen(map[bool]int{true: 4, false: 2}[rec.Info.Versioned()]))
+					var claimed []bool
+					stop := store.Site.Before(func(ctx context.Context, _ cephtap.Op) {
+						now, err := store.GetBucketUncached(ctx, "", "test")
+						claimed = append(claimed, err == nil && now.Attrs[op.RemovingAttr] != nil)
+					}, cephtap.Calls("obj_remove"), headOf(rec, meta.ObjKey{Name: "pre"}))
 					Expect(run(ctx, remove(bypass))).To(Succeed())
-					Expect(x.deleted).To(Equal(want))
-					Expect(x.entries).To(BeEmpty())
-					for i := range objects.DeleteObjectCallCount() {
-						_, _, _, p := objects.DeleteObjectArgsForCall(i)
-						Expect(p).To(Equal(op.DeleteParams{}), "delete %d checks nothing, as rgw_remove_object passes no condition", i)
-					}
-					Expect(objects.Invocations()).To(HaveLen(1), "the deletes alone, no read of an object's attrs")
-					Expect(buckets.DeleteBucketPurgedCallCount()).To(Equal(1), "the purge's removal, which skips the store's index check")
-					Expect(buckets.DeleteBucketCallCount()).To(BeZero())
-					_, hold, owner := buckets.DeleteBucketPurgedArgsForCall(0)
-					gone, err := hold(ctx)
-					Expect(err).NotTo(HaveOccurred())
-					Expect(gone).To(Equal(rec))
-					Expect(gone.Attrs).To(HaveKey(op.RemovingAttr))
-					Expect(owner).To(BeNil(), "a removal by name judges no owner")
+					stop()
+					Expect(claimed).To(Equal([]bool{true}), "the bucket is claimed before its objects go")
+					_, err := store.GetBucket(ctx, "", "test")
+					Expect(err).To(MatchError(op.ErrNoSuchBucket))
+					pool, ns, _ := store.Head(rec, meta.ObjKey{Name: "k"})
+					objects := slices.Collect(maps.Keys(store.Site.Objects(pool, ns)))
 					if bypass {
-						Expect(admin.PurgeBypassGCCallCount()).To(Equal(1), "the bypass-gc data pass first")
+						Expect(objects).To(BeEmpty(), "the bypass-gc data pass takes the tail itself")
 						return
 					}
-					Expect(admin.Invocations()).To(BeEmpty())
+					Expect(objects).To(HaveExactElements(ContainSubstring("_shadow_")), "pre's tail is the garbage collector's")
 				},
-				Entry("purge-objects, versioning enabled", uint32(meta.BucketVersioned), false, byVersion()),
-				Entry("purge-objects, versioning suspended", uint32(meta.BucketVersioned|meta.BucketVersionsSuspended), false, byVersion()),
-				Entry("purge-objects, object lock", uint32(meta.BucketVersioned|meta.BucketObjLockEnabled), false, byVersion()),
+				Entry("purge-objects, versioning enabled", uint32(meta.BucketVersioned), false),
+				Entry("purge-objects, versioning suspended", uint32(meta.BucketVersioned|meta.BucketVersionsSuspended), false),
+				Entry("purge-objects, object lock", uint32(meta.BucketVersioned|meta.BucketObjLockEnabled), false),
 				Entry("purge-objects, object lock without versioning, which radosgw never writes and purges as unversioned",
-					uint32(meta.BucketObjLockEnabled), false, listed()),
-				Entry("bypass-gc, versioning enabled", uint32(meta.BucketVersioned), true, byVersion()),
-				Entry("bypass-gc, versioning suspended", uint32(meta.BucketVersioned|meta.BucketVersionsSuspended), true, byVersion()),
-				Entry("bypass-gc, object lock", uint32(meta.BucketVersioned|meta.BucketObjLockEnabled), true, byVersion()),
+					uint32(meta.BucketObjLockEnabled), false),
+				Entry("bypass-gc, versioning enabled", uint32(meta.BucketVersioned), true),
+				Entry("bypass-gc, versioning suspended", uint32(meta.BucketVersioned|meta.BucketVersionsSuspended), true),
+				Entry("bypass-gc, object lock", uint32(meta.BucketVersioned|meta.BucketObjLockEnabled), true),
 			)
 			DescribeTable("lists again the versions the store recorded as unlisted before it lists the bucket, going on when that fails",
-				func(ctx context.Context, relistErr error) {
-					fake(ctx, meta.BucketVersioned)
-					listedBefore := -1
-					buckets.RelistUnlistedCalls(func(context.Context, *op.BucketRecord) (int, error) {
-						listedBefore = buckets.ListObjectsCallCount()
-						return 0, relistErr
-					})
+				func(ctx context.Context, refused bool) {
+					rec := fill(ctx, meta.BucketVersioned)
+					records := cephtap.Object("rgw-go.unlisted." + rec.Info.Bucket.ID)
+					if refused {
+						store.Site.On(cephtap.Reads, records).Refuse(cephtap.EIO)
+					}
+					asked, before := store.Site.Record(cephtap.Reads, records), -1
+					store.Site.On(cephtap.Calls("bucket_list")).Before(func(context.Context, cephtap.Op) { before = len(asked.Ops()) }).Send()
 					Expect(run(ctx, remove(false))).To(Succeed())
-					Expect(buckets.RelistUnlistedCallCount()).To(Equal(1))
-					Expect(listedBefore).To(BeZero(), "before the purge's first listing")
-					Expect(x.entries).To(BeEmpty())
-					Expect(buckets.DeleteBucketPurgedCallCount()).To(Equal(1))
+					Expect(before).To(Equal(1), "before the purge's first listing")
+					_, err := store.GetBucket(ctx, "", "test")
+					Expect(err).To(MatchError(op.ErrNoSuchBucket))
 				},
-				Entry("a relist that succeeds", nil),
-				Entry("a relist that fails, which leaves its versions to DeleteBucketPurged", errors.New("the index pool refused the read")),
+				Entry("a relist that succeeds", false),
+				Entry("a relist that fails, which leaves its versions to DeleteBucketPurged", true),
 			)
 			DescribeTable("answers a removal that fails part way with its failure, removing nothing after it and keeping the bucket",
 				func(ctx context.Context, bypass bool) {
-					fake(ctx, meta.BucketVersioned)
-					boom := errors.New("removal failed")
-					n := 0
-					objects.DeleteObjectCalls(func(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams) (*op.DeleteObjectResult, error) {
-						if n++; n == 2 {
-							return nil, boom
-						}
-						return x.del(ctx, rec, key, p)
-					})
-					Expect(run(ctx, remove(bypass))).To(MatchError(boom))
-					Expect(objects.DeleteObjectCallCount()).To(Equal(2), "the first removed, the second failed, none after")
-					Expect(x.entries).To(Equal(listed()[1:]))
-					Expect(buckets.DeleteBucketCallCount()).To(BeZero())
-					Expect(buckets.DeleteBucketPurgedCallCount()).To(BeZero())
+					rec := fill(ctx, meta.BucketVersioned)
+					all := left(ctx)
+					Expect(all).To(HaveLen(4))
+					Expect(all[1]).To(Equal(meta.ObjKey{Name: "k", Instance: "v2"}))
+					// The data pass sends its deletes side by side. One at a time, and
+					// pre read only once v2 is refused, pre's tail waits for the
+					// refusal and its head is not sent.
+					one, err := store.Site.Open(ctx, map[string]string{"rgw_gc_max_concurrent_io": "1"}, driver.Options{})
+					Expect(err).NotTo(HaveOccurred())
+					env.Buckets, env.BucketAdmin = one, one
+					refused := store.Site.On(cephtap.Calls("obj_remove"), headOf(rec, all[1])).Refuse(cephtap.EIO)
+					if bypass {
+						store.Site.Before(func(context.Context, cephtap.Op) {
+							Eventually(refused.Hits).WithTimeout(10 * time.Second).Should(Equal(1))
+						}, cephtap.Reads, headOf(rec, meta.ObjKey{Name: "pre"}))
+					}
+					Expect(run(ctx, remove(bypass))).To(MatchError(op.ErrUnknown))
+					if bypass {
+						Expect(left(ctx)).To(Equal(all), "its data pass comes first, and passes the delete marker over: the version's failure is the first removal")
+					} else {
+						Expect(left(ctx)).To(And(Not(ContainElement(all[0])), ContainElements(all[2], all[3])), "the first removed, the second failed, none after")
+					}
+					now, err := store.GetBucketUncached(ctx, "", "test")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(now.Attrs).NotTo(HaveKey(op.RemovingAttr), "the claim is given back")
 				},
 				Entry("purge-objects", false),
 				Entry("bypass-gc", true),
 			)
 			It("removes a bucket without purge-objects through the store's checked delete", func(ctx SpecContext) {
-				rec := fake(ctx, meta.BucketVersioned)
-				x.entries = nil
+				rec := fill(ctx, meta.BucketVersioned)
 				d := op.NewRemoveBucketAdmin()
 				d.Bucket = "test"
+				for _, key := range left(ctx) {
+					Expect(run(ctx, d)).To(MatchError(op.ErrBucketNotEmpty))
+					if key.Instance == "" {
+						key.Instance = meta.NullInstance
+					}
+					_, err := store.DeleteObject(ctx, rec, key, op.DeleteParams{})
+					Expect(err).NotTo(HaveOccurred())
+				}
+				store.Settle(rec)
 				Expect(run(ctx, d)).To(Succeed())
-				Expect(buckets.DeleteBucketCallCount()).To(Equal(1))
-				Expect(buckets.DeleteBucketPurgedCallCount()).To(BeZero())
-				_, gone := buckets.DeleteBucketArgsForCall(0)
-				Expect(gone).To(Equal(rec))
+				_, err := store.GetBucket(ctx, "", "test")
+				Expect(err).To(MatchError(op.ErrNoSuchBucket))
 			})
 		})
 	})
@@ -792,10 +762,6 @@ var _ = Describe("admin bucket ops", func() {
 		})
 		DescribeTable("refuses a size that would lift the limit, storing nothing",
 			func(ctx context.Context, params op.QuotaParams, body string) {
-				if storeless.Current() { // refused before the bucket is read
-					Expect(runBody(ctx, setQuota(params), body)).To(MatchError(op.ErrInvalidArgument))
-					return
-				}
 				before := storedQuota(ctx)
 				Expect(runBody(ctx, setQuota(params), body)).To(MatchError(op.ErrInvalidArgument))
 				Expect(storedQuota(ctx)).To(Equal(before))
@@ -803,8 +769,6 @@ var _ = Describe("admin bucket ops", func() {
 			Entry("max-size-kb=-1", op.QuotaParams{MaxSizeKB: new(int64(-1))}, ""),
 			Entry("max-size-kb overflowing kb*1024", op.QuotaParams{MaxSizeKB: new(int64(1) << 54)}, ""),
 			Entry("max-size below -1", op.QuotaParams{MaxSize: new(int64(-2))}, ""),
-			Entry("a body with a negative size", storeless.Spec, op.QuotaParams{}, `{"max_size":-5}`),
-			Entry("a body that is not JSON", storeless.Spec, op.QuotaParams{}, `nope`),
 		)
 		It("requires the uid and bucket arguments to exist, empty or not", func(ctx SpecContext) {
 			q := setQuota(op.QuotaParams{})
@@ -873,8 +837,10 @@ var _ = Describe("admin bucket ops", func() {
 		})
 		DescribeTable("answers NoSuchKey for a name no object can carry, without asking the store",
 			func(ctx context.Context, name string) {
-				objs := new(opfakes.FakeObjectStore)
-				env.Objects = objs
+				rec, err := store.GetBucket(ctx, "", "test")
+				Expect(err).NotTo(HaveOccurred())
+				objects := ofObjects(rec)
+				sent := store.Site.Record(func(o cephtap.Op) bool { return objects(o) || ofIndex(o) })
 				r := op.NewRemoveObjectAdmin()
 				r.Bucket = "test"
 				r.Object = name
@@ -885,7 +851,7 @@ var _ = Describe("admin bucket ops", func() {
 				if name != "" {
 					Expect(run(ctx, p)).To(MatchError(op.ErrNoSuchKey))
 				}
-				Expect(objs.Invocations()).To(BeEmpty())
+				Expect(sent.Ops()).To(BeEmpty())
 			},
 			Entry("empty", ""),
 			Entry("over 1024 bytes", strings.Repeat("a", 1025)),
@@ -902,25 +868,45 @@ var _ = Describe("admin bucket ops", func() {
 			func(ctx context.Context, flags uint32) {
 				rec, err := store.GetBucket(ctx, "", "test")
 				Expect(err).NotTo(HaveOccurred())
+				versioned := flags&meta.BucketVersioned != 0
+				kept := meta.ObjKey{Name: "k1"}
+				if versioned {
+					kept.Instance = "v1"
+					rec.Info.Flags |= meta.BucketVersioned
+					Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
+				}
+				store.AddObject(rec, kept, "x", op.PutParams{Attrs: map[string][]byte{
+					meta.AttrObjectRetention: retentionBytes("COMPLIANCE", time.Now().Add(time.Hour)),
+					meta.AttrObjectLegalHold: legalHoldBytes("ON"),
+				}})
 				rec.Info.Flags |= flags
 				Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
-				objs := new(opfakes.FakeObjectStore)
-				objs.DeleteObjectReturns(&op.DeleteObjectResult{VersionID: "dm", DeleteMarker: true}, nil)
-				env.Objects = objs
+				list := func() []op.ObjectEntry {
+					store.Settle(rec)
+					res, err := store.ListObjects(ctx, rec, op.ListObjectsParams{ListVersions: true, MaxKeys: 10})
+					Expect(err).NotTo(HaveOccurred())
+					return res.Entries
+				}
 				r := op.NewRemoveObjectAdmin()
 				r.Bucket = "test"
 				for _, name := range []string{"", strings.Repeat("a", 1025)} {
 					r.Object = name
 					Expect(run(ctx, r)).To(MatchError(op.ErrNoSuchKey), "object %q, under which radosgw writes a delete marker", name)
 				}
+				Expect(list()).To(HaveLen(1))
 				r.Object = "k1"
 				Expect(run(ctx, r)).To(Succeed())
-				Expect(objs.Invocations()).To(HaveLen(1), "the delete alone, no read of the object's attrs")
-				Expect(objs.DeleteObjectCallCount()).To(Equal(1))
-				_, got, key, p := objs.DeleteObjectArgsForCall(0)
-				Expect(got.Info.Flags).To(Equal(rec.Info.Flags), "the bucket as loaded, whose flags choose the store's path")
-				Expect(key).To(Equal(meta.ObjKey{Name: "k1"}), "no instance")
-				Expect(p).To(Equal(op.DeleteParams{}), "no condition and no marker owner, as RadosObject::delete_object sets none")
+				if !versioned {
+					Expect(list()).To(BeEmpty(), "an unversioned delete")
+					return
+				}
+				after := list()
+				Expect(after).To(HaveLen(2))
+				Expect(after[0]).To(And(HaveField("DeleteMarker", BeTrue()), HaveField("Key.Instance", Not(Equal("v1")))))
+				Expect(after[1].Key).To(Equal(kept), "the version under the lock stays")
+				if flags&meta.BucketVersionsSuspended != 0 {
+					Expect(after[0].Key.Instance).To(BeEmpty(), "the null marker")
+				}
 			},
 			Entry("with versioning enabled", uint32(meta.BucketVersioned)),
 			Entry("with versioning suspended", uint32(meta.BucketVersioned|meta.BucketVersionsSuspended)),
@@ -931,104 +917,13 @@ var _ = Describe("admin bucket ops", func() {
 	})
 
 	Describe("security", func() {
-		It("checks the caps before any lookup, so a refused caller learns nothing", storeless.Spec, func(ctx SpecContext) {
-			buckets := new(opfakes.FakeBucketStore)
-			users := new(opfakes.FakeUserStore)
-			admin := new(opfakes.FakeBucketAdminStore)
-			objs := new(opfakes.FakeObjectStore)
-			md := new(opfakes.FakeMetadataStore)
-			accounts := new(opfakes.FakeAccountStore)
-			env.Buckets, env.Users, env.BucketAdmin, env.Objects, env.Metadata, env.Accounts = buckets, users, admin, objs, md, accounts
-			info := op.NewBucketInfo()
-			info.Bucket = "test"
-			list := op.NewBucketInfo()
-			link := op.NewLinkBucket()
-			link.UID, link.Bucket = uid("test-user1"), "test"
-			acctLink := op.NewLinkBucket()
-			acctLink.AccountID, acctLink.Bucket = acct, "test"
-			unlink := op.NewUnlinkBucket()
-			unlink.UID, unlink.Bucket = uid("admin"), "test"
-			rm := op.NewRemoveBucketAdmin()
-			rm.Bucket, rm.PurgeObjects = "test", true
-			q := op.NewSetBucketQuota()
-			q.UID, q.UIDGiven, q.Bucket, q.BucketGiven = uid("admin"), true, "test", true
-			q.Params.MaxObjects = new(int64(1))
-			pol := op.NewGetBucketPolicyAdmin()
-			pol.Bucket, pol.Object = "test", "k"
-			obj := op.NewRemoveObjectAdmin()
-			obj.Bucket, obj.Object = "test", "k"
-			for _, o := range []op.Op{info, list, link, acctLink, unlink, rm, q, pol, obj} {
-				Expect(runAs(ctx, o, meta.Caps{"users": meta.CapAll, "metadata": meta.CapAll})).To(MatchError(op.ErrAccessDenied), o.Name())
-				need := meta.CapWrite
-				if o.Name() == "get_bucket_info" || o.Name() == "get_policy" {
-					need = meta.CapRead
-				}
-				Expect(runAs(ctx, o, meta.Caps{"buckets": meta.CapAll &^ need})).To(MatchError(op.ErrAccessDenied), o.Name()+" with the other buckets bit")
-			}
-			Expect(buckets.Invocations()).To(BeEmpty())
-			Expect(users.Invocations()).To(BeEmpty())
-			Expect(admin.Invocations()).To(BeEmpty())
-			Expect(objs.Invocations()).To(BeEmpty())
-			Expect(md.Invocations()).To(BeEmpty())
-			Expect(accounts.Invocations()).To(BeEmpty())
-		})
 		It("drops a user store's error text before it can reach a log", func(ctx SpecContext) {
-			users := new(opfakes.FakeUserStore)
-			users.GetUserReturns(nil, errors.Join(op.ErrInternalError, errors.New("users.keys AKIASECRET")))
-			env.Users = users
+			store.Site.On(cephtap.Reads, store.Site.At(store.User(uid("test-user1")))).Refuse(cephtap.EIO)
 			l := op.NewLinkBucket()
 			l.UID, l.Bucket = uid("test-user1"), "test"
 			err := run(ctx, l)
-			Expect(err).To(MatchError(op.ErrInternalError))
-			Expect(err.Error()).NotTo(ContainSubstring("AKIASECRET"))
+			Expect(err).To(MatchError(op.ErrUnknown))
+			Expect(err.Error()).NotTo(Or(ContainSubstring("test-user1"), ContainSubstring("rados")))
 		})
 	})
 })
-
-// errFlaky is failingDeletes' injected failure.
-var errFlaky = errors.New("flaky delete")
-
-// failingDeletes is the memstore's object store whose DeleteObject fails
-// once failAfter deletions have succeeded.
-type failingDeletes struct {
-	*memstore.Store
-	failAfter, done int
-}
-
-func (f *failingDeletes) DeleteObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams) (*op.DeleteObjectResult, error) {
-	if f.done >= f.failAfter {
-		return nil, errFlaky
-	}
-	f.done++
-	return f.Store.DeleteObject(ctx, rec, key, p)
-}
-
-// sameIDUnder is the memstore's bucket store with the bucket of name loaded
-// as the bucket as holds, as an entry point naming another name's instance
-// would load it.
-type sameIDUnder struct {
-	*memstore.Store
-	tenant, name, as string
-}
-
-func (s *sameIDUnder) GetBucket(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
-	if tenant == s.tenant && name == s.name {
-		return s.Store.GetBucket(ctx, "", s.as)
-	}
-	return s.Store.GetBucket(ctx, tenant, name)
-}
-
-// failingRead is the memstore's bucket store whose GetBucket of name fails
-// with err.
-type failingRead struct {
-	*memstore.Store
-	name string
-	err  error
-}
-
-func (s *failingRead) GetBucket(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
-	if tenant == "" && name == s.name {
-		return nil, s.err
-	}
-	return s.Store.GetBucket(ctx, tenant, name)
-}

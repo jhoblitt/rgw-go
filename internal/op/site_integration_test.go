@@ -5,12 +5,15 @@ package op_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/jhoblitt/rgw-go/internal/cksum"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
@@ -46,8 +49,11 @@ func newMPSite(ctx context.Context) *writeFixture {
 func atOnce(names []string, fn func(name string)) {
 	GinkgoHelper()
 	var wg sync.WaitGroup
+	slots := make(chan struct{}, 32)
 	for _, name := range names {
+		slots <- struct{}{}
 		wg.Go(func() {
+			defer func() { <-slots }()
 			defer GinkgoRecover()
 			fn(name)
 		})
@@ -55,20 +61,35 @@ func atOnce(names []string, fn func(name string)) {
 	wg.Wait()
 }
 
-// newCompressedSite is newWriteSite with a zone that compresses what it stores.
-func newCompressedSite(ctx context.Context) *writeFixture {
+// newZonedSite is newWriteSite with a zone whose default placement has the
+// storage classes that edit leaves it.
+func newZonedSite(ctx context.Context, edit func(classes map[string]meta.ZoneStorageClass)) *writeFixture {
 	GinkgoHelper()
 	s := cephsite.Stage(ctx, cephsite.Config{Now: smallMtime})
-	s.EditZone("default", func(p *meta.ZoneParams) {
-		class := p.PlacementPools["default-placement"].StorageClasses["STANDARD"]
-		class.CompressionType = new("zlib")
-		p.PlacementPools["default-placement"].StorageClasses["STANDARD"] = class
-	})
+	s.EditZone("default", func(p *meta.ZoneParams) { edit(p.PlacementPools["default-placement"].StorageClasses) })
 	store, err := s.Open(ctx, nil, driver.Options{})
 	Expect(err).NotTo(HaveOccurred())
 	f := newWriteUsers()
 	f.fill(ctx, store)
 	return f
+}
+
+// newCompressedSite is newWriteSite with a zone that compresses what it stores.
+func newCompressedSite(ctx context.Context) *writeFixture {
+	GinkgoHelper()
+	return newZonedSite(ctx, func(classes map[string]meta.ZoneStorageClass) {
+		class := classes[meta.StorageClassStandard]
+		class.CompressionType = new("zlib")
+		classes[meta.StorageClassStandard] = class
+	})
+}
+
+// newColdSite is newWriteSite with a zone that has a storage class COLD too.
+func newColdSite(ctx context.Context) *writeFixture {
+	GinkgoHelper()
+	return newZonedSite(ctx, func(classes map[string]meta.ZoneStorageClass) {
+		classes["COLD"] = meta.ZoneStorageClass{DataPool: classes[meta.StorageClassStandard].DataPool}
+	})
 }
 
 func placeOf(pool, ns, oid string) place { return place{pool, ns, oid} }
@@ -85,6 +106,18 @@ func (f *writeFixture) site() *cephsite.Store {
 func (f *writeFixture) headOf(key meta.ObjKey) place {
 	GinkgoHelper()
 	return placeOf(f.site().Head(f.rec, key))
+}
+
+// at matches what f's gateway sends to p.
+func (f *writeFixture) at(p place) cephtap.Match {
+	GinkgoHelper()
+	return f.site().Site.At(p.pool, p.ns, p.oid)
+}
+
+// uploadOf is where the record is of key's upload id in plain.
+func (f *writeFixture) uploadOf(key, id string) place {
+	GinkgoHelper()
+	return placeOf(f.site().UploadMeta(&op.Upload{ID: id, Bucket: f.rec, Key: meta.ObjKey{Name: key}}))
 }
 
 // instanceOf is where plain's instance record is.
@@ -146,6 +179,29 @@ func (f *writeFixture) answers(p place) []error {
 		errs = append(errs, ops[i].Err)
 	}
 	return errs
+}
+
+// written records what f's gateway writes from here on, but for the bucket
+// index, where the entries of what it wrote before may still be completing.
+func (f *writeFixture) written() *cephtap.Log {
+	GinkgoHelper()
+	return f.site().Site.Record(cephtap.Writes, func(o cephtap.Op) bool { return !strings.HasPrefix(o.OID, ".dir.") })
+}
+
+// storeChecksumType has the record of key's upload id in plain name t as the
+// type of its checksums, which rgw-go creates no upload with.
+func (f *writeFixture) storeChecksumType(key, id string, t cksum.Type) {
+	GinkgoHelper()
+	p, rel := f.uploadOf(key, id), f.store.Release()
+	f.site().Site.Edit(p.pool, p.ns, p.oid, func(o *cephstate.Object) {
+		d := denc.NewDecoder(o.Data)
+		info := meta.DecodeMultipartUploadInfo(d)
+		Expect(d.Err()).NotTo(HaveOccurred())
+		info.CksumType = uint16(t)
+		e := denc.NewEncoder()
+		info.Encode(e, rel)
+		o.Data = e.Bytes()
+	})
 }
 
 // lost and landed match the answers to a write that met another's and to one
@@ -216,4 +272,115 @@ func editBucket(ctx context.Context, s op.BucketStore, change func(rec *op.Bucke
 	rec, err = s.GetBucket(ctx, "", "plain")
 	Expect(err).NotTo(HaveOccurred())
 	return rec
+}
+
+// staleGateway is another gateway on store's site that still has a bucket's
+// record from before change in its metadata cache: store makes the change, and
+// its notify is lost.
+func staleGateway(ctx context.Context, store *cephsite.Store, name string, change func(rec *op.BucketRecord)) *cephsite.Store {
+	GinkgoHelper()
+	g := store.Site.Gateway(ctx, map[string]string{
+		"rgw_enable_gc_threads": "false", "rgw_enable_lc_threads": "false", "rgw_enable_quota_threads": "false",
+	}, driver.Options{})
+	running, stop := context.WithCancel(context.WithoutCancel(ctx))
+	ended := make(chan error, 1)
+	go func() { ended <- g.Run(running) }()
+	DeferCleanup(func() {
+		stop()
+		Eventually(ended).WithTimeout(10 * time.Second).Should(Receive(BeNil()))
+	})
+	before, err := store.GetBucketUncached(ctx, "", name)
+	Expect(err).NotTo(HaveOccurred())
+	// The cache is on once the gateway's watch is registered.
+	reads := g.Tap.Record(cephtap.Reads)
+	Eventually(func(eg Gomega) {
+		_, gerr := g.GetBucket(ctx, "", name)
+		eg.Expect(gerr).NotTo(HaveOccurred())
+		reads.Clear()
+		_, gerr = g.GetBucket(ctx, "", name)
+		eg.Expect(gerr).NotTo(HaveOccurred())
+		eg.Expect(reads.Ops()).To(BeEmpty())
+	}).WithTimeout(10*time.Second).WithPolling(20*time.Millisecond).Should(Succeed(), "the gateway answers from its cache")
+	rec, err := store.GetBucketUncached(ctx, "", name)
+	Expect(err).NotTo(HaveOccurred())
+	change(rec)
+	lost := store.Site.On(cephtap.Is(cephtap.KindNotify)).Every().Refuse(cephtap.ETIMEDOUT)
+	Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
+	Expect(lost.Hits()).NotTo(BeZero(), "the change's notify")
+	lost.Disarm()
+	stale, err := g.GetBucket(ctx, "", name)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(stale.Version).To(Equal(before.Version), "the record in the gateway's cache")
+	return g.Store
+}
+
+// fillVersions makes the bucket name one with flags. When they say that its
+// versioning is or was enabled, it holds two versions of k, the null one
+// written before versioning was enabled, a delete marker over them, and pre,
+// written before versioning too, with a tail. Otherwise it holds k and pre
+// alone. The version of k that is not null, or k, is under a retention and a
+// legal hold.
+func fillVersions(ctx context.Context, store *cephsite.Store, name string, flags uint32) *op.BucketRecord {
+	GinkgoHelper()
+	locked := op.PutParams{Attrs: map[string][]byte{
+		meta.AttrObjectRetention: retentionBytes("COMPLIANCE", time.Now().Add(time.Hour)),
+		meta.AttrObjectLegalHold: legalHoldBytes("ON"),
+	}}
+	rec, err := store.GetBucket(ctx, "", name)
+	Expect(err).NotTo(HaveOccurred())
+	store.AddObject(rec, meta.ObjKey{Name: "pre"}, strings.Repeat("p", 4<<20+1), op.PutParams{})
+	if flags&meta.BucketVersioned == 0 {
+		store.AddObject(rec, meta.ObjKey{Name: "k"}, "k", locked)
+	} else {
+		store.AddObject(rec, meta.ObjKey{Name: "k"}, "null", op.PutParams{})
+		rec.Info.Flags |= meta.BucketVersioned
+		Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
+		store.AddObject(rec, meta.ObjKey{Name: "k", Instance: "v2"}, "v2", locked)
+		_, err = store.DeleteObject(ctx, rec, meta.ObjKey{Name: "k"}, op.DeleteParams{})
+		Expect(err).NotTo(HaveOccurred())
+	}
+	store.Settle(rec)
+	rec.Info.Flags |= flags
+	Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
+	return rec
+}
+
+// versionsIn is what the listing with versions of the bucket name shows.
+func versionsIn(ctx context.Context, store *cephsite.Store, name string) (keys []meta.ObjKey) {
+	GinkgoHelper()
+	rec, err := store.GetBucket(ctx, "", name)
+	Expect(err).NotTo(HaveOccurred())
+	res, err := store.ListObjects(ctx, rec, op.ListObjectsParams{ListVersions: true, MaxKeys: 100})
+	Expect(err).NotTo(HaveOccurred())
+	for _, e := range res.Entries {
+		keys = append(keys, e.Key)
+	}
+	return keys
+}
+
+// objectOps records what f's gateway asks of plain's objects from here on.
+func (f *writeFixture) objectOps() *cephtap.Log {
+	GinkgoHelper()
+	s := f.site()
+	p := f.headOf(meta.ObjKey{Name: "k"})
+	return s.Site.Record(cephtap.In(s.Site.Place(p.pool, p.ns)))
+}
+
+// tiered makes the head of key in plain say, as radosgw's lifecycle has it say,
+// that the object's data is in a cloud tier of type. An empty type leaves it.
+func (f *writeFixture) tiered(key, tier string) {
+	GinkgoHelper()
+	if tier == "" {
+		return
+	}
+	p, rel := f.headOf(meta.ObjKey{Name: key}), f.store.Release()
+	f.site().Site.Edit(p.pool, p.ns, p.oid, func(o *cephstate.Object) {
+		d := denc.NewDecoder(o.Xattrs[meta.AttrManifest])
+		m := meta.DecodeManifest(d)
+		Expect(d.Err()).NotTo(HaveOccurred())
+		m.TierType = tier
+		e := denc.NewEncoder()
+		m.Encode(e, rel)
+		o.Xattrs[meta.AttrManifest] = e.Bytes()
+	})
 }

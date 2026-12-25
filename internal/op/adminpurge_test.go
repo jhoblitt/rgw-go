@@ -10,7 +10,6 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -401,15 +400,16 @@ var _ = Describe("PurgeObjects", func() {
 			req *op.Request
 		)
 		BeforeEach(func(ctx SpecContext) {
-			mem := memstore.New(memstore.Config{})
+			zone := new(opfakes.FakeZoneInfo)
+			zone.ZoneGroupReturns(meta.ZoneGroup{ID: "default", Name: "default", IsMaster: true})
 			admin := meta.NewUserInfo()
 			admin.UserID = meta.UserID{ID: "admin"}
 			rec = bucket(0)
 			rec.Info.Bucket = meta.BucketID{Name: "b", ID: "b.1", Marker: "b.1"}
-			rec.Info.Zonegroup = mem.ZoneGroup().ID
+			rec.Info.Zonegroup = zone.ZoneGroup().ID
 			buckets = purgedBucket(rec)
 			buckets.ListObjectsCalls(x.list)
-			env = &op.Env{Buckets: buckets, Objects: objects, Zone: mem}
+			env = &op.Env{Buckets: buckets, Objects: objects, Zone: zone}
 			req = &op.Request{Env: env, Identity: op.Identity{User: &admin, Owner: meta.UserOwner(admin.UserID), OpMask: op.OpTypeAll, Caps: meta.Caps{"buckets": meta.CapAll}}}
 			rm = op.NewRemoveBucketAdmin()
 			rm.Bucket, rm.PurgeObjects = "b", true

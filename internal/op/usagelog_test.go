@@ -1,3 +1,5 @@
+//go:build integration
+
 package op_test
 
 import (
@@ -7,18 +9,18 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("LogUsage", func() {
+var _ = Describe("LogUsage", cephtest.CheckCluster, func() {
 	const accountID = "RGW12345678901234567"
 	var (
 		t0         time.Time
 		alice      meta.Owner
-		store      *memstore.Store
+		store      *cephsite.Store
 		plain, rp  *op.BucketRecord
 		bob, carol op.Identity
 	)
@@ -52,11 +54,7 @@ var _ = Describe("LogUsage", func() {
 		t0 = time.Date(2026, 9, 29, 12, 34, 56, 0, time.UTC)
 		alice = meta.UserOwner(meta.UserID{ID: "alice"})
 		bob, carol = identity("bob", ""), identity("carol", accountID)
-		if storeless.Current() {
-			store, plain, rp = nil, &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "plain"}, Owner: alice}}, nil
-			return
-		}
-		store = memstore.New(memstore.Config{})
+		store = cephsite.New(ctx, cephsite.Config{})
 		load := func(name string) *op.BucketRecord {
 			rec, err := store.GetBucket(ctx, "", name)
 			Expect(err).NotTo(HaveOccurred(), "bucket %q", name)
@@ -135,16 +133,6 @@ var _ = Describe("LogUsage", func() {
 		op.LogUsage(ctx, r, "get_obj")
 		Expect(store.Usage()).To(BeEmpty())
 	})
-	It("does nothing without an Env", storeless.Spec, func(ctx SpecContext) {
-		r := request(bob, "plain", plain, http.StatusOK)
-		r.Env = nil
-		Expect(func() { op.LogUsage(ctx, r, "get_obj") }).NotTo(Panic())
-	})
-	It("does nothing without a usage logger", storeless.Spec, func(ctx SpecContext) {
-		r := request(bob, "plain", plain, http.StatusOK)
-		r.Env.Usage = nil
-		Expect(func() { op.LogUsage(ctx, r, "get_obj") }).NotTo(Panic())
-	})
 	// An unverified identity is a CORS preflight granted on its key's id
 	// alone: its usage is what an anonymous request's would be.
 	DescribeTable("accounts an unverified identity's usage as an anonymous request's",
@@ -153,7 +141,7 @@ var _ = Describe("LogUsage", func() {
 			unverified.Unverified = true
 			op.LogUsage(ctx, request(unverified, bucket, rec(), status), "options_cors")
 			got := store.Usage()
-			store = memstore.New(memstore.Config{})
+			store = cephsite.New(ctx, cephsite.Config{})
 			op.LogUsage(ctx, request(op.Anonymous(), bucket, rec(), status), "options_cors")
 			Expect(got).To(Equal(store.Usage()))
 			Expect(got).To(HaveLen(1))

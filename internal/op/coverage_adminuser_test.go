@@ -1,8 +1,9 @@
+//go:build integration
+
 package op_test
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,33 +11,25 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// refusingPuts is the memory store with every user write refused before it
-// stores anything.
-type refusingPuts struct {
-	*memstore.Store
-}
-
-func (refusingPuts) PutUser(context.Context, *op.UserRecord, op.PutUserOptions) error {
-	return errors.Join(op.ErrInternalError, errors.New("the user write was refused"))
-}
 
 // These specs pin docs/differences.md, "The admin user routes answer store
 // failures, and keep the account users index clean where radosgw leaves
 // entries behind" and "The admin key, subuser, caps and quota routes differ
 // from radosgw in eight ways".
-var _ = Describe("admin user ops where they differ from radosgw", func() {
+var _ = Describe("admin user ops where they differ from radosgw", cephtest.CheckCluster, func() {
 	const acct = "RGW00000000000000002"
 	var (
-		store *memstore.Store
+		store *cephsite.Store
 		env   *op.Env
 	)
-	BeforeEach(func() {
-		store = memstore.New(memstore.Config{Params: meta.ZoneParams{Name: "z1"}})
+	BeforeEach(func(ctx SpecContext) {
+		store = cephsite.New(ctx, cephsite.Config{Params: meta.ZoneParams{Name: "z1"}})
 		admin := meta.NewUserInfo()
 		admin.UserID = meta.UserID{ID: "admin"}
 		admin.DisplayName = "Admin"
@@ -79,8 +72,8 @@ var _ = Describe("admin user ops where they differ from radosgw", func() {
 
 	Describe("the account users index", func() {
 		It("adds a member's entry before it stores the user, so a refused write leaves the entry and no member", func(ctx SpecContext) {
-			env.Users = refusingPuts{Store: store}
-			Expect(run(ctx, member("m1", "member-one"))).To(MatchError(op.ErrInternalError))
+			store.Site.On(cephtap.Writes, store.Site.At(store.User(meta.UserID{ID: "m1"}))).Refuse(cephtap.EIO)
+			Expect(run(ctx, member("m1", "member-one"))).To(MatchError(op.ErrUnknown))
 			_, err := store.GetUser(ctx, meta.UserID{ID: "m1"})
 			Expect(err).To(MatchError(op.ErrNoSuchUser), "the user write was refused")
 			Expect(accountUsers(ctx)).To(ConsistOf("m1"), "the entry went first, where radosgw links after the store")
