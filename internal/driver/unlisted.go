@@ -373,6 +373,28 @@ func (s *Store) settleRemoval(ctx context.Context, rec *op.BucketRecord, key met
 	return true, errRecordContended
 }
 
+// removalKept reports whether key's record names the removal its writer logged
+// under opTag, in any state: a replay kept or refused it. A record that cannot
+// be read is taken to name it, for that writer's check (checkRemoval) to judge.
+func (s *Store) removalKept(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, opTag string) bool {
+	pool, err := s.indexPool(ctx, &rec.Info)
+	if err != nil {
+		return true
+	}
+	k := unlistedKey(key)
+	cur, err := readRecords(ctx, pool, unlistedOID(&rec.Info), []string{k})
+	if err != nil {
+		return true
+	}
+	v, ok := cur[k]
+	if !ok {
+		return false
+	}
+	n, ok := parseUnlistedNote(v)
+	_, named := n.Removals[opTag]
+	return !ok || named
+}
+
 // pruneUnlisted bounds the object by the versions still left unlisted, once
 // the replay that recorded keys has landed its head op and trim: it examines
 // unlistedPrunePerRecord records for each of keys after the key

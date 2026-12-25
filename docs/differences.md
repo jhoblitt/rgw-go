@@ -21245,7 +21245,7 @@ rgw-go does the following.
   back when it cancels"), so the late completion of a second replay can take
   the entry a null write has made since. That write's data then stays on the
   key's OLH head with no index entry: no listing shows it, and the write
-  answers an error. rgw-go's replay differs in four ways, for the null
+  answers an error. rgw-go's replay differs in five ways, for the null
   version alone:
   - Its completion compares the entry with the bytes it read (`completeNullDel`,
     `internal/driver/null_completion.go`). A refused compare reads the entry
@@ -21265,27 +21265,52 @@ rgw-go does the following.
     The replay backs off up to three times, 17-35 ms in all, and reads the log
     again: a removal gone from it is left, and one still there is carried out,
     as radosgw's is at once (`perhapsTaken`).
-    Two sequences still take the data of a write that began once the removal
-    was over, and the write answers 200. A gateway that stopped before it
-    trimmed the log, or whose trim failed, leaves the removal there, and a read
-    that comes between a later null write's head write and its link waits its
-    backoffs out and carries it out. And of several replays at once, one can
-    read the log before another trims it and come to the removal after the
-    write's completion, which leaves the entry without a trace of the other
-    removal. Phase 2 Task V68 has the replay pass over a removal that the head
-    records as carried out. radosgw's replay takes the data in both, and in the
-    first without any read, in the write's own replay
+    That wait is no proof. A replay sends the entry's completion and a
+    garbage collection enqueue between its removal and the head op that records
+    it, and until then nothing on the head says that the removal is over. Where
+    the head op comes later than the wait, or never, as its gateway stopped, a
+    null write that began meanwhile can lose its data to a read that comes
+    before the write's link, and is answered 200, though another DELETE of
+    `null` was answered 204 before the write began. Phase 2 Task V79 is to tell
+    such a removal from one still owed.
+  - It passes over a removal that the key's OLH head records as carried out,
+    and keeps the null data there (`nullSeen.recorded`). The removal's epoch is
+    not above the head's `olh.ver`, and the pending attribute of the DELETE
+    that logged it is gone from the head. A replay's head op writes both once
+    its removals are done, so that data is a later write's, or data that replay
+    kept on purpose. A log whose trim failed holds such a removal, and so does
+    a replay that read the log before another trimmed it. The replay judges the
+    head that each round of its removal reads, and still trims the log. A
+    DELETE whose own removal is so passed over answers 204 and leaves what was
+    written since, without comparing its `If-Match` again. radosgw's replay
+    takes the data, in the write's own replay if no other comes first
     (`docs/ceph-upstream-bugs.md`,
     "[radosgw's null version removal takes the data of a null PutObject that
-    links after it](ceph-upstream-bugs.md#radosgws-null-version-removal-takes-the-data-of-a-null-putobject-that-links-after-it)").
+    links after it](ceph-upstream-bugs.md#radosgws-null-version-removal-takes-the-data-of-a-null-putobject-that-links-after-it)"),
+    and a radosgw beside rgw-go still does.
+    Two kinds of data stay stored and unlisted for it, where radosgw's replay
+    removes them. One is that of a write that stopped before its link, until
+    the key's next write or DELETE. The other is a version whose removal was
+    logged at an epoch the head had passed already, once the removal's pending
+    attribute has expired unreplayed, after `rgw_olh_pending_timeout_sec`.
+    Only a radosgw leads there: by a DELETE that names an old epoch, or by a
+    failed clear that has the index start the key's epochs again.
+  - It passes over a removal, too, where the head has another OLH than the log
+    it read, or none. Mostly that OLH went with its whole head and the data
+    there. But a repair gives a head another tag in place and keeps its data,
+    and a DELETE that stalled can log its removal once the head is gone. So the
+    replay does not end the removal: its head op compares the old tag and is
+    refused, nothing is trimmed, and it reads the head and the log again. A
+    removal still logged under the head's new tag is judged there, by the
+    record. One in a log of another tag stays in it until a request gives the
+    head that tag, as that DELETE's own replay does, or the key's next
+    versioned write, and can then be carried out on data written since. Phase 2
+    Task V79 is to end that.
   - It never removes null data that replaced data it saw on the head once it
     had read the removal in the log (`nullSeen`): the removal was logged before
     that data was written. radosgw's replay removes whatever data it finds. A
     delete naming `null` that a null write overtakes so answers 204 and leaves
-    the write, as if the write had come after it. Nor does it remove null data
-    on a head that no longer carries the OLH whose log names the removal: that
-    OLH's head went with the data every such removal named, and what is there
-    now was written after.
+    the write, as if the write had come after it.
 
   Of an ordinary delete these cost one index read, of the entry as the
   removal's prepare left it, and no write. The read is sent beside the

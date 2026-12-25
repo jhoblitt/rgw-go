@@ -940,8 +940,20 @@ func (s *Store) replayAndCheck(ctx context.Context, idx *bucketOLHIndex, head *o
 	if errors.Is(err, radosclient.ErrCanceled) {
 		err = nil
 	}
-	if err = errors.Join(err, refused); err != nil || rm == nil || r.readAll && r.own {
+	if err = errors.Join(err, refused); err != nil || rm == nil {
 		return err
+	}
+	switch {
+	case idx.nullSeen.ownRecorded:
+		// Another replay carried the removal out, or kept the version and first
+		// named the removal in the version's record. What is stored is no concern
+		// of the writer's where it was carried out, nor of the tag it held the
+		// removal to.
+		if !s.removalKept(ctx, idx.x.rec, rm.key, r.opTag) {
+			return nil
+		}
+	case r.readAll && r.own:
+		return nil
 	}
 	if !r.readAll {
 		logged, lerr := ownEntriesLogged(ctx, idx, head, r.opTag)
@@ -1538,8 +1550,16 @@ func (b *bucketOLHIndex) pruneUnlisted(ctx context.Context, keys []meta.ObjKey) 
 // later write's, the logged removal carried out already on the data it named,
 // is removed only while the log still holds the removal after a few backoffs
 // (perhapsTaken), and never when it took the place of null data this replay
-// saw there once it had read the removal in the log, or is on a head without
-// the OLH the log is of (nullSeen).
+// saw there once it had read the removal in the log (nullSeen).
+//
+// Null data on a head that shows the logged removal as carried out is kept
+// (nullSeen.recorded), ahead of any tag the removal is held to. A removal of a
+// writer's own check is not judged so: a record may be of a replay that kept the
+// version, and left it to that check. The head is the
+// one the round has read: a replay that read the log before the record can come
+// to the removal after it, and one that waits can meet the record in a later
+// round. The removal compares the write tag of that head, so data that lands
+// after the read is not taken either.
 func (b *bucketOLHIndex) removeVersion(ctx context.Context, key meta.ObjKey, expectTag []byte, keepLocked, logged bool) error {
 	if err := b.ofName(key); err != nil {
 		return err
@@ -1564,6 +1584,15 @@ func (b *bucketOLHIndex) removeVersion(ctx context.Context, key meta.ObjKey, exp
 		}
 		if !st.Exists {
 			return fmt.Errorf("%w: the version has no head", op.ErrNoSuchKey)
+		}
+		if logged && key.Instance == "" && b.nullSeen.recorded(st) {
+			if storesNull(st) {
+				b.nullSeen.note(st)
+				return fmt.Errorf("%s: %w: %w", versionName(rec, key), errRemovalRecorded, errRemovalRelisted)
+			}
+			// The data is gone, by this removal or a later one, and the tag it
+			// was held to with it.
+			expectTag = nil
 		}
 		w := radosclient.NewWriteOp()
 		switch {

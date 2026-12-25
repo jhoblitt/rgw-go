@@ -186,8 +186,11 @@ func (b *bucketOLHIndex) nullDataTaken(ctx context.Context, key meta.ObjKey, st 
 }
 
 // takenRounds is how many backoffs a replay spends before it removes null data
-// another replay's removal may have left there (perhapsTaken), 17-35 ms: a
-// live replay is two ops from trimming the log once its removal has landed.
+// another replay's removal may have left there (perhapsTaken), 17-35 ms. A live
+// replay has the entry's completion, a GC enqueue and its head op between its
+// removal and the record of it, and mostly gets there in that time. One that
+// takes longer is taken for one that stopped, and the removal is carried out on
+// what the head holds by then (phase 2 Task V79).
 const takenRounds = 3
 
 // perhapsTaken reports whether the logged removal of null data still on the
@@ -197,9 +200,9 @@ const takenRounds = 3
 // never linked, as one a write made after the removal took the old one. The log
 // names the version and not its data, so only the removal's going from the log
 // tells, and the caller waits for that. It is no proof: a remover that stopped
-// before its head op leaves such a DEL, and a write that stopped before its
-// link such an entry. A prepare over an entry that is gone would also write a
-// placeholder a null write's link can land on.
+// before its head op, or is slow to send it, leaves such a DEL, and a write that
+// stopped before its link such an entry. A prepare over an entry that is gone
+// would also write a placeholder a null write's link can land on.
 func perhapsTaken(cmps []rgw.BIEntry) (bool, error) {
 	if len(cmps) == 0 {
 		return true, nil
@@ -218,20 +221,21 @@ func perhapsTaken(cmps []rgw.BIEntry) (bool, error) {
 // the removal's, in whichever round or pass of the replay it is met, and a
 // removal of it is logged under an op tag of its own.
 //
-// Nor is the data on a head without the OLH the log was read under: a removal
-// is logged while the head carries that OLH, which goes only with the whole
-// head, the data the removal names included.
+// The head may also record that the removal is over (recorded).
 type nullSeen struct {
 	data     map[string]*op.ObjectState
-	olh      string   // the tag of the OLH the page was read under, empty before the first
-	read     []string // the null removals of the page being applied
-	removing string   // the op tag of the removal under way
+	olh      string          // the tag of the OLH the page was read under, empty before the first
+	read     []string        // the null removals of the page being applied
+	removing rgw.OLHLogEntry // the removal under way
+	// ownRecorded says that the replay passed over a removal its own writer
+	// logged, since the head shows it as carried out (recorded).
+	ownRecorded bool
 }
 
 // page starts the apply of a page of the log that holds removals, read under
 // the OLH of head.
 func (n *nullSeen) page(head *op.ObjectState, removals []rgw.OLHLogEntry) {
-	n.olh, n.read, n.removing = headOLHTag(head), nil, ""
+	n.olh, n.read, n.removing = headOLHTag(head), nil, rgw.OLHLogEntry{}
 	for _, e := range removals {
 		if e.Key.Instance == "" {
 			n.read = append(n.read, e.OpTag)
@@ -241,12 +245,16 @@ func (n *nullSeen) page(head *op.ObjectState, removals []rgw.OLHLogEntry) {
 
 // replaced reports whether the null data of now, the head as read, took the
 // place of the data the removal under way was logged for: of data seen since
-// that removal was read, or of all that went with the page's OLH. It notes now
-// for each removal no data has been seen for.
+// that removal was read. It notes now for each removal no data has been seen for.
 func (n *nullSeen) replaced(now *op.ObjectState) bool {
-	if n.olh != "" && headOLHTag(now) != n.olh {
-		return true
-	}
+	n.note(now)
+	was := n.data[n.removing.OpTag]
+	return was != nil && otherNullData(was, now)
+}
+
+// note keeps the null data of now for each removal of the page that no data has
+// been seen for.
+func (n *nullSeen) note(now *op.ObjectState) {
 	if n.data == nil {
 		n.data = map[string]*op.ObjectState{}
 	}
@@ -255,8 +263,47 @@ func (n *nullSeen) replaced(now *op.ObjectState) bool {
 			n.data[tag] = now
 		}
 	}
-	was := n.data[n.removing]
-	return was != nil && otherNullData(was, now)
+}
+
+// recorded reports whether now, the head as read, shows the removal under way as
+// carried out.
+//
+// A head that has the OLH the log was read under does where it records the
+// removal. A replay's head op, after its removals, sets olh.ver to the last
+// epoch it read and takes the pending attr of each writer it read an entry of,
+// in one op (applyOLHLog). So the replay that wrote the record had taken the
+// data the removal was for, or left it on purpose, and null data beside the
+// record is no data of the removal's.
+//
+// A head that has another OLH, or none, counts as one that does. Mostly the old
+// OLH went with its whole head and the data there. That is no proof that the
+// removal is over: tagOLHHead gives a head another tag in place, data and all,
+// and the class's unlink compares no tag, so a removal can be logged once the
+// head is gone
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1896-L1929 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2043-L2076 at v20.2.4).
+// Keeping the data is safe all the same, since the pass does not end the
+// removal: its head op compares the tag that the log was read under and is
+// refused, and the replay reads the head and the log again (replayOLH). A
+// removal still logged under the head's new tag is judged there, by the record.
+// n.olh is empty before the first page, which tells nothing.
+//
+// Neither half of the record is enough alone. The class logs a removal that names
+// an old epoch below olh.ver, and starts a cleared name's entry again at epoch 2:
+// the writer's attr then says that it is owed. And an attr goes unreplayed once
+// it expires (expireOLHPending): the epoch then says so. A removal of the first
+// kind whose attr expired reads as recorded, and its version stays stored. No
+// delete of rgw-go's names an epoch, so it takes a radosgw's, or an entry that a
+// radosgw's clear left behind its head (healOLH).
+func (n *nullSeen) recorded(now *op.ObjectState) bool {
+	if headOLHTag(now) != n.olh {
+		return n.olh != ""
+	}
+	if n.removing.Epoch > olhVer(now) {
+		return false
+	}
+	_, pending := now.Attrs[meta.AttrOLHPendingPrefix+n.removing.OpTag]
+	return !pending
 }
 
 // otherNullData reports whether now, the null data on a key's head, is another

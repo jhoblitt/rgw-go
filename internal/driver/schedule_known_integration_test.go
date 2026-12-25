@@ -58,15 +58,15 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 		Expect(report.Kinds()).To(BeEmpty(), "%v", report)
 		Expect(report.Known()).To(Equal(known), "%v", report)
 	},
-		Entry("a replay takes a null write's data for a removal that is over, a GET's", map[string]int{"V68 " + writeLost: 1}, func(e *schedEnv) {
+		Entry("a replay takes a null write's data for a removal that is over, a GET's", map[string]int{}, func(e *schedEnv) {
 			e.suspended()
 			e.removedTwice(false, true)
 		}),
-		Entry("a replay takes a null write's data for a removal that is over, the DELETE's own", map[string]int{"V68 " + writeLost: 1}, func(e *schedEnv) {
+		Entry("a replay takes a null write's data for a removal that is over, the DELETE's own", map[string]int{}, func(e *schedEnv) {
 			e.suspended()
 			e.removedTwice(true, true)
 		}),
-		Entry("a replay takes a null write's data for a removal left in the log", map[string]int{"V68 " + writeLost: 1}, func(e *schedEnv) {
+		Entry("a replay takes a null write's data for a removal left in the log", map[string]int{}, func(e *schedEnv) {
 			e.suspended()
 			d := e.deletes(0, "D", meta.NullInstance)
 			schedReached(e.Until(d.Actor, cephsched.Sends(cephtap.Calls("bucket_trim_olh_log"))), "the DELETE's trim")

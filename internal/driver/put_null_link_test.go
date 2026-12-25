@@ -2664,6 +2664,12 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 		removesHead := func(o cephtap.Op) bool { return callsMethod(o.Steps(), "obj_remove") }
 		// trims takes a replay's trim of the OLH log.
 		trims := func(o cephtap.Op) bool { return callsMethod(o.Steps(), "bucket_trim_olh_log") }
+		// recordsRemoval takes a replay's head op, which records the removals it has
+		// carried out. A write's head keeps the OLH's attrs too.
+		recordsRemoval := func(o cephtap.Op) bool {
+			sets := cephtap.Step(func(x *radosclient.SetXattrStep) bool { return x.Name == meta.AttrOLHVer })
+			return sets(o) && !removesHead(o)
+		}
 		// onFirstWait runs fn in the first backoff any request waits; those fn
 		// waits itself run nothing.
 		onFirstWait := func(fn func()) {
@@ -3176,8 +3182,8 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
-		// Behind a removal whose DEL has completed and whose log entry is not
-		// trimmed yet, a write's entry shows no DEL: it does not exist until the
+		// Behind a removal whose DEL has completed and which no head op has
+		// recorded yet, a write's entry shows no DEL: it does not exist until the
 		// write's own completion, and then was never linked.
 		DescribeTable("waits for the log behind a removal whose DEL has completed",
 			func(ctx SpecContext, r denc.Release, linking bool) {
@@ -3187,7 +3193,7 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 				mustNullPut(ctx, "tag-old", "old")
 				s.SetRandForTest(uniqueRand())
 				logRemoval(ctx)
-				first := replayer(ctx, trims)
+				first := replayer(ctx, recordsRemoval)
 				step := addCompletion
 				if linking {
 					step = links
@@ -3240,14 +3246,14 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 					GinkgoHelper()
 					Eventually(at).WithTimeout(10*time.Second).Should(BeClosed(), what)
 				}
-				atTrim, trim := park(trims)
+				atRecord, record := park(recordsRemoval)
 				first := replayer(ctx, nullDelCompletion)
 				atAdd, add := park(addCompletion)
 				atLink, link := park(links)
 				wrote, finished := make(chan error, 1), make(chan struct{})
 				var wg sync.WaitGroup
 				atEnd(func() {
-					trim()
+					record()
 					add()
 					link()
 					wg.Wait()
@@ -3264,7 +3270,7 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 						defer close(finished)
 						first()
 					})
-					reached(atTrim, "the first replay at its trim")
+					reached(atRecord, "the first replay at its head op")
 				})
 				if after {
 					complete()
@@ -3284,7 +3290,7 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 						Expect(en.PendingMap).To(BeEmpty())
 						Expect(en.Flags&rgwcls.FlagVer).NotTo(BeZero(), "the entry reads as linked")
 					case 2:
-						trim()
+						record()
 						reached(finished, "the first replay done")
 					}
 					return nil
