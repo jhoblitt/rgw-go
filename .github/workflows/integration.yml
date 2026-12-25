@@ -9,9 +9,9 @@
 #
 # A cluster job holds a runner for half an hour, and the account runs 20 jobs
 # at once. So the jobs of static.yml, a few minutes each, come first and no
-# cluster starts unless they pass; the specs job holds at most three runners
-# (max-parallel), so a pull request has at most five clusters of this
-# workflow's at a time, and three pull requests leave room for the short jobs;
+# cluster starts unless they pass; the specs job holds at most six runners
+# (max-parallel), so a pull request has at most eight clusters of this
+# workflow's at a time, and two pull requests leave room for the short jobs;
 # and a new push cancels the run before it.
 #
 # The workflow always starts and its changes job decides whether the pull
@@ -33,7 +33,7 @@ permissions:
 # cluster each. Raise it when a part's specs take over 25 minutes, which the
 # integration job's summary tells. hack/checkcluster deals the specs out.
 env:
-  PARTS: 3
+  PARTS: 6
 
 # Keyed by event too, so that a dispatch never cancels a pull request's run.
 concurrency:
@@ -153,7 +153,7 @@ jobs:
     if: github.repository == 'jhoblitt/rgw-go' && needs.changes.outputs.run == 'true'
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 6
       matrix:
         part: ${{ fromJSON(needs.changes.outputs.parts) }}
         release: [squid, tentacle]
