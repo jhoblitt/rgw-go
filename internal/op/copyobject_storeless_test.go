@@ -16,10 +16,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/policy"
 )
 
-// copyMsg is check_storage_class's message for a copy onto itself.
-const copyMsg = "This copy request is illegal because it is trying to copy an object to itself without " +
-	"changing the object's metadata, storage class, website redirect location or encryption attributes."
-
 // putAttrs stores key in plain with data and attrs beside alice's ACL.
 func (f *writeFixture) putAttrs(ctx context.Context, key, data string, attrs map[string][]byte) {
 	GinkgoHelper()

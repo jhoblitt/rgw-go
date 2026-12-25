@@ -4,6 +4,7 @@ package op_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -33,6 +34,15 @@ func userPolicyAttr(stmts ...string) []byte {
 	e := denc.NewEncoder()
 	denc.EncodeMap(e, map[string]string{"p": doc}, (*denc.Encoder).String, (*denc.Encoder).String)
 	return e.Bytes()
+}
+
+// messageOf is the message an op error carries.
+func messageOf(err error) string {
+	e, ok := errors.AsType[*op.Error](err)
+	if !ok {
+		return ""
+	}
+	return e.Message
 }
 
 var _ = Describe("bucket ops", cephtest.CheckCluster, func() {

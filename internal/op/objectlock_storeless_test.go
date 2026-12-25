@@ -25,50 +25,6 @@ const msgForbiddenByLock = "forbidden by object lock"
 // its three re-checks.
 const lockedDeleteAttempts = 4
 
-// The retain-until dates the delete matrix tries, by how their whole second
-// relates to lockNow's, which falls on a whole second.
-var deleteUntilByRel = map[string]time.Time{
-	"a second in the past": lockNow.Add(-time.Second),
-	"now's own second":     lockNow.Add(400 * time.Millisecond),
-	"the next second":      lockNow.Add(time.Second),
-}
-
-// deleteLockMatrix is L1's VerifyDelete matrix as both deletes meet it:
-// every stored mode, retain-until second, bypass header, bypass permission
-// and legal hold, for DeleteObject and for a DeleteObjects key, with whether
-// the version is kept.
-func deleteLockMatrix() []TableEntry {
-	var entries []TableEntry
-	holds := []string{"", "OFF", "ON"}
-	for _, multi := range []bool{false, true} {
-		via := "DeleteObject"
-		if multi {
-			via = "DeleteObjects"
-		}
-		for _, mode := range []string{"GOVERNANCE", "COMPLIANCE"} {
-			for rel, until := range deleteUntilByRel {
-				for _, header := range []bool{false, true} {
-					for _, allowed := range []bool{false, true} {
-						for _, hold := range holds {
-							bypassed := mode == "GOVERNANCE" && header && allowed
-							locked := rel == "the next second" && !bypassed || hold == "ON"
-							name := fmt.Sprintf("%s, mode %s until %s, header %t, permission %t, legal hold %q", via, mode, rel, header, allowed, hold)
-							entries = append(entries, Entry(name, multi, mode, until, header, allowed, hold, locked))
-						}
-					}
-				}
-			}
-		}
-		for _, hold := range holds {
-			for _, header := range []bool{false, true} {
-				entries = append(entries, Entry(fmt.Sprintf("%s, no retention, header %t, legal hold %q", via, header, hold),
-					multi, "", time.Time{}, header, true, hold, hold == "ON"))
-			}
-		}
-	}
-	return entries
-}
-
 // staleInstances is a bucket store whose cache holds rec, as that of a gateway
 // that missed a change does.
 type staleInstances struct {

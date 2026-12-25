@@ -11,7 +11,6 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -19,53 +18,17 @@ import (
 )
 
 var _ = Describe("admin usage ops", func() {
-	const (
-		h1   = uint64(1790596800)
-		h2   = h1 + 3600
-		acct = "RGW00000000000000001"
-	)
 	var (
-		ctx   context.Context
-		store *memstore.Store
-		env   *op.Env
+		ctx context.Context
+		env *op.Env
 		// pages is what ShowUsage handed its sink, one entry per page, each
 		// copied when the page arrived, as the route renders it then.
 		pages [][]op.UsageRecord
 	)
-	put := func(user, bucket string, epoch uint64, cat string, ops uint64) {
-		store.AddUsage(op.UsageRecord{
-			Owner: user, Bucket: bucket, Epoch: epoch,
-			Categories: map[string]op.UsageData{cat: {BytesReceived: 10 * ops, Ops: ops, SuccessfulOps: ops}},
-		})
-	}
 	BeforeEach(func() {
 		ctx = context.Background()
 		pages = nil
-		if storeless.Current() {
-			store, env = nil, &op.Env{Metrics: op.NopMetrics{}}
-			return
-		}
-		pools := meta.NewZonePlacementInfo()
-		store = memstore.New(memstore.Config{Params: meta.ZoneParams{
-			Name: "z1", PlacementPools: map[string]meta.ZonePlacementInfo{"default-placement": pools},
-		}})
-		for _, b := range []struct {
-			name  string
-			owner meta.Owner
-		}{
-			{"plain", meta.UserOwner(meta.UserID{ID: "alice"})},
-			{"acctb", meta.AccountOwner(acct)},
-		} {
-			_, err := store.CreateBucket(ctx, op.CreateBucketParams{
-				Name: b.name, Owner: b.owner, Placement: meta.PlacementRule{Name: "default-placement"},
-			})
-			Expect(err).NotTo(HaveOccurred())
-		}
-		env = &op.Env{Zone: store, Users: store, Buckets: store, UsageReader: store, Metrics: op.NopMetrics{}}
-		put("alice", "plain", h1, "put_obj", 1)
-		put("alice", "plain", h2, "get_obj", 2)
-		put("alice", "other", h1, "put_obj", 3)
-		put("bob", "b", h2, "get_obj", 4)
+		env = &op.Env{Buckets: &opfakes.FakeBucketStore{}, Metrics: op.NopMetrics{}}
 	})
 	runAs := func(c context.Context, o op.Op, caps meta.Caps) error {
 		u := meta.NewUserInfo()

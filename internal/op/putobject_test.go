@@ -22,6 +22,33 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
+// opCase builds a write op and its request.
+type opCase func(f *writeFixture, instance string) (op.Op, *op.Request)
+
+func versionedPutACL(f *writeFixture, instance string) (op.Op, *op.Request) {
+	r := f.req(http.MethodPut, "plain", "small")
+	r.Object.Instance = instance
+	return &op.PutObjectACL{Build: func(p acl.Policy) (acl.Policy, error) { return p, nil }}, r
+}
+
+func versionedPutTags(f *writeFixture, instance string) (op.Op, *op.Request) {
+	r := f.req(http.MethodPut, "plain", "small")
+	r.Object.Instance = instance
+	return &op.PutObjectTagging{}, r
+}
+
+func versionedDelTags(f *writeFixture, instance string) (op.Op, *op.Request) {
+	r := f.req(http.MethodDelete, "plain", "small")
+	r.Object.Instance = instance
+	return &op.DeleteObjectTagging{}, r
+}
+
+// attrWriteOps are the object ACL and tagging writes, each building its
+// request for key small in plain, naming instance when it is not empty.
+var attrWriteOps = map[string]opCase{
+	"PutObjectACL": versionedPutACL, "PutObjectTagging": versionedPutTags, "DeleteObjectTagging": versionedDelTags,
+}
+
 var _ = Describe("PutObject", cephtest.CheckCluster, func() {
 	var f *writeFixture
 	BeforeEach(func(ctx SpecContext) { f = newWriteSite(ctx) })

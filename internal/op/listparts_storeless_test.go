@@ -9,10 +9,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/cksum"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -37,20 +35,6 @@ func withSSEC(algorithm string, key, md5Of []byte) func(*op.ListParts) {
 		sum := md5.Sum(md5Of) //nolint:gosec // SSE-C names its key by the key's MD5
 		o.SSECKey, o.SSECKeyMD5 = base64.StdEncoding.EncodeToString(key), base64.StdEncoding.EncodeToString(sum[:])
 	}
-}
-
-// brokenGrantsACL is an RGWAccessControlPolicy whose owner decodes and whose
-// grant list does not: two bytes where RGWAccessControlList::decode wants a
-// struct header. decode_policy reads the owner of it and nothing else
-// (entryOwner, internal/driver/attrs_test.go), while a decode of the whole
-// policy fails, as the authorizer's and ListParts' do. No S3 op writes one.
-func brokenGrantsACL(owner acl.Owner) []byte {
-	e := denc.NewEncoder()
-	f := e.BeginStruct(2, 2)
-	owner.Encode(e, denc.Squid)
-	e.Raw([]byte{0xff, 0xff})
-	e.EndStruct(f)
-	return e.Bytes()
 }
 
 // overHTTP is headers sent over a transport that is not secure.

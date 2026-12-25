@@ -65,6 +65,23 @@ func (s *partParams) PutPart(ctx context.Context, up *op.Upload, n int, body io.
 	return s.MultipartStore.PutPart(ctx, up, n, body, p)
 }
 
+// verdictAfter delivers data whole, with no error, and fails the Read after
+// it with err, as a single-chunk payload's verifier gives its verdict only
+// once the body has ended.
+type verdictAfter struct {
+	data []byte
+	err  error
+}
+
+func (v *verdictAfter) Read(p []byte) (int, error) {
+	if len(v.data) == 0 {
+		return 0, v.err
+	}
+	n := copy(p, v.data)
+	v.data = v.data[n:]
+	return n, nil
+}
+
 var _ = Describe("UploadPart", cephtest.CheckCluster, func() {
 	var (
 		f  *writeFixture

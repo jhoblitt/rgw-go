@@ -2,7 +2,6 @@ package op_test
 
 import (
 	"context"
-	"errors"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -15,15 +14,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
-
-// messageOf is the message an op error carries.
-func messageOf(err error) string {
-	e, ok := errors.AsType[*op.Error](err)
-	if !ok {
-		return ""
-	}
-	return e.Message
-}
 
 var _ = Describe("bucket ops", func() {
 	const (

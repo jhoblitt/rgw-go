@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/md5" //nolint:gosec // a Content-MD5 is an MD5
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -37,11 +36,6 @@ func payload(n int) []byte {
 		b[i] = byte(i % 251)
 	}
 	return b
-}
-
-func md5Hex(b []byte) string {
-	sum := md5.Sum(b) //nolint:gosec // an S3 ETag is an MD5
-	return hex.EncodeToString(sum[:])
 }
 
 // captureSink records what GetObject hands its sink.

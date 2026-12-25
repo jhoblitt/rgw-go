@@ -5,6 +5,8 @@ package op_test
 import (
 	"bytes"
 	"context"
+	"crypto/md5" //nolint:gosec // a Content-MD5 is an MD5
+	"encoding/hex"
 	"net/http"
 	"net/url"
 
@@ -22,6 +24,11 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
+
+func md5Hex(b []byte) string {
+	sum := md5.Sum(b) //nolint:gosec // an S3 ETag is an MD5
+	return hex.EncodeToString(sum[:])
+}
 
 var _ = Describe("GetObject", cephtest.CheckCluster, func() {
 	var (

@@ -137,7 +137,8 @@ var _ = Describe("bucket subresource ops", cephtest.CheckCluster, func() {
 		It("retries a write that loses a race and answers ConcurrentModification after the last, where radosgw answers success", func(ctx SpecContext) {
 			builds := 0
 			o := &op.PutBucketACL{Build: func(acl.Policy) (acl.Policy, error) { builds++; return publicRead(), nil }}
-			// rgw_op.cc:5925-5927 at v19.2.6 answers 0 with nothing stored.
+			// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5925-L5927 at v19.2.6
+			// answers 0 with nothing stored.
 			f.losesEveryRace(ctx, o, f.req(http.MethodPut, "plain", ""))
 			Expect(builds).To(Equal(1), "the body is read once")
 		})

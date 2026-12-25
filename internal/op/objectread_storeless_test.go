@@ -21,15 +21,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
-	"github.com/jhoblitt/rgw-go/internal/tags"
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
-
-func encodedTags(s tags.Set) []byte {
-	e := denc.NewEncoder()
-	s.Encode(e, denc.Squid)
-	return e.Bytes()
-}
 
 func encodedPolicy(p acl.Policy) []byte {
 	e := denc.NewEncoder()

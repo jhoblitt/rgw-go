@@ -3,12 +3,10 @@ package op_test
 import (
 	"context"
 	"net/http"
-	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -27,7 +25,7 @@ const (
 
 var _ = Describe("VersionForWrite", storeless.Spec, func() {
 	var f *writeFixture
-	BeforeEach(func(ctx SpecContext) { f = newWriteFixture(ctx, denc.Squid) })
+	BeforeEach(func() { f = newWriteUsers() })
 
 	// loaded is alice's request for k in plain, its flags set, naming
 	// instance, with the bucket as Init loads it.
@@ -82,73 +80,28 @@ var _ = Describe("ResponseVersionID", func() {
 })
 
 var _ = Describe("the writes that create a head on a versioned bucket", func() {
-	// writeFunc runs one of the writes as requester's request for k in
-	// plain, naming instance, and returns the key it handed its store and
-	// the version id it reported.
-	type writeFunc func(ctx context.Context, instance string) (meta.ObjKey, string, error)
 	var (
-		f         *writeFixture
-		stub      *opfakes.FakeObjectStore
-		mp        *opfakes.FakeMultipartStore
-		requester op.Identity
-		writes    map[string]writeFunc
+		f  *writeFixture
+		mp *opfakes.FakeMultipartStore
 	)
-	BeforeEach(func(ctx SpecContext) {
-		f = newWriteFixture(ctx, denc.Squid)
-		stub = &opfakes.FakeObjectStore{}
-		stub.PutObjectReturns(&op.PutResult{ETag: "e"}, nil)
-		stub.CopyObjectReturns(&op.PutResult{ETag: "e"}, nil)
-		stub.PrefetchObjectReturns(&op.ObjectState{
-			Exists: true, Key: meta.ObjKey{Name: "small"}, Size: 1,
-			Attrs: map[string][]byte{meta.AttrACL: f.aliceACL, meta.AttrETag: []byte("e")},
-		}, nil)
-		f.env.Objects = stub
+	BeforeEach(func() {
+		f = newFakeFixture()
 		mp = &opfakes.FakeMultipartStore{}
-		mp.CompleteStub = func(_ context.Context, up *op.Upload, _ []op.CompletePart) (*op.PutResult, error) {
-			return &op.PutResult{ETag: "e-1", Version: up.Key.Instance}, nil
-		}
 		f.env.Multipart = mp
-		requester = f.alice
-		writes = map[string]writeFunc{"PutObject": func(ctx context.Context, instance string) (meta.ObjKey, string, error) {
-			r := f.req(http.MethodPut, "plain", "k")
-			r.Object.Instance, r.Identity = instance, requester
-			o := &op.PutObject{Body: strings.NewReader("x"), Size: 1}
-			if err := op.Run(ctx, o, r); err != nil {
-				return meta.ObjKey{}, "", err
-			}
-			_, _, key, _, _ := stub.PutObjectArgsForCall(stub.PutObjectCallCount() - 1)
-			return key, o.VersionID, nil
-		}, "CopyObject": func(ctx context.Context, instance string) (meta.ObjKey, string, error) {
-			r := f.req(http.MethodPut, "plain", "k")
-			r.Object.Instance, r.Identity = instance, requester
-			o := f.copyOf("small")
-			if err := op.Run(ctx, o, r); err != nil {
-				return meta.ObjKey{}, "", err
-			}
-			_, _, _, key, _ := stub.CopyObjectArgsForCall(stub.CopyObjectCallCount() - 1)
-			return key, o.VersionID, nil
-		}, "CompleteMultipartUpload": func(ctx context.Context, instance string) (meta.ObjKey, string, error) {
-			r := f.bodyReq(http.MethodPost, "k", completeDoc(xmlPart("1", `"x"`)))
-			r.Object.Instance, r.Identity = instance, requester
-			o := &op.CompleteMultipart{UploadID: "2~u"}
-			if err := op.Run(ctx, o, r); err != nil {
-				return meta.ObjKey{}, "", err
-			}
-			_, up, _ := mp.CompleteArgsForCall(mp.CompleteCallCount() - 1)
-			return up.Key, o.VersionID, nil
-		}}
 	})
+	// complete is the version id that a completion of an upload of k reports.
+	complete := func(ctx context.Context) string {
+		GinkgoHelper()
+		o := &op.CompleteMultipart{UploadID: "2~u"}
+		Expect(op.Run(ctx, o, f.bodyReq(http.MethodPost, "k", completeDoc(xmlPart("1", `"x"`))))).To(Succeed())
+		return o.VersionID
+	}
 
 	It("report the version a completion's store answers with, which for a completion it finishes is the version that completion wrote", func(ctx SpecContext) {
-		f.setBucketFlags(ctx, flagsEnabled)
-		mp.CompleteStub = nil
+		f.rec.Info.Flags |= flagsEnabled
 		mp.CompleteReturns(&op.PutResult{ETag: "e-1", Version: "recorded"}, nil)
-		_, id, err := writes["CompleteMultipartUpload"](ctx, "")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(id).To(Equal("recorded"))
+		Expect(complete(ctx)).To(Equal("recorded"))
 		mp.CompleteReturns(&op.PutResult{ETag: "e-1"}, nil)
-		_, id, err = writes["CompleteMultipartUpload"](ctx, "")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(id).To(Equal("null"), "a recorded null version")
+		Expect(complete(ctx)).To(Equal("null"), "a recorded null version")
 	})
 })

@@ -6,24 +6,12 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
-
-// retentionDoc is a PutObjectRetention body in S3's namespace.
-func retentionDoc(mode, until string) string {
-	return `<Retention xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Mode>` + mode +
-		`</Mode><RetainUntilDate>` + until + `</RetainUntilDate></Retention>`
-}
-
-// legalHoldDoc is a PutObjectLegalHold body in S3's namespace.
-func legalHoldDoc(status string) string {
-	return `<LegalHold xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>` + status + `</Status></LegalHold>`
-}
 
 // retentionBytes is the retention as RGWObjectRetention::encode writes it.
 func retentionBytes(mode string, until time.Time) []byte {
@@ -41,20 +29,6 @@ func legalHoldBytes(status string) []byte {
 
 // day is midnight UTC of the day in 2030, for retain-until dates.
 func day(d int) time.Time { return time.Date(2030, 1, d, 0, 0, 0, 0, time.UTC) }
-
-// The specs' fixed values: the two versions of k they write, the current one,
-// named without an instance, and the noncurrent v1; retentions to
-// 2030-01-03; and the documents they send.
-var (
-	lockCurrent      = meta.ObjKey{Name: "k"}
-	lockNoncurrent   = meta.ObjKey{Name: "k", Instance: "v1"}
-	governanceTo3    = meta.ObjectRetention{Mode: "GOVERNANCE", RetainUntil: day(3)}
-	complianceTo3    = meta.ObjectRetention{Mode: "COMPLIANCE", RetainUntil: day(3)}
-	governanceTo1Doc = retentionDoc("GOVERNANCE", "2030-01-01T00:00:00Z")
-	legalHoldOnDoc   = legalHoldDoc("ON")
-	// bobWriteGrant is an object ACL's grant of WRITE to bob.
-	bobWriteGrant = acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermWrite}
-)
 
 var _ = Describe("object retention and legal hold ops", func() {
 	DescribeTable("is radosgw's op, authorized as its action under its op mask", storeless.Spec,

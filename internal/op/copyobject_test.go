@@ -76,6 +76,11 @@ func (f *writeFixture) opMaskRefusesSources(ctx context.Context, key string) (*o
 	return r, loaded, f.objectOps()
 }
 
+// copyMsg is check_storage_class's message for a copy onto itself.
+const copyMsg = "This copy request is illegal because it is trying to copy an object to itself without " +
+
+	"changing the object's metadata, storage class, website redirect location or encryption attributes."
+
 var _ = Describe("CopyObject", cephtest.CheckCluster, func() {
 	var f *writeFixture
 	BeforeEach(func(ctx SpecContext) {

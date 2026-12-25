@@ -18,6 +18,22 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
+func accountGetOp() op.Op {
+	return &op.GetAccountInfo{Params: op.AccountParams{ID: "RGW00000000000000001"}}
+}
+
+func accountRemoveOp() op.Op {
+	return &op.RemoveAccount{Params: op.AccountParams{ID: "RGW00000000000000001"}}
+}
+
+func accountCreateOp() op.Op {
+	return &op.CreateAccount{Params: op.AccountParams{ID: "RGW00000000000000002"}}
+}
+
+func accountModifyOp() op.Op {
+	return &op.ModifyAccount{Params: op.AccountParams{ID: "RGW00000000000000001", MaxUsers: new(int32(2))}}
+}
+
 var _ = Describe("admin account ops", cephtest.CheckCluster, func() {
 	const (
 		id1 = "RGW00000000000000001"

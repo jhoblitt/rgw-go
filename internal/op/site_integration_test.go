@@ -23,7 +23,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 )
 
-var _ settler = (*cephsite.Store)(nil)
+var _ fixtureStore = (*cephsite.Store)(nil)
 
 // newWriteSite is a writeFixture on a site of the spec's own on the run's
 // cluster, whose release is the store's.

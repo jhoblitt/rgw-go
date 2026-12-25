@@ -7,8 +7,6 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -16,30 +14,9 @@ import (
 )
 
 var _ = Describe("admin account ops", func() {
-	const (
-		id1 = "RGW00000000000000001"
-		id2 = "RGW00000000000000002"
-	)
-	var (
-		store *memstore.Store
-		env   *op.Env
-	)
-	newEnv := func(rel denc.Release) {
-		if storeless.Current() {
-			store, env = nil, &op.Env{Metrics: op.NopMetrics{}}
-			return
-		}
-		pools := meta.NewZonePlacementInfo()
-		pools.StorageClasses = meta.ZoneStorageClasses{meta.StorageClassStandard: {}}
-		store = memstore.New(memstore.Config{Release: rel, Params: meta.ZoneParams{
-			Name: "z1", PlacementPools: map[string]meta.ZonePlacementInfo{"default-placement": pools},
-		}})
-		env = &op.Env{
-			Zone: store, Users: store, Accounts: store, Buckets: store, Objects: store, Multipart: store,
-			Stats: store, BucketAdmin: store, Metadata: store, Usage: store, Metrics: op.NopMetrics{},
-		}
-	}
-	BeforeEach(func() { newEnv(denc.Squid) })
+	const id1 = "RGW00000000000000001"
+	var env *op.Env
+	BeforeEach(func() { env = &op.Env{Metrics: op.NopMetrics{}} })
 	runAs := func(ctx context.Context, o op.Op, caps meta.Caps) error {
 		u := meta.NewUserInfo()
 		u.UserID = meta.UserID{ID: "admin"}
@@ -92,19 +69,3 @@ var _ = Describe("admin account ops", func() {
 		})
 	})
 })
-
-func accountGetOp() op.Op {
-	return &op.GetAccountInfo{Params: op.AccountParams{ID: "RGW00000000000000001"}}
-}
-
-func accountRemoveOp() op.Op {
-	return &op.RemoveAccount{Params: op.AccountParams{ID: "RGW00000000000000001"}}
-}
-
-func accountCreateOp() op.Op {
-	return &op.CreateAccount{Params: op.AccountParams{ID: "RGW00000000000000002"}}
-}
-
-func accountModifyOp() op.Op {
-	return &op.ModifyAccount{Params: op.AccountParams{ID: "RGW00000000000000001", MaxUsers: new(int32(2))}}
-}

@@ -14,17 +14,15 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/memstore"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/tags"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
-// fixtureStore is the store of a writeFixture: a site's on a real cluster
-// (newWriteSite), or the one in memory for the specs that have not moved.
+// fixtureStore is the store of a writeFixture on a real cluster, a site's
+// (newWriteSite).
 type fixtureStore interface {
 	op.ZoneInfo
 	op.UserStore
@@ -36,10 +34,7 @@ type fixtureStore interface {
 	AddUser(info meta.UserInfo) *op.UserRecord
 	// Usage is what the code under test has logged.
 	Usage() []op.UsageEntry
-}
-
-// settler is a store that completes a write's index entry after its answer.
-type settler interface {
+	// Settle waits for the index entries of a write, which complete after its answer.
 	Settle(rec *op.BucketRecord, keys ...meta.ObjKey)
 }
 
@@ -65,28 +60,6 @@ type writeFixture struct {
 	rec      *op.BucketRecord
 	aliceACL []byte
 	raced    *race // what loseRaces armed last
-}
-
-// newWriteFixture is a writeFixture on a store in memory.
-func newWriteFixture(ctx context.Context, release denc.Release) *writeFixture {
-	GinkgoHelper()
-	f := newWriteUsers()
-	if !storeless.Current() {
-		f.fill(ctx, memstore.New(memstore.Config{Release: release, Now: smallMtime}))
-	}
-	return f
-}
-
-// newMPFixture is newWriteFixture with the store as the multipart store and
-// radosgw's part limit configured.
-func newMPFixture(ctx context.Context, release denc.Release) *writeFixture {
-	GinkgoHelper()
-	f := newWriteFixture(ctx, release)
-	if !storeless.Current() {
-		f.env.Multipart = f.store
-	}
-	f.conf["rgw_multipart_part_upload_limit"] = "10000"
-	return f
 }
 
 // newWriteUsers is a writeFixture without a store.
@@ -185,9 +158,7 @@ func (f *writeFixture) putObject(ctx context.Context, key meta.ObjKey, data []by
 	GinkgoHelper()
 	_, err := f.store.PutObject(ctx, f.rec, key, bytes.NewReader(data), op.PutParams{Size: int64(len(data)), Attrs: attrs})
 	Expect(err).NotTo(HaveOccurred())
-	if s, ok := f.store.(settler); ok {
-		s.Settle(f.rec, key)
-	}
+	f.store.Settle(f.rec, key)
 }
 
 // put stores key in plain with data and alice's ACL.

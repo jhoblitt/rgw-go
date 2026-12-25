@@ -20,15 +20,9 @@ var _ = Describe("the admin metadata section tables", func() {
 		ctx context.Context
 		env *op.Env
 	)
-	// open makes store a memstore of release rel holding the user leseb and
-	// her bucket test, the instance's key inst, and env over it.
-	open := func(rel denc.Release) {
-		GinkgoHelper()
-		env = &op.Env{Metrics: op.NopMetrics{}}
-	}
 	BeforeEach(func() {
 		ctx = context.Background()
-		open(denc.Squid)
+		env = &op.Env{Metrics: op.NopMetrics{}}
 	})
 	run := func(c context.Context, o op.Op) error {
 		u := meta.NewUserInfo()

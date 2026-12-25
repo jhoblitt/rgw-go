@@ -54,6 +54,12 @@ func (f *objectReadFixture) setAttrs(ctx context.Context, key string, set map[st
 	Expect(f.store.SetObjectAttrs(ctx, st, set, rm)).To(Succeed())
 }
 
+func encodedTags(s tags.Set) []byte {
+	e := denc.NewEncoder()
+	s.Encode(e, denc.Squid)
+	return e.Bytes()
+}
+
 var _ = Describe("GetObjectTagging", cephtest.CheckCluster, func() {
 	var f *objectReadFixture
 	BeforeEach(func(ctx SpecContext) { f = newObjectReadSite(ctx) })

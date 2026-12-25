@@ -22,6 +22,20 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
+// brokenGrantsACL is an RGWAccessControlPolicy whose owner decodes and whose
+// grant list does not: two bytes where RGWAccessControlList::decode wants a
+// struct header. decode_policy reads the owner of it and nothing else
+// (entryOwner, internal/driver/attrs_test.go), while a decode of the whole
+// policy fails, as the authorizer's and ListParts' do. No S3 op writes one.
+func brokenGrantsACL(owner acl.Owner) []byte {
+	e := denc.NewEncoder()
+	f := e.BeginStruct(2, 2)
+	owner.Encode(e, denc.Squid)
+	e.Raw([]byte{0xff, 0xff})
+	e.EndStruct(f)
+	return e.Bytes()
+}
+
 var _ = Describe("ListParts", cephtest.CheckCluster, func() {
 	var (
 		f  *writeFixture

@@ -142,7 +142,8 @@ var _ = Describe("ListObjects", cephtest.CheckCluster, func() {
 			func(p *op.ListObjectsParams) { p.Delimiter = "" },
 			func(p *op.ListObjectsParams) { p.Marker = "" },
 			// The null version's version-id-marker reaches the store as null,
-			// as rgw_rest_s3.cc:1758-1759 at v19.2.7 passes it to the class.
+			// as https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L1758-L1759
+			// passes it to the class.
 			func(p *op.ListObjectsParams) { p.MarkerInstance = "" },
 			func(p *op.ListObjectsParams) { p.ListVersions = false })
 		matter(&op.ListObjects{V2: true, Marker: "pm", RelistMarker: true, MaxKeys: "2", ListVersions: true},

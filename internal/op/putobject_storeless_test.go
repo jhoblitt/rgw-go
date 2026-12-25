@@ -26,11 +26,6 @@ func publicAccessAttr(b acl.PublicAccessBlock) []byte {
 	return e.Bytes()
 }
 
-// errReader fails its first Read with err.
-type errReader struct{ err error }
-
-func (r errReader) Read([]byte) (int, error) { return 0, r.err }
-
 // failingReader fails the spec when it is read.
 type failingReader struct{}
 
@@ -75,30 +70,3 @@ var _ = Describe("ErrMetadataNameTooLong", func() {
 		Expect(op.Errors()).NotTo(ContainElement(op.ErrMetadataNameTooLong), "it is no row of the S3 table")
 	})
 })
-
-// opCase builds a write op and its request.
-type opCase func(f *writeFixture, instance string) (op.Op, *op.Request)
-
-func versionedPutACL(f *writeFixture, instance string) (op.Op, *op.Request) {
-	r := f.req(http.MethodPut, "plain", "small")
-	r.Object.Instance = instance
-	return &op.PutObjectACL{Build: func(p acl.Policy) (acl.Policy, error) { return p, nil }}, r
-}
-
-func versionedPutTags(f *writeFixture, instance string) (op.Op, *op.Request) {
-	r := f.req(http.MethodPut, "plain", "small")
-	r.Object.Instance = instance
-	return &op.PutObjectTagging{}, r
-}
-
-func versionedDelTags(f *writeFixture, instance string) (op.Op, *op.Request) {
-	r := f.req(http.MethodDelete, "plain", "small")
-	r.Object.Instance = instance
-	return &op.DeleteObjectTagging{}, r
-}
-
-// attrWriteOps are the object ACL and tagging writes, each building its
-// request for key small in plain, naming instance when it is not empty.
-var attrWriteOps = map[string]opCase{
-	"PutObjectACL": versionedPutACL, "PutObjectTagging": versionedPutTags, "DeleteObjectTagging": versionedDelTags,
-}
