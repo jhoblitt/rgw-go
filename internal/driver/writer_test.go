@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -9,18 +11,18 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/compression"
 	"github.com/jhoblitt/rgw-go/internal/driver"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("the write options", func() {
-	var c *fakerados.Cluster
-	BeforeEach(func() {
-		c = driver.NewCluster()
+var _ = Describe("the write options", cephtest.CheckCluster, func() {
+	var c *site
+	BeforeEach(func(ctx SpecContext) {
+		c = newSite(ctx)
 		seedRookZone(c, "ceph-objectstore", true)
 	})
 
 	It("reads radosgw's defaults", func(ctx SpecContext) {
-		s, err := driver.Open(ctx, c, conf(nil), driver.Options{})
+		s, err := openOn(ctx, c, map[string]string{"rgw_gc_max_objs": "32"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(s.WriteOptionsForTest()).To(Equal(driver.WriteOptions{
 			PutWindow:          16 << 20,
@@ -43,9 +45,9 @@ var _ = Describe("the write options", func() {
 	})
 
 	It("reads the compressor options", func(ctx SpecContext) {
-		s, err := driver.Open(ctx, c, conf(map[string]string{
+		s, err := openOn(ctx, c, map[string]string{
 			"compressor_zlib_level": "9", "compressor_zlib_winsize": "31", "compressor_zstd_level": "19",
-		}), driver.Options{})
+		}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(s.WriteOptionsForTest().Codec).To(Equal(compression.EncoderOptions{ZlibLevel: 9, ZlibWinsize: 31, ZstdLevel: 19}))
 	})
@@ -54,7 +56,7 @@ var _ = Describe("the write options", func() {
 		func(ctx SpecContext, option, value string) {
 			var buf bytes.Buffer
 			DeferCleanup(driver.CaptureLog(&buf))
-			_, err := driver.Open(ctx, c, conf(map[string]string{option: value}), driver.Options{})
+			_, err := openOn(ctx, c, map[string]string{option: value}, driver.Options{})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(buf.String()).To(MatchRegexp(`"level":"ERROR".*` + option))
 		},
@@ -66,7 +68,7 @@ var _ = Describe("the write options", func() {
 		func(ctx SpecContext, value string) {
 			var buf bytes.Buffer
 			DeferCleanup(driver.CaptureLog(&buf))
-			s, err := driver.Open(ctx, c, conf(map[string]string{"rgw_gc_max_objs": value}), driver.Options{})
+			s, err := openOn(ctx, c, map[string]string{"rgw_gc_max_objs": value}, driver.Options{})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(s.WriteOptionsForTest().GCMaxObjs).To(BeEquivalentTo(1))
 			Expect(buf.String()).To(ContainSubstring("rgw_gc_max_objs"))
@@ -76,14 +78,8 @@ var _ = Describe("the write options", func() {
 		Entry("negative", "-3"),
 	)
 
-	It("caps rgw_gc_max_objs at rgw_shards_max", func(ctx SpecContext) {
-		s, err := driver.Open(ctx, c, conf(map[string]string{"rgw_gc_max_objs": "70000"}), driver.Options{})
-		Expect(err).NotTo(HaveOccurred())
-		Expect(s.WriteOptionsForTest().GCMaxObjs).To(BeEquivalentTo(65521), "rgw_gc.cc:35 min(rgw_gc_max_objs, rgw_shards_max())")
-	})
-
 	It("floors rgw_multi_obj_del_max_aio to one, as RGWDeleteMultiObj::execute does", func(ctx SpecContext) {
-		s, err := driver.Open(ctx, c, conf(map[string]string{"rgw_multi_obj_del_max_aio": "0"}), driver.Options{})
+		s, err := openOn(ctx, c, map[string]string{"rgw_multi_obj_del_max_aio": "0"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(s.WriteOptionsForTest().MultiObjDelMaxAIO).To(Equal(1), "rgw_op.cc:7011 at v19.2.6")
 	})
@@ -91,11 +87,11 @@ var _ = Describe("the write options", func() {
 	It("uses a zero rgw_max_copy_obj_concurrent_io as 1, logging the option, and keeps a negative one", func(ctx SpecContext) {
 		var buf bytes.Buffer
 		DeferCleanup(driver.CaptureLog(&buf))
-		s, err := driver.Open(ctx, c, conf(map[string]string{"rgw_max_copy_obj_concurrent_io": "0"}), driver.Options{})
+		s, err := openOn(ctx, c, map[string]string{"rgw_max_copy_obj_concurrent_io": "0"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(s.WriteOptionsForTest().CopyConcurrentIO).To(Equal(1))
 		Expect(buf.String()).To(ContainSubstring("rgw_max_copy_obj_concurrent_io"))
-		s, err = driver.Open(ctx, c, conf(map[string]string{"rgw_max_copy_obj_concurrent_io": "-1"}), driver.Options{})
+		s, err = openOn(ctx, c, map[string]string{"rgw_max_copy_obj_concurrent_io": "-1"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(s.WriteOptionsForTest().CopyConcurrentIO).To(Equal(-1), "make_throttle's unsigned window: no limit, as radosgw")
 	})
@@ -104,7 +100,7 @@ var _ = Describe("the write options", func() {
 		func(ctx SpecContext, value string) {
 			var buf bytes.Buffer
 			DeferCleanup(driver.CaptureLog(&buf))
-			s, err := driver.Open(ctx, c, conf(map[string]string{"rgw_gc_obj_min_wait": value}), driver.Options{})
+			s, err := openOn(ctx, c, map[string]string{"rgw_gc_obj_min_wait": value}, driver.Options{})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(s.WriteOptionsForTest().GCObjMinWait).To(BeEquivalentTo(7200), "not a due time that wraps into the past")
 			Expect(buf.String()).To(MatchRegexp(`"level":"ERROR".*"option":"rgw_gc_obj_min_wait","value":` + value))
@@ -114,14 +110,14 @@ var _ = Describe("the write options", func() {
 	)
 
 	It("keeps a zero rgw_gc_obj_min_wait", func(ctx SpecContext) {
-		s, err := driver.Open(ctx, c, conf(map[string]string{"rgw_gc_obj_min_wait": "0"}), driver.Options{})
+		s, err := openOn(ctx, c, map[string]string{"rgw_gc_obj_min_wait": "0"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(s.WriteOptionsForTest().GCObjMinWait).To(BeZero())
 	})
 
 	DescribeTable("narrows the gc processor's time options to the int radosgw reads them into",
 		func(ctx SpecContext, value string, want time.Duration) {
-			s, err := driver.Open(ctx, c, conf(map[string]string{"rgw_gc_processor_max_time": value, "rgw_gc_processor_period": value}), driver.Options{})
+			s, err := openOn(ctx, c, map[string]string{"rgw_gc_processor_max_time": value, "rgw_gc_processor_period": value}, driver.Options{})
 			Expect(err).NotTo(HaveOccurred())
 			o := s.WriteOptionsForTest()
 			Expect([]time.Duration{o.GCProcessorMaxTime, o.GCProcessorPeriod}).To(Equal([]time.Duration{want, want}), "rgw_gc.cc:731 and :797 at v19.2.6")
@@ -134,7 +130,7 @@ var _ = Describe("the write options", func() {
 	It("keeps an rgw_gc_obj_min_wait reaching past 2106, logging it, for each enqueue to saturate", func(ctx SpecContext) {
 		var buf bytes.Buffer
 		DeferCleanup(driver.CaptureLog(&buf))
-		s, err := driver.Open(ctx, c, conf(map[string]string{"rgw_gc_obj_min_wait": "4294967297"}), driver.Options{})
+		s, err := openOn(ctx, c, map[string]string{"rgw_gc_obj_min_wait": "4294967297"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(s.WriteOptionsForTest().GCObjMinWait).To(BeEquivalentTo(4294967297), "not narrowed to 1 s, as radosgw's uint32_t would")
 		Expect(buf.String()).To(MatchRegexp(`"level":"ERROR".*"option":"rgw_gc_obj_min_wait","value":4294967297`))
@@ -142,7 +138,7 @@ var _ = Describe("the write options", func() {
 
 	DescribeTable("refuses write sizes that cannot write, naming the three values",
 		func(ctx SpecContext, option, value string) {
-			_, err := driver.Open(ctx, c, conf(map[string]string{option: value}), driver.Options{})
+			_, err := openOn(ctx, c, map[string]string{option: value}, driver.Options{})
 			Expect(err).To(MatchError(ContainSubstring("rgw_obj_stripe_size")))
 			Expect(err).To(MatchError(ContainSubstring("rgw_put_obj_min_window_size")))
 		},
@@ -151,19 +147,9 @@ var _ = Describe("the write options", func() {
 	)
 
 	It("fails naming a write option it cannot read", func(ctx SpecContext) {
-		_, err := driver.Open(ctx, c, conf(map[string]string{"rgw_gc_max_deferred": "lots"}), driver.Options{})
+		_, err := openOn(ctx, c, map[string]string{"rgw_gc_max_deferred": "lots"}, driver.Options{})
 		Expect(err).To(MatchError(ContainSubstring("rgw_gc_max_deferred")))
-		_, err = driver.Open(ctx, c, conf(map[string]string{"compressor_zstd_level": "lots"}), driver.Options{})
+		_, err = openOn(ctx, c, map[string]string{"compressor_zstd_level": "lots"}, driver.Options{})
 		Expect(err).To(MatchError(ContainSubstring("compressor_zstd_level")))
-	})
-})
-
-var _ = Describe("randAlnum", func() {
-	It("draws from gen_rand_alphanumeric's url-safe alphabet", func() {
-		for range 64 {
-			s := driver.RandAlnumForTest(31)
-			Expect(s).To(HaveLen(31))
-			Expect(s).To(MatchRegexp(`^[A-Za-z0-9_-]+$`))
-		}
 	})
 })

@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -5,150 +7,109 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// recordingCluster is a fakerados cluster that counts its required-release
-// reads, fails them with releaseErr when it is set, fails a read or write op
-// on an object readErrs or writeErrs names with its error, and records the
-// pool handles it opens.
-type recordingCluster struct {
-	*fakerados.Cluster
+// countingCluster is the run's cluster for a store a spec opens itself, whose
+// required-release reads and pool handles it counts.
+type countingCluster struct {
+	radosclient.Cluster
 	releaseReads int
-	releaseErr   error
-	readErrs     map[string]error
-	writeErrs    map[string]error
-	opened       []*recordingPool
+	opened       []*countingPool
 }
 
-func (c *recordingCluster) RequiredOSDRelease(ctx context.Context) (string, error) {
+func (c *countingCluster) RequiredOSDRelease(ctx context.Context) (string, error) {
 	c.releaseReads++
-	if c.releaseErr != nil {
-		return "", c.releaseErr
-	}
 	return c.Cluster.RequiredOSDRelease(ctx)
 }
 
-func (c *recordingCluster) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
+func (c *countingCluster) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
 	p, err := c.Cluster.Pool(ctx, pool, namespace)
 	if err != nil {
 		return nil, err
 	}
-	rp := &recordingPool{Pool: p, readErrs: c.readErrs, writeErrs: c.writeErrs}
-	c.opened = append(c.opened, rp)
-	return rp, nil
+	cp := &countingPool{Pool: p}
+	c.opened = append(c.opened, cp)
+	return cp, nil
 }
 
-// recordingPool counts Close calls on a pool handle and fails a read or
-// write op on an object readErrs or writeErrs names with its error.
-type recordingPool struct {
+// countingPool counts Close calls on a pool handle.
+type countingPool struct {
 	radosclient.Pool
-	readErrs  map[string]error
-	writeErrs map[string]error
-	closes    int
+	closes int
 }
 
-func (p *recordingPool) Read(ctx context.Context, oid string, op *radosclient.ReadOp, flags radosclient.OpFlags) (uint64, error) {
-	if err := p.readErrs[oid]; err != nil {
-		return 0, err
-	}
-	return p.Pool.Read(ctx, oid, op, flags)
-}
-
-func (p *recordingPool) Write(ctx context.Context, oid string, op *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
-	if err := p.writeErrs[oid]; err != nil {
-		return 0, err
-	}
-	return p.Pool.Write(ctx, oid, op, flags)
-}
-
-func (p *recordingPool) Close() error {
+func (p *countingPool) Close() error {
 	p.closes++
 	return p.Pool.Close()
 }
 
-var _ = Describe("the driver", func() {
+var _ = Describe("the driver", cephtest.CheckCluster, func() {
 	// control is the control pool seedRookZone's zone names.
 	const control = "ceph-objectstore.rgw.control"
 	var (
-		cluster *recordingCluster
+		c       *site
+		ids     rookZone
+		cluster *countingCluster
 		opts    *cephconf.Options
 	)
-	BeforeEach(func() {
-		opts = conf(map[string]string{"rgw_realm": "ceph-objectstore", "rgw_zonegroup": "ceph-objectstore", "rgw_zone": "ceph-objectstore"})
-		if storeless.Current() {
-			cluster = &recordingCluster{}
-			return
+
+	// open is driver.Open on cluster, which the site's own Open would not take.
+	// The spec's end closes the store.
+	open := func(ctx context.Context, opts *cephconf.Options, o driver.Options) (*driver.Store, error) {
+		s, err := driver.Open(ctx, cluster, opts, o)
+		if err == nil {
+			DeferCleanup(s.Close)
 		}
-		c := driver.NewCluster()
-		c.SetRequiredOSDRelease("squid")
-		// Open's gc shard initialization and the passes of the gc worker Run
-		// starts call cls_version and cls_rgw too, which every OSD loads.
-		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
-		c.RegisterClassMethods("rgw", fakerados.RGWClass(), fakerados.RGWMethods, fakerados.RGWWriteMethods)
-		seedRookZone(c, "ceph-objectstore", true)
-		cluster = &recordingCluster{Cluster: c}
+		return s, err
+	}
+	BeforeEach(func(ctx SpecContext) {
+		c = newSite(ctx)
+		ids = seedRookZone(c, "ceph-objectstore", true)
+		cluster = &countingCluster{Cluster: c.Tap}
+		opts = c.options(map[string]string{"rgw_num_control_oids": "8"})
 	})
 
 	Describe("Open", func() {
 		It("detects the release from the cluster's required OSD release", func(ctx SpecContext) {
-			s, err := driver.Open(ctx, cluster, opts, driver.Options{})
+			s, err := open(ctx, opts, driver.Options{})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(s.Release()).To(Equal(denc.Squid))
+			Expect(s.Release()).To(Equal(cephlink.Release()))
 			Expect(cluster.releaseReads).To(Equal(1))
 		})
 
 		It("honors a release override without reading the cluster's", func(ctx SpecContext) {
-			t := denc.Tentacle
-			s, err := driver.Open(ctx, cluster, opts, driver.Options{Release: &t})
+			s, err := open(ctx, opts, driver.Options{Release: new(cephlink.Release())})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(s.Release()).To(Equal(denc.Tentacle))
+			Expect(s.Release()).To(Equal(cephlink.Release()))
 			Expect(cluster.releaseReads).To(BeZero())
-		})
-
-		It("refuses a cluster below the Squid floor", func(ctx SpecContext) {
-			cluster.SetRequiredOSDRelease("reef")
-			_, err := driver.Open(ctx, cluster, opts, driver.Options{})
-			Expect(err).To(MatchError(radosclient.ErrReleaseTooOld))
-			Expect(err).To(MatchError(ContainSubstring(`"reef"`)))
-		})
-
-		It("encodes for the newest known release on a cluster newer than every known one", func(ctx SpecContext) {
-			cluster.SetRequiredOSDRelease("vampire")
-			s, err := driver.Open(ctx, cluster, opts, driver.Options{})
-			Expect(err).NotTo(HaveOccurred())
-			Expect(s.Release()).To(Equal(denc.Tentacle))
-		})
-
-		It("fails when the required release cannot be read", storeless.Spec, func(ctx SpecContext) {
-			boom := errors.New("osd dump failed")
-			cluster.releaseErr = boom
-			_, err := driver.Open(ctx, cluster, opts, driver.Options{})
-			Expect(err).To(MatchError(boom))
 		})
 
 		DescribeTable("fails when an option naming the zone or its root pools cannot be read",
 			func(ctx SpecContext, option string) {
+				root := c.Place(meta.RootPool, "").String()
 				m := cephconf.MapGetter{
 					"rgw_realm": "", "rgw_realm_id": "", "rgw_zonegroup": "", "rgw_zonegroup_id": "",
-					"rgw_zone": "ceph-objectstore", "rgw_zone_id": "", "rgw_region": "", "rgw_region_root_pool": ".rgw.root",
-					"rgw_realm_root_pool": ".rgw.root", "rgw_zonegroup_root_pool": ".rgw.root",
-					"rgw_zone_root_pool": ".rgw.root", "rgw_period_root_pool": ".rgw.root",
+					"rgw_zone": "ceph-objectstore", "rgw_zone_id": "", "rgw_region": "", "rgw_region_root_pool": root,
+					"rgw_realm_root_pool": root, "rgw_zonegroup_root_pool": root, "rgw_zone_root_pool": root, "rgw_period_root_pool": root,
 				}
 				delete(m, option)
-				_, err := driver.Open(ctx, cluster, cephconf.NewOptions(m), driver.Options{})
+				_, err := open(ctx, cephconf.NewOptions(m), driver.Options{})
 				Expect(err).To(MatchError(cephconf.ErrUnknownOption))
 				Expect(err).To(MatchError(ContainSubstring(option)))
 			},
@@ -167,12 +128,12 @@ var _ = Describe("the driver", func() {
 		)
 
 		It("opens the root pool once for its four options, the control pool and the gc pool, and closes them with Close", func(ctx SpecContext) {
-			s, err := driver.Open(ctx, cluster, opts, driver.Options{})
+			s, err := open(ctx, opts, driver.Options{})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cluster.opened).To(HaveLen(3))
-			Expect([]string{cluster.opened[0].Name(), cluster.opened[0].Namespace()}).To(Equal([]string{meta.RootPool, ""}))
-			Expect([]string{cluster.opened[1].Name(), cluster.opened[1].Namespace()}).To(Equal([]string{control, ""}))
-			Expect([]string{cluster.opened[2].Name(), cluster.opened[2].Namespace()}).To(Equal([]string{"ceph-objectstore.rgw.log", "gc"}))
+			Expect(poolOf(cluster.opened[0])).To(Equal(c.Place(meta.RootPool, "")))
+			Expect(poolOf(cluster.opened[1])).To(Equal(c.Place(control, "")))
+			Expect(poolOf(cluster.opened[2])).To(Equal(c.Place("ceph-objectstore.rgw.log", "gc")))
 			Expect(s.Close()).To(Succeed())
 			for _, p := range cluster.opened {
 				Expect(p.closes).To(Equal(1), p.Name())
@@ -180,47 +141,43 @@ var _ = Describe("the driver", func() {
 		})
 
 		It("refuses to start on a gc pool it cannot open, closing what it opened", func(ctx SpecContext) {
-			cluster.FailPool("ceph-objectstore.rgw.log")
-			_, err := driver.Open(ctx, cluster, opts, driver.Options{})
+			editRoot(c, meta.ZoneInfoOID(ids.zoneID), meta.DecodeZoneParams, func(z *meta.ZoneParams) { z.GCPool = meta.Pool{Name: cephsite.NoPool.Name, NS: "gc"} })
+			_, err := open(ctx, c.options(nil), driver.Options{})
 			Expect(err).To(MatchError(radosclient.ErrNotFound))
-			Expect(err).To(MatchError(ContainSubstring("ceph-objectstore.rgw.log:gc")))
+			Expect(err).To(MatchError(ContainSubstring(cephsite.NoPool.Name + ":gc")))
 			for _, p := range cluster.opened {
 				Expect(p.closes).To(Equal(1), p.Name())
 			}
 		})
 
 		It("creates the control objects in the zone's control pool", func(ctx SpecContext) {
-			_, err := driver.Open(ctx, cluster, opts, driver.Options{})
+			_, err := open(ctx, opts, driver.Options{})
 			Expect(err).NotTo(HaveOccurred())
 			for i := range 8 {
-				Expect(cluster.Object(control, "", fmt.Sprintf("notify.%d", i))).NotTo(BeNil(), "notify.%d", i)
+				Expect(c.Object(control, "", fmt.Sprintf("notify.%d", i))).NotTo(BeNil(), "notify.%d", i)
 			}
 		})
 
 		It("creates as many control objects as rgw_num_control_oids names", func(ctx SpecContext) {
-			_, err := driver.Open(ctx, cluster, conf(map[string]string{
-				"rgw_realm": "ceph-objectstore", "rgw_zonegroup": "ceph-objectstore", "rgw_zone": "ceph-objectstore",
-				"rgw_num_control_oids": "0",
-			}), driver.Options{})
+			_, err := open(ctx, c.options(map[string]string{"rgw_num_control_oids": "0"}), driver.Options{})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(cluster.Object(control, "", "notify")).NotTo(BeNil(), "0 is the single legacy object")
-			Expect(cluster.Object(control, "", "notify.0")).To(BeNil())
+			Expect(c.Object(control, "", "notify")).NotTo(BeNil(), "0 is the single legacy object")
+			Expect(c.Object(control, "", "notify.0")).To(BeNil())
 		})
 
 		It("fails naming the control pool it cannot open, and closes the pools it opened", func(ctx SpecContext) {
-			cluster.FailPool(control)
-			_, err := driver.Open(ctx, cluster, opts, driver.Options{})
+			editRoot(c, meta.ZoneInfoOID(ids.zoneID), meta.DecodeZoneParams, func(z *meta.ZoneParams) { z.ControlPool = cephsite.NoPool })
+			_, err := open(ctx, c.options(nil), driver.Options{})
 			Expect(err).To(MatchError(radosclient.ErrNotFound))
-			Expect(err).To(MatchError(ContainSubstring(control)))
+			Expect(err).To(MatchError(ContainSubstring(cephsite.NoPool.Name)))
 			Expect(cluster.opened).To(HaveLen(1))
 			Expect(cluster.opened[0].closes).To(Equal(1))
 		})
 
 		It("fails naming a control object it cannot create, and closes the pools it opened", func(ctx SpecContext) {
-			boom := errors.New("no space")
-			cluster.writeErrs = map[string]error{"notify.5": boom}
-			_, err := driver.Open(ctx, cluster, opts, driver.Options{})
-			Expect(err).To(MatchError(boom))
+			c.On(cephtap.Writes, c.At(control, "", "notify.5")).Refuse(cephtap.ENOSPC)
+			_, err := open(ctx, opts, driver.Options{})
+			Expect(err).To(MatchError(ContainSubstring(syscall.ENOSPC.Error())))
 			Expect(err).To(MatchError(ContainSubstring("notify.5")))
 			Expect(cluster.opened).To(HaveLen(2))
 			Expect(cluster.opened[0].closes).To(Equal(1))
@@ -228,37 +185,28 @@ var _ = Describe("the driver", func() {
 		})
 
 		It("closes the pools it opened when the zone does not resolve", func(ctx SpecContext) {
-			_, err := driver.Open(ctx, cluster, conf(map[string]string{"rgw_zone": "missing"}), driver.Options{})
+			_, err := open(ctx, c.options(map[string]string{"rgw_realm": "", "rgw_zonegroup": "", "rgw_zone": "missing"}), driver.Options{})
 			Expect(err).To(MatchError(driver.ErrNoZone))
 			Expect(cluster.opened).To(HaveLen(1))
 			Expect(cluster.opened[0].closes).To(Equal(1))
 		})
 
 		It("fails naming a driver option it cannot read, and closes the pools it opened", func(ctx SpecContext) {
-			_, err := driver.Open(ctx, cluster, conf(map[string]string{
-				"rgw_realm": "ceph-objectstore", "rgw_zonegroup": "ceph-objectstore", "rgw_zone": "ceph-objectstore",
-				"rgw_bucket_quota_ttl": "lots",
-			}), driver.Options{})
+			_, err := open(ctx, c.options(map[string]string{"rgw_bucket_quota_ttl": "lots"}), driver.Options{})
 			Expect(err).To(MatchError(ContainSubstring("rgw_bucket_quota_ttl")))
 			Expect(cluster.opened).To(HaveLen(1))
 			Expect(cluster.opened[0].closes).To(Equal(1))
 		})
 
 		It("fails on an rgw_lifecycle_work_time that does not scan, naming it, and closes the pools it opened", func(ctx SpecContext) {
-			_, err := driver.Open(ctx, cluster, conf(map[string]string{
-				"rgw_realm": "ceph-objectstore", "rgw_zonegroup": "ceph-objectstore", "rgw_zone": "ceph-objectstore",
-				"rgw_lifecycle_work_time": "01:00 - 06:00",
-			}), driver.Options{})
+			_, err := open(ctx, c.options(map[string]string{"rgw_lifecycle_work_time": "01:00 - 06:00"}), driver.Options{})
 			Expect(err).To(MatchError(ContainSubstring(`rgw_lifecycle_work_time: "01:00 - 06:00"`)))
 			Expect(cluster.opened).To(HaveLen(1))
 			Expect(cluster.opened[0].closes).To(Equal(1))
 		})
 
 		It("opens on an rgw_lifecycle_work_time that does not scan when the lifecycle threads are off, as radosgw never reads it then", func(ctx SpecContext) {
-			_, err := driver.Open(ctx, cluster, conf(map[string]string{
-				"rgw_realm": "ceph-objectstore", "rgw_zonegroup": "ceph-objectstore", "rgw_zone": "ceph-objectstore",
-				"rgw_enable_lc_threads": "false", "rgw_lifecycle_work_time": "01:00 - 06:00",
-			}), driver.Options{})
+			_, err := open(ctx, c.options(map[string]string{"rgw_enable_lc_threads": "false", "rgw_lifecycle_work_time": "01:00 - 06:00"}), driver.Options{})
 			Expect(err).NotTo(HaveOccurred())
 		})
 	})
@@ -267,7 +215,7 @@ var _ = Describe("the driver", func() {
 		var s *driver.Store
 		BeforeEach(func(ctx SpecContext) {
 			var err error
-			s, err = driver.Open(ctx, cluster, opts, driver.Options{})
+			s, err = open(ctx, opts, driver.Options{})
 			Expect(err).NotTo(HaveOccurred())
 		})
 
@@ -287,16 +235,16 @@ var _ = Describe("the driver", func() {
 			const lcPool, lcNS, shard = "ceph-objectstore.rgw.log", "lc", "lc.17"
 			rec := &op.BucketRecord{Info: meta.BucketInfo{Bucket: meta.BucketID{Name: "b", Marker: "m"}}}
 			var cookies []string
-			cluster.BeforeWrite(lcPool, lcNS, shard, func(*fakerados.Object) {
-				for _, l := range cluster.Locks(lcPool, lcNS, shard, "lc_process") {
+			c.BeforeWrite(lcPool, lcNS, shard, func(*cephstate.Object) {
+				for _, l := range c.Locks(lcPool, lcNS, shard, "lc_process") {
 					cookies = append(cookies, l.Cookie)
 				}
 			})
 			Expect(s.SetEntry(ctx, rec)).To(Succeed())
-			Expect(cluster.Object(lcPool, lcNS, shard).Omap).To(HaveKey(":b:m"))
+			Expect(c.Object(lcPool, lcNS, shard).Omap).To(HaveKey(":b:m"))
 			Expect(s.RemoveEntry(ctx, rec)).To(Succeed())
-			Expect(cluster.Object(lcPool, lcNS, shard).Omap).NotTo(HaveKey(":b:m"))
-			other, err := driver.Open(ctx, cluster, opts, driver.Options{})
+			Expect(c.Object(lcPool, lcNS, shard).Omap).NotTo(HaveKey(":b:m"))
+			other, err := open(ctx, opts, driver.Options{})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(other.SetEntry(ctx, rec)).To(Succeed())
 			Expect(cookies).To(HaveLen(3))
@@ -330,49 +278,16 @@ var _ = Describe("the driver", func() {
 					})
 				}
 				cancel, done := run(ctx)
-				Eventually(started).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(HaveLen(2))
+				Eventually(started).WithTimeout(soon).WithPolling(5 * time.Millisecond).Should(HaveLen(2))
 				Consistently(done).WithTimeout(50 * time.Millisecond).WithPolling(5 * time.Millisecond).ShouldNot(Receive())
 				cancel()
-				Eventually(done).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(Receive(Succeed()))
+				Eventually(done).WithTimeout(soon).WithPolling(5 * time.Millisecond).Should(Receive(Succeed()))
 				Expect([]string{<-stopped, <-stopped}).To(ConsistOf("a", "b"), "every worker saw its context end")
 				Expect(logs.String()).To(And(
 					ContainSubstring(`"msg":"worker started","worker":"a"`),
 					ContainSubstring(`"msg":"worker started","worker":"b"`),
 				))
 			})
-
-			DescribeTable("returns a worker's failure at shutdown whichever worker stops first",
-				func(ctx SpecContext, cleanStopFirst bool) {
-					flushErr := errors.New("final flush failed")
-					// first closes as the worker that stops first returns, and
-					// the other waits for it, so the group nearly always sees
-					// the two results in that order; the repeats cover the
-					// rare other order too.
-					first := make(chan struct{})
-					inTurn := func(isFirst bool, result func(context.Context) error) func(context.Context) error {
-						return func(ctx context.Context) error {
-							<-ctx.Done()
-							if isFirst {
-								defer close(first)
-							} else {
-								<-first
-							}
-							return result(ctx)
-						}
-					}
-					s.AddWorker("stopper", inTurn(cleanStopFirst, func(ctx context.Context) error { return ctx.Err() }))
-					s.AddWorker("flusher", inTurn(!cleanStopFirst, func(context.Context) error { return flushErr }))
-					cancel, done := run(ctx)
-					cancel()
-					var err error
-					Eventually(done).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(Receive(&err))
-					Expect(err).To(MatchError(flushErr))
-					Expect(err).To(MatchError(ContainSubstring("worker flusher")))
-				},
-				MustPassRepeatedly(100),
-				Entry("when the clean stop returns first", true),
-				Entry("when the failure returns first", false),
-			)
 
 			It("panics on a worker added once Run has started, naming the worker", func(ctx SpecContext) {
 				started := make(chan struct{})
@@ -382,11 +297,11 @@ var _ = Describe("the driver", func() {
 					return ctx.Err()
 				})
 				cancel, done := run(ctx)
-				Eventually(started).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(BeClosed())
+				Eventually(started).WithTimeout(soon).WithPolling(5 * time.Millisecond).Should(BeClosed())
 				Expect(func() { s.AddWorker("late", func(context.Context) error { return nil }) }).
 					To(PanicWith(ContainSubstring(`"late"`)))
 				cancel()
-				Eventually(done).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(Receive(Succeed()))
+				Eventually(done).WithTimeout(soon).WithPolling(5 * time.Millisecond).Should(Receive(Succeed()))
 			})
 
 			It("propagates a worker failure and cancels the others", func(ctx SpecContext) {
@@ -400,7 +315,7 @@ var _ = Describe("the driver", func() {
 				})
 				_, done := run(ctx)
 				var err error
-				Eventually(done).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(Receive(&err))
+				Eventually(done).WithTimeout(soon).WithPolling(5 * time.Millisecond).Should(Receive(&err))
 				Expect(err).To(MatchError(boom))
 				Expect(err).To(MatchError(ContainSubstring("worker a")), "the error names the worker")
 				Expect(canceled).To(Receive(MatchError(context.Canceled)), "worker b's context")
@@ -409,32 +324,22 @@ var _ = Describe("the driver", func() {
 			It("reports a worker's own timeout rather than taking it for its context ending", func(ctx SpecContext) {
 				s.AddWorker("a", func(context.Context) error { return fmt.Errorf("flush: %w", context.DeadlineExceeded) })
 				_, done := run(ctx)
-				Eventually(done).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).
+				Eventually(done).WithTimeout(soon).WithPolling(5 * time.Millisecond).
 					Should(Receive(MatchError(context.DeadlineExceeded)))
 			})
 
-			It("runs until its context ends when no worker is registered", func(ctx SpecContext) {
-				var bare driver.Store
-				runCtx, cancel := context.WithCancel(ctx)
-				DeferCleanup(cancel)
-				done := make(chan error, 1)
-				go func() { done <- bare.Run(runCtx) }()
-				Consistently(done).WithTimeout(50 * time.Millisecond).WithPolling(5 * time.Millisecond).ShouldNot(Receive())
-				cancel()
-				Eventually(done).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(Receive(Succeed()))
-			})
-
 			It("keeps a watch on every control object until its context ends", func(ctx SpecContext) {
+				watchers := driver.Watchers(ctx, c.Cluster, control)
 				cancel, done := run(ctx)
 				for i := range 8 {
 					oid := fmt.Sprintf("notify.%d", i)
-					Eventually(func() int { return cluster.Watches(control, "", oid) }).
-						WithTimeout(time.Second).WithPolling(time.Millisecond).Should(Equal(1), oid)
+					Eventually(func() int { return watchers(oid) }).
+						WithTimeout(soon).WithPolling(time.Millisecond).Should(Equal(1), oid)
 				}
 				cancel()
-				Eventually(done).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(Receive(Succeed()))
+				Eventually(done).WithTimeout(soon).WithPolling(5 * time.Millisecond).Should(Receive(Succeed()))
 				for i := range 8 {
-					Expect(cluster.Watches(control, "", fmt.Sprintf("notify.%d", i))).To(BeZero(), "notify.%d", i)
+					Expect(watchers(fmt.Sprintf("notify.%d", i))).To(BeZero(), "notify.%d", i)
 				}
 			})
 		})

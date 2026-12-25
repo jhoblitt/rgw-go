@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -13,24 +15,23 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // realmListTimeout bounds a spec that lists the root pool.
 const realmListTimeout = 10 * time.Second
 
-var _ = Describe("realm and period reads", func() {
+var _ = Describe("realm and period reads", cephtest.CheckCluster, func() {
 	const (
 		store   = "ceph-objectstore"
 		otherID = "realm-other"
 	)
 	var (
-		c   *fakerados.Cluster
+		c   *site
 		ids rookZone
 	)
-	BeforeEach(func() {
-		c = driver.NewCluster()
-		c.SetRequiredOSDRelease("squid")
+	BeforeEach(func(ctx SpecContext) {
+		c = newSite(ctx)
 		ids = seedRookZone(c, store, true)
 		// The realm's period at a second epoch, its latest.
 		d := denc.NewDecoder(rootData(c, meta.PeriodOID(ids.periodID, 1)))
@@ -44,9 +45,8 @@ var _ = Describe("realm and period reads", func() {
 	})
 	openWith := func(ctx context.Context, kv map[string]string) *driver.Store {
 		GinkgoHelper()
-		s, err := driver.Open(ctx, c, conf(kv), driver.Options{})
+		s, err := openOn(ctx, c, kv, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(s.Close)
 		return s
 	}
 	open := func(ctx context.Context) *driver.Store {
