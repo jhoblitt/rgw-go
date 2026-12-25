@@ -83,7 +83,8 @@ func build(name string) (string, error) {
 // process, as gexec.CleanupBuildArtifacts removes gexec.Build's; a later
 // StartRGWGo builds again. A suite that starts rgw-go calls it from its
 // AfterSuite, since StartRGWGo runs in specs, whose cleanups would remove a
-// build every later spec needs.
+// build every later spec needs. One that uses cephlink has it done by that
+// package's.
 func RemoveRGWGoBuilds() {
 	GinkgoHelper()
 	buildsMu.Lock()
