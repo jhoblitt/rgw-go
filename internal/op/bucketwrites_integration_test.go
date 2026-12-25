@@ -74,9 +74,9 @@ func (f *writeFixture) stopsAtAnotherBucket(ctx context.Context, o op.Op, r *op.
 	Expect(left.Attrs).To(Equal(made.Attrs))
 }
 
-// recreate removes plain, with the one object the fixture gave it, and makes
-// another bucket of alice's under the name, through s.
-func (f *writeFixture) recreate(ctx context.Context, s *cephsite.Gateway) *op.BucketRecord {
+// removePlain removes plain, with the one object the fixture gave it, through s
+// and returns its last record.
+func (f *writeFixture) removePlain(ctx context.Context, s *cephsite.Gateway) *op.BucketRecord {
 	GinkgoHelper()
 	small := meta.ObjKey{Name: "small"}
 	_, err := s.DeleteObject(ctx, f.rec, small, op.DeleteParams{})
@@ -85,6 +85,14 @@ func (f *writeFixture) recreate(ctx context.Context, s *cephsite.Gateway) *op.Bu
 	rec, err := s.GetBucket(ctx, "", "plain")
 	Expect(err).NotTo(HaveOccurred())
 	Expect(s.DeleteBucket(ctx, rec)).To(Succeed())
+	return rec
+}
+
+// recreate removes plain and makes another bucket of alice's under the name,
+// through s.
+func (f *writeFixture) recreate(ctx context.Context, s *cephsite.Gateway) *op.BucketRecord {
+	GinkgoHelper()
+	rec := f.removePlain(ctx, s)
 	made, err := s.CreateBucket(ctx, op.CreateBucketParams{
 		Name: "plain", Owner: f.alice.Owner, Zonegroup: s.ZoneGroup().ID, Placement: rec.Info.PlacementRule,
 		Attrs: map[string][]byte{meta.AttrACL: f.aliceACL},

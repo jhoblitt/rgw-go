@@ -18,6 +18,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -600,6 +601,107 @@ var _ = Describe("bucket subresource ops", cephtest.CheckCluster, func() {
 				Expect(op.Run(ctx, putACL().op, asBob(http.MethodPut))).To(Succeed())
 				Expect(f.answers(f.instanceOf())).To(HaveExactElements(landed), "radosgw writes it, rgw_op.cc:5920-5924 at v19.2.6")
 			})
+		})
+	})
+})
+
+var _ = Describe("bucket subresource ops", cephtest.CheckCluster, func() {
+	Describe("RetryRacedBucketWrite", func() {
+		var (
+			f     *writeFixture
+			reads *bucketReads
+			req   *op.Request
+			calls int
+		)
+		BeforeEach(func(ctx SpecContext) {
+			f, calls = newWriteSite(ctx), 0
+			reads = &bucketReads{BucketStore: f.store}
+			f.env.Buckets = reads
+			req = f.req(http.MethodPut, "plain", "")
+			req.BucketRec = f.rec
+		})
+		// write is a write of the record that req has.
+		write := func(ctx context.Context) func() error {
+			return func() error {
+				calls++
+				rec := *req.BucketRec
+				return f.store.PutBucketInfo(ctx, &rec)
+			}
+		}
+
+		It("retries a raced write fifteen times, reading the bucket again before each, then gives up", func(ctx SpecContext) {
+			other := f.rival(ctx)
+			f.loseRaces(16, f.instanceOf(), func(ctx context.Context) { editBucket(ctx, other, func(*op.BucketRecord) {}) })
+			Expect(op.RetryRacedBucketWrite(ctx, req, write(ctx))).To(MatchError(op.ErrConcurrentModification))
+			Expect(calls).To(Equal(16), "rgw_op.h:188-195 at v19.2.6")
+			Expect(f.answers(f.instanceOf())).To(And(HaveLen(16), HaveEach(lost)))
+			Expect(reads.names).To(And(HaveLen(15), HaveEach("/plain")), "try_refresh_info reads by name, rgw_rados.cc:9016-9017 at v19.2.6")
+		})
+		It("writes into the bucket it read again", func(ctx SpecContext) {
+			won := f.loseBucketRace(ctx, func(*op.BucketRecord) {})
+			var seen []*op.BucketRecord
+			put := write(ctx)
+			Expect(op.RetryRacedBucketWrite(ctx, req, func() error {
+				seen = append(seen, req.BucketRec)
+				return put()
+			})).To(Succeed())
+			Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed))
+			Expect(seen).To(HaveLen(2))
+			Expect(seen[1]).To(BeIdenticalTo(reads.recs[0]))
+			Expect(seen[1].Version).To(Equal(won.Version))
+		})
+		It("reads a tenant's bucket again, not the one of its name without a tenant", func(ctx SpecContext) {
+			var err error
+			f.rec, err = f.store.CreateBucket(ctx, op.CreateBucketParams{
+				Tenant: "t", Name: "plain", Owner: f.alice.Owner, Zonegroup: f.store.ZoneGroup().ID,
+				Placement: f.rec.Info.PlacementRule, Attrs: f.rec.Attrs,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			req.BucketRec = f.rec
+			other := f.rival(ctx)
+			f.loseRaces(1, f.instanceOf(), func(ctx context.Context) {
+				rec, gerr := other.GetBucket(ctx, "t", "plain")
+				Expect(gerr).NotTo(HaveOccurred())
+				Expect(other.PutBucketInfo(ctx, rec)).To(Succeed())
+			})
+			Expect(op.RetryRacedBucketWrite(ctx, req, write(ctx))).To(Succeed())
+			Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost, landed))
+			Expect(reads.names).To(Equal([]string{"t/plain"}))
+		})
+		It("passes on any other error without a retry", func(ctx SpecContext) {
+			p := f.instanceOf()
+			f.site().Site.On(cephtap.Writes, f.at(p)).Refuse(cephtap.EIO)
+			Expect(op.RetryRacedBucketWrite(ctx, req, write(ctx))).To(MatchError(op.ErrUnknown))
+			Expect(calls).To(Equal(1))
+			Expect(reads.names).To(BeEmpty())
+		})
+		It("answers a bucket removed during the write with radosgw's -ENOENT, NoSuchKey", func(ctx SpecContext) {
+			other := f.rival(ctx)
+			f.loseRaces(1, f.instanceOf(), func(ctx context.Context) { f.removePlain(ctx, other) })
+			err := op.RetryRacedBucketWrite(ctx, req, write(ctx))
+			Expect(err).To(MatchError(op.ErrNoSuchKey), "try_refresh_info's -ENOENT, rgw_common.cc:97 at v19.2.6, :98 at v20.2.4")
+			Expect(err).NotTo(MatchError(op.ErrNoSuchBucket))
+			Expect(calls).To(Equal(1))
+			Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost))
+		})
+		It("returns the error of a read that fails otherwise", func(ctx SpecContext) {
+			other, p := f.rival(ctx), f.instanceOf()
+			f.loseRaces(1, p, func(ctx context.Context) {
+				editBucket(ctx, other, func(*op.BucketRecord) {})
+				f.site().Site.On(cephtap.Reads, f.at(p)).Refuse(cephtap.EIO)
+			})
+			Expect(op.RetryRacedBucketWrite(ctx, req, write(ctx))).To(MatchError(op.ErrUnknown))
+			Expect(calls).To(Equal(1))
+			Expect(f.answers(p)).To(HaveExactElements(lost))
+		})
+		It("stops without writing when the name now names another bucket", func(ctx SpecContext) {
+			other := f.rival(ctx)
+			var made *op.BucketRecord
+			f.loseRaces(1, f.instanceOf(), func(ctx context.Context) { made = f.recreate(ctx, other) })
+			Expect(op.RetryRacedBucketWrite(ctx, req, write(ctx))).To(MatchError(op.ErrConcurrentModification))
+			Expect(calls).To(Equal(1), "radosgw writes into the bucket re-created under the name")
+			Expect(f.answers(f.instanceOf())).To(HaveExactElements(lost))
+			Expect(req.BucketRec.Info.Bucket.ID).NotTo(Equal(made.Info.Bucket.ID))
 		})
 	})
 })

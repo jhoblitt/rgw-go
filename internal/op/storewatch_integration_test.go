@@ -113,3 +113,17 @@ func (w *quotaWatch) CheckQuota(ctx context.Context, rec *op.BucketRecord, owner
 	w.checks = append(w.checks, quotaCheck{rec.Info.Bucket.Name, owner, addBytes, addObjs})
 	return w.StatsStore.CheckQuota(ctx, rec, owner, addBytes, addObjs)
 }
+
+// bucketReads passes each GetBucket on to the store and keeps the names asked
+// for and the records answered.
+type bucketReads struct {
+	op.BucketStore
+	names []string
+	recs  []*op.BucketRecord
+}
+
+func (w *bucketReads) GetBucket(ctx context.Context, tenant, name string) (*op.BucketRecord, error) {
+	rec, err := w.BucketStore.GetBucket(ctx, tenant, name)
+	w.names, w.recs = append(w.names, tenant+"/"+name), append(w.recs, rec)
+	return rec, err
+}
