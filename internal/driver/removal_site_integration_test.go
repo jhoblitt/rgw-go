@@ -22,6 +22,11 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 )
 
+// movedTo is the account a user moves into.
+const movedTo = "RGW00000000000000001"
+
+const removalControl = "ceph-objectstore.rgw.control"
+
 // removalSite is two gateways on one cluster: s, which runs the admin
 // removals with its metadata cache on, and other, whose changes s may miss.
 type removalSite struct {

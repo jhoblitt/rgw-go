@@ -356,18 +356,6 @@ func purgeBucket(ctx context.Context, c cluster, s *driver.Store, rec *op.Bucket
 	}})
 }
 
-// epAsRadosgw points cur's entry point at owner as radosgw writes it, under
-// the version it reads just before.
-func epAsRadosgw(ctx context.Context, s *driver.Store, cur *op.BucketRecord, owner meta.Owner) {
-	GinkgoHelper()
-	now, err := s.GetBucketUncached(ctx, "", cur.Info.Bucket.Name)
-	Expect(err).NotTo(HaveOccurred())
-	ep := meta.NewBucketEntryPoint()
-	ep.Bucket, ep.Owner, ep.CreationTime, ep.Linked = cur.Info.Bucket, owner, cur.Info.CreationTime, true
-	_, err = driver.WriteEntryPoint(s, ctx, ep, false, now.EPVersion, meta.ObjVersion{})
-	Expect(err).NotTo(HaveOccurred())
-}
-
 // logTime is the time slog's JSON handler begins each line with.
 var logTime = regexp.MustCompile(`(?m)^\{"time":"[^"]*",`)
 

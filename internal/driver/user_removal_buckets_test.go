@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -12,51 +14,56 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // ownerChanges are rgw-go's changes of b's owner from alice to bob.
-var ownerChanges = map[string]func(ctx context.Context, f *removalFixture) error{
-	"a link": func(ctx context.Context, f *removalFixture) error { return f.link(ctx, "bob", "b", "") },
-	"a chown": func(ctx context.Context, f *removalFixture) error {
+var ownerChanges = map[string]func(ctx context.Context, f *removalSite) error{
+	"a link": func(ctx context.Context, f *removalSite) error { return f.link(ctx, "bob", "b", "") },
+	"a chown": func(ctx context.Context, f *removalSite) error {
 		return f.other.ChownBucket(ctx, f.record(ctx, f.other), bobOwner, "Bob")
 	},
 }
 
 // beforeWrite runs change with during run before its n-th write of b's records
 // or of the lists of alice and bob, and reports whether there was one.
-func (f *removalFixture) beforeWrite(ctx context.Context, n int, change, during func()) bool {
+func (f *removalSite) beforeWrite(ctx context.Context, n int, change, during func()) bool {
 	GinkgoHelper()
-	rec := f.record(ctx, f.other)
-	objects := [][3]string{{rookMetaPool, rookRoot, "b"}, {rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID()}}
+	objects := metadataOf(f.record(ctx, f.other))
 	for _, owner := range []meta.Owner{aliceOwner, bobOwner} {
 		pool, oid := driver.OwnerBucketsObj(f.s, owner)
-		objects = append(objects, [3]string{pool.Name, pool.NS, oid})
+		objects = append(objects, object{pool.Name, pool.NS, oid})
 	}
 	writes, inside := 0, false
-	for _, o := range objects {
-		f.c.BeforeWrite(o[0], o[1], o[2], func(*fakerados.Object) {
-			if inside {
-				return
-			}
-			if writes++; writes == n {
-				inside = true
-				during()
-				inside = false
-			}
-		})
-	}
+	stop := f.c.Before(func(context.Context, cephtap.Op) {
+		if inside {
+			return
+		}
+		if writes++; writes == n {
+			inside = true
+			during()
+			inside = false
+		}
+	}, cephtap.Writes, f.anyOf(objects...))
 	change()
-	for _, o := range objects {
-		f.c.BeforeWrite(o[0], o[1], o[2], nil)
-	}
+	stop()
 	return writes >= n
 }
 
-var _ = Describe("removing a user a bucket is changing hands from or to", func() {
+// radosgwGiveDies is a real radosgw's link of the bucket's name to owner, killed
+// before the entry point's write, which told the other gateways nothing.
+func (f *removalSite) radosgwGiveDies(ctx context.Context, name string, owner meta.Owner) {
+	GinkgoHelper()
+	g := startAdminRadosgw(ctx, f.c, uncached{f.c})
+	g.linkHeld(ctx, f.writeAt(object{rookMetaPool, rookRoot, name}, "create"), owner.User.ID, name, "")
+	g.Kill()
+}
+
+var _ = Describe("removing a user a bucket is changing hands from or to", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Context(fmt.Sprintf("on %v", rel), func() {
-			var f *removalFixture
+		Context(fmt.Sprintf("on %v", rel), cephtest.On(rel), func() {
+			var f *removalSite
 			// remove removes uid as the op does once it has judged the
 			// buckets, and reports whether uid's list names b and either
 			// record of b names uid.
@@ -72,7 +79,7 @@ var _ = Describe("removing a user a bucket is changing hands from or to", func()
 					It(fmt.Sprintf("refuses %s while the list and either record name them, before any write of %s", uid, what), func(ctx SpecContext) {
 						refused := 0
 						for n, more := 1, true; more; n++ {
-							f = newRemovalFixture(ctx, rel)
+							f = newRemovalSite(ctx)
 							f.create(ctx, 0)
 							var (
 								theirs    bool
@@ -94,7 +101,7 @@ var _ = Describe("removing a user a bucket is changing hands from or to", func()
 
 					It(fmt.Sprintf("lets %s go once a link has finished %s that stopped after any write", uid, what), func(ctx SpecContext) {
 						for n, more := 0, true; more; n++ {
-							f = newRemovalFixture(ctx, rel)
+							f = newRemovalSite(ctx)
 							f.create(ctx, 0)
 							var cerr error
 							more = f.stopped(n, func() { cerr = change(ctx, f) })
@@ -116,7 +123,7 @@ var _ = Describe("removing a user a bucket is changing hands from or to", func()
 
 					It(fmt.Sprintf("lets a purge of %s go once a link to bob has finished %s that stopped after any write", uid, what), func(ctx SpecContext) {
 						for n, more := 1, true; more; n++ {
-							f = newRemovalFixture(ctx, rel)
+							f = newRemovalSite(ctx)
 							f.create(ctx, 0)
 							var cerr error
 							more = f.stopped(n, func() { cerr = change(ctx, f) })
@@ -138,7 +145,7 @@ var _ = Describe("removing a user a bucket is changing hands from or to", func()
 
 			DescribeTable("refuses the new owner after a change of radosgw's that stopped before its last write, until a link finishes it",
 				func(ctx SpecContext, stop func(ctx context.Context)) {
-					f = newRemovalFixture(ctx, rel)
+					f = newRemovalSite(ctx)
 					f.create(ctx, 0)
 					stop(ctx)
 					theirs, err := remove(ctx, "bob")
@@ -149,12 +156,8 @@ var _ = Describe("removing a user a bucket is changing hands from or to", func()
 					_, err = remove(ctx, "bob")
 					Expect(err).NotTo(HaveOccurred())
 				},
-				Entry("a link, before the entry point", func(ctx context.Context) { f.radosgwBeginsGiving(ctx, "b", bobOwner) }),
-				Entry("a chown, before the instance", func(ctx context.Context) {
-					rec := f.record(ctx, f.other)
-					Expect(f.other.LinkBucketForTest(ctx, bobOwner, rec.Info.Bucket)).To(Succeed())
-					epAsRadosgw(ctx, f.other, rec, bobOwner)
-				}),
+				Entry("a link, before the entry point", func(ctx context.Context) { f.radosgwGiveDies(ctx, "b", bobOwner) }),
+				Entry("a chown, before the instance", func(ctx context.Context) { f.chownStops(ctx) }),
 			)
 		})
 	}

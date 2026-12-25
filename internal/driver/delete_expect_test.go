@@ -446,12 +446,38 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 				Expect(listed()).To(Equal([]string{"v2", "v1"}))
 			},
 			Entry("another tag, on squid", cephtest.On(denc.Squid), denc.Squid, func() *op.ObjectState {
-				return &op.ObjectState{Attrs: map[string][]byte{meta.AttrIDTag: []byte("idtag-other")}}
+				return &op.ObjectState{Exists: true, Attrs: map[string][]byte{meta.AttrIDTag: []byte("idtag-other")}}
 			}),
 			Entry("another tag, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, func() *op.ObjectState {
-				return &op.ObjectState{Attrs: map[string][]byte{meta.AttrIDTag: []byte("idtag-other")}}
+				return &op.ObjectState{Exists: true, Attrs: map[string][]byte{meta.AttrIDTag: []byte("idtag-other")}}
 			}),
-			Entry("no tag, which reads as empty", cephtest.On(denc.Squid), denc.Squid, func() *op.ObjectState { return &op.ObjectState{} }),
+			Entry("no tag, which reads as empty", cephtest.On(denc.Squid), denc.Squid, func() *op.ObjectState { return &op.ObjectState{Exists: true} }),
+		)
+
+		// The delete's own replay compares the write tag too, but a radosgw's
+		// compares nothing: were the unlink sent, a request that follows the key
+		// would remove what was written since, and the delete would succeed.
+		DescribeTable("sends no unlink of a version written since it was judged, which a radosgw's replay would remove",
+			func(ctx SpecContext, write func(ctx context.Context)) {
+				put(ctx, "v1")
+				put(ctx, "v2")
+				_, client := startRadosgw(ctx, c, rec)
+				clock.Store(time.Now().UnixNano())
+				expect := head(ctx, "v1")
+				write(ctx)
+				unlinks := writes(calls("bucket_unlink_instance")).MayTakeNone().After(just(func() {
+					_, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(rec.Info.Bucket.Name), Key: aws.String("k")})
+					GinkgoWriter.Println("radosgw's GET of k after the unlink:", err)
+				})).Send()
+				_, err := del(ctx, "v1", op.DeleteParams{Expect: expect})
+				settle(s)
+				Expect(versionHead("v1")).NotTo(BeNil(), "v1, written since it was judged")
+				concurrent(err)
+				Expect(unlinks.Hits()).To(BeZero(), "unlinks sent")
+				Expect(listed()).To(Equal([]string{"v2", "v1"}))
+			},
+			Entry("an ACL", func(ctx context.Context) { attrWrite(ctx, "v1") }),
+			Entry("a legal hold", func(ctx context.Context) { holdWrite(ctx, "v1") }),
 		)
 
 		DescribeTable("identifies a delete marker by its entry's versioned_epoch and mtime, which its state read by its version carries",
@@ -915,6 +941,39 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 				func(fn func()) { before(calls("bucket_link_olh"), 1, fn) }),
 			Entry("a noncurrent version listed below, a plain delete just before its link", false, false,
 				func(fn func()) { before(calls("bucket_link_olh"), 1, fn) }),
+		)
+
+		// The log may name a removal of another version, whose delete stopped
+		// before its replay: only the refused version's own ends its relist.
+		DescribeTable("lists the refused version again over the logged removal of another version",
+			func(ctx SpecContext, target, removed string) {
+				put(ctx, "v1")
+				put(ctx, "v2")
+				put(ctx, "v3")
+				expect := head(ctx, target)
+				at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, target) })
+				at(calls("bucket_trim_olh_log"), 1, func() {
+					_, err := del(ctx, removed, op.DeleteParams{SkipOLHUpdate: true})
+					Expect(err).NotTo(HaveOccurred(), "the delete of %s", removed)
+					e, ok := c.OLHEntry(rookIndexPool, "", shard, "k")
+					Expect(ok).To(BeTrue())
+					Expect(e.PendingLog).To(ContainElement(ContainElement(And(
+						HaveField("Op", rgwcls.OLHOpRemoveInstance), HaveField("Key.Instance", removed),
+					))), "its removal waits in the log")
+				})
+				_, err := del(ctx, target, op.DeleteParams{Expect: expect})
+				concurrent(err)
+				settle(s)
+				Expect(listed()).To(ContainElement(target), "listed again")
+				Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed())
+				settle(s)
+				Expect(versionHead(target)).NotTo(BeNil())
+				Expect(versionHead(removed)).To(BeNil(), "a replay removes the other version")
+				Expect(listed()).To(ConsistOf(slices.DeleteFunc([]string{"v1", "v2", "v3"}, func(v string) bool { return v == removed })))
+			},
+			Entry("a noncurrent version, below the current one's removal", "v1", "v3"),
+			Entry("a noncurrent version, above another's removal", "v2", "v1"),
+			Entry("the current version", "v3", "v1"),
 		)
 
 		// Another writer's link of the key just before each of the relist's
@@ -3489,6 +3548,24 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 			_, ok = c.OLHEntry(rookIndexPool, "", shard, "k")
 			Expect(ok).To(BeFalse(), "the key's OLH entry")
 			Expect(c.Header(rookIndexPool, "", shard).Stats[rgwcls.CategoryMain].NumEntries).To(BeZero(), "the index header's count")
+		})
+
+		// The same clear, with a legal hold written on that data after the
+		// replay read the head without one: the removal compares the write tag
+		// the hold's write changed, so the data stays.
+		It("keeps the null data of a record not marked as existing when a legal hold lands just before the clear", func(ctx SpecContext) {
+			put(ctx, "v1")
+			suspend()
+			rw := newRGWWriter(c, s, rec, cephlink.Release(), "")
+			rw.Prepare(ctx)
+			rw.HeadWrite(ctx)
+			c.On(cephtap.Writes, c.At(testDataPool, "", olhOID), cephtap.Has[*radosclient.RemoveStep]).
+				Before(just(func() { holdWrite(ctx, "") })).Send()
+			Expect(del(ctx, "v1", op.DeleteParams{})).To(Equal(&op.DeleteObjectResult{VersionID: "v1"}))
+			settle(s)
+			Expect(olhHead()).NotTo(BeNil(), "the OLH head")
+			Expect(olhHead().Data).To(Equal([]byte("data-")), "the null write's data")
+			Expect(olhHead().Xattrs).To(HaveKey(meta.AttrObjectLegalHold))
 		})
 
 		// The null data a refused null delete kept below its marker gets a

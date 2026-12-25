@@ -13151,17 +13151,19 @@ does the following.
   held so, since nothing of it is removed, and neither is an admin's
   DeleteObject, which no policy's refusal stops.
 
-  The exception is new tags alone, on a bucket whose versioning is enabled or
-  suspended, once the delete has unlinked the version in the bucket index and
-  before it removes the version's data. If another request that follows the
-  key, such as a GET, replays the key's OLH log in between, that replay
-  removes the version, whatever its tags are by then. The PutObjectTagging has
-  answered 200, the delete answers 204, or a DeleteObjects names the key as
-  deleted, and the version is gone. The delete was allowed when it was judged,
-  and a request that replays another's removal cannot judge the policies of
-  the one that asked for it. Without such a replay the delete's own finds the
-  tags changed, and the version is kept and judged again. A version written
-  again in that time is kept either way.
+  The exception is new tags or a new ACL, on a bucket whose versioning is
+  enabled or suspended, from the delete's last compare of the version with the
+  one it judged, just before it unlinks the version in the bucket index, until
+  it removes the version's data. If another request that follows the key, such
+  as a GET, replays the key's OLH log after the unlink and before the delete
+  does, that replay removes the version, whatever its tags are by then. The
+  PutObjectTagging has answered 200, the delete answers 204, or a
+  DeleteObjects names the key as deleted, and the version is gone. The delete
+  was allowed when it was judged, and a request that replays another's removal
+  cannot judge the policies of the one that asked for it. Without such a
+  replay the delete's own finds the tags changed, and the version is kept and
+  judged again. A version written again before the unlink is lost to such a
+  replay too, and one written again after it is kept either way.
 
   radosgw does no better: it holds no removal to the tags it checked. Its
   delete passes nothing of what the check read to the removal
