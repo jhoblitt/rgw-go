@@ -501,6 +501,15 @@ Found by T-7's task review (Concern 1), and numbered here before T-7 merged (PP-
 removes, so T-12 gives the check to whatever replaces the harness, and withdraws the claim until then.
 What follows says what the check must do.
 
+The check is in the harness's successor, the schedules of `internal/driver` on a cluster
+(`tailFaults`, `internal/driver/schedule_judge_integration_test.go`). It takes the tails from each
+head's manifest and the references each of them holds, and compares them with what the collector's
+queue will give up. Two of its self-test's specs make it fire with requests or writes of their own: a
+head write that lands twice with a delete between (V50), and a queued tail that a head still names.
+It covers the schedules moved so far, V33's, V44's and V45's. V25's invariant, over a recorded
+completion, waits for V25's own schedules and T-10's: until those run, no review cites a schedule
+for it.
+
 Found by the controller reading the newly committed schedule harness against the reviews that cite
 its coverage, and numbered here rather than carried as a ledger line (PP-12). It is a gate defect
 rather than a behaviour: nothing about the gateway changes, and what changes is whether a claim of
