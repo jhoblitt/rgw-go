@@ -1,9 +1,12 @@
+//go:build integration
+
 package driver_test
 
 import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"syscall"
@@ -21,49 +24,47 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// holdLock makes another client, client.999, the holder of the
-// RGWCompleteMultipart lock on the meta object oid, as a completion running
-// on another gateway holds it.
-func holdLock(ctx context.Context, c cluster, oid string) {
+// record has the meta object oid name what a completion made of its upload.
+func record(c *site, oid, tag, instance string) {
 	GinkgoHelper()
-	p, err := c.Pool(ctx, extraPoolName, "")
-	Expect(err).NotTo(HaveOccurred())
-	w := radosclient.NewWriteOp()
-	lock.LockExisting(w, "RGWCompleteMultipart", "", "", 10*time.Minute, denc.Squid)
-	_, err = p.Write(ctx, oid, w, radosclient.OpFlagNone)
-	Expect(err).NotTo(HaveOccurred())
-	editOn(c, extraPoolName, "", oid, func(o *stored) {
+	c.Edit(extraPoolName, "", oid, func(o *cephstate.Object) {
+		o.Xattrs["user.rgw.mp_completion_tag"] = []byte(tag + "\x00")
+		o.Xattrs["user.rgw.mp_completion_instance"] = []byte(instance)
+	})
+}
+
+// forget leaves the meta object oid as a completion that records nothing does.
+func forget(c *site, oid string) {
+	GinkgoHelper()
+	c.Edit(extraPoolName, "", oid, func(o *cephstate.Object) {
+		delete(o.Xattrs, "user.rgw.mp_completion_tag")
+		delete(o.Xattrs, "user.rgw.mp_completion_instance")
+	})
+}
+
+// lapseLock ends the term of the RGWCompleteMultipart lock on the meta object
+// oid, which the OSD keeps by its own clock.
+func lapseLock(c *site, oid string) {
+	GinkgoHelper()
+	c.Edit(extraPoolName, "", oid, func(o *cephstate.Object) {
 		info := lock.DecodeInfo(denc.NewDecoder(o.Xattrs["lock.RGWCompleteMultipart"]))
 		for id, li := range info.Lockers {
-			delete(info.Lockers, id)
-			id.Locker.Num = 999
+			li.Expiration = time.Now().Add(-time.Minute)
 			info.Lockers[id] = li
 		}
 		o.Xattrs["lock.RGWCompleteMultipart"] = encode(info)
 	})
 }
 
-// releaseLock drops every holder of the RGWCompleteMultipart lock on the meta
-// object oid.
-func releaseLock(c cluster, oid string) {
-	GinkgoHelper()
-	editOn(c, extraPoolName, "", oid, func(o *stored) { delete(o.Xattrs, "lock.RGWCompleteMultipart") })
-}
-
-// lockedOnce leaves the meta object oid as a completion or an abort that
-// ended leaves it, its RGWCompleteMultipart lock taken and released: the
-// lock's xattr, with no holder.
-func lockedOnce(c cluster, oid string) {
-	GinkgoHelper()
-	editOn(c, extraPoolName, "", oid, func(o *stored) { o.Xattrs["lock.RGWCompleteMultipart"] = encode(lock.Info{Type: lock.TypeExclusive}) })
-}
-
 // bumpVersion increments the cls_version of o, as a part registration
 // racing a removal does.
-func bumpVersion(o *fakerados.Object) {
+func bumpVersion(o *cephstate.Object) {
 	v := version.DecodeObjVersion(denc.NewDecoder(o.Xattrs[version.XattrName]))
 	v.Ver++
 	o.Xattrs[version.XattrName] = encode(v)
@@ -72,7 +73,7 @@ func bumpVersion(o *fakerados.Object) {
 // ownLock takes the RGWCompleteMultipart lock on the meta object oid as
 // another request of this gateway holds it: the same client, under a cookie
 // that is not the abort's.
-func ownLock(ctx context.Context, c *fakerados.Cluster, oid string) {
+func ownLock(ctx context.Context, c *site, oid string) {
 	GinkgoHelper()
 	p, err := c.Pool(ctx, extraPoolName, "")
 	Expect(err).NotTo(HaveOccurred())
@@ -89,9 +90,9 @@ func multipartEntry(name string) rgwcls.DirEntry {
 	return e
 }
 
-var _ = Describe("Abort", func() {
+var _ = Describe("Abort", cephtest.CheckCluster, func() {
 	var (
-		c       *fakerados.Cluster
+		c       *site
 		s       *driver.Store
 		rec     *op.BucketRecord
 		key     meta.ObjKey
@@ -105,9 +106,8 @@ var _ = Describe("Abort", func() {
 	BeforeEach(func(ctx SpecContext) {
 		mtime = time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
 		clock = &specClock{t: mtime}
-		c = newPutCluster()
-		c.SetClock(clock.Now)
-		s = openPutStore(ctx, c, denc.Squid, nil, mtime)
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, mtime)
 		driver.SetClock(s, clock.Now)
 		stores = []*driver.Store{s}
 		rec = testBucket(putBucketID, 11)
@@ -178,7 +178,7 @@ var _ = Describe("Abort", func() {
 		GinkgoHelper()
 		cl, head, oid := c, headOID, metaOID(rec, "k", up.ID)
 		armed := false
-		cl.BeforeWrite(extraPoolName, "", oid, func(*fakerados.Object) {
+		cl.BeforeWrite(extraPoolName, "", oid, func(*cephstate.Object) {
 			if !armed && cl.Object(testDataPool, "", head) != nil {
 				armed = true
 				cl.FailNextWrite(extraPoolName, "", oid, syscall.EIO)
@@ -290,7 +290,7 @@ var _ = Describe("Abort", func() {
 		mOID := metaOID(rec, "k", up.ID)
 		writes, raced := 0, false
 		cl, st, u := c, s, up
-		cl.BeforeWrite(extraPoolName, "", mOID, func(*fakerados.Object) {
+		cl.BeforeWrite(extraPoolName, "", mOID, func(*cephstate.Object) {
 			writes++
 			if writes == 2 && !raced { // the first removal, after the lock
 				raced = true
@@ -380,7 +380,7 @@ var _ = Describe("Abort", func() {
 			mOID := metaOID(rec, "k", up.ID)
 			writes, raced := 0, false
 			cl := c
-			cl.BeforeWrite(extraPoolName, "", mOID, func(o *fakerados.Object) {
+			cl.BeforeWrite(extraPoolName, "", mOID, func(o *cephstate.Object) {
 				writes++
 				if writes == 2 && !raced {
 					raced = true
@@ -400,13 +400,12 @@ var _ = Describe("Abort", func() {
 				Expect(s.Abort(ctx, up)).To(Succeed())
 				settle(s)
 				Expect(c.Object(extraPoolName, "", metaOID(rec, "k", up.ID))).To(BeNil())
-				Expect(chainOIDs(c.GCEntries(gcPoolName, gcNS, fmt.Sprintf("gc.%d", driver.GCShardForTest(s, up.ID))))).To(
-					ContainElements(partHeadOID("k."+up.ID, 1), partShadowOID("k."+up.ID, 1, 1)))
+				// An overwrite queues the same parts under the object's tag.
+				queued := slices.DeleteFunc(allGCEntries(c), func(e rgwcls.GCObjInfo) bool { return e.Tag != up.ID })
+				Expect(chainOIDs(queued)).To(ContainElements(partHeadOID("k."+up.ID, 1), partShadowOID("k."+up.ID, 1, 1)))
 			},
 			Entry("a crash between the record and the head write", func(_ context.Context, up *op.Upload, _ []string) {
-				obj := c.Object(extraPoolName, "", metaOID(rec, "k", up.ID))
-				obj.Xattrs["user.rgw.mp_completion_tag"] = []byte("tx-crashed\x00")
-				obj.Xattrs["user.rgw.mp_completion_instance"] = []byte("null")
+				record(c, metaOID(rec, "k", up.ID), "tx-crashed", "null")
 			}),
 			Entry("a recorded object since overwritten, whose tails the overwrite queued", func(ctx context.Context, up *op.Upload, etags []string) {
 				up.WriteTag = "tx-first"
@@ -416,9 +415,7 @@ var _ = Describe("Abort", func() {
 			}),
 			Entry("a record naming a version that has no head", func(_ context.Context, up *op.Upload, _ []string) {
 				rec.Info.Flags |= meta.BucketVersioned
-				obj := c.Object(extraPoolName, "", metaOID(rec, "k", up.ID))
-				obj.Xattrs["user.rgw.mp_completion_tag"] = []byte("tx-versioned\x00")
-				obj.Xattrs["user.rgw.mp_completion_instance"] = []byte("v1")
+				record(c, metaOID(rec, "k", up.ID), "tx-versioned", "v1")
 			}),
 		)
 		// leaveVersion completes up into version c1 of k, on a bucket whose
@@ -448,9 +445,7 @@ var _ = Describe("Abort", func() {
 		It("refuses an upload whose parts a noncurrent version names without a record, queueing nothing", func(ctx SpecContext) {
 			up, etags := uploadWithParts(ctx, 5<<20)
 			leaveVersion(ctx, up, etags)
-			obj := c.Object(extraPoolName, "", metaOID(rec, "k", up.ID))
-			delete(obj.Xattrs, "user.rgw.mp_completion_tag")
-			delete(obj.Xattrs, "user.rgw.mp_completion_instance")
+			forget(c, metaOID(rec, "k", up.ID))
 			_, err := s.PutObject(ctx, rec, meta.ObjKey{Name: "k", Instance: "v2"}, strings.NewReader("two"), op.PutParams{Attrs: attrsWithACL(initiator), Size: 3, Tag: "t"})
 			Expect(err).NotTo(HaveOccurred())
 			settle(s)
@@ -462,9 +457,7 @@ var _ = Describe("Abort", func() {
 		It("still refuses such an upload an hour after an abort that refused it, its initiation read from the index", func(ctx SpecContext) {
 			up, etags := uploadWithParts(ctx, 5<<20)
 			leaveVersion(ctx, up, etags)
-			obj := c.Object(extraPoolName, "", metaOID(rec, "k", up.ID))
-			delete(obj.Xattrs, "user.rgw.mp_completion_tag")
-			delete(obj.Xattrs, "user.rgw.mp_completion_instance")
+			forget(c, metaOID(rec, "k", up.ID))
 			_, err := s.PutObject(ctx, rec, meta.ObjKey{Name: "k", Instance: "v2"}, strings.NewReader("two"), op.PutParams{Attrs: attrsWithACL(initiator), Size: 3, Tag: "t"})
 			Expect(err).NotTo(HaveOccurred())
 			settle(s)
@@ -483,9 +476,7 @@ var _ = Describe("Abort", func() {
 		It("still refuses such an upload after radosgw's listing repair rewrote its meta entry's mtime, bounding by its parts' times", func(ctx SpecContext) {
 			up, etags := uploadWithParts(ctx, 5<<20)
 			leaveVersion(ctx, up, etags)
-			obj := c.Object(extraPoolName, "", metaOID(rec, "k", up.ID))
-			delete(obj.Xattrs, "user.rgw.mp_completion_tag")
-			delete(obj.Xattrs, "user.rgw.mp_completion_instance")
+			forget(c, metaOID(rec, "k", up.ID))
 			_, err := s.PutObject(ctx, rec, meta.ObjKey{Name: "k", Instance: "v2"}, strings.NewReader("two"), op.PutParams{Attrs: attrsWithACL(initiator), Size: 3, Tag: "t"})
 			Expect(err).NotTo(HaveOccurred())
 			settle(s)
@@ -494,7 +485,7 @@ var _ = Describe("Abort", func() {
 			en, ok := c.Entry(rookIndexPool, "", shard, metaEntry)
 			Expect(ok).To(BeTrue())
 			en.Meta.Mtime = clock.Now()
-			c.Object(rookIndexPool, "", shard).Omap[metaEntry] = encode(en)
+			c.PutEntry(rookIndexPool, "", shard, metaEntry, en)
 			Expect(s.Abort(ctx, up)).To(MatchError(op.ErrNoSuchUpload), "version c1 still names the parts")
 			settle(s)
 			Expect(chainOIDs(allGCEntries(c))).NotTo(ContainElement(partHeadOID("k."+up.ID, 1)))
@@ -503,9 +494,7 @@ var _ = Describe("Abort", func() {
 		It("refuses an upload whose parts its key's current version names without a record, reading that version through the OLH", func(ctx SpecContext) {
 			up, etags := uploadWithParts(ctx, 5<<20)
 			leaveVersion(ctx, up, etags)
-			obj := c.Object(extraPoolName, "", metaOID(rec, "k", up.ID))
-			delete(obj.Xattrs, "user.rgw.mp_completion_tag")
-			delete(obj.Xattrs, "user.rgw.mp_completion_instance")
+			forget(c, metaOID(rec, "k", up.ID))
 			Expect(s.Abort(ctx, up)).To(MatchError(op.ErrNoSuchUpload), "a floor radosgw's completion left the meta object")
 			settle(s)
 			Expect(allGCEntries(c)).To(BeEmpty())
@@ -516,9 +505,7 @@ var _ = Describe("Abort", func() {
 			up.WriteTag = "tx-first"
 			leaveMeta(ctx, up, etags)
 			mOID := metaOID(rec, "k", up.ID)
-			obj := c.Object(extraPoolName, "", mOID)
-			delete(obj.Xattrs, "user.rgw.mp_completion_tag")
-			delete(obj.Xattrs, "user.rgw.mp_completion_instance")
+			forget(c, mOID)
 			c.ResetCounters()
 			Expect(s.Abort(ctx, up)).To(MatchError(op.ErrNoSuchUpload), "a floor radosgw's completion left the meta object; v19.2.7 and v20.2.4 would queue the object's parts")
 			settle(s)
@@ -544,8 +531,7 @@ var _ = Describe("Abort", func() {
 			up.WriteTag = "tx-first"
 			leaveMeta(ctx, up, []string{etag})
 			mOID := metaOID(rec, "k", up.ID)
-			delete(c.Object(extraPoolName, "", mOID).Xattrs, "user.rgw.mp_completion_tag")
-			delete(c.Object(extraPoolName, "", mOID).Xattrs, "user.rgw.mp_completion_instance")
+			forget(c, mOID)
 			m := meta.DecodeManifest(denc.NewDecoder(c.Object(testDataPool, "", headOID).Xattrs[meta.AttrManifest]))
 			Expect(m.Prefix).To(Equal("k."+reprefix), "the head names the part's random prefix, not the upload's")
 			queued := chainOIDs(allGCEntries(c))
@@ -564,8 +550,7 @@ var _ = Describe("Abort", func() {
 			up.WriteTag = "tx-first"
 			leaveMeta(ctx, up, []string{etag})
 			mOID := metaOID(rec, "k", up.ID)
-			delete(c.Object(extraPoolName, "", mOID).Xattrs, "user.rgw.mp_completion_tag")
-			delete(c.Object(extraPoolName, "", mOID).Xattrs, "user.rgw.mp_completion_instance")
+			forget(c, mOID)
 
 			By("part 1 uploaded once more, so the object's prefix survives only in its history")
 			s.SetRandForTest(fixedRand(secondPrefix))
@@ -586,7 +571,7 @@ var _ = Describe("Abort", func() {
 			mOID := metaOID(rec, "k", up.ID)
 			writes := 0
 			cl := c
-			cl.BeforeWrite(extraPoolName, "", mOID, func(*fakerados.Object) {
+			cl.BeforeWrite(extraPoolName, "", mOID, func(*cephstate.Object) {
 				writes++
 				if writes == 2 {
 					cl.FailNextWrite(extraPoolName, "", mOID, syscall.EIO)
@@ -610,7 +595,7 @@ var _ = Describe("Abort", func() {
 			mOID := metaOID(rec, "k", up.ID)
 			writes := 0
 			cl := c
-			cl.BeforeWrite(extraPoolName, "", mOID, func(*fakerados.Object) {
+			cl.BeforeWrite(extraPoolName, "", mOID, func(*cephstate.Object) {
 				writes++
 				if writes == 2 {
 					cl.FailNextWrite(extraPoolName, "", mOID, syscall.ETIMEDOUT)
@@ -626,7 +611,7 @@ var _ = Describe("Abort", func() {
 			mOID := metaOID(rec, "k", up.ID)
 			writes := 0
 			cl := c
-			cl.BeforeWrite(extraPoolName, "", mOID, func(*fakerados.Object) {
+			cl.BeforeWrite(extraPoolName, "", mOID, func(*cephstate.Object) {
 				writes++
 				if writes == 2 { // a floor radosgw's bucket delete aborts without the lock
 					cl.Remove(extraPoolName, "", mOID)
@@ -653,7 +638,7 @@ var _ = Describe("Abort", func() {
 				writes := 0
 				var last uint64
 				cl := c
-				cl.BeforeWrite(extraPoolName, "", mOID, func(o *fakerados.Object) {
+				cl.BeforeWrite(extraPoolName, "", mOID, func(o *cephstate.Object) {
 					writes++
 					if writes == 2 {
 						last = o.Version
@@ -670,18 +655,19 @@ var _ = Describe("Abort", func() {
 					}
 				}
 				Expect(dels).To(HaveLen(1))
-				Expect(dels[0].Ver).To(Equal(rgwcls.EntryVer{Pool: c.PoolID(extraPoolName), Epoch: last}), "the meta object's last version, not 0")
+				Expect(dels[0].Ver.Pool).To(Equal(c.PoolID(extraPoolName)))
+				Expect(dels[0].Ver.Epoch).To(BeNumerically(">", last), "the version of the removal that took it, not 0")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 		It("removes the meta object before it queues the parts", func(ctx SpecContext) {
 			up, _ := uploadWithParts(ctx, 5<<20)
 			mOID := metaOID(rec, "k", up.ID)
 			gcOID := fmt.Sprintf("gc.%d", driver.GCShardForTest(s, up.ID))
-			var metaAtQueue []*fakerados.Object
+			var metaAtQueue []*cephstate.Object
 			cl := c
-			cl.BeforeWrite(gcPoolName, gcNS, gcOID, func(*fakerados.Object) {
+			cl.BeforeWrite(gcPoolName, gcNS, gcOID, func(*cephstate.Object) {
 				metaAtQueue = append(metaAtQueue, cl.Object(extraPoolName, "", mOID))
 			})
 			Expect(s.Abort(ctx, up)).To(Succeed())
@@ -710,11 +696,12 @@ var _ = Describe("Abort", func() {
 			mOID := metaOID(rec, "k", up.ID)
 			writes, retaken := 0, false
 			cl, k := c, clock
-			cl.BeforeWrite(extraPoolName, "", mOID, func(*fakerados.Object) {
+			cl.BeforeWrite(extraPoolName, "", mOID, func(*cephstate.Object) {
 				writes++
 				if writes == 2 && !retaken { // the removal, sent with the term's margin left
 					retaken = true
 					k.Advance(11 * time.Minute)
+					lapseLock(cl, mOID)
 					ownLock(ctx, cl, mOID)
 				}
 			})
@@ -729,37 +716,15 @@ var _ = Describe("Abort", func() {
 		It("has a removal that lands after the client gave up refused once its lock lapsed and this gateway's own completion took it", func(ctx SpecContext) {
 			up, _ := uploadWithParts(ctx, 5<<20)
 			mOID := metaOID(rec, "k", up.ID)
-			writes := 0
-			cl := c
-			cl.BeforeWrite(extraPoolName, "", mOID, func(*fakerados.Object) {
-				writes++
-				if writes == 2 {
-					cl.FailNextWrite(extraPoolName, "", mOID, syscall.ETIMEDOUT)
-				}
-			})
+			removal := c.On(cephtap.Calls("obj_remove"), c.At(extraPoolName, "", mOID)).SendLate()
 			Expect(s.Abort(ctx, up)).To(MatchError(op.ErrRequestTimedOut))
 			settle(s)
 			Expect(allGCEntries(c)).To(BeEmpty())
-			c.BeforeWrite(extraPoolName, "", mOID, nil)
 
 			By("the removal the client stopped waiting for runs on the OSD after the lapse and the re-lock")
-			var removal []radosclient.Step
-			for _, w := range c.WritesTo(extraPoolName, "", mOID) {
-				if slices.Contains(execMethods([]fakerados.RecordedWrite{w}), "obj_remove") {
-					removal = w.Steps()
-				}
-			}
-			Expect(removal).NotTo(BeEmpty())
 			clock.Advance(11 * time.Minute)
 			ownLock(ctx, c, mOID)
-			late := radosclient.NewWriteOp()
-			for _, st := range removal {
-				x := execStep(st)
-				late.Exec(x.Class, x.Method, x.In)
-			}
-			p, err := c.Pool(ctx, extraPoolName, "")
-			Expect(err).NotTo(HaveOccurred())
-			_, err = p.Write(ctx, mOID, late, radosclient.OpFlagFullTry)
+			_, err := removal.Send(ctx)
 			Expect(op.FromRADOS(err, op.ScopeUpload)).To(MatchError(op.ErrServiceUnavailable), "EBUSY: assert_locked names the abort's cookie")
 			partsIntact(up, 1)
 			Expect(allGCEntries(c)).To(BeEmpty())
@@ -810,7 +775,7 @@ var _ = Describe("Abort", func() {
 			up, _ := uploadWithParts(ctx, 5<<20)
 			mOID := metaOID(rec, "k", up.ID)
 			writes := 0
-			c.BeforeWrite(extraPoolName, "", mOID, func(o *fakerados.Object) {
+			c.BeforeWrite(extraPoolName, "", mOID, func(o *cephstate.Object) {
 				writes++
 				if writes > 1 && o != nil {
 					bumpVersion(o)
@@ -826,10 +791,10 @@ var _ = Describe("Abort", func() {
 	})
 })
 
-var _ = Describe("DeleteBucket aborts in-flight uploads", func() {
+var _ = Describe("DeleteBucket aborts in-flight uploads", cephtest.CheckCluster, func() {
 	const zgID = "zg-ceph-objectstore"
 	var (
-		c   *fakerados.Cluster
+		c   *site
 		s   *driver.Store
 		rec *op.BucketRecord
 	)
@@ -844,9 +809,8 @@ var _ = Describe("DeleteBucket aborts in-flight uploads", func() {
 		return r
 	}
 	BeforeEach(func(ctx SpecContext) {
-		c = newPutCluster()
-		s = openPutStore(ctx, c, denc.Squid, nil, time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC))
-		DeferCleanup(s.Close)
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC))
 		rec = create(ctx, zgID)
 	})
 	AfterEach(func() { settle(s) })
@@ -881,9 +845,10 @@ var _ = Describe("DeleteBucket aborts in-flight uploads", func() {
 		Expect(c.GCEntries(gcPoolName, gcNS, fmt.Sprintf("gc.%d", driver.GCShardForTest(s, up1.ID)))).To(HaveLen(1), "the part's stripes wait for the GC worker")
 
 		settle(s) // the aborts' index completions write these shards through the pool, under its lock
-		for i := range 1001 {
-			name := fmt.Sprintf("ghost%04d", i)
-			delete(c.Object(rookIndexPool, "", shardOID(rec, name)).Omap, "_multipart_"+name+".2~x.meta")
+		for oid := range c.Objects(rookIndexPool, "") {
+			c.Edit(rookIndexPool, "", oid, func(o *cephstate.Object) {
+				maps.DeleteFunc(o.Omap, func(k string, _ []byte) bool { return strings.HasPrefix(k, "_multipart_ghost") })
+			})
 		}
 		Expect(s.DeleteBucket(ctx, rec)).To(Succeed(), "the second listing finds nothing to abort")
 		Expect(c.Objects(rookIndexPool, "")).To(BeEmpty(), "clean_index ran after the aborts")
@@ -910,7 +875,7 @@ var _ = Describe("DeleteBucket aborts in-flight uploads", func() {
 		mOID := metaOID(rec, "k", up.ID)
 		cl, head := c, rec.Info.Bucket.Marker+"_k"
 		armed := false
-		cl.BeforeWrite(extraPoolName, "", mOID, func(*fakerados.Object) {
+		cl.BeforeWrite(extraPoolName, "", mOID, func(*cephstate.Object) {
 			if !armed && cl.Object(testDataPool, "", head) != nil {
 				armed = true
 				cl.FailNextWrite(extraPoolName, "", mOID, syscall.EIO)
@@ -921,8 +886,7 @@ var _ = Describe("DeleteBucket aborts in-flight uploads", func() {
 		Expect(err).NotTo(HaveOccurred())
 		settle(s)
 		c.BeforeWrite(extraPoolName, "", mOID, nil)
-		delete(c.Object(extraPoolName, "", mOID).Xattrs, "user.rgw.mp_completion_tag")
-		delete(c.Object(extraPoolName, "", mOID).Xattrs, "user.rgw.mp_completion_instance")
+		forget(c, mOID)
 		var logs syncBuffer
 		DeferCleanup(driver.CaptureLog(&logs))
 		n, err := driver.AbortMultipartsForTest(s, ctx, rec)

@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -10,51 +12,18 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// landingCancelCluster is c with pools whose first write to oid reaches the
-// OSD, landing or failing there, and then reports the context error cancel
-// causes in place of its outcome, as a write does whose request context ends
-// before its reply.
-type landingCancelCluster struct {
-	*fakerados.Cluster
-	oid    string
-	cancel context.CancelFunc
-	fired  atomic.Bool
-}
-
-func (c *landingCancelCluster) Pool(ctx context.Context, pool, ns string) (radosclient.Pool, error) {
-	p, err := c.Cluster.Pool(ctx, pool, ns)
-	if err != nil {
-		return nil, err
-	}
-	return &landingCancelPool{Pool: p, c: c}, nil
-}
-
-// landingCancelPool is a pool of a landingCancelCluster.
-type landingCancelPool struct {
-	radosclient.Pool
-	c *landingCancelCluster
-}
-
-func (p *landingCancelPool) Write(ctx context.Context, oid string, w *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
-	if oid != p.c.oid || !p.c.fired.CompareAndSwap(false, true) {
-		return p.Pool.Write(ctx, oid, w, flags)
-	}
-	_, _ = p.Pool.Write(context.WithoutCancel(ctx), oid, w, flags) //nolint:errcheck // the context error stands in for the outcome, which the caller never sees
-	p.c.cancel()
-	return 0, ctx.Err()
-}
-
-var _ = Describe("the multipart lock of a request whose client goes away", func() {
+var _ = Describe("the multipart lock of a request whose client goes away", cephtest.CheckCluster, func() {
 	var (
-		c      *fakerados.Cluster
+		c      *site
 		s      *driver.Store
 		rec    *op.BucketRecord
 		key    meta.ObjKey
@@ -63,8 +32,8 @@ var _ = Describe("the multipart lock of a request whose client goes away", func(
 	)
 	BeforeEach(func(ctx SpecContext) {
 		mtime = time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
-		c = newPutCluster()
-		s = openPutStore(ctx, c, denc.Squid, nil, mtime)
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, mtime)
 		stores = []*driver.Store{s}
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
@@ -90,15 +59,18 @@ var _ = Describe("the multipart lock of a request whose client goes away", func(
 		settle(s)
 		return up, r.ETag
 	}
-	// disconnecting opens a store over c whose lock on up's meta object lands
-	// and then meets the end of the context it returns.
+	// disconnecting opens a store over c whose lock on up's meta object, the
+	// next write to it, lands or fails on the OSD and then meets the end of the
+	// context it returns, as a write does whose request goes away before its
+	// reply.
 	disconnecting := func(ctx context.Context, up *op.Upload) (*driver.Store, context.Context) {
 		GinkgoHelper()
 		reqCtx, cancel := context.WithCancel(ctx)
 		DeferCleanup(cancel)
-		lc := &landingCancelCluster{Cluster: c, oid: metaOID(rec, "k", up.ID), cancel: cancel}
-		rel := denc.Squid
-		st, err := driver.Open(ctx, lc, conf(nil), driver.Options{Release: &rel})
+		c.On(cephtap.Calls("lock"), c.At(extraPoolName, "", metaOID(rec, "k", up.ID))).
+			After(func(context.Context, cephtap.Op) { cancel() }).LoseReply()
+		rel := cephlink.Release()
+		st, err := openOn(ctx, c, nil, driver.Options{Release: &rel})
 		Expect(err).NotTo(HaveOccurred())
 		driver.SetClock(st, func() time.Time { return mtime })
 		st.SetRandForTest(fixedRand(putPrefix))
