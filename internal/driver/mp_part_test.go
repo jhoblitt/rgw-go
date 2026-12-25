@@ -1,9 +1,10 @@
+//go:build integration
+
 package driver_test
 
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
 	"errors"
 	"hash/crc32"
 	"io"
@@ -29,42 +30,14 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// The part fixture is the PUT fixture with an upload of "k" created through
-// CreateUpload, whose id is "2~" and putPrefix.
-const reprefix = "RANDOMRANDOMRANDOMRANDOMRANDOM12"
-
-// partHeadOID is the RADOS name of part n's head under prefix.
-func partHeadOID(prefix string, n int) string {
-	return putBucketID + "__multipart_" + prefix + "." + strconv.Itoa(n)
-}
-
-// partShadowOID is the RADOS name of stripe s of part n under prefix.
-func partShadowOID(prefix string, n, s int) string {
-	return putBucketID + "__shadow_" + prefix + "." + strconv.Itoa(n) + "_" + strconv.Itoa(s)
-}
-
-// partIndexKey is the index key of part n's head under prefix.
-func partIndexKey(prefix string, n int) string { return "_multipart_" + prefix + "." + strconv.Itoa(n) }
-
-// storedPart decodes the part info the meta object holds under key.
-func storedPart(c cluster, oid, key string) meta.UploadPartInfo {
-	GinkgoHelper()
-	obj := storedOn(c, extraPoolName, "", oid)
-	Expect(obj).NotTo(BeNil())
-	b, ok := obj.Omap[key]
-	Expect(ok).To(BeTrue(), "the meta object holds %s", key)
-	d := denc.NewDecoder(b)
-	info := meta.DecodeUploadPartInfo(d)
-	Expect(d.Err()).NotTo(HaveOccurred())
-	return info
-}
 
 // indexOps names the bucket index ops written to shard, in order: "prepare"
 // or "complete" and the modify op.
-func indexOps(c *fakerados.Cluster, shard string) []string {
+func indexOps(c *site, shard string) []string {
 	GinkgoHelper()
 	var out []string
 	for _, w := range c.WritesTo(rookIndexPool, "", shard) {
@@ -83,7 +56,7 @@ func indexOps(c *fakerados.Cluster, shard string) []string {
 }
 
 // indexLogOps is indexOps with each op's log_op flag.
-func indexLogOps(c *fakerados.Cluster, shard string) []string {
+func indexLogOps(c *site, shard string) []string {
 	GinkgoHelper()
 	var out []string
 	for _, w := range c.WritesTo(rookIndexPool, "", shard) {
@@ -113,11 +86,6 @@ func modName(m rgwcls.ModifyOp) string {
 	return "op " + strconv.Itoa(int(m))
 }
 
-func md5sumOf(s string) []byte {
-	sum := md5.Sum([]byte(s))
-	return sum[:]
-}
-
 // failingReader yields n bytes of 'f', then err.
 type failingReader struct {
 	n   int
@@ -136,9 +104,9 @@ func (f *failingReader) Read(p []byte) (int, error) {
 	return k, nil
 }
 
-var _ = Describe("PutPart", func() {
+var _ = Describe("PutPart", cephtest.CheckCluster, func() {
 	var (
-		c       *fakerados.Cluster
+		c       *site
 		s       *driver.Store
 		rec     *op.BucketRecord
 		key     meta.ObjKey
@@ -151,10 +119,8 @@ var _ = Describe("PutPart", func() {
 	)
 	BeforeEach(func(ctx SpecContext) {
 		mtime = time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
-		c = newPutCluster()
-		clock := mtime
-		c.SetClock(func() time.Time { return clock })
-		s = openPutStore(ctx, c, denc.Squid, nil, mtime)
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, mtime)
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
@@ -268,7 +234,7 @@ var _ = Describe("PutPart", func() {
 			zg.Zones[putZoneID] = z
 			p.PeriodMap.ZoneGroups["zg-ceph-objectstore"] = zg
 		})
-		s2 := openPutStore(ctx, c, denc.Squid, nil, mtime)
+		s2 := openPutStore(ctx, c, cephlink.Release(), nil, mtime)
 		Expect(s2.Zone().LogData).To(BeTrue())
 		c.ResetCounters()
 		_, err := s2.PutPart(ctx, up, 1, strings.NewReader("x"), op.PutParams{Attrs: partAttrs(), Size: 1})
@@ -280,22 +246,20 @@ var _ = Describe("PutPart", func() {
 		_, err = s2.PutPart(ctx, up, 2, strings.NewReader("y"), op.PutParams{Attrs: partAttrs(), Size: 1, ContentMD5: md5sumOf("other")})
 		Expect(err).To(MatchError(op.ErrBadDigest))
 		settle(s2)
-		Expect(indexLogOps(c, shard)).To(Equal([]string{"prepare del true", "complete del true"}), "delete_obj's log_op defaults to true")
+		Expect(indexLogOps(c, shard)).To(Equal([]string{"prepare del " + strconv.FormatBool(cephlink.Release() == denc.Squid), "complete del true"}),
+			"delete_obj's log_op defaults to true, and cls_rgw_bucket_prepare_op takes none on Tentacle")
 	})
 
 	It("ignores a part's write conditions on both releases", func(ctx SpecContext) {
-		for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-			s2 := openPutStore(ctx, c, rel, nil, mtime)
-			for i, p := range []op.PutParams{{IfNoneMatch: "*"}, {IfMatch: md5hex("other")}, {IfMatch: "*"}} {
-				n := 10*int(rel) + i + 1
-				p.Attrs, p.Size = partAttrs(), 1
-				_, err := s2.PutPart(ctx, up, n, strings.NewReader("c"), p)
-				Expect(err).NotTo(HaveOccurred(), "release %v, %+v: v20.2.4 checks them against the part head the request created", rel, p)
-				for _, st := range c.LastWrite(testDataPool, "", partHeadOID(prefix, n)).Steps() {
-					Expect(st).NotTo(BeAssignableToTypeOf(&radosclient.CmpXattrStep{}))
-				}
-				Expect(storedPart(c, metaObj, meta.MultipartPartKey(uint32(n))).Size).To(BeEquivalentTo(1)) //nolint:gosec // a small part number
+		for i, p := range []op.PutParams{{IfNoneMatch: "*"}, {IfMatch: md5hex("other")}, {IfMatch: "*"}} {
+			n := i + 1
+			p.Attrs, p.Size = partAttrs(), 1
+			_, err := s.PutPart(ctx, up, n, strings.NewReader("c"), p)
+			Expect(err).NotTo(HaveOccurred(), "%+v: v20.2.4 checks them against the part head the request created", p)
+			for _, st := range c.LastWrite(testDataPool, "", partHeadOID(prefix, n)).Steps() {
+				Expect(st).NotTo(BeAssignableToTypeOf(&radosclient.CmpXattrStep{}))
 			}
+			Expect(storedPart(c, metaObj, meta.MultipartPartKey(uint32(n))).Size).To(BeEquivalentTo(1)) //nolint:gosec // a small part number
 		}
 	})
 
@@ -338,7 +302,7 @@ var _ = Describe("PutPart", func() {
 	})
 
 	It("answers NoSuchUpload and removes what it wrote, the head through the index, when the upload vanished during the body", func(ctx SpecContext) {
-		c.BeforeWrite(extraPoolName, "", metaObj, func(*fakerados.Object) { c.Remove(extraPoolName, "", metaObj) })
+		c.BeforeWrite(extraPoolName, "", metaObj, func(*cephstate.Object) { c.Remove(extraPoolName, "", metaObj) })
 		_, err := s.PutPart(ctx, up, 3, bytes.NewReader(mibPattern(6)), op.PutParams{Attrs: partAttrs(), Size: 6 << 20})
 		Expect(err).To(MatchError(op.ErrNoSuchUpload))
 		settle(s)
@@ -370,7 +334,7 @@ var _ = Describe("PutPart", func() {
 
 	It("removes the part and registers nothing when the head write fails", func(ctx SpecContext) {
 		head := partHeadOID(prefix, 1)
-		c.BeforeWrite(testDataPool, "", head, func(o *fakerados.Object) {
+		c.BeforeWrite(testDataPool, "", head, func(o *cephstate.Object) {
 			if o != nil {
 				c.FailNextWrite(testDataPool, "", head, syscall.EIO)
 				c.BeforeWrite(testDataPool, "", head, nil)
@@ -397,7 +361,7 @@ var _ = Describe("PutPart", func() {
 	DescribeTable("refuses a bad body before registering anything, and removes its head through the index",
 		func(ctx SpecContext, body func() io.Reader, size int64, md5sum []byte, kv map[string]string, want error) {
 			if kv != nil {
-				s = openPutStore(ctx, c, denc.Squid, kv, mtime)
+				s = openPutStore(ctx, c, cephlink.Release(), kv, mtime)
 				Expect(s.CheckQuota(ctx, rec, rec.Info.Owner, 0, 0)).To(Succeed())
 				before = driver.CachedBucketStatsForTest(s, rec)
 			}
@@ -451,7 +415,10 @@ var _ = Describe("PutPart", func() {
 	})
 
 	It("places a COLD upload's parts in the class's pool, aligned to it, and removes a failed part's head as a raw object", func(ctx SpecContext) {
-		c.SetRequiredAlignment(coldPool, 3<<20)
+		c = alignedSite(ctx, map[string]uint64{coldPool: 3 << 20})
+		s = openPutStore(ctx, c, cephlink.Release(), nil, mtime)
+		seedShards(c, rec)
+		seedRecordInstance(c, rec)
 		cold, err := s.CreateUpload(ctx, rec, meta.ObjKey{Name: "c"}, op.UploadParams{Owner: initiator, Placement: meta.PlacementRule{Name: "default-placement", StorageClass: "COLD"}, Attrs: attrsWithACL(initiator)})
 		Expect(err).NotTo(HaveOccurred())
 		l, indexed, err := s.PartLayoutForTest(ctx, rec, meta.PlacementRule{Name: "default-placement", StorageClass: "COLD"})
@@ -481,7 +448,7 @@ var _ = Describe("PutPart", func() {
 		Expect(c.Writes(rookIndexPool, "", cshard)).To(Equal(n), "no index op")
 	})
 
-	It("encodes Tentacle's version 6 part info with no checksum", func(ctx SpecContext) {
+	It("encodes Tentacle's version 6 part info with no checksum", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 		s2 := openPutStore(ctx, c, denc.Tentacle, nil, mtime)
 		_, err := s2.PutPart(ctx, up, 1, strings.NewReader("t"), op.PutParams{Attrs: partAttrs(), Size: 1})
 		Expect(err).NotTo(HaveOccurred())
@@ -518,12 +485,12 @@ var _ = Describe("PutPart", func() {
 					Expect(info.Cksum).To(Equal(slices.Concat([]byte{1}, record)), "the optional's presence byte, then the record")
 				}
 			},
-			Entry("a CRC32C part of a FULL_OBJECT upload on Squid", denc.Squid, cksum.CRC32C, cksum.FlagFullObject, byte(5)),
-			Entry("a SHA256 part of a COMPOSITE upload on Tentacle", denc.Tentacle, cksum.SHA256, cksum.FlagComposite, byte(6)),
-			Entry("a CRC64NVME part on Tentacle, its supplied value verified", denc.Tentacle, cksum.CRC64NVME, cksum.FlagFullObject, byte(6)),
-			Entry("a CRC32 part of a FULL_OBJECT upload on Tentacle", denc.Tentacle, cksum.CRC32, cksum.FlagFullObject, byte(6)),
-			Entry("a SHA1 part of a COMPOSITE upload on Squid", denc.Squid, cksum.SHA1, cksum.FlagComposite, byte(5)),
-			Entry("a SHA512 part of a COMPOSITE upload on Tentacle", denc.Tentacle, cksum.SHA512, cksum.FlagComposite, byte(6)),
+			Entry("a CRC32C part of a FULL_OBJECT upload on Squid", cephtest.On(denc.Squid), denc.Squid, cksum.CRC32C, cksum.FlagFullObject, byte(5)),
+			Entry("a SHA256 part of a COMPOSITE upload on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, cksum.SHA256, cksum.FlagComposite, byte(6)),
+			Entry("a CRC64NVME part on Tentacle, its supplied value verified", cephtest.On(denc.Tentacle), denc.Tentacle, cksum.CRC64NVME, cksum.FlagFullObject, byte(6)),
+			Entry("a CRC32 part of a FULL_OBJECT upload on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, cksum.CRC32, cksum.FlagFullObject, byte(6)),
+			Entry("a SHA1 part of a COMPOSITE upload on Squid", cephtest.On(denc.Squid), denc.Squid, cksum.SHA1, cksum.FlagComposite, byte(5)),
+			Entry("a SHA512 part of a COMPOSITE upload on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, cksum.SHA512, cksum.FlagComposite, byte(6)),
 		)
 
 		It("refuses a part whose checksum is not the value supplied with BadDigest, registering nothing and removing its head and stripes", func(ctx SpecContext) {
@@ -565,9 +532,9 @@ var _ = Describe("PutPart", func() {
 	})
 })
 
-var _ = Describe("CopyPart", func() {
+var _ = Describe("CopyPart", cephtest.CheckCluster, func() {
 	var (
-		c       *fakerados.Cluster
+		c       *site
 		s       *driver.Store
 		rec     *op.BucketRecord
 		up      *op.Upload
@@ -576,9 +543,8 @@ var _ = Describe("CopyPart", func() {
 	)
 	BeforeEach(func(ctx SpecContext) {
 		now := time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
-		c = newPutCluster()
-		c.SetClock(func() time.Time { return now })
-		s = openPutStore(ctx, c, denc.Squid, nil, now)
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, now)
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
@@ -625,7 +591,7 @@ var _ = Describe("CopyPart", func() {
 		Expect(head.Xattrs).NotTo(HaveKey(meta.AttrCksum))
 	})
 
-	It("checksums the copied range with its upload's type and flags, on the part head and in Tentacle's part record", func(ctx SpecContext) {
+	It("checksums the copied range with its upload's type and flags, on the part head and in Tentacle's part record", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 		s = openPutStore(ctx, c, denc.Tentacle, nil, time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC))
 		src := mibPattern(10)
 		st := source(ctx, src)
@@ -678,7 +644,7 @@ var _ = Describe("CopyPart", func() {
 		old := mibPattern(10)
 		st := source(ctx, old)
 		var once sync.Once
-		c.BeforeWrite(testDataPool, "", partHeadOID(prefix, 1), func(*fakerados.Object) {
+		c.BeforeWrite(testDataPool, "", partHeadOID(prefix, 1), func(*cephstate.Object) {
 			once.Do(func() {
 				_, err := s.PutObject(ctx, rec, meta.ObjKey{Name: "src"}, bytes.NewReader(bytes.Repeat([]byte("N"), 10<<20)),
 					op.PutParams{Attrs: attrsWithACL(initiator), Size: 10 << 20, Tag: "tx-new"})
@@ -715,9 +681,9 @@ var _ = Describe("CopyPart", func() {
 	})
 })
 
-var _ = Describe("a part of an upload into a compressing class", func() {
+var _ = Describe("a part of an upload into a compressing class", cephtest.CheckCluster, func() {
 	var (
-		c       *fakerados.Cluster
+		c       *site
 		s       *driver.Store
 		rec     *op.BucketRecord
 		key     meta.ObjKey
@@ -743,16 +709,14 @@ var _ = Describe("a part of an upload into a compressing class", func() {
 			pi.StorageClasses[dest.StorageClass] = class
 			z.PlacementPools["default-placement"] = pi
 		})
-		s = openPutStore(ctx, c, denc.Squid, nil, mtime)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, mtime)
 	}
 	BeforeEach(func(ctx SpecContext) {
 		mtime = time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC)
 		dest = meta.PlacementRule{Name: "default-placement", StorageClass: compClass(compression.Zlib)}
-		c = newPutCluster()
+		c = newPutSite(ctx)
 		withCompressionClasses(c, compression.Zlib)
-		clock := mtime
-		c.SetClock(func() time.Time { return clock })
-		s = openPutStore(ctx, c, denc.Squid, nil, mtime)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, mtime)
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
@@ -862,7 +826,7 @@ var _ = Describe("a part of an upload into a compressing class", func() {
 		Expect(readBack(ctx, s, st, 5<<20-3, 6)).To(Equal(body[5<<20-3:5<<20+3]), "a range across the parts")
 	})
 
-	It("records cs_info in Tentacle's part record beside its checksum field, and completes from it", func(ctx SpecContext) {
+	It("records cs_info in Tentacle's part record beside its checksum field, and completes from it", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 		s = openPutStore(ctx, c, denc.Tentacle, nil, mtime)
 		tkey := meta.ObjKey{Name: "t"}
 		tup, err := s.CreateUpload(ctx, rec, tkey, op.UploadParams{Owner: initiator, OwnerName: "Alice", Placement: dest, Attrs: attrsWithACL(initiator)})

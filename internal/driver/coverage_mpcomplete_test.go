@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -8,20 +10,22 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // This pins docs/differences.md, "A CompleteMultipartUpload records itself
 // on the meta object before its head write": a completion copies the meta
 // object's attrs onto the head, as radosgw's does, but strips the record from
 // them, where a floor radosgw carries it onto the head.
-var _ = Describe("a completion of an upload whose meta object carries a record's instance", func() {
+var _ = Describe("a completion of an upload whose meta object carries a record's instance", cephtest.CheckCluster, func() {
 	It("leaves the record off the head it writes", func(ctx SpecContext) {
 		mtime := time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
-		c := newPutCluster()
-		s := openPutStore(ctx, c, denc.Squid, nil, mtime)
+		c := newPutSite(ctx)
+		s := openPutStore(ctx, c, cephlink.Release(), nil, mtime)
 		rec := testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
@@ -39,9 +43,9 @@ var _ = Describe("a completion of an upload whose meta object carries a record's
 		Expect(err).NotTo(HaveOccurred())
 		settle(s)
 
-		mo := c.Object(extraPoolName, "", metaOID(rec, "k", up.ID))
-		Expect(mo).NotTo(BeNil())
-		mo.Xattrs["user.rgw.mp_completion_instance"] = []byte("null")
+		c.Edit(extraPoolName, "", metaOID(rec, "k", up.ID), func(mo *cephstate.Object) {
+			mo.Xattrs["user.rgw.mp_completion_instance"] = []byte("null")
+		})
 
 		up.WriteTag = "tx-complete"
 		_, err = s.Complete(ctx, up, []op.CompletePart{{Number: 1, ETag: `"` + part.ETag + `"`}})

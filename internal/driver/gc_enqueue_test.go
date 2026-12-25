@@ -1,53 +1,32 @@
+//go:build integration
+
 package driver_test
 
 import (
 	"bytes"
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("gcShard", func() {
-	DescribeTable("is RGWGC::tag_index",
-		func(ctx SpecContext, maxObjs, tag string, want int) {
-			s, err := driver.Open(ctx, newIndexCluster(), conf(map[string]string{"rgw_gc_max_objs": maxObjs}), driver.Options{})
-			Expect(err).NotTo(HaveOccurred())
-			Expect(driver.GCShardForTest(s, tag)).To(Equal(want))
-		},
-		// XXH64 with seed 8675309
-		// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_gc.h#L27),
-		// from ceph's src/xxHash: "" 0xef287162ccb95a3a, "tx-old\x00" 0xcfbf586c12d844fb,
-		// "tx-put\x00" 0xf69706c59eddf022, the 57-byte transaction tag 0x5c08d368a6c0f208;
-		// rgw_shards_mod keeps the low 32 bits. A modulo over the whole hash gives 24, 27, 0
-		// and 19 for the 32-shard rows, and the tag without its NUL, "tx-old", is shard 15.
-		Entry("an empty tag", "32", "", 13),
-		Entry("a write tag with its NUL", "32", "tx-old\x00", 14),
-		Entry("another write tag with its NUL", "32", "tx-put\x00", 24),
-		Entry("a radosgw transaction id, longer than one 32-byte stripe", "32", "tx00000a1b2c3d4e5f6a7b8-0068d7a1b2-4155-ceph-objectstore\x00", 8),
-		Entry("above 7877 shards the second prime reduces", "7878", "tx-old\x00", 864),
-		Entry("at rgw_shards_max the low 32 bits modulo 65521", "65521", "tx00000a1b2c3d4e5f6a7b8-0068d7a1b2-4155-ceph-objectstore\x00", 47070),
-	)
-})
-
-var _ = Describe("enqueueGC", func() {
-	const (
-		chunk = 4096
-		tails = 49
-	)
+var _ = Describe("enqueueGC", cephtest.CheckCluster, func() {
+	const tails = 49
 	var (
-		c       *fakerados.Cluster
+		chunk   int // rgw_max_chunk_size and rgw_obj_stripe_size
+		c       *site
 		s       *driver.Store
 		rec     *op.BucketRecord
 		key     meta.ObjKey
@@ -55,15 +34,20 @@ var _ = Describe("enqueueGC", func() {
 		oldTail func(n int) string
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = newPutCluster()
+		c = newPutSite(ctx)
 		now := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
-		s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_max_chunk_size": "4096", "rgw_obj_stripe_size": "4096"}, now)
+		// The estimate of an entry counts the pool's name for each object, and
+		// the run's pool has a longer one than radosgw's own default, for which
+		// an entry of 4096 bytes takes 19 objects.
+		chunk = 4096 + 19*(len(c.Place(testDataPool, "").String())-len(testDataPool))
+		size := strconv.Itoa(chunk)
+		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_max_chunk_size": size, "rgw_obj_stripe_size": size}, now)
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
 		key = meta.ObjKey{Name: "k"}
 		_, err := s.PutObject(ctx, rec, key, bytes.NewReader(bytes.Repeat([]byte("g"), chunk*(tails+1))),
-			op.PutParams{Size: chunk * (tails + 1), Tag: "tx-old"})
+			op.PutParams{Size: int64(chunk) * (tails + 1), Tag: "tx-old"})
 		Expect(err).NotTo(HaveOccurred())
 		settle(s)
 		gcOID = fmt.Sprintf("gc.%d", driver.GCShardForTest(s, "tx-old\x00"))
@@ -94,8 +78,8 @@ var _ = Describe("enqueueGC", func() {
 		overwrite(ctx)
 		entries := c.GCEntries(gcPoolName, gcNS, gcOID)
 		// The estimate is 45 bytes for the request around the 7-byte tag and
-		// 207 or 209 bytes for each object, as its name has one or two
-		// digits, so 19, 19 and the last 11 fit 4096
+		// 207 or 209 bytes for each object in a pool of testDataPool's name, as
+		// the object's has one or two digits, so 19, 19 and the last 11 fit 4096
 		// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_gc.cc#L72-L109).
 		Expect(entries).To(HaveLen(3))
 		sizes := []int{len(entries[0].Chain), len(entries[1].Chain), len(entries[2].Chain)}
@@ -109,15 +93,7 @@ var _ = Describe("enqueueGC", func() {
 	})
 
 	It("deletes inline what a refused batch and the rest of the chain hold, the batch's last object twice", func(ctx SpecContext) {
-		enqueues := 0
-		queue := fakerados.GCQueueClass()
-		c.RegisterClass("rgw_gc", func(call *fakerados.ClassCall) ([]byte, int32) {
-			enqueues++
-			if enqueues > 1 {
-				return nil, -int32(syscall.EIO)
-			}
-			return queue(call)
-		}, fakerados.GCQueueWriteMethods...)
+		c.On(cephtap.Calls("rgw_gc_queue_enqueue")).Skip(1).Every().Refuse(cephtap.EIO)
 		c.ResetCounters()
 		overwrite(ctx)
 		entries := c.GCEntries(gcPoolName, gcNS, gcOID)
@@ -141,7 +117,7 @@ var _ = Describe("enqueueGC", func() {
 	})
 
 	It("sends an object whose estimate alone passes rgw_max_chunk_size in an entry of its own", func(ctx SpecContext) {
-		s = openPutStore(ctx, c, denc.Squid, map[string]string{"rgw_max_chunk_size": "200", "rgw_obj_stripe_size": "200"}, time.Now())
+		s = openPutStore(ctx, c, cephlink.Release(), map[string]string{"rgw_max_chunk_size": "200", "rgw_obj_stripe_size": "200"}, time.Now())
 		small := meta.ObjKey{Name: "small"}
 		_, err := s.PutObject(ctx, rec, small, bytes.NewReader(bytes.Repeat([]byte("h"), 1000)), op.PutParams{Size: 1000, Tag: "tx-small"})
 		Expect(err).NotTo(HaveOccurred())

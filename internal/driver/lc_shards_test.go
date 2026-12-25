@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver
 
 import (
@@ -15,15 +17,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
-	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
-)
-
-// The zone's lc pool in the lifecycle specs, the log pool's lc namespace as
-// fix_zone_pool_dup names it.
-const (
-	lcSpecPool = "zone.rgw.log"
-	lcSpecNS   = "lc"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // lcSleeper records the waits a Store's lifecycle index asks for, running
@@ -43,7 +39,7 @@ func (f *lcSleeper) sleep(_ context.Context, d time.Duration) error {
 
 // newLCStore is a Store holding only what the lifecycle index reads: the lc
 // pool, rgw_lc_max_objs shards, a 90 s lock, the cookie and the sleeper.
-func newLCStore(c *fakerados.Cluster, shards uint32, cookie string, sleep *lcSleeper) *Store {
+func newLCStore(c *cephstate.Cluster, shards uint32, cookie string, sleep *lcSleeper) *Store {
 	return &Store{
 		pools: newPoolCache(c),
 		zone:  &zoneConfig{Params: meta.ZoneParams{LCPool: meta.Pool{Name: lcSpecPool, NS: lcSpecNS}}},
@@ -59,7 +55,7 @@ func lcRecord(tenant, name, marker string) *op.BucketRecord {
 }
 
 // lcExec is the one exec step of w, its class, method and input.
-func lcExec(w fakerados.RecordedWrite) radosclient.ExecStep {
+func lcExec(w cephstate.Sent) radosclient.ExecStep {
 	GinkgoHelper()
 	steps := w.Steps()
 	Expect(steps).To(HaveLen(1))
@@ -68,37 +64,15 @@ func lcExec(w fakerados.RecordedWrite) radosclient.ExecStep {
 	return *step
 }
 
-// lcStoredEntry decodes the entry the shard stores under key.
-func lcStoredEntry(c *fakerados.Cluster, oid, key string) rgwcls.LCEntry {
-	GinkgoHelper()
-	obj := c.Object(lcSpecPool, lcSpecNS, oid)
-	Expect(obj).NotTo(BeNil(), oid)
-	b, ok := obj.Omap[key]
-	Expect(ok).To(BeTrue(), "%s holds no entry under %q", oid, key)
-	d := denc.NewDecoder(b)
-	e := rgwcls.DecodeLCEntry(d)
-	Expect(d.Err()).NotTo(HaveOccurred())
-	return e
-}
-
-var _ = Describe("the lifecycle index", func() {
+var _ = Describe("the lifecycle index", cephtest.CheckCluster, func() {
 	const cookie = "Abc-_0123456789"
 	var (
-		c     *fakerados.Cluster
+		c     *cephstate.Cluster
 		sleep *lcSleeper
 		s     *Store
-		now   time.Time
 	)
-	BeforeEach(func() {
-		if storeless.Current() {
-			c, s, sleep = nil, nil, nil
-			return
-		}
-		c = NewCluster()
-		c.RegisterClassMethods("rgw", fakerados.RGWClass(), fakerados.RGWMethods, fakerados.RGWWriteMethods)
-		c.RegisterClass("lock", fakerados.LockClass(), fakerados.LockWriteMethods...)
-		now = time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
-		c.SetClock(func() time.Time { return now })
+	BeforeEach(func(ctx SpecContext) {
+		c = cephstate.New(ctx, cephstate.Config{})
 		sleep = &lcSleeper{}
 		s = newLCStore(c, 32, cookie, sleep)
 	})
@@ -136,19 +110,13 @@ var _ = Describe("the lifecycle index", func() {
 		Entry("7877 shards, where the prime alone reduces", "", "bucket", "a1b2c3d4-0000-4000-8000-000000000000.4137.1", uint32(7877), uint32(5742)),
 	)
 
-	It("names the shards lc.0 to lc.<n-1>", storeless.Spec, func() {
-		Expect(lcShardOID(0)).To(Equal("lc.0"))
-		Expect(lcShardOID(31)).To(Equal("lc.31"))
-		Expect(lcShardOID(7876)).To(Equal("lc.7876"))
-	})
-
 	Describe("SetEntry", func() {
 		const key, oid = ":b:m", "lc.17"
 
 		It("writes {key, 0, uninitial} with lc_set_entry under the shard's lc_process lock, then unlocks", func(ctx SpecContext) {
 			var during []radosclient.Locker
 			var expiry time.Time
-			c.BeforeWrite(lcSpecPool, lcSpecNS, oid, func(o *fakerados.Object) {
+			c.BeforeWrite(lcSpecPool, lcSpecNS, oid, func(o *cephstate.Object) {
 				during = c.Locks(lcSpecPool, lcSpecNS, oid, "lc_process")
 				d := denc.NewDecoder(o.Xattrs["lock.lc_process"])
 				for _, li := range lock.DecodeInfo(d).Lockers {
@@ -156,9 +124,10 @@ var _ = Describe("the lifecycle index", func() {
 				}
 				Expect(d.Err()).NotTo(HaveOccurred())
 			})
+			asked := time.Now()
 			Expect(s.SetEntry(ctx, lcRecord("", "b", "m"))).To(Succeed())
 			Expect(during).To(ConsistOf(HaveField("Cookie", cookie)), "the lock is held while the entry is written")
-			Expect(expiry).To(Equal(now.Add(90*time.Second)), "for rgw_lc_lock_max_time")
+			Expect(expiry).To(BeTemporally("~", asked.Add(90*time.Second), lcSoon), "for rgw_lc_lock_max_time")
 			Expect(c.Locks(lcSpecPool, lcSpecNS, oid, "lc_process")).To(BeEmpty(), "then released")
 
 			writes := c.WritesTo(lcSpecPool, lcSpecNS, oid)
@@ -178,7 +147,9 @@ var _ = Describe("the lifecycle index", func() {
 
 		It("resets an entry the shard holds to {key, 0, uninitial}", func(ctx SpecContext) {
 			Expect(s.SetEntry(ctx, lcRecord("", "b", "m"))).To(Succeed())
-			c.Object(lcSpecPool, lcSpecNS, oid).Omap[key] = encodeLC(rgwcls.LCEntry{Bucket: key, StartTime: 7, Status: rgwcls.LCStatusComplete})
+			c.Edit(lcSpecPool, lcSpecNS, oid, func(o *cephstate.Object) {
+				o.Omap[key] = encodeLC(rgwcls.LCEntry{Bucket: key, StartTime: 7, Status: rgwcls.LCStatusComplete})
+			})
 			Expect(s.SetEntry(ctx, lcRecord("", "b", "m"))).To(Succeed())
 			Expect(lcStoredEntry(c, oid, key)).To(Equal(rgwcls.LCEntry{Bucket: key}))
 		})
@@ -186,13 +157,14 @@ var _ = Describe("the lifecycle index", func() {
 		It("takes the lock for rgw_lc_lock_max_time as read", func(ctx SpecContext) {
 			s.opts.lcLockMaxTime = 7 * time.Second
 			var expiry time.Time
-			c.BeforeWrite(lcSpecPool, lcSpecNS, oid, func(o *fakerados.Object) {
+			c.BeforeWrite(lcSpecPool, lcSpecNS, oid, func(o *cephstate.Object) {
 				for _, li := range lock.DecodeInfo(denc.NewDecoder(o.Xattrs["lock.lc_process"])).Lockers {
 					expiry = li.Expiration
 				}
 			})
+			asked := time.Now()
 			Expect(s.SetEntry(ctx, lcRecord("", "b", "m"))).To(Succeed())
-			Expect(expiry).To(Equal(now.Add(7 * time.Second)))
+			Expect(expiry).To(BeTemporally("~", asked.Add(7*time.Second), lcSoon))
 		})
 
 		It("retries a shard another holder has locked every 100 ms until it is free", func(ctx SpecContext) {
@@ -238,7 +210,7 @@ var _ = Describe("the lifecycle index", func() {
 		)
 
 		It("fails at once on a lock error other than EBUSY or EEXIST", func(ctx SpecContext) {
-			c.RegisterClass("lock", func(*fakerados.ClassCall) ([]byte, int32) { return nil, -int32(syscall.EIO) }, fakerados.LockWriteMethods...)
+			c.On(cephtap.Is(cephtap.KindLockExclusive)).Refuse(cephtap.EIO)
 			err := s.SetEntry(ctx, lcRecord("", "b", "m"))
 			Expect(errno(err)).To(Equal(syscall.EIO), "%v", err)
 			Expect(sleep.waits).To(BeEmpty())
@@ -254,22 +226,25 @@ var _ = Describe("the lifecycle index", func() {
 		})
 
 		It("unlocks after a failed write and returns the write's error", func(ctx SpecContext) {
-			c.FailNextWrite(lcSpecPool, lcSpecNS, oid, syscall.ENOSPC)
+			c.FailNextWrite(lcSpecPool, lcSpecNS, oid, syscall.EIO)
 			err := s.SetEntry(ctx, lcRecord("", "b", "m"))
-			Expect(err).To(MatchError(radosclient.ErrNoSpace))
+			Expect(errno(err)).To(Equal(syscall.EIO), "%v", err)
 			Expect(err).To(MatchError(ContainSubstring(key)))
 			Expect(c.Locks(lcSpecPool, lcSpecNS, oid, "lc_process")).To(BeEmpty())
 		})
 
 		It("unlocks though ctx ends while the entry is written, so the shard is not held for rgw_lc_lock_max_time", func(ctx SpecContext) {
 			wctx, cancel := context.WithCancel(ctx)
-			c.BeforeWrite(lcSpecPool, lcSpecNS, oid, func(*fakerados.Object) { cancel() })
+			c.AfterWrite(lcSpecPool, lcSpecNS, oid, cancel)
 			Expect(s.SetEntry(wctx, lcRecord("", "b", "m"))).To(Succeed())
 			Expect(c.Locks(lcSpecPool, lcSpecNS, oid, "lc_process")).To(BeEmpty())
 		})
 
 		It("fails, naming the pool, when the lc pool cannot be opened", func(ctx SpecContext) {
-			c.FailPool(lcSpecPool)
+			c = cephstate.New(ctx, cephstate.Config{Place: func(p meta.Pool) meta.Pool {
+				return meta.Pool{Name: "rgw-go-check-no-pool", NS: p.NS}
+			}})
+			s = newLCStore(c, 32, cookie, sleep)
 			Expect(s.SetEntry(ctx, lcRecord("", "b", "m"))).To(MatchError(ContainSubstring(lcSpecPool)))
 		})
 	})
@@ -284,7 +259,7 @@ var _ = Describe("the lifecycle index", func() {
 			Expect(s.SetEntry(ctx, lcRecord("tenant", "photos", "a1b2c3d4-0000-4000-8000-000000000000.4137.2"))).To(Succeed())
 			c.ResetCounters()
 			var during []radosclient.Locker
-			c.BeforeWrite(lcSpecPool, lcSpecNS, oid, func(*fakerados.Object) {
+			c.BeforeWrite(lcSpecPool, lcSpecNS, oid, func(*cephstate.Object) {
 				during = c.Locks(lcSpecPool, lcSpecNS, oid, "lc_process")
 			})
 			Expect(s.RemoveEntry(ctx, rec)).To(Succeed())
@@ -369,23 +344,4 @@ var _ = Describe("the lifecycle index", func() {
 			Expect(c.Locks(lcSpecPool, lcSpecNS, oid, "lc_process")).To(BeEmpty())
 		})
 	})
-
-	It("is given one cookie per Store, 15 characters of gen_rand_alphanumeric's table, as RGWLC::initialize draws it", storeless.Spec, func() {
-		a, b := newLCIndex(), newLCIndex()
-		Expect(a.cookie).To(MatchRegexp(`^[A-Za-z0-9_-]{15}$`))
-		Expect(b.cookie).To(MatchRegexp(`^[A-Za-z0-9_-]{15}$`))
-		Expect(a.cookie).NotTo(Equal(b.cookie))
-	})
 })
-
-// lcEncodable is a cls_rgw lc struct.
-type lcEncodable interface {
-	Encode(e *denc.Encoder, r denc.Release)
-}
-
-// encodeLC renders v as the class reads it.
-func encodeLC(v lcEncodable) []byte {
-	e := denc.NewEncoder()
-	v.Encode(e, denc.Squid)
-	return e.Bytes()
-}

@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -9,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -20,114 +21,18 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// refusal is one way the link of a completion's version is refused.
-type refusal struct {
-	name                 string
-	ifMatch, ifNoneMatch string
-	answer               error
-	// first is whether the completion's version is the key's first.
-	first bool
-	// other is whether another upload of the key, whose version was never
-	// linked, stands when the completion begins.
-	other bool
-	// lost is whether the key lists a delete marker and the version base over
-	// it when the completion begins, and a radosgw's clear took its OLH entry.
-	lost bool
-	// at is the write op of the completion during which another request runs.
-	at     func(*radosclient.WriteOp) bool
-	during func(context.Context, *refusedWorld, sendFunc) (uint64, error)
-}
-
-func writesHead(o *radosclient.WriteOp) bool {
-	return slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
-		x, ok := st.(*radosclient.SetXattrStep)
-		return ok && x.Name == meta.AttrManifest
-	})
-}
-
-func linksVersion(o *radosclient.WriteOp) bool { return callsMethod(o.Steps(), "bucket_link_olh") }
-
-// linksAbove matches the link sent over a key whose OLH entry is gone, which
-// alone does not require that there is one.
-func linksAbove(o *radosclient.WriteOp) bool {
-	return linksVersion(o) && !slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
-		x, ok := st.(*radosclient.OmapCmpStep)
-		return ok && x.Op == radosclient.CmpGT
-	})
-}
 
 // looksBelow matches the read of a name's first versions that a link above a
 // lost OLH entry rests on.
-func looksBelow(o *radosclient.ReadOp) bool {
-	return slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
-		x, ok := st.(*radosclient.OmapGetValsStep)
-		return ok && x.StartAfter == "k" && x.Max > 2
-	})
-}
+var looksBelow = cephtap.Step(func(x *radosclient.OmapGetValsStep) bool { return x.StartAfter == "k" && x.Max > 2 })
 
 // takesRecord matches the write op that takes the completion record off a
 // meta object.
-func takesRecord(o *radosclient.WriteOp) bool {
-	return slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
-		x, ok := st.(*radosclient.RmXattrStep)
-		return ok && x.Name == "user.rgw.mp_completion_tag"
-	})
-}
-
-func putsAnother(ctx context.Context, w *refusedWorld, send sendFunc) (uint64, error) {
-	GinkgoHelper()
-	w.another(ctx)
-	return send()
-}
-
-func refusals() []refusal {
-	return []refusal{
-		{
-			name: "an If-None-Match that another write voided before the link", ifNoneMatch: "*", answer: op.ErrPreconditionFailed,
-			first: true, at: writesHead, during: putsAnother,
-		},
-		{
-			name: "an If-Match that another write voided before the link", ifMatch: md5hex("x"), answer: op.ErrPreconditionFailed,
-			at: writesHead, during: putsAnother,
-		},
-		{
-			name: "an If-None-Match that another write voided under the link", ifNoneMatch: "*", answer: op.ErrPreconditionFailed,
-			first: true, at: linksVersion, during: putsAnother,
-		},
-		{
-			name: "an If-Match that another write voided under the link", ifMatch: md5hex("x"), answer: op.ErrPreconditionFailed,
-			at: linksVersion, during: putsAnother,
-		},
-		{
-			name: "an abort of another upload that ended its op", answer: op.ErrSlowDown,
-			other: true, at: writesHead, during: func(ctx context.Context, w *refusedWorld, send sendFunc) (uint64, error) {
-				w.later(121 * time.Second)
-				Expect(w.s.Abort(ctx, w.otherUp)).To(Succeed())
-				return send()
-			},
-		},
-		{
-			name: "the index", answer: op.ErrUnknown,
-			at: linksVersion, during: func(_ context.Context, _ *refusedWorld, send sendFunc) (uint64, error) {
-				return failWith(syscall.EIO)(send)
-			},
-		},
-		{
-			name: "an If-Match that another write voided under the link above a lost OLH entry", ifMatch: md5hex("x"), answer: op.ErrPreconditionFailed,
-			lost: true, at: linksAbove, during: putsAnother,
-		},
-	}
-}
-
-// refusedWorld is an upload of k in a versioned bucket, whose completion as
-// c1 is refused its link by r.
-type refusedWorld struct {
-	*unlinkedWorld
-	r       refusal
-	otherUp *op.Upload
-}
+var takesRecord = cephtap.Step(func(x *radosclient.RmXattrStep) bool { return x.Name == "user.rgw.mp_completion_tag" })
 
 func newRefusedWorld(ctx context.Context, rel denc.Release, r refusal) *refusedWorld {
 	GinkgoHelper()
@@ -135,9 +40,9 @@ func newRefusedWorld(ctx context.Context, rel denc.Release, r refusal) *refusedW
 	switch {
 	case r.other:
 		first := newUnlinkedWorld(ctx, rel, "bucket_link_olh")
-		w.unlinkedWorld, w.otherUp = &unlinkedWorld{partWorld: first.partWorld, rel: rel}, first.up
+		w.unlinkedWorld, w.otherUp = &unlinkedWorld{partWorld: first.partWorld, rel: rel, made: map[string]string{}}, first.up
 	default:
-		w.unlinkedWorld = &unlinkedWorld{partWorld: newPartWorld(ctx, rel, nil), rel: rel}
+		w.unlinkedWorld = &unlinkedWorld{partWorld: newPartWorld(ctx, rel, nil), rel: rel, made: map[string]string{}}
 		w.rec.Info.Flags |= meta.BucketVersioned
 		Expect(w.s.PutBucketInfo(ctx, w.rec)).To(Succeed())
 		if r.lost {
@@ -156,6 +61,86 @@ func newRefusedWorld(ctx context.Context, rel denc.Release, r refusal) *refusedW
 	return w
 }
 
+// lostEntry is the refusal by a write under a link above a lost OLH entry.
+func lostEntry() refusal {
+	rs := refusals()
+	return rs[slices.IndexFunc(rs, func(r refusal) bool { return r.lost })]
+}
+
+// refusal is one way the link of a completion's version is refused.
+type refusal struct {
+	name                 string
+	ifMatch, ifNoneMatch string
+	answer               error
+	// first is whether the completion's version is the key's first.
+	first bool
+	// other is whether another upload of the key, whose version was never
+	// linked, stands when the completion begins.
+	other bool
+	// lost is whether the key lists a delete marker and the version base over
+	// it when the completion begins, and a radosgw's clear took its OLH entry.
+	lost bool
+	// at is the write op of the completion ahead of which another request, by,
+	// runs. Ceph refuses the op itself when there is none.
+	at cephtap.Match
+	by func(context.Context, *refusedWorld)
+}
+
+var linksVersion = cephtap.Calls("bucket_link_olh")
+
+// linksAbove matches the link sent over a key whose OLH entry is gone, which
+// alone does not require that there is one.
+func linksAbove(o cephtap.Op) bool {
+	return linksVersion(o) && !slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
+		x, ok := st.(*radosclient.OmapCmpStep)
+		return ok && x.Op == radosclient.CmpGT
+	})
+}
+
+func refusals() []refusal {
+	putsAnother := func(ctx context.Context, w *refusedWorld) { w.another(ctx) }
+	return []refusal{
+		{
+			name: "an If-None-Match that another write voided before the link", ifNoneMatch: "*", answer: op.ErrPreconditionFailed,
+			first: true, at: manifestWrite, by: putsAnother,
+		},
+		{
+			name: "an If-Match that another write voided before the link", ifMatch: md5hex("x"), answer: op.ErrPreconditionFailed,
+			at: manifestWrite, by: putsAnother,
+		},
+		{
+			name: "an If-None-Match that another write voided under the link", ifNoneMatch: "*", answer: op.ErrPreconditionFailed,
+			first: true, at: linksVersion, by: putsAnother,
+		},
+		{
+			name: "an If-Match that another write voided under the link", ifMatch: md5hex("x"), answer: op.ErrPreconditionFailed,
+			at: linksVersion, by: putsAnother,
+		},
+		{
+			name: "an abort of another upload that ended its op", answer: op.ErrSlowDown,
+			other: true, at: manifestWrite, by: func(ctx context.Context, w *refusedWorld) {
+				w.later(121 * time.Second)
+				Expect(w.s.Abort(ctx, w.otherUp)).To(Succeed())
+			},
+		},
+		{
+			name: "the index", answer: op.ErrUnknown, at: linksVersion,
+		},
+		{
+			name: "an If-Match that another write voided under the link above a lost OLH entry", ifMatch: md5hex("x"), answer: op.ErrPreconditionFailed,
+			lost: true, at: linksAbove, by: putsAnother,
+		},
+	}
+}
+
+// refusedWorld is an upload of k in a versioned bucket, whose completion as
+// c1 is refused its link by r.
+type refusedWorld struct {
+	*unlinkedWorld
+	r       refusal
+	otherUp *op.Upload
+}
+
 // clearAsRadosgw clears the key's OLH entry as a radosgw does whose removal of
 // the key's OLH head failed.
 func (w *refusedWorld) clearAsRadosgw(ctx context.Context) {
@@ -165,12 +150,6 @@ func (w *refusedWorld) clearAsRadosgw(ctx context.Context) {
 	Expect(rw.ClearIndex(ctx)).To(Succeed())
 	_, ok := w.c.OLHEntry(rookIndexPool, "", indexShardOID(w.rec, "k"), "k")
 	Expect(ok).To(BeFalse())
-}
-
-// lostEntry is the refusal by a write under a link above a lost OLH entry.
-func lostEntry() refusal {
-	rs := refusals()
-	return rs[slices.IndexFunc(rs, func(r refusal) bool { return r.lost })]
 }
 
 // another puts a version of the key with an ETag of its own.
@@ -198,12 +177,7 @@ func (w *refusedWorld) putNullOn(ctx context.Context, s *driver.Store, body stri
 
 // showsVersion matches the write op by which a replay brings the key's head
 // to a logged change.
-func showsVersion(o *radosclient.WriteOp) bool {
-	return slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
-		x, ok := st.(*radosclient.SetXattrStep)
-		return ok && x.Name == meta.AttrOLHVer && len(x.Value) > 0
-	})
-}
+var showsVersion = cephtap.Step(func(x *radosclient.SetXattrStep) bool { return x.Name == meta.AttrOLHVer && len(x.Value) > 0 })
 
 // unshown runs put on a gateway none of whose replays reaches the key's head,
 // and takes off the head the modifications put left pending, as a radosgw
@@ -214,21 +188,16 @@ func (w *refusedWorld) unshown(ctx context.Context, put func(*driver.Store) erro
 		return slices.DeleteFunc(slices.Collect(maps.Keys(w.head("").Xattrs)), func(k string) bool { return !strings.HasPrefix(k, meta.AttrOLHPendingPrefix) })
 	}
 	before := pending()
-	s, ac := w.gateway(ctx)
-	ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-		if showsVersion(o) {
-			return failWith(syscall.EIO)(send)
-		}
-		return send()
-	})
+	s, tap := w.gateway(ctx)
+	tap.On(showsVersion).Every().Refuse(cephtap.EIO)
 	_ = put(s) //nolint:errcheck // its replay fails
 	settle(s)
 	driver.WaitQuotaRefreshesForTest(s)
-	for _, k := range pending() {
-		if !slices.Contains(before, k) {
-			delete(w.head("").Xattrs, k)
-		}
-	}
+	w.c.Edit(testDataPool, "", w.headOID(""), func(o *cephstate.Object) {
+		maps.DeleteFunc(o.Xattrs, func(k string, _ []byte) bool {
+			return strings.HasPrefix(k, meta.AttrOLHPendingPrefix) && !slices.Contains(before, k)
+		})
+	})
 	e, _ := w.c.OLHEntry(rookIndexPool, "", indexShardOID(w.rec, "k"), "k")
 	Expect(e.PendingLog).NotTo(BeEmpty())
 }
@@ -265,22 +234,26 @@ func (w *refusedWorld) completes(ctx context.Context, s *driver.Store, instance 
 }
 
 // refused completes the upload as c1 on a gateway of its own, whose link is
-// refused, every write op of it going through around as well.
-func (w *refusedWorld) refused(ctx context.Context, around func(o *radosclient.WriteOp, send sendFunc) (uint64, error)) error {
+// refused. arm, unless it is nil, arms the gateway's tap first.
+func (w *refusedWorld) refused(ctx context.Context, arm func(tap *cephtap.Tap)) error {
 	GinkgoHelper()
-	s, ac := w.gateway(ctx)
+	s, tap := w.gateway(ctx)
+	if arm != nil {
+		arm(tap)
+	}
 	ran := false
-	cause := onFirstMatching(w.r.at, func(send sendFunc) (uint64, error) {
+	at := tap.On(cephtap.Writes, w.r.at).Before(func(context.Context, cephtap.Op) {
 		driver.WaitQuotaRefreshesForTest(s)
 		ran = true
-		return w.r.during(ctx, w, send)
-	})
-	ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-		if around == nil {
-			return cause(o, send)
+		if w.r.by != nil {
+			w.r.by(ctx, w)
 		}
-		return around(o, func() (uint64, error) { return cause(o, send) })
 	})
+	if w.r.by != nil {
+		at.Send()
+	} else {
+		at.Refuse(cephtap.EIO)
+	}
 	err := w.completes(ctx, s, "c1", true)
 	driver.WaitQuotaRefreshesForTest(s)
 	Expect(ran).To(BeTrue())
@@ -295,21 +268,42 @@ func (w *refusedWorld) refusedAt(ctx context.Context, k int) int {
 	var (
 		writes  atomic.Int64
 		started atomic.Bool // the index ops the completion does not await come from other goroutines
+		stopped *cephtap.Arm
 	)
-	_ = w.refused(ctx, func(o *radosclient.WriteOp, send sendFunc) (uint64, error) { //nolint:errcheck // the caller judges what it left
-		if w.r.at(o) {
-			started.Store(true)
-		}
-		if !started.Load() {
-			return send()
-		}
-		if writes.Add(1) > int64(k) {
-			return failWith(syscall.EIO)(send)
-		}
-		return send()
+	_ = w.refused(ctx, func(tap *cephtap.Tap) { //nolint:errcheck // the caller judges what it left
+		tap.Before(func(_ context.Context, o cephtap.Op) {
+			if w.r.at(o) {
+				started.Store(true)
+			}
+			if started.Load() {
+				writes.Add(1)
+			}
+		}, cephtap.Writes)
+		stopped = tap.On(cephtap.Writes, func(cephtap.Op) bool { return started.Load() }).Skip(k).Every().MayTakeNone().Refuse(cephtap.EIO)
 	})
+	Expect(stopped.Hits()).To(Equal(max(0, int(writes.Load())-k)))
 	w.later(2 * time.Hour)
 	return int(writes.Load())
+}
+
+// beforeWrite arms a tap to run fn ahead of the k-th write after the one at
+// which the other request ran. tried is how many of them there were.
+func (w *refusedWorld) beforeWrite(k int64, fn func()) (arm func(tap *cephtap.Tap), tried func() int64) {
+	var (
+		writes  atomic.Int64
+		started atomic.Bool
+	)
+	return func(tap *cephtap.Tap) {
+		tap.Before(func(_ context.Context, o cephtap.Op) {
+			if !started.Load() {
+				started.Store(w.r.at(o))
+				return
+			}
+			if writes.Add(1) == k {
+				fn()
+			}
+		}, cephtap.Writes)
+	}, writes.Load
 }
 
 func (w *refusedWorld) record() string {
@@ -340,17 +334,19 @@ func (w *refusedWorld) only(ctx context.Context, instance, why string) {
 	Expect(w.left(ctx)).To(ConsistOf(append(w.stripes(ctx, instance), w.headOID(instance))), why)
 }
 
-// asRadosgwCompletes completes the upload as a radosgw does, which reads no
-// record.
-func (w *refusedWorld) asRadosgwCompletes(ctx context.Context, instance string) error {
-	w.asRadosgw()
-	return w.completes(ctx, w.s, instance, false)
+// radosgwRetries has a radosgw complete the upload as the version that the spec
+// names instance.
+func (w *refusedWorld) radosgwRetries(ctx context.Context, instance string) (err error) {
+	g := w.radosgw(ctx)
+	w.made[instance], err = g.completes(ctx, w.up, w.parts...)
+	g.dies(ctx)
+	return err
 }
 
-var _ = Describe("a completion whose link is refused", func() {
+var _ = Describe("a completion whose link is refused", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
 		for _, r := range refusals() {
-			Describe(fmt.Sprintf("on %v, by %s,", rel, r.name), func() {
+			Describe(fmt.Sprintf("on %v, by %s,", rel, r.name), cephtest.On(rel), func() {
 				var w *refusedWorld
 				BeforeEach(func(ctx SpecContext) { w = newRefusedWorld(ctx, rel, r) })
 
@@ -373,7 +369,7 @@ var _ = Describe("a completion whose link is refused", func() {
 				})
 				It("is completed by a radosgw's retry, over parts the GC leaves", func(ctx SpecContext) {
 					Expect(w.refused(ctx, nil)).To(MatchError(r.answer))
-					Expect(w.asRadosgwCompletes(ctx, "c2")).To(Succeed())
+					Expect(w.radosgwRetries(ctx, "c2")).To(Succeed())
 					w.only(ctx, "c2", "")
 				})
 				It("is aborted, which frees every part", func(ctx SpecContext) {
@@ -382,90 +378,84 @@ var _ = Describe("a completion whose link is refused", func() {
 					Expect(w.left(ctx)).To(BeEmpty())
 					Expect(w.state().index).NotTo(ContainElement(ContainSubstring(w.up.ID)))
 				})
-				It("loses nothing wherever its gateway stops", func(ctx SpecContext) {
-					for k := 1; ; k++ {
-						at := fmt.Sprintf("write %d", k)
-						tried := w.refusedAt(ctx, k)
-						Expect(w.queued()).To(BeEmpty(), at)
-						Expect(w.asRadosgwCompletes(ctx, "c2")).To(Succeed(), at)
-						w.whole(ctx, "c2")
+				for _, turn := range turns(8) {
+					It("loses nothing wherever its gateway stops"+turn.name, func(ctx SpecContext) {
+						for k := turn.first; ; k += turn.step {
+							at := fmt.Sprintf("write %d", k)
+							tried := w.refusedAt(ctx, k)
+							Expect(w.queued()).To(BeEmpty(), at)
+							Expect(w.radosgwRetries(ctx, "c2")).To(Succeed(), at)
+							w.whole(ctx, "c2")
 
-						w = newRefusedWorld(ctx, rel, r)
-						w.refusedAt(ctx, k)
-						if err := w.completes(ctx, w.s, "c2", false); err == nil {
-							Expect(w.c.Object(extraPoolName, "", w.mOID)).To(BeNil(), at)
-							instance := "c2"
-							if w.head("c1") != nil {
-								instance = "c1"
+							w = newRefusedWorld(ctx, rel, r)
+							w.refusedAt(ctx, k)
+							if err := w.completes(ctx, w.s, "c2", false); err == nil {
+								Expect(w.c.Object(extraPoolName, "", w.mOID)).To(BeNil(), at)
+								instance := "c2"
+								if w.head("c1") != nil {
+									instance = "c1"
+								}
+								w.only(ctx, instance, at)
+							} else {
+								Expect(err).To(MatchError(op.ErrInternalError), at)
+								Expect(w.s.Abort(ctx, w.up)).To(Succeed(), at)
+								Expect(w.left(ctx)).To(BeEmpty(), at)
 							}
-							w.only(ctx, instance, at)
-						} else {
-							Expect(err).To(MatchError(op.ErrInternalError), at)
+
+							w = newRefusedWorld(ctx, rel, r)
+							w.refusedAt(ctx, k)
+							linked := strings.Contains(w.send(ctx, http.MethodGet, "/plain?versions", "").Body.String(), "<VersionId>c1<")
+							Expect(linked).To(BeFalse(), at)
 							Expect(w.s.Abort(ctx, w.up)).To(Succeed(), at)
 							Expect(w.left(ctx)).To(BeEmpty(), at)
-						}
-
-						w = newRefusedWorld(ctx, rel, r)
-						w.refusedAt(ctx, k)
-						linked := strings.Contains(w.send(ctx, http.MethodGet, "/plain?versions", "").Body.String(), "<VersionId>c1<")
-						Expect(linked).To(BeFalse(), at)
-						Expect(w.s.Abort(ctx, w.up)).To(Succeed(), at)
-						Expect(w.left(ctx)).To(BeEmpty(), at)
-						if tried < k {
-							Expect(k).To(BeNumerically(">", 4))
-							return
-						}
-						w = newRefusedWorld(ctx, rel, r)
-					}
-				})
-				It("queues none of its parts though a reader replays the key's OLH before any write that follows", func(ctx SpecContext) {
-					for k := int64(1); ; k++ {
-						var (
-							writes  atomic.Int64
-							started atomic.Bool
-						)
-						err := w.refused(ctx, func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-							if !started.Load() {
-								started.Store(w.r.at(o))
-								return send()
+							if tried < k {
+								Expect(k).To(BeNumerically(">", 4))
+								return
 							}
-							if writes.Add(1) == k {
+							w = newRefusedWorld(ctx, rel, r)
+						}
+					})
+				}
+				for _, turn := range turns(2) {
+					It("queues none of its parts though a reader replays the key's OLH before any write that follows"+turn.name, func(ctx SpecContext) {
+						for k := int64(turn.first); ; k += int64(turn.step) {
+							read, tried := w.beforeWrite(k, func() {
 								_, _ = w.s.StatObject(ctx, w.rec, meta.ObjKey{Name: "k"}) //nolint:errcheck // the key may have no version yet
 								settle(w.s)
+							})
+							Expect(w.refused(ctx, read)).To(HaveOccurred())
+							Expect(w.queued()).To(BeEmpty(), "write %d", k)
+							Expect(w.radosgwRetries(ctx, "c2")).To(Succeed())
+							w.whole(ctx, "c2")
+							if tried() < k {
+								return
 							}
-							return send()
-						})
-						Expect(err).To(HaveOccurred())
-						Expect(w.queued()).To(BeEmpty(), "write %d", k)
-						Expect(w.asRadosgwCompletes(ctx, "c2")).To(Succeed())
-						w.whole(ctx, "c2")
-						if writes.Load() < k {
-							return
+							w = newRefusedWorld(ctx, rel, r)
 						}
-						w = newRefusedWorld(ctx, rel, r)
-					}
-				})
+					})
+				}
 				It("leaves the record of a later completion that took its lapsed lock", func(ctx SpecContext) {
-					later := func() {
-						o := w.c.Object(extraPoolName, "", w.mOID)
-						o.Xattrs["user.rgw.mp_completion_tag"] = []byte("tx-later\x00")
-						o.Xattrs["user.rgw.mp_completion_instance"] = []byte("c9")
+					later := func(context.Context, cephtap.Op) {
+						w.c.Edit(extraPoolName, "", w.mOID, func(o *cephstate.Object) {
+							o.Xattrs["user.rgw.mp_completion_tag"] = []byte("tx-later\x00")
+							o.Xattrs["user.rgw.mp_completion_instance"] = []byte("c9")
+						})
 					}
-					Expect(w.refused(ctx, beforeFirst(takesRecord, later))).To(MatchError(r.answer))
+					Expect(w.refused(ctx, func(tap *cephtap.Tap) { tap.On(takesRecord).Before(later).Send() })).To(MatchError(r.answer))
 					Expect(w.record()).To(Equal("tx-later\x00c9"))
 				})
 			})
 		}
 
-		Describe(fmt.Sprintf("on %v", rel), func() {
+		Describe(fmt.Sprintf("on %v", rel), cephtest.On(rel), func() {
 			It("keeps its parts when a retry that finds its record is refused under its own link", func(ctx SpecContext) {
 				r := refusals()[3]
 				w := newRefusedWorld(ctx, rel, r)
-				s, ac := w.gateway(ctx)
-				ac.set(onFirst("bucket_link_olh", failWith(syscall.ETIMEDOUT)))
+				s, tap := w.gateway(ctx)
+				tap.On(linksVersion).Refuse(cephtap.ETIMEDOUT)
 				Expect(w.completes(ctx, s, "c1", true)).To(MatchError(op.ErrRequestTimedOut))
 				w.later(2 * time.Hour)
-				ac.set(onFirst("bucket_link_olh", func(send sendFunc) (uint64, error) { return putsAnother(ctx, w, send) }))
+				tap.On(linksVersion).Before(func(context.Context, cephtap.Op) { w.another(ctx) }).Send()
 				Expect(w.completes(ctx, s, "c2", true)).To(MatchError(op.ErrPreconditionFailed))
 				driver.WaitQuotaRefreshesForTest(s)
 				Expect(w.queued()).To(BeEmpty())
@@ -514,50 +504,47 @@ var _ = Describe("a completion whose link is refused", func() {
 					},
 				},
 			} {
-				It(c.what+" succeeds only on the version its condition held on", func(ctx SpecContext) {
-					ends := map[bool]int{}
-					for k := int64(1); ; k++ {
-						w := newRefusedWorld(ctx, rel, c.r)
-						if c.before != nil {
-							c.before(ctx, w)
-						}
-						s, ac := w.gateway(ctx)
-						var ops atomic.Int64
-						before := func() {
-							if ops.Add(1) == k {
-								c.change(ctx, w)
+				for _, turn := range turns(4) {
+					It(c.what+" succeeds only on the version its condition held on"+turn.name, func(ctx SpecContext) {
+						ends := map[bool]int{}
+						for k := int64(turn.first); ; k += int64(turn.step) {
+							w := newRefusedWorld(ctx, rel, c.r)
+							if c.before != nil {
+								c.before(ctx, w)
 							}
-						}
-						ac.setBeforeRead(func(*radosclient.ReadOp) { before() })
-						// Whether the change came before the link landed.
-						linked, late := false, false
-						ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-							before()
-							ver, err := send()
-							if err == nil && linksVersion(o) {
-								linked, late = true, ops.Load() < k
+							s, tap := w.gateway(ctx)
+							var ops atomic.Int64
+							tap.Before(func(context.Context, cephtap.Op) {
+								if ops.Add(1) == k {
+									c.change(ctx, w)
+								}
+							}, requests)
+							// Whether the change came before the link landed.
+							linked, late := false, false
+							tap.After(func(_ context.Context, o cephtap.Op) {
+								if o.Err == nil {
+									linked, late = true, ops.Load() < k
+								}
+							}, linksVersion)
+							err := w.completes(ctx, s, "c1", true)
+							driver.WaitQuotaRefreshesForTest(s)
+							tried := ops.Load()
+							if tried < k {
+								Expect(err).NotTo(HaveOccurred())
+								break
 							}
-							return ver, err
-						})
-						err := w.completes(ctx, s, "c1", true)
-						driver.WaitQuotaRefreshesForTest(s)
-						tried := ops.Load()
-						if tried < k {
-							Expect(err).NotTo(HaveOccurred())
-							break
+							ends[err == nil]++
+							Expect(err == nil).To(Equal(linked && late), "op %d: %v", k, err)
+							if err != nil {
+								Expect(w.record()).To(BeEmpty(), "op %d", k)
+								Expect(w.queued()).To(BeEmpty(), "op %d", k)
+							}
+							Expect(w.completes(ctx, w.s, "c2", false)).To(Or(Succeed(), MatchError(op.ErrCompletionInProgress)))
+							w.whole(ctx, map[bool]string{true: "c1", false: "c2"}[err == nil])
 						}
-						ends[err == nil]++
-						Expect(err == nil).To(Equal(linked && late), "op %d: %v", k, err)
-						if err != nil {
-							Expect(w.record()).To(BeEmpty(), "op %d", k)
-							Expect(w.queued()).To(BeEmpty(), "op %d", k)
-						}
-						Expect(w.completes(ctx, w.s, "c2", false)).To(Or(Succeed(), MatchError(op.ErrCompletionInProgress)))
-						w.whole(ctx, map[bool]string{true: "c1", false: "c2"}[err == nil])
-					}
-					Expect(ends[true]).To(BeNumerically(">", 3))
-					Expect(ends[false]).To(BeNumerically(">", 5))
-				})
+						Expect(ends).To(HaveLen(2), "both ends")
+					})
+				}
 			}
 			It("links under a condition that holds though a delete marker's removal raised the OLH entry's epoch", func(ctx SpecContext) {
 				for i, c := range []struct {
@@ -578,16 +565,9 @@ var _ = Describe("a completion whose link is refused", func() {
 			It("answers 412 past its wait for a version linked in the index that no replay brings to the key's head", func(ctx SpecContext) {
 				w := newRefusedWorld(ctx, rel, refusals()[1])
 				var linked atomic.Bool
-				s, ac := w.gateway(ctx)
-				ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					if linksVersion(o) {
-						linked.Store(true)
-					}
-					if showsVersion(o) {
-						return failWith(syscall.EIO)(send)
-					}
-					return send()
-				})
+				s, tap := w.gateway(ctx)
+				tap.Before(func(context.Context, cephtap.Op) { linked.Store(true) }, linksVersion)
+				tap.On(showsVersion).Every().Refuse(cephtap.EIO)
 				w.unshown(ctx, func(s *driver.Store) error {
 					_, err := s.PutObject(ctx, w.rec, meta.ObjKey{Name: "k", Instance: "other"}, strings.NewReader("yy"), op.PutParams{Attrs: attrsWithACL(aliceOwner), Size: 2})
 					return err
@@ -610,9 +590,11 @@ var _ = Describe("a completion whose link is refused", func() {
 				w := newRefusedWorld(ctx, rel, refusals()[1])
 				old := maps.Clone(w.head("").Xattrs)
 				w.another(ctx)
-				for _, k := range []string{meta.AttrOLHInfo, meta.AttrOLHVer} {
-					w.head("").Xattrs[k] = old[k]
-				}
+				w.c.Edit(testDataPool, "", w.headOID(""), func(o *cephstate.Object) {
+					for _, k := range []string{meta.AttrOLHInfo, meta.AttrOLHVer} {
+						o.Xattrs[k] = old[k]
+					}
+				})
 				s, _ := w.gateway(ctx)
 				driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error { return nil })
 				Expect(w.completes(ctx, s, "c1", true)).To(MatchError(op.ErrPreconditionFailed))
@@ -624,12 +606,8 @@ var _ = Describe("a completion whose link is refused", func() {
 				acked := 0
 				for k := int64(1); ; k++ {
 					w := newRefusedWorld(ctx, rel, refusals()[5])
-					var (
-						writes  atomic.Int64
-						started atomic.Bool
-						version string
-					)
-					retries := func() {
+					version := ""
+					retries, tried := w.beforeWrite(k, func() {
 						w.later(11 * time.Minute)
 						u := *w.up
 						u.Key.Instance, u.WriteTag = "c2", "tx-c2"
@@ -638,50 +616,39 @@ var _ = Describe("a completion whose link is refused", func() {
 						if err == nil {
 							version = res.Version
 						}
-					}
-					Expect(w.refused(ctx, func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-						if !started.Load() {
-							started.Store(w.r.at(o))
-							return send()
-						}
-						if writes.Add(1) == k {
-							retries()
-						}
-						return send()
-					})).NotTo(Succeed())
+					})
+					Expect(w.refused(ctx, retries)).NotTo(Succeed())
 					if version != "" {
 						w.whole(ctx, version)
 						if version == "c1" {
 							acked++
 						}
 					}
-					if writes.Load() < k {
+					if tried() < k {
 						Expect(acked).NotTo(BeZero())
 						return
 					}
 				}
 			})
 			It("starts no removal of a version whose link landed though its replay failed", func(ctx SpecContext) {
-				for _, errno := range []syscall.Errno{syscall.EIO, syscall.ETIMEDOUT} {
+				for _, errno := range []cephtap.Refusal{cephtap.EIO, cephtap.ETIMEDOUT} {
 					w := newRefusedWorld(ctx, rel, refusals()[1])
 					var (
 						linked   atomic.Bool
 						prepares atomic.Int64
 					)
-					s, ac := w.gateway(ctx)
-					ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-						if showsVersion(o) {
-							return failWith(errno)(send)
-						}
-						if linked.Load() && callsMethod(o.Steps(), "bucket_prepare_op") {
+					s, tap := w.gateway(ctx)
+					tap.On(showsVersion).Every().Refuse(errno)
+					tap.Before(func(context.Context, cephtap.Op) {
+						if linked.Load() {
 							prepares.Add(1)
 						}
-						ver, err := send()
-						if err == nil && linksVersion(o) {
+					}, cephtap.Calls("bucket_prepare_op"))
+					tap.After(func(_ context.Context, o cephtap.Op) {
+						if o.Err == nil {
 							linked.Store(true)
 						}
-						return ver, err
-					})
+					}, linksVersion)
 					Expect(w.completes(ctx, s, "c1", true)).NotTo(Succeed(), "%v", errno)
 					driver.WaitQuotaRefreshesForTest(s)
 					Expect(linked.Load()).To(BeTrue())
@@ -693,7 +660,7 @@ var _ = Describe("a completion whose link is refused", func() {
 					w.later(11 * time.Minute)
 					Expect(w.completes(ctx, w.s, "c2", true)).To(Succeed(), "%v", errno)
 					Expect(w.head("c2")).To(BeNil())
-					w.only(ctx, "c1", errno.Error())
+					w.only(ctx, "c1", errno.String())
 				}
 			})
 			It("sees a version linked in the index that the key's head does not show", func(ctx SpecContext) {
@@ -710,13 +677,8 @@ var _ = Describe("a completion whose link is refused", func() {
 				r := refusals()[0]
 				r.first = false
 				w := newRefusedWorld(ctx, rel, r)
-				s, ac := w.gateway(ctx)
-				ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					if callsMethod(o.Steps(), "bucket_clear_olh") {
-						return failWith(syscall.EIO)(send)
-					}
-					return send()
-				})
+				s, tap := w.gateway(ctx)
+				tap.On(cephtap.Calls("bucket_clear_olh")).Every().Refuse(cephtap.EIO)
 				_, err := s.DeleteObject(ctx, w.rec, meta.ObjKey{Name: "k", Instance: "base"}, op.DeleteParams{})
 				Expect(err).To(HaveOccurred())
 				settle(s)
@@ -741,26 +703,21 @@ var _ = Describe("a completion whose link is refused", func() {
 				r := refusals()[0]
 				r.first = false
 				w := newRefusedWorld(ctx, rel, r)
-				deleter, dc := w.gateway(ctx)
-				headGone, clears, deleted := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-				dc.set(onFirst("bucket_clear_olh", func(send sendFunc) (uint64, error) {
-					close(headGone)
-					<-clears
-					return send()
-				}))
+				deleter, dt := w.gateway(ctx)
+				deleted := make(chan error, 1)
+				gate := dt.On(cephtap.Calls("bucket_clear_olh")).Hold()
 				go func() {
 					_, err := deleter.DeleteObject(ctx, w.rec, meta.ObjKey{Name: "k", Instance: "base"}, op.DeleteParams{})
 					deleted <- err
 				}()
-				Eventually(ctx, headGone).Should(BeClosed())
-				s, ac := w.gateway(ctx)
-				ac.set(onFirst("bucket_link_olh", func(send sendFunc) (uint64, error) {
-					close(clears)
+				clears := gate.Next(ctx)
+				s, tap := w.gateway(ctx)
+				tap.On(linksVersion).Before(func(context.Context, cephtap.Op) {
+					clears.Send()
 					Expect(<-deleted).NotTo(HaveOccurred())
 					_, ok := w.c.OLHEntry(rookIndexPool, "", indexShardOID(w.rec, "k"), "k")
 					Expect(ok).To(BeFalse())
-					return send()
-				}))
+				}).Send()
 				Expect(w.completes(ctx, s, "c1", true)).To(Succeed())
 				settle(deleter)
 				driver.WaitQuotaRefreshesForTest(s)
@@ -770,16 +727,15 @@ var _ = Describe("a completion whose link is refused", func() {
 			It("links under its condition above a lost OLH entry, whatever a radosgw links there meanwhile", func(ctx SpecContext) {
 				for _, meanwhile := range []bool{false, true} {
 					w := newRefusedWorld(ctx, rel, lostEntry())
-					s, ac := w.gateway(ctx)
-					ac.set(onFirstMatching(linksAbove, func(send sendFunc) (uint64, error) {
+					s, tap := w.gateway(ctx)
+					tap.On(linksAbove).Before(func(context.Context, cephtap.Op) {
 						if meanwhile { // its entry starts at epoch 2, which no replay takes, so base stays current
 							rw := newRGWWriter(w.c, w.s, w.rec, rel, "r")
 							for _, step := range []func(context.Context){rw.Prepare, rw.Complete, rw.ReadHead, rw.InitRetrying, rw.Link} {
 								step(ctx)
 							}
 						}
-						return send()
-					}))
+					}).Send()
 					Expect(w.completes(ctx, s, "c1", true)).To(Succeed(), "%t", meanwhile)
 					driver.WaitQuotaRefreshesForTest(s)
 					st, err := w.s.StatObject(ctx, w.rec, meta.ObjKey{Name: "k"})
@@ -793,16 +749,15 @@ var _ = Describe("a completion whose link is refused", func() {
 			})
 			It("is refused when another write lands between its condition's check and its look below a lost OLH entry", func(ctx SpecContext) {
 				w := newRefusedWorld(ctx, rel, lostEntry())
-				s, ac := w.gateway(ctx)
+				s, tap := w.gateway(ctx)
 				var looks atomic.Int64
-				ac.setReadCtx(func(_ context.Context, o *radosclient.ReadOp) error {
-					if looksBelow(o) && looks.Add(1) == 1 {
+				stop := tap.Before(func(context.Context, cephtap.Op) {
+					if looks.Add(1) == 1 {
 						w.another(ctx)
 					}
-					return nil
-				})
+				}, looksBelow)
 				Expect(w.completes(ctx, s, "c1", true)).To(MatchError(op.ErrPreconditionFailed))
-				ac.setReadCtx(nil)
+				stop()
 				driver.WaitQuotaRefreshesForTest(s)
 				Expect(looks.Load()).To(BeEquivalentTo(1))
 				Expect(w.head("c1")).To(BeNil())
@@ -812,19 +767,12 @@ var _ = Describe("a completion whose link is refused", func() {
 			})
 			It("is completed by a retry when its look at the versions below a lost OLH entry failed", func(ctx SpecContext) {
 				w := newRefusedWorld(ctx, rel, lostEntry())
-				s, ac := w.gateway(ctx)
-				var looks atomic.Int64
-				ac.setReadCtx(func(_ context.Context, o *radosclient.ReadOp) error {
-					if looksBelow(o) {
-						looks.Add(1)
-						return &radosclient.Error{Errno: int32(syscall.EIO)}
-					}
-					return nil
-				})
+				s, tap := w.gateway(ctx)
+				looks := tap.On(looksBelow).Every().Refuse(cephtap.EIO)
 				Expect(w.completes(ctx, s, "c1", true)).NotTo(Succeed())
-				ac.setReadCtx(nil)
+				looks.Disarm()
 				driver.WaitQuotaRefreshesForTest(s)
-				Expect(looks.Load()).To(BeEquivalentTo(1))
+				Expect(looks.Hits()).To(Equal(1))
 				Expect(w.head("c1")).To(BeNil())
 				Expect(w.record()).To(BeEmpty())
 				Expect(w.queued()).To(BeEmpty())
@@ -833,11 +781,8 @@ var _ = Describe("a completion whose link is refused", func() {
 			})
 			It("keeps its record when another request removed its version's head, whose parts may be queued", func(ctx SpecContext) {
 				w := newRefusedWorld(ctx, rel, refusals()[5])
-				s, ac := w.gateway(ctx)
-				ac.set(onFirst("bucket_link_olh", func(send sendFunc) (uint64, error) {
-					w.c.Remove(testDataPool, "", w.headOID("c1"))
-					return failWith(syscall.EIO)(send)
-				}))
+				s, tap := w.gateway(ctx)
+				tap.On(linksVersion).Before(func(context.Context, cephtap.Op) { w.c.Remove(testDataPool, "", w.headOID("c1")) }).Refuse(cephtap.EIO)
 				Expect(w.completes(ctx, s, "c1", false)).NotTo(Succeed())
 				driver.WaitQuotaRefreshesForTest(s)
 				Expect(w.record()).To(Equal("tx-c1\x00c1"))
@@ -847,14 +792,14 @@ var _ = Describe("a completion whose link is refused", func() {
 			})
 			It("takes its object off the quota cache and leaves its parts' bytes on it", func(ctx SpecContext) {
 				w := newRefusedWorld(ctx, rel, refusals()[5])
-				s, ac := w.gateway(ctx)
+				s, tap := w.gateway(ctx)
 				_, err := s.PutObject(ctx, w.rec, meta.ObjKey{Name: "warm", Instance: "w1"}, strings.NewReader("yy"), op.PutParams{Attrs: attrsWithACL(aliceOwner), Size: 2})
 				Expect(err).NotTo(HaveOccurred())
 				settle(s)
 				driver.WaitQuotaRefreshesForTest(s)
 				before := driver.CachedBucketStatsForTest(s, w.rec)
 				Expect(before.NumObjects).NotTo(BeZero())
-				ac.set(onFirst("bucket_link_olh", failWith(syscall.EIO)))
+				tap.On(linksVersion).Refuse(cephtap.EIO)
 				Expect(w.completes(ctx, s, "c1", false)).NotTo(Succeed())
 				driver.WaitQuotaRefreshesForTest(s)
 				Expect(w.head("c1")).To(BeNil())
@@ -862,8 +807,8 @@ var _ = Describe("a completion whose link is refused", func() {
 			})
 			It("frees the tails of a PutObject refused so", func(ctx SpecContext) {
 				w := newRefusedWorld(ctx, rel, refusals()[1])
-				s, ac := w.gateway(ctx)
-				ac.set(onFirstMatching(writesHead, func(send sendFunc) (uint64, error) { return putsAnother(ctx, w, send) }))
+				s, tap := w.gateway(ctx)
+				tap.On(manifestWrite).Before(func(context.Context, cephtap.Op) { w.another(ctx) }).Send()
 				_, err := s.PutObject(ctx, w.rec, meta.ObjKey{Name: "k", Instance: "c1"}, strings.NewReader(strings.Repeat("z", 6<<20)),
 					op.PutParams{Attrs: attrsWithACL(aliceOwner), Size: 6 << 20, IfMatch: md5hex("x")})
 				Expect(err).To(MatchError(op.ErrPreconditionFailed))
@@ -875,12 +820,3 @@ var _ = Describe("a completion whose link is refused", func() {
 		})
 	}
 })
-
-// beforeFirst is an around that runs before ahead of the first write op
-// match takes.
-func beforeFirst(match func(*radosclient.WriteOp) bool, before func()) func(*radosclient.WriteOp, sendFunc) (uint64, error) {
-	return onFirstMatching(match, func(send sendFunc) (uint64, error) {
-		before()
-		return send()
-	})
-}

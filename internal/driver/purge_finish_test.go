@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -22,94 +24,58 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// mortalCluster is a gateway's connection that ends at the n-th write, from
-// 1, that counts counts: that write and every later op of any kind fail, so
-// nothing the gateway does from then on reaches RADOS, as when its process
-// dies. n 0 never ends it.
+// dieAt runs fn through a gateway of its own that dies at the n-th write, from
+// 1, to b's index or to the data pool before b's name goes, and reports whether
+// it got that far. That write and every later op of any kind fail, so nothing
+// the gateway does from then on reaches RADOS, as when its process dies.
 //
-// Each write is counted and applied before the next is looked at. A purge sends
-// index completions and a listing's repairs without waiting for them, and one
-// counted while the bucket had its name could otherwise end the gateway once
-// the bucket was gone, whose OLH heads no retry finds.
-type mortalCluster struct {
-	*fakerados.Cluster
-	n      int
-	counts func(pool, oid string) bool
-
-	mu    sync.Mutex
-	steps int
-	dead  bool
-}
-
-func (m *mortalCluster) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
-	p, err := m.Cluster.Pool(ctx, pool, namespace)
-	if err != nil {
-		return nil, err
-	}
-	return &mortalPool{Pool: p, m: m}, nil
-}
-
-// ended reports whether the connection has ended.
-func (m *mortalCluster) ended() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.dead
-}
-
-type mortalPool struct {
-	radosclient.Pool
-	m *mortalCluster
-}
-
-func (p *mortalPool) WithLocator(loc string) radosclient.Pool {
-	return &mortalPool{Pool: p.Pool.WithLocator(loc), m: p.m}
-}
-
-func (p *mortalPool) Read(ctx context.Context, oid string, rop *radosclient.ReadOp, flags radosclient.OpFlags) (uint64, error) {
-	if p.m.ended() {
-		return 0, radosclient.ErrClosed
-	}
-	return p.Pool.Read(ctx, oid, rop, flags)
-}
-
-func (p *mortalPool) Write(ctx context.Context, oid string, wop *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
-	p.m.mu.Lock()
-	defer p.m.mu.Unlock()
-	if !p.m.dead && p.m.counts(p.Name(), oid) {
-		p.m.steps++
-		p.m.dead = p.m.steps == p.m.n
-	}
-	if p.m.dead {
-		return 0, radosclient.ErrClosed
-	}
-	return p.Pool.Write(ctx, oid, wop, flags)
-}
-
-// dieAt runs fn through a gateway of its own that dies at the n-th write to
-// b's index or to the data pool before b's name goes, and reports whether it
-// got that far.
-func (f *removalFixture) dieAt(ctx context.Context, rel denc.Release, n int, fn func(st *driver.Store) error) bool {
+// A purge sends index completions and a listing's repairs without waiting for
+// them. So the gateway counts a write, and dies at it, before it sends the
+// removal of the name or not at all: once the bucket is gone, no retry finds
+// the OLH heads of its keys.
+func (f *removalSite) dieAt(ctx context.Context, n int, fn func(st *driver.Store) error) bool {
 	GinkgoHelper()
-	m := &mortalCluster{Cluster: f.c, n: n, counts: func(pool, _ string) bool {
-		return (pool == rookIndexPool || pool == testDataPool) && f.c.Object(rookMetaPool, rookRoot, "b") != nil
-	}}
-	st, err := driver.Open(ctx, m, conf(nil), driver.Options{Release: &rel})
-	Expect(err).NotTo(HaveOccurred())
-	DeferCleanup(st.Close)
-	err = fn(st)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !m.dead {
+	g := f.c.gateway(ctx, nil)
+	index, data := cephtap.In(f.c.Place(rookIndexPool, "")), cephtap.In(f.c.Place(testDataPool, ""))
+	var (
+		mu           sync.Mutex
+		writes       int
+		unnamed, end bool
+	)
+	g.Tap.Before(func(context.Context, cephtap.Op) {
+		mu.Lock()
+		defer mu.Unlock()
+		unnamed = true
+	}, cephtap.Has[*radosclient.RemoveStep], f.c.At(rookMetaPool, rookRoot, "b"))
+	g.Tap.Before(func(context.Context, cephtap.Op) {
+		mu.Lock()
+		defer mu.Unlock()
+		if unnamed || end {
+			return
+		}
+		writes++
+		if writes == n {
+			end = true
+			Expect(g.Tap.Direct.Close()).To(Succeed())
+		}
+	}, cephtap.Writes, func(o cephtap.Op) bool { return index(o) || data(o) })
+	err := fn(g.Store.Store)
+	mu.Lock()
+	defer mu.Unlock()
+	if !end {
 		Expect(err).NotTo(HaveOccurred(), "a gateway that lived")
 	}
-	return m.dead
+	return end
 }
 
 // purgeThrough is DELETE /admin/bucket of b through st.
-func (f *removalFixture) purgeThrough(ctx context.Context, st *driver.Store, bypass bool) error {
+func (f *removalSite) purgeThrough(ctx context.Context, st *driver.Store, bypass bool) error {
 	o := op.NewRemoveBucketAdmin()
 	o.Bucket, o.PurgeObjects, o.BypassGC = "b", !bypass, bypass
 	return f.run(ctx, st.Env(), o)
@@ -117,7 +83,7 @@ func (f *removalFixture) purgeThrough(ctx context.Context, st *driver.Store, byp
 
 // shardOf is the name of rec's index shard that holds an entry whose key
 // begins with prefix, and that key.
-func (f *removalFixture) shardOf(rec *op.BucketRecord, prefix string) (shard, key string) {
+func (f *removalSite) shardOf(rec *op.BucketRecord, prefix string) (shard, key string) {
 	GinkgoHelper()
 	for _, oid := range f.indexObjects(rec) {
 		for _, k := range slices.Sorted(maps.Keys(f.c.Object(rookIndexPool, "", oid).Omap)) {
@@ -131,7 +97,7 @@ func (f *removalFixture) shardOf(rec *op.BucketRecord, prefix string) (shard, ke
 }
 
 // setFlags sets flags on b's record.
-func (f *removalFixture) setFlags(ctx context.Context, flags uint32) {
+func (f *removalSite) setFlags(ctx context.Context, flags uint32) {
 	GinkgoHelper()
 	cur := f.record(ctx, f.s)
 	cur.Info.Flags |= flags
@@ -139,7 +105,7 @@ func (f *removalFixture) setFlags(ctx context.Context, flags uint32) {
 }
 
 // deleteCurrent deletes name in b naming no version.
-func (f *removalFixture) deleteCurrent(ctx context.Context, name string) {
+func (f *removalSite) deleteCurrent(ctx context.Context, name string) {
 	GinkgoHelper()
 	_, err := f.s.DeleteObject(ctx, f.record(ctx, f.s), meta.ObjKey{Name: name}, op.DeleteParams{})
 	Expect(err).NotTo(HaveOccurred())
@@ -147,33 +113,33 @@ func (f *removalFixture) deleteCurrent(ctx context.Context, name string) {
 }
 
 // removalFills is what b holds when its purge dies.
-var removalFills = map[string]func(ctx context.Context, f *removalFixture){
-	"two versions": func(ctx context.Context, f *removalFixture) {
+var removalFills = map[string]func(ctx context.Context, f *removalSite){
+	"two versions": func(ctx context.Context, f *removalSite) {
 		f.setFlags(ctx, meta.BucketVersioned)
 		f.put(ctx, f.s, "k")
 		f.put(ctx, f.s, "k")
 	},
-	"a version under a delete marker": func(ctx context.Context, f *removalFixture) {
+	"a version under a delete marker": func(ctx context.Context, f *removalSite) {
 		f.setFlags(ctx, meta.BucketVersioned)
 		f.put(ctx, f.s, "k")
 		f.deleteCurrent(ctx, "k")
 	},
-	"a delete marker alone": func(ctx context.Context, f *removalFixture) {
+	"a delete marker alone": func(ctx context.Context, f *removalSite) {
 		f.setFlags(ctx, meta.BucketVersioned)
 		f.deleteCurrent(ctx, "k")
 	},
-	"a version over a null version": func(ctx context.Context, f *removalFixture) {
+	"a version over a null version": func(ctx context.Context, f *removalSite) {
 		f.put(ctx, f.s, "k")
 		f.setFlags(ctx, meta.BucketVersioned)
 		f.put(ctx, f.s, "k")
 	},
-	"a null version over a version": func(ctx context.Context, f *removalFixture) {
+	"a null version over a version": func(ctx context.Context, f *removalSite) {
 		f.setFlags(ctx, meta.BucketVersioned)
 		f.put(ctx, f.s, "k")
 		f.setFlags(ctx, meta.BucketVersionsSuspended)
 		f.put(ctx, f.s, "k")
 	},
-	"a null delete marker over a version": func(ctx context.Context, f *removalFixture) {
+	"a null delete marker over a version": func(ctx context.Context, f *removalSite) {
 		f.setFlags(ctx, meta.BucketVersioned)
 		f.put(ctx, f.s, "k")
 		f.setFlags(ctx, meta.BucketVersionsSuspended)
@@ -181,7 +147,7 @@ var removalFills = map[string]func(ctx context.Context, f *removalFixture){
 	},
 	// The OLH that a radosgw's write naming a version leaves on a bucket never
 	// versioned, whose DELETE keeps it with no version (nullRemoval).
-	"a key with no version left, on a bucket never versioned": func(ctx context.Context, f *removalFixture) {
+	"a key with no version left, on a bucket never versioned": func(ctx context.Context, f *removalSite) {
 		f.setFlags(ctx, meta.BucketVersioned)
 		v := f.put(ctx, f.s, "k")
 		f.setFlags(ctx, meta.BucketVersionsSuspended)
@@ -198,43 +164,45 @@ var removalFills = map[string]func(ctx context.Context, f *removalFixture){
 }
 
 // removalRetries is how that purge is asked for again.
-var removalRetries = map[string]func(ctx context.Context, f *removalFixture) error{
-	"by name": func(ctx context.Context, f *removalFixture) error { return f.removeBucket(ctx, false) },
-	"by user": func(ctx context.Context, f *removalFixture) error { return f.removeUser(ctx, "alice") },
+var removalRetries = map[string]func(ctx context.Context, f *removalSite) error{
+	"by name": func(ctx context.Context, f *removalSite) error { return f.removeBucket(ctx, false) },
+	"by user": func(ctx context.Context, f *removalSite) error { return f.removeUser(ctx, "alice") },
 }
 
-var _ = Describe("a purge retried after a gateway died in a version's removal", func() {
+var _ = Describe("a purge retried after a gateway died in a version's removal", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Context(fmt.Sprintf("on %v", rel), func() {
-			var f *removalFixture
-			BeforeEach(func(ctx SpecContext) { f = newRemovalFixture(ctx, rel) })
+		Context(fmt.Sprintf("on %v", rel), cephtest.On(rel), func() {
+			var f *removalSite
+			BeforeEach(func(ctx SpecContext) { f = newRemovalSite(ctx) })
 
 			for what, fill := range removalFills {
 				for how, retry := range removalRetries {
 					for _, bypass := range []bool{false, true} {
-						It(fmt.Sprintf("leaves nothing of %s, retried %s, bypass-gc %t", what, how, bypass), func(ctx SpecContext) {
-							var left []string
-							n := 1
-							for ; ; n++ {
-								if n > 1 {
-									f = newRemovalFixture(ctx, rel)
+						for _, turn := range turns(2) {
+							It(fmt.Sprintf("leaves nothing of %s, retried %s, bypass-gc %t", what, how, bypass)+turn.name, func(ctx SpecContext) {
+								var left []string
+								n := turn.first
+								for ; ; n += turn.step {
+									if n > turn.first {
+										f = newRemovalSite(ctx)
+									}
+									rec := f.create(ctx, 0)
+									fill(ctx, f)
+									if !f.dieAt(ctx, n, func(st *driver.Store) error { return f.purgeThrough(ctx, st, bypass) }) {
+										break
+									}
+									f.ahead.Add(int64(time.Second))
+									Expect(retry(ctx, f)).To(Succeed(), "death at write %d", n)
+									if d := f.data(rec); len(d) > 0 {
+										left = append(left, fmt.Sprintf("write %d: %d objects", n, len(d)))
+										continue
+									}
+									f.gone(ctx, rec)
 								}
-								rec := f.create(ctx, 0)
-								fill(ctx, f)
-								if !f.dieAt(ctx, rel, n, func(st *driver.Store) error { return f.purgeThrough(ctx, st, bypass) }) {
-									break
-								}
-								f.ahead.Add(int64(time.Second))
-								Expect(retry(ctx, f)).To(Succeed(), "death at write %d", n)
-								if d := f.data(rec); len(d) > 0 {
-									left = append(left, fmt.Sprintf("write %d: %d objects", n, len(d)))
-									continue
-								}
-								f.gone(ctx, rec)
-							}
-							Expect(n).To(BeNumerically(">", 5), "the purge's writes")
-							Expect(left).To(BeEmpty(), "of %d writes", n-1)
-						})
+								Expect(n).To(BeNumerically(">", 5), "the purge's writes")
+								Expect(left).To(BeEmpty(), "of %d writes", n-1)
+							})
+						}
 					}
 				}
 			}
@@ -242,116 +210,74 @@ var _ = Describe("a purge retried after a gateway died in a version's removal", 
 	}
 })
 
+// editShard changes what the index shard oid stores, as only damage does.
+func (f *removalSite) editShard(oid string, edit func(omap map[string][]byte)) {
+	GinkgoHelper()
+	f.c.Edit(rookIndexPool, "", oid, func(o *cephstate.Object) { edit(o.Omap) })
+}
+
 // leave takes the list entries of name's versions, as the unlink of each
 // does before its replay, so that only the rest of rec's index knows of them.
-func (f *removalFixture) leave(rec *op.BucketRecord, name string) {
+func (f *removalSite) leave(rec *op.BucketRecord, name string) {
 	GinkgoHelper()
 	taken := 0
+	lists := func(k string, _ []byte) bool { return strings.HasPrefix(k, name+"\x00v") }
 	for _, oid := range f.indexObjects(rec) {
-		maps.DeleteFunc(f.c.Object(rookIndexPool, "", oid).Omap, func(k string, _ []byte) bool {
-			if !strings.HasPrefix(k, name+"\x00v") {
-				return false
-			}
-			taken++
-			return true
-		})
+		listed := f.c.Object(rookIndexPool, "", oid).Clone().Omap
+		before := len(listed)
+		if maps.DeleteFunc(listed, lists); len(listed) < before {
+			taken += before - len(listed)
+			f.editShard(oid, func(omap map[string][]byte) { maps.DeleteFunc(omap, lists) })
+		}
 	}
 	Expect(taken).To(BeNumerically(">", 0), "versions of %s listed", name)
 }
 
-// onEntriesRead runs change before every read of a shard's entries, whatever
-// their name (rgw.BIList), and counts them by shard.
-type onEntriesRead struct {
-	*fakerados.Cluster
-	change func(n int)
-	rawCap uint64 // the most entries an omap read of the index answers, 0 for no cap
-	rawErr error  // what an omap read of a shard's instance and OLH entries fails with
-	long   string // an object whose name is longer than the OSD takes
-
+// entriesReads are the reads of a gateway: how often it read each shard's
+// entries, whatever their name (rgw.BIList).
+type entriesReads struct {
 	mu     sync.Mutex
 	shards map[string]int
-	reads  map[string]int // every read of the index and data pools, by object
-}
-
-func (t *onEntriesRead) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
-	p, err := t.Cluster.Pool(ctx, pool, namespace)
-	if err != nil {
-		return nil, err
-	}
-	return &entriesReadPool{Pool: p, t: t}, nil
-}
-
-type entriesReadPool struct {
-	radosclient.Pool
-	t *onEntriesRead
-}
-
-func (p *entriesReadPool) WithLocator(loc string) radosclient.Pool {
-	return &entriesReadPool{Pool: p.Pool.WithLocator(loc), t: p.t}
-}
-
-func (p *entriesReadPool) Read(ctx context.Context, oid string, rop *radosclient.ReadOp, flags radosclient.OpFlags) (uint64, error) {
-	list := slices.ContainsFunc(rop.Steps(), func(s radosclient.Step) bool {
-		e, ok := s.(*radosclient.ExecStep)
-		return ok && e.Method == "bi_list"
-	})
-	p.t.mu.Lock()
-	if p.Name() == rookIndexPool || p.Name() == testDataPool {
-		p.t.reads[oid]++
-	}
-	n := 0
-	if list {
-		p.t.shards[oid]++
-		for _, c := range p.t.shards {
-			n += c
-		}
-	}
-	p.t.mu.Unlock()
-	for _, step := range rop.Steps() {
-		if g, ok := step.(*radosclient.OmapGetValsStep); ok && p.Name() == rookIndexPool && strings.HasPrefix(g.StartAfter, "\x80100") {
-			if p.t.rawErr != nil {
-				return 0, p.t.rawErr
-			}
-			if p.t.rawCap > 0 {
-				g.Max = min(g.Max, p.t.rawCap)
-			}
-		}
-	}
-	if strings.Contains(oid, "\x00") {
-		return 0, radosclient.ErrNULName // as goceph refuses it
-	}
-	if oid == p.t.long {
-		return 0, &radosclient.Error{Errno: int32(syscall.ENAMETOOLONG)}
-	}
-	if list && p.t.change != nil {
-		func() {
-			defer GinkgoRecover() // the driver reads the shards on goroutines of its own
-			p.t.change(n)
-		}()
-	}
-	return p.Pool.Read(ctx, oid, rop, flags)
 }
 
 // watched is a gateway of its own on f's cluster that runs change before each
 // read of a shard's entries, with the read's number from 1.
-func (f *removalFixture) watched(ctx context.Context, rel denc.Release, change func(n int)) (*driver.Store, *onEntriesRead) {
+func (f *removalSite) watched(ctx context.Context, kv map[string]string, change func(n int)) (*cephsite.Gateway, *entriesReads) {
 	GinkgoHelper()
-	t := &onEntriesRead{Cluster: f.c, change: change, shards: map[string]int{}, reads: map[string]int{}}
-	st, err := driver.Open(ctx, t, conf(nil), driver.Options{Release: &rel})
-	Expect(err).NotTo(HaveOccurred())
-	DeferCleanup(st.Close)
-	return st, t
+	g, t := f.c.gateway(ctx, kv), &entriesReads{shards: map[string]int{}}
+	g.Tap.Before(func(_ context.Context, o cephtap.Op) {
+		t.mu.Lock()
+		t.shards[o.OID]++
+		n := 0
+		for _, c := range t.shards {
+			n += c
+		}
+		t.mu.Unlock()
+		if change != nil {
+			change(n)
+		}
+	}, cephtap.Reads, cephtap.Calls("bi_list"))
+	return g, t
 }
 
-var _ = Describe("a purge of a bucket whose index knows more than it lists", func() {
+// readsRaw takes a read of the index past the plain entries by the omap's own
+// call, which the finish of a damaged shard sends.
+func readsRaw(o cephtap.Op) bool {
+	return cephtap.Reads(o) && slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
+		g, ok := st.(*radosclient.OmapGetValsStep)
+		return ok && strings.HasPrefix(g.StartAfter, "\x80100")
+	})
+}
+
+var _ = Describe("a purge of a bucket whose index knows more than it lists", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Context(fmt.Sprintf("on %v", rel), func() {
+		Context(fmt.Sprintf("on %v", rel), cephtest.On(rel), func() {
 			var (
-				f   *removalFixture
+				f   *removalSite
 				rec *op.BucketRecord
 			)
 			BeforeEach(func(ctx SpecContext) {
-				f = newRemovalFixture(ctx, rel)
+				f = newRemovalSite(ctx)
 				rec = f.create(ctx, meta.BucketVersioned)
 				rec.Info.Quota = meta.Quota{Enabled: true, MaxSize: -1, MaxObjects: -1}
 				Expect(f.s.PutBucketInfo(ctx, rec)).To(Succeed())
@@ -371,7 +297,7 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 			// untailed is the bucket's data but the tails queued for the
 			// garbage collector.
 			untailed := func() []string {
-				queued := chainOIDs(allGCEntries(f.c))
+				queued := chainOIDs(garbage(f.c))
 				return slices.DeleteFunc(f.data(rec), func(oid string) bool { return slices.Contains(queued, oid) })
 			}
 
@@ -379,7 +305,7 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				n := 1
 				for ; ; n++ {
 					if n > 1 {
-						f = newRemovalFixture(ctx, rel)
+						f = newRemovalSite(ctx)
 						rec = f.create(ctx, meta.BucketVersioned)
 					}
 					f.put(ctx, f.s, "k")
@@ -387,7 +313,7 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 					f.put(ctx, f.s, "other")
 					f.leave(rec, "k")
 					f.leave(rec, "other")
-					if !f.dieAt(ctx, rel, n, func(st *driver.Store) error { return f.purgeThrough(ctx, st, false) }) {
+					if !f.dieAt(ctx, n, func(st *driver.Store) error { return f.purgeThrough(ctx, st, false) }) {
 						break
 					}
 					Expect(f.removeBucket(ctx, false)).To(Succeed(), "death at write %d", n)
@@ -397,11 +323,11 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				f.gone(ctx, rec)
 			})
 
-			It("leaves nothing when RemoveDamagedVersions died at each of its writes", func(ctx SpecContext) {
-				for _, olh := range []bool{true, false} {
+			for what, olh := range map[string]bool{"": true, ", with the OLH entry gone": false} {
+				It("leaves nothing when RemoveDamagedVersions died at each of its writes"+what, func(ctx SpecContext) {
 					n := 1
 					for ; ; n++ {
-						f = newRemovalFixture(ctx, rel)
+						f = newRemovalSite(ctx)
 						rec = f.create(ctx, meta.BucketVersioned)
 						keys := []meta.ObjKey{f.put(ctx, f.s, "k"), f.put(ctx, f.s, "k")}
 						plain := f.record(ctx, f.s)
@@ -413,9 +339,9 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 						settle(f.s)
 						if !olh {
 							shard, key := f.shardOf(rec, "\x801001_k")
-							delete(f.c.Object(rookIndexPool, "", shard).Omap, key)
+							f.c.RemoveEntry(rookIndexPool, "", shard, key)
 						}
-						if !f.dieAt(ctx, rel, n, func(st *driver.Store) error {
+						if !f.dieAt(ctx, n, func(st *driver.Store) error {
 							_, err := st.RemoveDamagedVersions(ctx, rec, keys[0])
 							return err
 						}) {
@@ -425,13 +351,15 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 						f.gone(ctx, rec)
 					}
 					Expect(n).To(BeNumerically(">", 2), "the repair's writes")
-				}
-			})
+				})
+			}
 
 			It("removes a version under a legal hold, its tails and a null version's queued, by a bypass-gc purge too", func(ctx SpecContext) {
 				for _, bypass := range []bool{false, true} {
 					held := putBig(ctx, "k")
-					f.c.Object(testDataPool, "", versionOID(held)).Xattrs[meta.AttrObjectLegalHold] = encode(meta.ObjectLegalHold{Status: "ON"})
+					f.c.Edit(testDataPool, "", versionOID(held), func(o *cephstate.Object) {
+						o.Xattrs[meta.AttrObjectLegalHold] = encode(meta.ObjectLegalHold{Status: "ON"})
+					})
 					f.setFlags(ctx, meta.BucketVersionsSuspended)
 					_, err := f.s.PutObject(ctx, f.record(ctx, f.s), meta.ObjKey{Name: "k"}, bytes.NewReader(bytes.Repeat([]byte("n"), 9<<20)), op.PutParams{Attrs: attrsWithACL(aliceOwner), Size: 9 << 20})
 					Expect(err).NotTo(HaveOccurred())
@@ -471,7 +399,7 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				Expect(f.removeBucket(ctx, false)).To(Succeed())
 				f.gone(ctx, rec)
 				Expect(f.c.Writes(testDataPool, "", other.Info.Bucket.Marker+"_k")).To(Equal(writes), "nothing written to the other bucket's head")
-				gc := allGCEntries(f.c)
+				gc := garbage(f.c)
 				Expect(gc).To(HaveLen(1))
 				Expect(gc[0].Tag).To(Equal(tag), "the copy's reference")
 				st, err = f.s.PrefetchObject(ctx, other, meta.ObjKey{Name: "k"})
@@ -485,11 +413,10 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				key := f.put(ctx, f.s, "k")
 				f.leave(rec, "k")
 				shard, instance := f.shardOf(rec, "\x801000_k")
-				omap := f.c.Object(rookIndexPool, "", shard).Omap
-				delete(omap, instance)
-				olh := rgwcls.DecodeOLHEntry(denc.NewDecoder(omap[rgwcls.OLHDataKey("k")]))
+				f.c.RemoveEntry(rookIndexPool, "", shard, instance)
+				olh, _ := f.c.OLHEntry(rookIndexPool, "", shard, "k")
 				olh.PendingLog = map[uint64][]rgwcls.OLHLogEntry{3: {{Epoch: 3, Op: rgwcls.OLHOpRemoveInstance, OpTag: "t", Key: rgwcls.ObjKey{Name: "k", Instance: key.Instance}}}}
-				omap[rgwcls.OLHDataKey("k")] = encode(olh)
+				f.c.PutEntry(rookIndexPool, "", shard, rgwcls.OLHDataKey("k"), olh)
 
 				Expect(f.removeBucket(ctx, false)).To(Succeed())
 				f.gone(ctx, rec)
@@ -529,7 +456,7 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 							f.leave(rec, name)
 						}
 						shard, key := f.shardOf(rec, prefix)
-						f.c.Object(rookIndexPool, "", shard).Omap[key] = []byte("damaged")
+						f.editShard(shard, func(omap map[string][]byte) { omap[key] = []byte("damaged") })
 
 						Expect(f.removeBucket(ctx, false)).To(Succeed())
 						f.gone(ctx, rec)
@@ -543,12 +470,13 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				f.put(ctx, f.s, "whole")
 				f.leave(rec, "k")
 				f.leave(rec, "whole")
-				f.c.Object(testDataPool, "", versionOID(broken)).Xattrs[meta.AttrManifest] = []byte("damaged")
+				f.c.Edit(testDataPool, "", versionOID(broken), func(o *cephstate.Object) { o.Xattrs[meta.AttrManifest] = []byte("damaged") })
 				shard, _ := f.shardOf(rec, "\x801000_k")
-				omap := f.c.Object(rookIndexPool, "", shard).Omap
-				for _, k := range []string{"\x801000_k", "\x801000_\x00i", "\x801001_", "\x801001__x", "\x801000__multipart_a.b.1\x00iv", "\x801000_k\x00iv\x00w"} {
-					omap[k] = []byte("damaged")
-				}
+				f.editShard(shard, func(omap map[string][]byte) {
+					for _, k := range []string{"\x801000_k", "\x801000_\x00i", "\x801001_", "\x801001__x", "\x801000__multipart_a.b.1\x00iv", "\x801000_k\x00iv\x00w"} {
+						omap[k] = []byte("damaged")
+					}
+				})
 
 				Expect(f.removeBucket(ctx, false)).To(Succeed())
 				Expect(f.data(rec)).To(ConsistOf(versionOID(broken)))
@@ -558,16 +486,17 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 			})
 
 			It("removes a bucket whose versions have names RADOS refuses, and logs them", func(ctx SpecContext) {
-				long, whole := f.put(ctx, f.s, "long"), f.put(ctx, f.s, "whole")
-				f.leave(rec, "long")
+				whole := f.put(ctx, f.s, "whole")
 				f.leave(rec, "whole")
-				shard, _ := f.shardOf(rec, "\x801000_long")
-				f.c.Object(rookIndexPool, "", shard).Omap["\x801000_nul\x00inside\x00iv"] = []byte("damaged")
-				st, t := f.watched(ctx, rel, nil)
-				t.long = versionOID(long)
-				Expect(f.purgeThrough(ctx, st, false)).To(Succeed())
-				Expect(f.data(rec)).To(ConsistOf(versionOID(long)))
-				Expect(f.c.Object(testDataPool, "", versionOID(whole))).To(BeNil())
+				shard, entry := f.shardOf(rec, "\x801000_whole")
+				// An OSD takes names of up to osd_max_object_name_len bytes, 2048.
+				long := meta.ObjKey{Name: strings.Repeat("l", 2048), Instance: whole.Instance}
+				en, _ := f.c.Entry(rookIndexPool, "", shard, entry)
+				en.Key.Name = long.Name
+				f.c.PutEntry(rookIndexPool, "", shard, rgwcls.InstanceIndexKey(en.Key, false), en)
+				f.editShard(shard, func(omap map[string][]byte) { omap["\x801000_nul\x00inside\x00iv"] = []byte("damaged") })
+				Expect(f.removeBucket(ctx, false)).To(Succeed())
+				Expect(f.data(rec)).To(BeEmpty())
 				Expect(f.indexObjects(rec)).To(BeEmpty())
 				Expect(f.logs.String()).To(And(ContainSubstring(versionOID(long)), ContainSubstring(`__:v_nul\u0000inside`)))
 			})
@@ -601,14 +530,14 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				key := putBig(ctx, "k")
 				f.leave(rec, "k")
 				oid := versionOID(key)
-				f.c.BeforeWrite(testDataPool, "", oid, func(o *fakerados.Object) {
+				f.c.BeforeWrite(testDataPool, "", oid, func(o *cephstate.Object) {
 					f.c.BeforeWrite(testDataPool, "", oid, nil)
 					o.Xattrs[meta.AttrIDTag] = []byte("newer")
 					o.Xattrs[meta.AttrTailTag] = []byte("newer")
 				})
 				Expect(f.removeBucket(ctx, false)).To(Succeed())
 				Expect(untailed()).To(BeEmpty())
-				gc := allGCEntries(f.c)
+				gc := garbage(f.c)
 				Expect(gc).To(HaveLen(1))
 				Expect(gc[0].Tag).To(Equal("newer"))
 			})
@@ -618,13 +547,13 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				f.put(ctx, f.s, "other")
 				f.leave(rec, "k")
 				f.leave(rec, "other")
-				st, _ := f.watched(ctx, rel, func(n int) {
+				st, _ := f.watched(ctx, nil, func(n int) {
 					if n == 1 {
 						f.ahead.Add(int64(op.RemovalClaimLife + time.Minute))
 						Expect(f.other.ChangeBucketOwner(ctx, f.record(ctx, f.other), bobOwner, "Bob", nil)).To(Succeed())
 					}
 				})
-				Expect(f.purgeThrough(ctx, st, false)).To(MatchError(op.ErrRemovalRaced))
+				Expect(f.purgeThrough(ctx, st.Store.Store, false)).To(MatchError(op.ErrRemovalRaced))
 				Expect(f.data(rec)).To(HaveLen(4), "both versions and both OLH heads")
 				Expect(f.indexObjects(rec)).NotTo(BeEmpty())
 				instance, ep, _ := f.owners(ctx)
@@ -634,7 +563,7 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 			It("finishes an index a reshard made while it read the one before", func(ctx SpecContext) {
 				f.put(ctx, f.s, "k")
 				f.leave(rec, "k")
-				st, _ := f.watched(ctx, rel, func(n int) {
+				st, _ := f.watched(ctx, nil, func(n int) {
 					if n != 1 {
 						return
 					}
@@ -642,16 +571,12 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 					next := *cur
 					next.Info.Layout.Current.Gen++
 					for i, oid := range driver.ShardOIDsForTest(&cur.Info) {
-						o := f.c.Object(rookIndexPool, "", oid)
-						to := driver.ShardOIDsForTest(&next.Info)[i]
-						f.c.Put(rookIndexPool, "", to, nil)
-						moved := f.c.Object(rookIndexPool, "", to)
-						moved.Omap, moved.OmapHdr = maps.Clone(o.Omap), slices.Clone(o.OmapHdr)
+						f.c.CopyShard(rookIndexPool, "", oid, driver.ShardOIDsForTest(&next.Info)[i])
 						f.c.Remove(rookIndexPool, "", oid)
 					}
 					Expect(f.other.PutBucketInfo(ctx, &next)).To(Succeed())
 				})
-				Expect(f.purgeThrough(ctx, st, false)).To(Succeed())
+				Expect(f.purgeThrough(ctx, st.Store.Store, false)).To(Succeed())
 				f.gone(ctx, rec)
 			})
 
@@ -685,10 +610,11 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 			// editOLH changes k's OLH entry.
 			editOLH := func(edit func(e *rgwcls.OLHEntry)) {
 				GinkgoHelper()
-				omap := f.c.Object(rookIndexPool, "", indexShardOID(rec, "k")).Omap
-				e := rgwcls.DecodeOLHEntry(denc.NewDecoder(omap[rgwcls.OLHDataKey("k")]))
+				shard := indexShardOID(rec, "k")
+				e, ok := f.c.OLHEntry(rookIndexPool, "", shard, "k")
+				Expect(ok).To(BeTrue())
 				edit(&e)
-				omap[rgwcls.OLHDataKey("k")] = encode(e)
+				f.c.PutEntry(rookIndexPool, "", shard, rgwcls.OLHDataKey("k"), e)
 			}
 			// strand makes k's OLH entry that of an OLH head since made again.
 			strand := func() {
@@ -698,11 +624,11 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 			for what, during := range map[string]func(oid string, write func()){
 				"before its head is read": func(oid string, write func()) { f.c.BeforeRead(testDataPool, "", oid, write) },
 				"before its OLH entry is marked": func(_ string, write func()) {
-					f.c.BeforeWrite(rookIndexPool, "", indexShardOID(rec, "k"), func(*fakerados.Object) { write() })
+					f.c.BeforeWrite(rookIndexPool, "", indexShardOID(rec, "k"), func(*cephstate.Object) { write() })
 				},
 				"before a head of another OLH than its entry's goes": func(oid string, write func()) {
 					strand()
-					f.c.BeforeWrite(testDataPool, "", oid, func(*fakerados.Object) { write() })
+					f.c.BeforeWrite(testDataPool, "", oid, func(*cephstate.Object) { write() })
 				},
 			} {
 				It("keeps a key a client writes "+what+", and the bucket with it", func(ctx SpecContext) {
@@ -735,7 +661,7 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				linking, link, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 				var reads atomic.Int64
 				started := once(func() {
-					f.c.BeforeWrite(rookIndexPool, "", indexShardOID(rec, "k"), func(*fakerados.Object) {
+					f.c.BeforeWrite(rookIndexPool, "", indexShardOID(rec, "k"), func(*cephstate.Object) {
 						if o := f.c.Object(testDataPool, "", olh); o != nil && slices.ContainsFunc(slices.Collect(maps.Keys(o.Xattrs)), func(attr string) bool {
 							return strings.HasPrefix(attr, meta.AttrOLHPendingPrefix)
 						}) {
@@ -751,15 +677,15 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 						defer GinkgoRecover()
 						done <- putNew(ctx, aliceOwner)
 					}()
-					Eventually(ctx, linking).Should(BeClosed())
+					Eventually(linking).WithContext(ctx).WithTimeout(soon).WithPolling(10 * time.Millisecond).Should(BeClosed())
 					f.c.BeforeRead(testDataPool, "", olh, func() {
 						if reads.Add(1) == 1 {
 							close(link)
-							Eventually(ctx, done).Should(Receive(BeNil()))
+							Eventually(done).WithContext(ctx).WithTimeout(soon).WithPolling(10 * time.Millisecond).Should(Receive(BeNil()))
 						}
 					})
 				})
-				f.c.BeforeWrite(testDataPool, "", olh, func(*fakerados.Object) { started() })
+				f.c.BeforeWrite(testDataPool, "", olh, func(*cephstate.Object) { started() })
 				Expect(f.removeBucket(ctx, false)).To(MatchError(op.ErrBucketNotEmpty))
 				f.c.BeforeRead(testDataPool, "", olh, nil)
 				kept(ctx, aliceOwner)
@@ -774,6 +700,7 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 							Expect(f.other.ChangeBucketOwner(ctx, f.record(ctx, f.other), bobOwner, "Bob", nil)).To(Succeed())
 						}
 					}))
+					f.c.MayNotRun(testDataPool, "", versionOID(key)) // the purge ends at one of them
 				}
 				Expect(f.removeBucket(ctx, false)).To(MatchError(op.ErrRemovalRaced))
 				Expect(f.data(rec)).To(HaveLen(3), "two versions and the OLH head")
@@ -806,15 +733,22 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 					}
 				}
 			}
+			// dropOLH takes k's OLH entry and its version marker off the index.
+			dropOLH := func() {
+				GinkgoHelper()
+				f.editShard(indexShardOID(rec, "k"), func(omap map[string][]byte) {
+					delete(omap, rgwcls.OLHDataKey("k"))
+					delete(omap, "k")
+				})
+			}
 			// unlinkOLH makes k's OLH head one no link followed.
 			unlinkOLH := func() {
 				GinkgoHelper()
-				omap := f.c.Object(rookIndexPool, "", indexShardOID(rec, "k")).Omap
-				delete(omap, rgwcls.OLHDataKey("k"))
-				delete(omap, "k")
-				head := f.c.Object(testDataPool, "", rec.Info.Bucket.Marker+"_k").Xattrs
-				delete(head, meta.AttrOLHInfo)
-				head[meta.AttrOLHVer] = []byte{}
+				dropOLH()
+				f.c.Edit(testDataPool, "", rec.Info.Bucket.Marker+"_k", func(o *cephstate.Object) {
+					delete(o.Xattrs, meta.AttrOLHInfo)
+					o.Xattrs[meta.AttrOLHVer] = []byte{}
+				})
 			}
 			const unwritable = "an OLH head whose entry is gone"
 			// The states a finish finds k in, each with something to remove.
@@ -842,10 +776,8 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				unwritable: func(ctx context.Context) {
 					f.put(ctx, f.s, "k")
 					f.leave(rec, "k")
-					omap := f.c.Object(rookIndexPool, "", indexShardOID(rec, "k")).Omap
-					delete(omap, rgwcls.OLHDataKey("k"))
-					delete(omap, "k")
-					f.c.Object(testDataPool, "", rec.Info.Bucket.Marker+"_k").Xattrs[meta.AttrOLHVer] = []byte("9")
+					dropOLH()
+					f.c.Edit(testDataPool, "", rec.Info.Bucket.Marker+"_k", func(o *cephstate.Object) { o.Xattrs[meta.AttrOLHVer] = []byte("9") })
 				},
 				"an OLH entry without its head": func(ctx context.Context) {
 					f.put(ctx, f.s, "k")
@@ -901,14 +833,14 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 						n := 1
 						for ; ; n++ {
 							if n > 1 {
-								f = newRemovalFixture(ctx, rel)
+								f = newRemovalSite(ctx)
 								rec = f.create(ctx, meta.BucketVersioned)
 							}
 							leave(ctx)
 							cur := f.record(ctx, f.s)
 							cur.Info.Flags = cur.Info.Flags&^meta.BucketVersionsSuspended | flags
 							Expect(f.s.PutBucketInfo(ctx, cur)).To(Succeed())
-							if !f.dieAt(ctx, rel, n, func(st *driver.Store) error { return f.purgeThrough(ctx, st, false) }) {
+							if !f.dieAt(ctx, n, func(st *driver.Store) error { return f.purgeThrough(ctx, st, false) }) {
 								break
 							}
 							f.ahead.Add(int64(op.RemovalClaimLife + time.Minute))
@@ -955,12 +887,12 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 						unlinkOLH()
 					}
 					f.leave(rec, last)
-					f.c.FailNextWrite(testDataPool, "", versionOID(key), syscall.EIO)
 					linked := make(chan error, 1)
 					linking, link := make(chan struct{}), make(chan struct{})
-					st, _ := f.watched(ctx, rel, nil)
+					st, _ := f.watched(ctx, nil, nil)
+					st.Tap.On(cephtap.Writes, f.c.At(testDataPool, "", versionOID(key))).Refuse(cephtap.EIO)
 					f.c.BeforeRead(testDataPool, "", rec.Info.Bucket.Marker+"_k", once(func() {
-						f.c.BeforeWrite(rookIndexPool, "", indexShardOID(rec, "k"), func(*fakerados.Object) {
+						f.c.BeforeWrite(rookIndexPool, "", indexShardOID(rec, "k"), func(*cephstate.Object) {
 							for attr := range f.c.Object(testDataPool, "", rec.Info.Bucket.Marker+"_k").Xattrs {
 								if strings.HasPrefix(attr, meta.AttrOLHPendingPrefix) {
 									f.c.BeforeWrite(rookIndexPool, "", indexShardOID(rec, "k"), nil)
@@ -977,11 +909,11 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 							defer GinkgoRecover()
 							linked <- putNew(ctx, aliceOwner)
 						}()
-						Eventually(ctx, linking).Should(BeClosed())
+						Eventually(linking).WithContext(ctx).WithTimeout(soon).WithPolling(10 * time.Millisecond).Should(BeClosed())
 					}))
-					Expect(f.purgeThrough(ctx, st, false)).NotTo(Succeed())
+					Expect(f.purgeThrough(ctx, st.Store.Store, false)).NotTo(Succeed())
 					close(link)
-					Eventually(ctx, linked).Should(Receive(BeNil()))
+					Eventually(linked).WithContext(ctx).WithTimeout(soon).WithPolling(10 * time.Millisecond).Should(Receive(BeNil()))
 					kept(ctx, aliceOwner)
 				})
 			}
@@ -1042,7 +974,7 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 					refused := 0
 					for at := 1; ; at++ {
 						if at > 1 {
-							f = newRemovalFixture(ctx, rel)
+							f = newRemovalSite(ctx)
 							rec = f.create(ctx, meta.BucketVersioned)
 						}
 						last := later()
@@ -1051,18 +983,22 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 						start(ctx)
 						var writes atomic.Int64
 						ran := false
-						purge := func(*fakerados.Object) {
+						purge := func(*cephstate.Object) {
 							if writes.Add(1) != int64(at) {
 								return
 							}
 							defer GinkgoRecover()
 							ran = true
-							f.c.FailNextWrite(testDataPool, "", versionOID(key), syscall.EIO)
+							// A purge that meets the PUT does not come so far.
+							removal := f.c.On(cephtap.Writes, f.c.At(testDataPool, "", versionOID(key))).MayTakeNone().Refuse(cephtap.EIO)
 							err := f.removeBucket(ctx, false)
 							Expect(err).To(HaveOccurred())
 							if errors.Is(err, op.ErrBucketNotEmpty) {
 								refused++
+							} else {
+								Expect(removal.Hits()).To(Equal(1), "what else keeps the bucket: %v", err)
 							}
+							removal.Hits()
 						}
 						f.c.BeforeWrite(rookIndexPool, "", indexShardOID(rec, "k"), purge)
 						f.c.BeforeWrite(testDataPool, "", rec.Info.Bucket.Marker+"_k", purge)
@@ -1084,7 +1020,7 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 					refused := 0
 					for n := 1; ; n++ {
 						if n > 1 {
-							f = newRemovalFixture(ctx, rel)
+							f = newRemovalSite(ctx)
 							rec = f.create(ctx, meta.BucketVersioned)
 						}
 						start(ctx)
@@ -1092,7 +1028,7 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 						if !c.suspended {
 							key.Instance = meta.NewInstance()
 						}
-						if !f.dieAt(ctx, rel, n, func(st *driver.Store) error {
+						if !f.dieAt(ctx, n, func(st *driver.Store) error {
 							_, err := st.PutObject(ctx, f.record(ctx, st), key, strings.NewReader("new"), op.PutParams{Attrs: attrsWithACL(aliceOwner), Size: 3})
 							settle(st)
 							return err
@@ -1116,10 +1052,9 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				f.put(ctx, f.s, "k")
 				f.leave(rec, "k")
 				shard, at := f.shardOf(rec, "\x801000_k")
-				omap := f.c.Object(rookIndexPool, "", shard).Omap
-				en := rgwcls.DecodeDirEntry(denc.NewDecoder(omap[at]))
+				en, _ := f.c.Entry(rookIndexPool, "", shard, at)
 				en.VersionedEpoch, en.Meta.Mtime = 0, time.Now().Add(time.Hour)
-				omap[at] = encode(en)
+				f.c.PutEntry(rookIndexPool, "", shard, at, en)
 				Expect(f.removeBucket(ctx, false)).To(Succeed())
 				f.gone(ctx, rec)
 			})
@@ -1134,8 +1069,10 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 					f.leave(rec, "k")
 					head := f.c.Object(testDataPool, "", rec.Info.Bucket.Marker+"_k")
 					info := meta.DecodeOLHInfo(denc.NewDecoder(head.Xattrs[meta.AttrOLHInfo]))
-					info.Target.Key.Instance = instance
-					head.Xattrs[meta.AttrOLHInfo] = encode(info)
+					if info.Target.Key.Instance != instance {
+						info.Target.Key.Instance = instance
+						f.c.Edit(testDataPool, "", rec.Info.Bucket.Marker+"_k", func(o *cephstate.Object) { o.Xattrs[meta.AttrOLHInfo] = encode(info) })
+					}
 					f.c.FailNextWrite(testDataPool, "", versionOID(key), syscall.EIO)
 					Expect(f.removeBucket(ctx, false)).NotTo(Succeed())
 					head = f.c.Object(testDataPool, "", rec.Info.Bucket.Marker+"_k")
@@ -1149,7 +1086,7 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				f.put(ctx, f.s, "k")
 				f.leave(rec, "k")
 				olh := rec.Info.Bucket.Marker + "_k"
-				f.c.BeforeWrite(testDataPool, "", olh, func(o *fakerados.Object) {
+				f.c.BeforeWrite(testDataPool, "", olh, func(o *cephstate.Object) {
 					f.c.BeforeWrite(testDataPool, "", olh, nil)
 					o.Xattrs[meta.AttrIDTag] = []byte("newer")
 				})
@@ -1162,15 +1099,14 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 						f.put(ctx, f.s, "k")
 						f.leave(rec, "k")
 						shard, from := f.shardOf(rec, "\x801000_k")
-						omap := f.c.Object(rookIndexPool, "", shard).Omap
-						en := rgwcls.DecodeDirEntry(denc.NewDecoder(omap[from]))
+						en, _ := f.c.Entry(rookIndexPool, "", shard, from)
 						en.Exists = false
 						en.PendingMap = []rgwcls.PendingEntry{{Tag: "t", Info: rgwcls.PendingInfo{Op: uint8(modify), Timestamp: time.Now().Add(time.Duration(f.ahead.Load()))}}}
 						if at == "" { // prepared once the shard is read
 							en.Key.Instance = ""
-							f.c.BeforeRead(testDataPool, "", rec.Info.Bucket.Marker+"_k", once(func() { omap["\x801000_k\x00i"] = encode(en) }))
+							f.c.BeforeRead(testDataPool, "", rec.Info.Bucket.Marker+"_k", once(func() { f.c.PutEntry(rookIndexPool, "", shard, "\x801000_k\x00i", en) }))
 						} else {
-							omap[from] = encode(en)
+							f.c.PutEntry(rookIndexPool, "", shard, from, en)
 						}
 						if modify == rgwcls.OpAdd {
 							Expect(f.removeBucket(ctx, false)).To(MatchError(op.ErrBucketNotEmpty))
@@ -1190,9 +1126,7 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				f.leave(rec, "k")
 				f.setFlags(ctx, meta.BucketVersionsSuspended)
 				olh := rec.Info.Bucket.Marker + "_k"
-				omap := f.c.Object(rookIndexPool, "", indexShardOID(rec, "k")).Omap
-				delete(omap, rgwcls.OLHDataKey("k"))
-				delete(omap, "k")
+				dropOLH()
 				f.c.Remove(testDataPool, "", olh)
 				f.c.BeforeRead(testDataPool, "", olh, once(func() { Expect(putNull(ctx, 3)).To(Succeed()) }))
 				Expect(f.removeBucket(ctx, false)).To(MatchError(op.ErrBucketNotEmpty))
@@ -1207,7 +1141,7 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 					}))
 				},
 				"before its OLH entry goes": func(_ context.Context, _ string, write func()) {
-					f.c.BeforeWrite(rookIndexPool, "", indexShardOID(rec, "k"), func(*fakerados.Object) { write() })
+					f.c.BeforeWrite(rookIndexPool, "", indexShardOID(rec, "k"), func(*cephstate.Object) { write() })
 				},
 			} {
 				for mode, c := range map[string]struct {
@@ -1262,7 +1196,7 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				cur.Info.Flags &^= meta.BucketVersionsSuspended
 				Expect(f.s.PutBucketInfo(ctx, cur)).To(Succeed())
 				f.leave(rec, "k")
-				f.c.BeforeWrite(testDataPool, "", rec.Info.Bucket.Marker+"_k", func(*fakerados.Object) {
+				f.c.BeforeWrite(testDataPool, "", rec.Info.Bucket.Marker+"_k", func(*cephstate.Object) {
 					f.c.BeforeWrite(testDataPool, "", rec.Info.Bucket.Marker+"_k", nil)
 					defer GinkgoRecover()
 					Expect(putNew(ctx, aliceOwner)).To(Succeed())
@@ -1280,14 +1214,14 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 						strand()
 					}
 					olh := rec.Info.Bucket.Marker + "_k"
-					f.c.BeforeWrite(testDataPool, "", olh, func(o *fakerados.Object) {
+					f.c.BeforeWrite(testDataPool, "", olh, func(o *cephstate.Object) {
 						f.c.BeforeWrite(testDataPool, "", olh, nil)
 						o.Xattrs[meta.AttrIDTag] = []byte("newer")
 						o.Xattrs[meta.AttrTailTag] = []byte("newer")
 					})
 					Expect(f.removeBucket(ctx, false)).To(Succeed())
 					Expect(untailed()).To(BeEmpty())
-					gc := allGCEntries(f.c)
+					gc := garbage(f.c)
 					Expect(gc).To(HaveLen(1))
 					Expect(gc[0].Tag).To(Equal("newer"))
 				})
@@ -1295,7 +1229,7 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 			It("removes what a client writes to a key it finished before the bucket goes", func(ctx SpecContext) {
 				f.put(ctx, f.s, "k")
 				f.leave(rec, "k")
-				f.c.BeforeWrite(rookMetaPool, rookRoot, "b", func(*fakerados.Object) {
+				f.c.BeforeWrite(rookMetaPool, rookRoot, "b", func(*cephstate.Object) {
 					f.c.BeforeWrite(rookMetaPool, rookRoot, "b", nil)
 					defer GinkgoRecover()
 					Expect(putNew(ctx, aliceOwner)).To(Succeed())
@@ -1314,31 +1248,49 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 			})
 
 			It("reads all of a damaged shard whose omap the OSD answers a few entries at a time", func(ctx SpecContext) {
+				isInstance := func(k string) bool { return strings.HasPrefix(k, "\x801000_") }
 				for i := range 20 {
 					name := fmt.Sprintf("k%02d", i)
 					f.put(ctx, f.s, name)
 					f.leave(rec, name)
 				}
+				// The first key's shard gets more entries before the key's than an OSD
+				// answers at once, 1024 (osd_max_omap_entries_per_request), and fewer than
+				// the purge asks for.
+				const before = 1100
+				DeferCleanup(driver.SetPurgeFinishPageForTest, driver.SetPurgeFinishPageForTest(2*before))
+				first, _ := f.shardOf(rec, "\x801000_k00")
 				for _, oid := range f.indexObjects(rec) {
-					omap := f.c.Object(rookIndexPool, "", oid).Omap
-					for k := range omap {
-						if strings.HasPrefix(k, "\x801000_") {
-							omap[k] = []byte("damaged")
-						}
+					if !slices.ContainsFunc(slices.Collect(maps.Keys(f.c.Object(rookIndexPool, "", oid).Omap)), isInstance) {
+						continue
 					}
+					f.editShard(oid, func(omap map[string][]byte) {
+						for k := range omap {
+							if isInstance(k) {
+								omap[k] = []byte("damaged")
+							}
+						}
+						if oid == first {
+							for i := range before {
+								omap[fmt.Sprintf("\x801000_a%04d\x00ii", i)] = []byte("damaged")
+							}
+						}
+					})
 				}
-				st, t := f.watched(ctx, rel, nil)
-				t.rawCap = 2
-				Expect(f.purgeThrough(ctx, st, false)).To(Succeed())
+				st, _ := f.watched(ctx, nil, nil)
+				raw := st.Tap.Record(readsRaw, f.c.At(rookIndexPool, "", first))
+				Expect(f.purgeThrough(ctx, st.Store.Store, false)).To(Succeed())
+				Expect(raw.Ops()).To(HaveLen(4), "the first key's shard, read for its versions and for the OLH heads kept: what the OSD answers at once, and the rest")
 				f.gone(ctx, rec)
 			})
 			It("removes the OLH head of a key whose OLH entry alone a damaged shard still holds", func(ctx SpecContext) {
 				key := f.put(ctx, f.s, "k")
 				f.leave(rec, "k")
 				shard, instance := f.shardOf(rec, "\x801000_k")
-				omap := f.c.Object(rookIndexPool, "", shard).Omap
-				delete(omap, instance)
-				omap["\x801001_z"] = []byte("damaged")
+				f.editShard(shard, func(omap map[string][]byte) {
+					delete(omap, instance)
+					omap["\x801001_z"] = []byte("damaged")
+				})
 				f.c.Remove(testDataPool, "", versionOID(key))
 				Expect(f.data(rec)).To(HaveLen(1))
 				Expect(f.removeBucket(ctx, false)).To(Succeed())
@@ -1353,7 +1305,7 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				f.leave(rec, "k")
 				f.leave(rec, "other")
 				shard, key := f.shardOf(rec, "\x801001_k")
-				f.c.Object(rookIndexPool, "", shard).Omap[key] = []byte("damaged")
+				f.editShard(shard, func(omap map[string][]byte) { omap[key] = []byte("damaged") })
 				Expect(f.removeBucket(ctx, false)).To(Succeed())
 				f.gone(ctx, rec)
 			})
@@ -1372,14 +1324,13 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				f.put(ctx, f.s, beside)
 				f.leave(rec, "k")
 				f.leave(rec, beside)
-				omap := f.c.Object(rookIndexPool, "", shardOID).Omap
 				var instances []string
-				for _, k := range slices.Sorted(maps.Keys(omap)) {
+				for _, k := range slices.Sorted(maps.Keys(f.c.Object(rookIndexPool, "", shardOID).Omap)) {
 					if strings.HasPrefix(k, "\x801000_"+beside+"\x00") {
 						instances = append(instances, k)
 					}
 				}
-				omap[instances[1]] = []byte("damaged")
+				f.editShard(shardOID, func(omap map[string][]byte) { omap[instances[1]] = []byte("damaged") })
 				Expect(f.removeBucket(ctx, false)).To(Succeed())
 				f.gone(ctx, rec)
 			})
@@ -1399,14 +1350,13 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				f.leave(rec, "k")
 				f.leave(rec, beside)
 				slices.Sort(oids) // as the index sorts them
-				omap := f.c.Object(rookIndexPool, "", shardOID).Omap
 				var instances []string
-				for _, k := range slices.Sorted(maps.Keys(omap)) {
+				for _, k := range slices.Sorted(maps.Keys(f.c.Object(rookIndexPool, "", shardOID).Omap)) {
 					if strings.HasPrefix(k, "\x801000_k\x00") {
 						instances = append(instances, k)
 					}
 				}
-				omap[instances[4]] = []byte("damaged")
+				f.editShard(shardOID, func(omap map[string][]byte) { omap[instances[4]] = []byte("damaged") })
 				Expect(f.removeBucket(ctx, false)).To(Succeed())
 				Expect(f.data(rec)).To(ConsistOf(oids[4:]))
 				Expect(f.logs.String()).To(MatchRegexp(`"key":"k","versions_reached":4,`))
@@ -1415,25 +1365,23 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				f.put(ctx, f.s, "k")
 				f.leave(rec, "k")
 				shard, key := f.shardOf(rec, "\x801000_k")
-				f.c.Object(rookIndexPool, "", shard).Omap[key] = []byte("damaged")
-				st, t := f.watched(ctx, rel, nil)
-				t.rawErr = &radosclient.Error{Errno: 5}
-				Expect(f.purgeThrough(ctx, st, false)).NotTo(Succeed())
+				f.editShard(shard, func(omap map[string][]byte) { omap[key] = []byte("damaged") })
+				st, _ := f.watched(ctx, nil, nil)
+				failed := st.Tap.On(readsRaw).Every().Refuse(cephtap.EIO)
+				Expect(f.purgeThrough(ctx, st.Store.Store, false)).NotTo(Succeed())
 				Expect(f.data(rec)).To(HaveLen(2))
 				Expect(f.indexObjects(rec)).NotTo(BeEmpty())
-				t.rawErr = nil
-				Expect(f.purgeThrough(ctx, st, false)).To(Succeed())
+				failed.Disarm()
+				Expect(f.purgeThrough(ctx, st.Store.Store, false)).To(Succeed())
 				f.gone(ctx, rec)
 			})
 			It("removes the head of a version whose id holds an underscore", func(ctx SpecContext) {
 				key := f.put(ctx, f.s, "k")
 				f.leave(rec, "k")
 				shard, instance := f.shardOf(rec, "\x801000_k")
-				omap := f.c.Object(rookIndexPool, "", shard).Omap
-				omap["\x801000_k\x00ix_y"] = omap[instance]
+				f.editShard(shard, func(omap map[string][]byte) { omap["\x801000_k\x00ix_y"] = omap[instance] })
 				oid := versionOID(meta.ObjKey{Name: "k", Instance: "x_y"})
-				f.c.Put(testDataPool, "", oid, nil)
-				f.c.Object(testDataPool, "", oid).Xattrs = maps.Clone(f.c.Object(testDataPool, "", versionOID(key)).Xattrs)
+				f.c.Store(testDataPool, "", oid, &cephstate.Object{Xattrs: f.c.Object(testDataPool, "", versionOID(key)).Clone().Xattrs})
 				Expect(f.removeBucket(ctx, false)).To(Succeed())
 				f.gone(ctx, rec)
 			})
@@ -1441,10 +1389,10 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				key := putBig(ctx, "k")
 				f.leave(rec, "k")
 				oid := versionOID(key)
-				f.c.BeforeWrite(testDataPool, "", oid, func(*fakerados.Object) { f.c.Remove(testDataPool, "", oid) })
+				f.c.BeforeWrite(testDataPool, "", oid, func(*cephstate.Object) { f.c.Remove(testDataPool, "", oid) })
 				Expect(f.removeBucket(ctx, false)).To(Succeed())
 				Expect(untailed()).To(BeEmpty())
-				Expect(chainOIDs(allGCEntries(f.c))).NotTo(BeEmpty())
+				Expect(chainOIDs(garbage(f.c))).NotTo(BeEmpty())
 			})
 			It("finishes the shards it has read before it reads more than rgw_bucket_index_max_aio of them", func(ctx SpecContext) {
 				oids := driver.ShardOIDsForTest(&rec.Info)
@@ -1456,16 +1404,12 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 				}
 				f.put(ctx, f.s, name)
 				f.leave(rec, name)
-				t := &onEntriesRead{Cluster: f.c, shards: map[string]int{}, reads: map[string]int{}}
-				t.change = func(n int) {
+				st, t := f.watched(ctx, map[string]string{"rgw_bucket_index_max_aio": "2"}, func(n int) {
 					if n == 3 {
 						Expect(f.data(rec)).To(ConsistOf(rec.Info.Bucket.Marker+"_"+name), "the OLH head alone of the first shards' leftovers")
 					}
-				}
-				st, err := driver.Open(ctx, t, conf(map[string]string{"rgw_bucket_index_max_aio": "2"}), driver.Options{Release: &rel})
-				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(st.Close)
-				Expect(f.purgeThrough(ctx, st, false)).To(Succeed())
+				})
+				Expect(f.purgeThrough(ctx, st.Store.Store, false)).To(Succeed())
 				Expect(t.shards).To(HaveLen(len(oids)))
 				f.gone(ctx, rec)
 			})
@@ -1477,13 +1421,13 @@ var _ = Describe("a purge of a bucket whose index knows more than it lists", fun
 					f.put(ctx, f.s, name)
 				}
 				shards := f.indexObjects(rec)
-				st, t := f.watched(ctx, rel, nil)
-				Expect(f.purgeThrough(ctx, st, false)).To(Succeed())
+				st, t := f.watched(ctx, nil, nil)
+				reads := st.Tap.Record(cephtap.Reads, func(o cephtap.Op) bool {
+					return cephtap.In(f.c.Place(rookIndexPool, ""))(o) || cephtap.In(f.c.Place(testDataPool, ""))(o)
+				})
+				Expect(f.purgeThrough(ctx, st.Store.Store, false)).To(Succeed())
 				f.gone(ctx, rec)
-				total := 0
-				for _, n := range t.reads {
-					total += n
-				}
+				total := len(reads.Ops())
 				AddReportEntry("reads of the index and data pools", fmt.Sprintf("%d, of %d shards", total, len(shards)))
 				Expect(t.shards).To(HaveLen(len(shards)))
 				for _, oid := range shards {

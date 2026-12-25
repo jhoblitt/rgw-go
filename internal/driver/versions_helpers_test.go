@@ -5,8 +5,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
-	"syscall"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -106,84 +104,6 @@ func writesManifest(op *radosclient.WriteOp) bool {
 		x, ok := st.(*radosclient.SetXattrStep)
 		return ok && x.Name == meta.AttrManifest
 	})
-}
-
-// cancelAfter is an around fn that sends the op and then ends the request's
-// context, as a client that leaves once the op is sent does.
-func cancelAfter(cancel context.CancelFunc) func(sendFunc) (uint64, error) {
-	return func(send sendFunc) (uint64, error) {
-		v, err := send()
-		cancel()
-		return v, err
-	}
-}
-
-// writeHook runs fn once, around the n-th write op match takes, counted
-// across every write the cluster sees, those fn itself sends included: after
-// the op lands, or before it when before is set. With late set it sends
-// nothing: the op answers success at once and late keeps its send, to land
-// it later. With abandoned set the op lands and its sender is answered
-// abandoned's error in place of the op's success.
-type writeHook struct {
-	match     func(*radosclient.WriteOp) bool
-	n         int
-	before    bool
-	fn        func()
-	late      func(send sendFunc)
-	abandoned func() error
-	seen      int
-}
-
-// writeHooks is the aroundCluster hook list a spec arms, each run once.
-type writeHooks struct {
-	mu    sync.Mutex
-	hooks []*writeHook
-}
-
-func (h *writeHooks) add(w *writeHook) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.hooks = append(h.hooks, w)
-}
-
-// take counts op against every hook it matches and returns the first whose
-// count it completes, removing it.
-func (h *writeHooks) take(op *radosclient.WriteOp) *writeHook {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	var done *writeHook
-	for _, w := range h.hooks {
-		if !w.match(op) {
-			continue
-		}
-		if w.seen++; w.seen == w.n && done == nil {
-			done = w
-		}
-	}
-	h.hooks = slices.DeleteFunc(h.hooks, func(w *writeHook) bool { return w == done })
-	return done
-}
-
-func (h *writeHooks) around(op *radosclient.WriteOp, send sendFunc) (uint64, error) {
-	w := h.take(op)
-	switch {
-	case w == nil:
-		return send()
-	case w.late != nil:
-		w.late(send)
-		return 0, nil
-	case w.abandoned != nil:
-		if ver, err := send(); err != nil {
-			return ver, err
-		}
-		return 0, w.abandoned()
-	case w.before:
-		w.fn()
-		return send()
-	}
-	ver, err := send()
-	w.fn()
-	return ver, err
 }
 
 // removalPrepareKey is the instance whose removal w prepares, when w is a
@@ -307,44 +227,11 @@ func orNull(instance string) string {
 type sendFunc = func() (uint64, error)
 
 // aroundCluster is a fakerados cluster whose pools hand each write op to
-// around, when it is set, with the call that sends the op, and each read op
-// to beforeRead, when it is set, before it is sent. A read that readCtx,
-// when it is set, answers an error for answers that error, unsent. Each write
-// goes to writeCtx, when it is set, with its call's context and the call
-// that sends it through around.
+// writeCtx, when it is set, with its call's context and the call that sends it.
 type aroundCluster struct {
 	*fakerados.Cluster
-	mu         sync.Mutex
-	around     func(op *radosclient.WriteOp, send sendFunc) (uint64, error)
-	beforeRead func(op *radosclient.ReadOp)
-	readCtx    func(ctx context.Context, op *radosclient.ReadOp) error
-	readOID    func(oid string) error
-	writeCtx   func(ctx context.Context, op *radosclient.WriteOp, send sendFunc) (uint64, error)
-}
-
-func (c *aroundCluster) set(around func(op *radosclient.WriteOp, send sendFunc) (uint64, error)) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.around = around
-}
-
-func (c *aroundCluster) setBeforeRead(fn func(op *radosclient.ReadOp)) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.beforeRead = fn
-}
-
-func (c *aroundCluster) setReadCtx(fn func(ctx context.Context, op *radosclient.ReadOp) error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.readCtx = fn
-}
-
-// setReadOID has fn answer for each read of an object, by its name.
-func (c *aroundCluster) setReadOID(fn func(oid string) error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.readOID = fn
+	mu       sync.Mutex
+	writeCtx func(ctx context.Context, op *radosclient.WriteOp, send sendFunc) (uint64, error)
 }
 
 func (c *aroundCluster) setWriteCtx(fn func(ctx context.Context, op *radosclient.WriteOp, send sendFunc) (uint64, error)) {
@@ -368,37 +255,13 @@ type aroundPool struct {
 
 func (p *aroundPool) Write(ctx context.Context, oid string, op *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
 	p.c.mu.Lock()
-	around, withCtx := p.c.around, p.c.writeCtx
+	withCtx := p.c.writeCtx
 	p.c.mu.Unlock()
 	send := func() (uint64, error) { return p.Pool.Write(ctx, oid, op, flags) }
-	if around != nil {
-		direct := send
-		send = func() (uint64, error) { return around(op, direct) }
-	}
 	if withCtx != nil {
 		return withCtx(ctx, op, send)
 	}
 	return send()
-}
-
-func (p *aroundPool) Read(ctx context.Context, oid string, op *radosclient.ReadOp, flags radosclient.OpFlags) (uint64, error) {
-	p.c.mu.Lock()
-	before, withCtx, byOID := p.c.beforeRead, p.c.readCtx, p.c.readOID
-	p.c.mu.Unlock()
-	if before != nil {
-		before(op)
-	}
-	if withCtx != nil {
-		if err := withCtx(ctx, op); err != nil {
-			return 0, err
-		}
-	}
-	if byOID != nil {
-		if err := byOID(oid); err != nil {
-			return 0, err
-		}
-	}
-	return p.Pool.Read(ctx, oid, op, flags)
 }
 
 // comparesEntry reports whether st compares an index entry with one read
@@ -415,23 +278,6 @@ func callsMethod(steps []radosclient.Step, method string) bool {
 		x, ok := st.(*radosclient.ExecStep)
 		return ok && x.Method == method
 	})
-}
-
-// onFirstMatching is an around that hands the first write op match takes
-// to fn, and sends every other op as it is.
-func onFirstMatching(match func(*radosclient.WriteOp) bool, fn func(send sendFunc) (uint64, error)) func(*radosclient.WriteOp, sendFunc) (uint64, error) {
-	var taken atomic.Bool
-	return func(op *radosclient.WriteOp, send sendFunc) (uint64, error) {
-		if !match(op) || !taken.CompareAndSwap(false, true) {
-			return send()
-		}
-		return fn(send)
-	}
-}
-
-// onFirst is onFirstMatching of the first write op calling method.
-func onFirst(method string, fn func(send sendFunc) (uint64, error)) func(*radosclient.WriteOp, sendFunc) (uint64, error) {
-	return onFirstMatching(func(op *radosclient.WriteOp) bool { return callsMethod(op.Steps(), method) }, fn)
 }
 
 // writesData reports whether op writes an object's data, as a head write
@@ -453,9 +299,4 @@ func initsOLHSteps(steps []radosclient.Step) bool {
 		x, ok := st.(*radosclient.SetXattrStep)
 		return ok && strings.HasPrefix(x.Name, meta.AttrOLHPendingPrefix)
 	})
-}
-
-// failWith is an onFirst fn that answers errno without sending the op.
-func failWith(errno syscall.Errno) func(sendFunc) (uint64, error) {
-	return func(sendFunc) (uint64, error) { return 0, &radosclient.Error{Errno: int32(errno), Op: "write"} }
 }

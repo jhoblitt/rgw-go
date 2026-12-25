@@ -9,7 +9,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
 )
 
 // LCStep is a point in a lifecycle action at which a harness's hook runs.
@@ -82,22 +81,6 @@ func (h *LCHarness) ClaimForTest(ctx context.Context, rec *op.BucketRecord) (run
 		return lcSetEntry(ctx, pool, oid, e)
 	})
 	return func(ctx context.Context) error { return h.pass.run(ctx, w, c, w.stopAt()) }, err
-}
-
-// RadosgwShardPassForTest runs shard idx of s as radosgw's RGWLC::process
-// runs it, unchanged, in worker ix at now, with bucket as its
-// bucket_lc_process.
-func (s *Store) RadosgwShardPassForTest(ctx context.Context, now func() time.Time, ix int, idx uint32, bucket func(key string) error) {
-	ws := newLCWorkers(s, nil)
-	ws.now, ws.loc = now, time.UTC
-	ws.sleep = func(context.Context, time.Duration) error { return nil }
-	radosgwShardPass(ctx, ws.worker(ix), idx, bucket)
-}
-
-// LCClientForTest is c as another RADOS client named name, whose cls_lock
-// cookies carry its name.
-func LCClientForTest(c *fakerados.Cluster, name string) radosclient.Cluster {
-	return lcClient{Cluster: c, name: name}
 }
 
 // EnableCacheForTest turns the metadata cache of s on, as its control

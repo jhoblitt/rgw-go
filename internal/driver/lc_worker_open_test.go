@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -12,19 +14,19 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("the lifecycle worker of an opened Store", func() {
-	var c *fakerados.Cluster
+var _ = Describe("the lifecycle worker of an opened Store", cephtest.CheckCluster, func() {
+	var c *site
 	open := func(ctx context.Context, kv map[string]string) *driver.Store {
 		GinkgoHelper()
-		st, err := driver.Open(ctx, c, conf(kv), driver.Options{})
+		st, err := openOn(ctx, c, kv, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(st.Close)
 		return st
 	}
-	BeforeEach(func() { c = newIndexCluster() })
+	BeforeEach(func(ctx SpecContext) { c = newIndexSite(ctx) })
 
 	DescribeTable("is a worker Open registers with rgw_enable_lc_threads and a positive rgw_lc_max_worker",
 		func(ctx SpecContext, kv map[string]string, registered bool) {
@@ -36,7 +38,7 @@ var _ = Describe("the lifecycle worker of an opened Store", func() {
 			done := make(chan error, 1)
 			go func() { done <- s.Run(runCtx) }()
 			cancel()
-			Eventually(done).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(Receive(Succeed()))
+			Eventually(done).WithTimeout(soon).WithPolling(time.Millisecond).Should(Receive(Succeed()))
 			Expect(logs.String()).To(ContainSubstring(`"msg":"worker started","worker":"index-completions"`), "every worker logs its start before Run returns")
 			if registered {
 				Expect(logs.String()).To(ContainSubstring(`"msg":"worker started","worker":"lifecycle"`))
@@ -101,7 +103,7 @@ var _ = Describe("the lifecycle worker of an opened Store", func() {
 			const key = ":short" // a tenant and a name that load, and no marker
 			oid := lcShardOf(key)
 			c.Put(rookLCPool, rookLCNS, oid, nil)
-			c.Object(rookLCPool, rookLCNS, oid).Omap[key] = encode(rgwcls.LCEntry{Bucket: key})
+			c.Edit(rookLCPool, rookLCNS, oid, func(o *cephstate.Object) { o.Omap[key] = encode(rgwcls.LCEntry{Bucket: key}) })
 			s.LCPassForTest(ctx, time.Now(), time.UTC)
 			Expect(lcEntries(c)).NotTo(HaveKey(key))
 		})

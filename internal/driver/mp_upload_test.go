@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -15,13 +17,16 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("CreateUpload and GetUpload", func() {
+var _ = Describe("CreateUpload and GetUpload", cephtest.CheckCluster, func() {
 	const uploadID = "2~" + putPrefix
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		s     *driver.Store
 		rec   *op.BucketRecord
 		key   meta.ObjKey
@@ -31,10 +36,8 @@ var _ = Describe("CreateUpload and GetUpload", func() {
 	)
 	BeforeEach(func(ctx SpecContext) {
 		now = time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
-		c = newPutCluster()
-		clock := now
-		c.SetClock(func() time.Time { return clock })
-		s = openPutStore(ctx, c, denc.Squid, nil, now)
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, now)
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
@@ -69,7 +72,7 @@ var _ = Describe("CreateUpload and GetUpload", func() {
 		d := denc.NewDecoder(obj.Data)
 		Expect(meta.DecodeMultipartUploadInfo(d)).To(Equal(meta.MultipartUploadInfo{DestPlacement: cold}))
 		Expect(d.Err()).NotTo(HaveOccurred())
-		Expect(obj.Data).To(Equal(encode(meta.MultipartUploadInfo{DestPlacement: cold})), "Squid's version 2")
+		Expect(obj.Data).To(Equal(encodeAt(meta.MultipartUploadInfo{DestPlacement: cold}, cephlink.Release())), "Squid's version 2, Tentacle's version 4")
 		Expect(obj.Xattrs).To(HaveKeyWithValue(meta.AttrACL, attrs[meta.AttrACL]))
 		Expect(obj.Xattrs).To(HaveKeyWithValue(meta.AttrContentType, []byte("text/plain\x00")))
 		Expect(obj.Xattrs).To(HaveKeyWithValue(meta.AttrMetaPrefix+"k", []byte("v\x00")))
@@ -80,7 +83,7 @@ var _ = Describe("CreateUpload and GetUpload", func() {
 		Expect(obj.Xattrs).NotTo(HaveKey(meta.AttrManifest))
 		Expect(obj.Xattrs).NotTo(HaveKey(meta.AttrStorageClass))
 		Expect(obj.Xattrs).NotTo(HaveKey(meta.AttrETag))
-		Expect(obj.Mtime).To(Equal(now))
+		Expect(obj.Mtime).To(BeTemporally("==", now))
 
 		w := c.LastWrite(extraPoolName, "", oid)
 		steps := w.Steps()
@@ -130,7 +133,7 @@ var _ = Describe("CreateUpload and GetUpload", func() {
 			zg.Zones[putZoneID] = z
 			p.PeriodMap.ZoneGroups["zg-ceph-objectstore"] = zg
 		})
-		s2 := openPutStore(ctx, c, denc.Squid, nil, now)
+		s2 := openPutStore(ctx, c, cephlink.Release(), nil, now)
 		Expect(s2.Zone().LogData).To(BeTrue())
 		_, err := s2.CreateUpload(ctx, rec, key, op.UploadParams{Owner: initiator, Placement: meta.PlacementRule{Name: "default-placement"}, Attrs: attrsWithACL(initiator)})
 		Expect(err).NotTo(HaveOccurred())
@@ -145,7 +148,8 @@ var _ = Describe("CreateUpload and GetUpload", func() {
 		settle(s2)
 		writes = c.WritesTo(rookIndexPool, "", shard)
 		Expect(writes).To(HaveLen(4))
-		Expect(execIn(writes[2], 2, "bucket_prepare_op", rgwcls.DecodePrepareOp).LogOp).To(BeTrue())
+		Expect(execIn(writes[2], 2, "bucket_prepare_op", rgwcls.DecodePrepareOp).LogOp).To(Equal(cephlink.Release() == denc.Squid),
+			"cls_rgw_bucket_prepare_op takes no log_op on Tentacle")
 		Expect(execIn(writes[3], 2, "bucket_complete_op", rgwcls.DecodeCompleteOp).LogOp).To(BeTrue())
 	})
 
@@ -159,7 +163,7 @@ var _ = Describe("CreateUpload and GetUpload", func() {
 		Expect(up.Key).To(Equal(key))
 		Expect(up.Owner).To(Equal(initiator))
 		Expect(up.OwnerName).To(Equal("Alice"))
-		Expect(up.Initiated).To(Equal(created.Initiated))
+		Expect(up.Initiated).To(BeTemporally("==", created.Initiated))
 		Expect(up.Placement).To(Equal(meta.PlacementRule{Name: "default-placement"}))
 		Expect(up.Attrs).To(HaveKey(meta.AttrACL))
 		Expect(up.Attrs).To(HaveKey(meta.AttrSourceZone), "get_obj_attrs gives every user.rgw. attr")
@@ -197,8 +201,8 @@ var _ = Describe("CreateUpload and GetUpload", func() {
 			Expect(up.Owner).To(Equal(bob))
 			Expect(up.OwnerName).To(Equal("Bob"))
 		},
-		Entry("on Squid", denc.Squid),
-		Entry("on Tentacle", denc.Tentacle),
+		Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+		Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 	)
 
 	It("answers NoSuchUpload for an unknown id", func(ctx SpecContext) {
@@ -218,7 +222,7 @@ var _ = Describe("CreateUpload and GetUpload", func() {
 		Expect(err).NotTo(HaveOccurred(), "key a.b's upload is still there")
 	})
 
-	It("encodes Tentacle's version 4 upload info with no checksum", func(ctx SpecContext) {
+	It("encodes Tentacle's version 4 upload info with no checksum", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 		s2 := openPutStore(ctx, c, denc.Tentacle, nil, now)
 		up, err := s2.CreateUpload(ctx, rec, key, op.UploadParams{Owner: initiator, Placement: meta.PlacementRule{Name: "default-placement"}, Attrs: attrsWithACL(initiator)})
 		Expect(err).NotTo(HaveOccurred())
@@ -230,7 +234,7 @@ var _ = Describe("CreateUpload and GetUpload", func() {
 		Expect(got.Placement).To(Equal(meta.PlacementRule{Name: "default-placement"}))
 	})
 
-	It("writes Tentacle's version 4 upload info with the checksum type and flags, which GetUpload reads back", func(ctx SpecContext) {
+	It("writes Tentacle's version 4 upload info with the checksum type and flags, which GetUpload reads back", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 		s2 := openPutStore(ctx, c, denc.Tentacle, nil, now)
 		uc := op.UploadChecksum{Type: cksum.SHA256, Flags: cksum.FlagComposite}
 		up, err := s2.CreateUpload(ctx, rec, key, op.UploadParams{Owner: initiator, Placement: meta.PlacementRule{Name: "default-placement"}, Attrs: attrsWithACL(initiator), Checksum: uc})
@@ -244,7 +248,7 @@ var _ = Describe("CreateUpload and GetUpload", func() {
 		Expect(got.Checksum).To(Equal(uc), "the upload read back")
 	})
 
-	It("writes Squid's version 2 upload info without a checksum type, and reads none from a Tentacle radosgw's", func(ctx SpecContext) {
+	It("writes Squid's version 2 upload info without a checksum type, and reads none from a Tentacle radosgw's", cephtest.On(denc.Squid), func(ctx SpecContext) {
 		uc := op.UploadChecksum{Type: cksum.CRC32, Flags: cksum.FlagFullObject}
 		up, err := s.CreateUpload(ctx, rec, key, op.UploadParams{Owner: initiator, Placement: meta.PlacementRule{Name: "default-placement"}, Attrs: attrsWithACL(initiator), Checksum: uc})
 		Expect(err).NotTo(HaveOccurred())
@@ -253,14 +257,14 @@ var _ = Describe("CreateUpload and GetUpload", func() {
 		Expect(obj.Data).To(Equal(encode(meta.MultipartUploadInfo{DestPlacement: meta.PlacementRule{Name: "default-placement"}})), "Squid's version 2")
 		e := denc.NewEncoder()
 		meta.MultipartUploadInfo{DestPlacement: meta.PlacementRule{Name: "default-placement"}, CksumType: uint16(uc.Type), CksumFlags: uc.Flags}.Encode(e, denc.Tentacle)
-		obj.Data = e.Bytes()
+		c.Edit(extraPoolName, "", metaOID(rec, "k", up.ID), func(o *cephstate.Object) { o.Data = e.Bytes() })
 		got, err := s.GetUpload(ctx, rec, key, up.ID)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(got.Checksum).To(BeZero(), "Squid's DECODE_START(2) reads no checksum field (rgw_common.h:1527-1540 at v19.2.7)")
 		Expect(got.Placement).To(Equal(meta.PlacementRule{Name: "default-placement"}))
 	})
 
-	It("creates an upload on Squid for a checksum type rgw-go does not compute, keeping none, as Squid's radosgw ignores the algorithm", func(ctx SpecContext) {
+	It("creates an upload on Squid for a checksum type rgw-go does not compute, keeping none, as Squid's radosgw ignores the algorithm", cephtest.On(denc.Squid), func(ctx SpecContext) {
 		up, err := s.CreateUpload(ctx, rec, key, op.UploadParams{
 			Owner: initiator, Placement: meta.PlacementRule{Name: "default-placement"}, Attrs: attrsWithACL(initiator),
 			Checksum: op.UploadChecksum{Type: cksum.XXH3, Flags: cksum.FlagComposite},
@@ -270,7 +274,7 @@ var _ = Describe("CreateUpload and GetUpload", func() {
 		Expect(c.Object(extraPoolName, "", metaOID(rec, "k", up.ID)).Data).To(Equal(encode(meta.MultipartUploadInfo{DestPlacement: meta.PlacementRule{Name: "default-placement"}})), "Squid's version 2")
 	})
 
-	DescribeTable("refuses on Tentacle a checksum type rgw-go does not compute with InvalidArgument, writing nothing",
+	DescribeTable("refuses on Tentacle a checksum type rgw-go does not compute with InvalidArgument, writing nothing", cephtest.On(denc.Tentacle),
 		func(ctx SpecContext, t cksum.Type) {
 			s2 := openPutStore(ctx, c, denc.Tentacle, nil, now)
 			_, err := s2.CreateUpload(ctx, rec, key, op.UploadParams{Owner: initiator, Attrs: attrsWithACL(initiator), Checksum: op.UploadChecksum{Type: t, Flags: cksum.FlagComposite}})
@@ -286,7 +290,7 @@ var _ = Describe("CreateUpload and GetUpload", func() {
 		editRoot(c, meta.ZoneInfoOID(putZoneID), meta.DecodeZoneParams, func(z *meta.ZoneParams) {
 			z.PlacementPools = map[string]meta.ZonePlacementInfo{"other": z.PlacementPools["default-placement"]}
 		})
-		s2 := openPutStore(ctx, c, denc.Squid, nil, now)
+		s2 := openPutStore(ctx, c, cephlink.Release(), nil, now)
 		gone := testBucket(putBucketID, 11)
 		gone.Info.PlacementRule = meta.PlacementRule{Name: "gone"}
 		_, err := s2.CreateUpload(ctx, gone, key, op.UploadParams{Owner: initiator, Attrs: attrsWithACL(initiator)})
@@ -295,10 +299,11 @@ var _ = Describe("CreateUpload and GetUpload", func() {
 	})
 
 	It("answers NoSuchUpload, naming the pool, when the data-extra pool is missing, which it does not create", func(ctx SpecContext) {
-		c.FailPool(extraPoolName)
+		editStoredPlacement(c, func(pi *meta.ZonePlacementInfo) { pi.DataExtraPool = cephsite.NoPool })
+		s = openPutStore(ctx, c, cephlink.Release(), nil, now)
 		_, err := s.CreateUpload(ctx, rec, key, op.UploadParams{Owner: initiator, Attrs: attrsWithACL(initiator)})
 		Expect(err).To(MatchError(op.ErrNoSuchUpload), "docs/differences.md, \"No bootstrap\": radosgw creates the pool and the upload")
-		Expect(err.Error()).To(ContainSubstring(extraPoolName))
+		Expect(err.Error()).To(ContainSubstring(cephsite.NoPool.Name))
 		Expect(c.Writes(rookIndexPool, "", shard)).To(BeZero())
 	})
 })

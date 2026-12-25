@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -7,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"math"
 	"net/http"
 	"runtime"
 	"slices"
@@ -27,7 +28,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // resend stores part n in each of sizes in turn and answers its last upload.
@@ -53,67 +56,25 @@ func (w *partWorld) drop(ctx context.Context, names ...string) {
 
 // killed runs fn on a gateway of its own that dies at its k-th write: that one
 // and every later one, whatever it writes to, is lost. It returns how many fn
-// tried. fn must succeed when none was lost. Two hours then pass, so that its
-// lock and the refcounts' grace lapse.
-func (w *partWorld) killed(ctx context.Context, rel denc.Release, k int, fn func(*driver.Store) error) int {
+// tried, k at most. fn must succeed when none was lost. Two hours then pass, so
+// that its lock and the refcounts' grace lapse.
+func (w *partWorld) killed(ctx context.Context, k int, fn func(*driver.Store) error) int {
 	GinkgoHelper()
-	var writes atomic.Int64 // the index completions write on goroutines of their own
-	ac := &aroundCluster{Cluster: w.c}
-	s, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &rel})
-	Expect(err).NotTo(HaveOccurred())
-	defer func() { Expect(s.Close()).To(Succeed()) }()
-	driver.SetClock(s, w.clock.Now)
-	ac.set(func(_ *radosclient.WriteOp, send sendFunc) (uint64, error) {
-		if writes.Add(1) >= int64(k) {
-			return 0, &radosclient.Error{Errno: int32(syscall.EIO), Op: "a write of a gateway that died"}
-		}
-		return send()
-	})
-	err = fn(s)
+	s, tap := w.own(ctx, nil)
+	lost := tap.On(cephtap.Writes).Skip(k - 1).Every().MayTakeNone().Refuse(cephtap.EIO)
+	err := fn(s)
 	settle(s)
-	if writes.Load() < int64(k) {
+	driver.WaitQuotaRefreshesForTest(s)
+	tried := k
+	if lost.Hits() == 0 {
+		tried = k - 1
 		Expect(err).NotTo(HaveOccurred())
 	}
-	driver.WaitQuotaRefreshesForTest(s)
 	w.later(2 * time.Hour)
-	return int(writes.Load())
+	return tried
 }
 
-// Every upload of up to five parts, each empty or of one of two sizes, sent once
-// or more than once.
-var _ = It("names every part an object was completed from, and no earlier upload of one", func() {
-	const parts, own = 5, "k.2~id"
-	sizes := []uint64{0, 5 << 20, 6 << 20}
-	choices := 1 + 2*len(sizes) // not in the object, or a size and whether it was sent again
-	for c := range int(math.Pow(float64(choices), parts)) {
-		object := meta.NewManifest()
-		var sent [parts + 1]int
-		for n := 1; n <= parts; n++ {
-			sent[n], c = c%choices, c/choices
-			if sent[n] == 0 {
-				continue
-			}
-			prefix := own
-			if sent[n] > len(sizes) {
-				prefix = fmt.Sprintf("k.again%d", n)
-			}
-			m := meta.NewPartManifest(meta.Obj{Key: meta.ObjKey{Name: "k"}}, meta.PlacementRule{}, meta.PlacementRule{}, prefix, uint32(n), 4<<20)
-			m.SetObjSize(sizes[(sent[n]-1)%len(sizes)])
-			Expect(object.Append(m)).To(Succeed())
-		}
-		for n := 1; n <= parts; n++ {
-			if sent[n] == 0 || (sent[n]-1)%len(sizes) == 0 {
-				continue
-			}
-			again := sent[n] > len(sizes)
-			if driver.NamesPartForTest(&object, own, uint32(n)) == again || driver.NamesPartForTest(&object, fmt.Sprintf("k.again%d", n), uint32(n)) != again {
-				Fail(fmt.Sprintf("part %d of %v: %+v", n, sent[1:], object.Rules))
-			}
-		}
-	}
-})
-
-var _ = Describe("a part sent again", func() {
+var _ = Describe("a part sent again", cephtest.CheckCluster, func() {
 	const (
 		mib    = 1 << 20
 		stripe = 4 * mib
@@ -121,7 +82,7 @@ var _ = Describe("a part sent again", func() {
 	stripes := func(size int) int { return max(1, (size+stripe-1)/stripe) }
 
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe(fmt.Sprintf("on %v", rel), func() {
+		Describe(fmt.Sprintf("on %v", rel), cephtest.On(rel), func() {
 			var w *partWorld
 			BeforeEach(func(ctx SpecContext) { w = newPartWorld(ctx, rel, nil) })
 
@@ -197,44 +158,46 @@ var _ = Describe("a part sent again", func() {
 			}{{"", 100}, {", whose last part is empty,", 0}} {
 				for _, retried := range []bool{true, false} {
 					end := map[bool]string{true: "the retry", false: "the abort"}[retried]
-					It("leaves nothing after "+end+" of a completion"+second.what+" whose gateway died at whatever write", func(ctx SpecContext) {
-						stood := 0
-						for k := 1; ; k++ {
-							w = newPartWorld(ctx, rel, nil)
-							up := w.create(ctx)
-							parts := []op.CompletePart{w.resend(ctx, up, 1, 13*mib, 9*mib, 5*mib), w.resend(ctx, up, 2, second.size)}
-							if w.killed(ctx, rel, k, func(s *driver.Store) error {
-								_, err := s.Complete(ctx, up, parts)
-								return err
-							}) < k {
-								break
-							}
-							stands := w.size(ctx, "k") >= 0
-							if stands {
-								stood++
-							}
-							if w.c.Object(extraPoolName, "", metaOID(w.rec, "k", up.ID)) != nil {
-								err := error(op.ErrNoSuchUpload)
-								if retried {
-									err = w.complete(ctx, up, parts...)
+					for _, turn := range turns(3) {
+						It("leaves nothing after "+end+" of a completion"+second.what+" whose gateway died at whatever write"+turn.name, func(ctx SpecContext) {
+							stood := 0
+							for k := turn.first; ; k += turn.step {
+								w = newPartWorld(ctx, rel, nil)
+								up := w.create(ctx)
+								parts := []op.CompletePart{w.resend(ctx, up, 1, 13*mib, 9*mib, 5*mib), w.resend(ctx, up, 2, second.size)}
+								if w.killed(ctx, k, func(s *driver.Store) error {
+									_, err := s.Complete(ctx, up, parts)
+									return err
+								}) < k {
+									break
 								}
-								if err != nil { // to a retry, that its head never landed
-									Expect(err).To(MatchError(op.ErrNoSuchUpload), "write %d", k)
-									err = w.s.Abort(ctx, up)
-								} else {
-									stands = true
+								stands := w.size(ctx, "k") >= 0
+								if stands {
+									stood++
 								}
-								Expect(err).NotTo(HaveOccurred(), "write %d", k)
+								if w.c.Object(extraPoolName, "", metaOID(w.rec, "k", up.ID)) != nil {
+									err := error(op.ErrNoSuchUpload)
+									if retried {
+										err = w.complete(ctx, up, parts...)
+									}
+									if err != nil { // to a retry, that its head never landed
+										Expect(err).To(MatchError(op.ErrNoSuchUpload), "write %d", k)
+										err = w.s.Abort(ctx, up)
+									} else {
+										stands = true
+									}
+									Expect(err).NotTo(HaveOccurred(), "write %d", k)
+								}
+								w.collect(ctx)
+								if stands {
+									Expect(w.size(ctx, "k")).To(Equal(5*mib+second.size), "write %d", k)
+									w.drop(ctx, "k")
+								}
+								Expect(w.state().data).To(BeEmpty(), "write %d", k)
 							}
-							w.collect(ctx)
-							if stands {
-								Expect(w.size(ctx, "k")).To(Equal(5*mib+second.size), "write %d", k)
-								w.drop(ctx, "k")
-							}
-							Expect(w.state().data).To(BeEmpty(), "write %d", k)
-						}
-						Expect(stood).To(BeNumerically(">=", 2), "stops past the head write")
-					})
+							Expect(stood).NotTo(BeZero(), "stops past the head write")
+						})
+					}
 				}
 			}
 			// One that died between the meta object's removal and its GC write
@@ -246,7 +209,7 @@ var _ = Describe("a part sent again", func() {
 					w = newPartWorld(ctx, rel, nil)
 					up := w.create(ctx)
 					w.resend(ctx, up, 1, 13*mib, 9*mib, 1)
-					w.killed(ctx, rel, k, func(s *driver.Store) error { return s.Abort(ctx, up) })
+					w.killed(ctx, k, func(s *driver.Store) error { return s.Abort(ctx, up) })
 					if w.c.Object(extraPoolName, "", metaOID(w.rec, "k", up.ID)) == nil {
 						break
 					}
@@ -259,7 +222,7 @@ var _ = Describe("a part sent again", func() {
 			})
 
 			It("leaves nothing of compressed parts, by the stripes their stored bytes fill", func(ctx SpecContext) {
-				c := newPutCluster()
+				c := newPutSite(ctx)
 				withCompressionClasses(c, compression.Zlib)
 				for _, abort := range []bool{false, true} {
 					w = newPartWorldOver(ctx, c, rel, nil)
@@ -391,7 +354,7 @@ var _ = Describe("a part sent again", func() {
 					Eventually(func() []string {
 						written = slices.DeleteFunc(w.state().data, func(oid string) bool { return slices.Contains(before, oid) })
 						return written
-					}).ShouldNot(BeEmpty())
+					}).WithTimeout(soon).WithPolling(10 * time.Millisecond).ShouldNot(BeEmpty())
 					fn()
 					Expect(w.state().data).To(ContainElements(written), "the part under way keeps its stripes")
 				}}, op.PutParams{Attrs: attrsWithACL(initiator), Size: 13 * mib})
@@ -430,7 +393,7 @@ var _ = Describe("a part sent again", func() {
 				up := w.create(ctx)
 				part := w.resend(ctx, up, 1, 13*mib, 5*mib)
 				oid, raced := metaOID(w.rec, "k", up.ID), false
-				w.c.BeforeWrite(extraPoolName, "", oid, func(*fakerados.Object) {
+				w.c.BeforeWrite(extraPoolName, "", oid, func(*cephstate.Object) {
 					if !raced && w.c.Object(testDataPool, "", w.rec.Info.Bucket.Marker+"_k") != nil {
 						raced = true
 						w.resend(ctx, up, 1, 13*mib, 1)
@@ -504,7 +467,7 @@ var _ = Describe("a part sent again", func() {
 					w.resend(ctx, up, 1, last)
 					info := record(up, 1)
 					edit(&info.Manifest, named)
-					w.c.Object(extraPoolName, "", metaOID(w.rec, "k", up.ID)).Omap["part.00000001"] = encode(info)
+					w.c.Edit(extraPoolName, "", metaOID(w.rec, "k", up.ID), func(o *cephstate.Object) { o.Omap["part.00000001"] = encodeAt(info, rel) })
 					w.later(2 * time.Hour)
 					Expect(w.s.Abort(ctx, up)).To(Succeed())
 					w.collect(ctx)
@@ -536,7 +499,7 @@ var _ = Describe("a part sent again", func() {
 				r.StripeMaxSize = 0
 				m.Rules[0] = r
 				Expect(m.Stripes()).Error().To(HaveOccurred())
-				w.c.Object(testDataPool, "", w.rec.Info.Bucket.Marker+"_k").Xattrs[meta.AttrManifest] = encode(m)
+				w.c.Edit(testDataPool, "", w.rec.Info.Bucket.Marker+"_k", func(o *cephstate.Object) { o.Xattrs[meta.AttrManifest] = encodeAt(m, rel) })
 				w.later(2 * time.Hour)
 				Expect(w.s.Abort(ctx, up)).To(Succeed())
 				w.collect(ctx)
@@ -550,16 +513,9 @@ var _ = Describe("a part sent again", func() {
 			cost := func(ctx context.Context, fn func(*driver.Store) error) [2]int {
 				GinkgoHelper()
 				var reads, writes atomic.Int64
-				ac := &aroundCluster{Cluster: w.c}
-				s, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &rel})
-				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(s.Close)
-				driver.SetClock(s, w.clock.Now)
-				ac.setBeforeRead(func(*radosclient.ReadOp) { reads.Add(1) })
-				ac.set(func(_ *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					writes.Add(1)
-					return send()
-				})
+				s, tap := w.own(ctx, nil)
+				tap.Before(func(context.Context, cephtap.Op) { reads.Add(1) }, cephtap.Reads)
+				tap.Before(func(context.Context, cephtap.Op) { writes.Add(1) }, cephtap.Writes)
 				Expect(fn(s)).To(Succeed())
 				settle(s)
 				return [2]int{int(reads.Load()), int(writes.Load())}
@@ -570,7 +526,7 @@ var _ = Describe("a part sent again", func() {
 			landing := func(ctx context.Context, up *op.Upload, races int, fn func(*driver.Store) error) int {
 				GinkgoHelper()
 				oid, sending, writes, sent := metaOID(w.rec, "k", up.ID), false, 0, 0
-				w.c.BeforeWrite(extraPoolName, "", oid, func(*fakerados.Object) {
+				w.c.BeforeWrite(extraPoolName, "", oid, func(*cephstate.Object) {
 					if sending {
 						return
 					}
@@ -619,12 +575,8 @@ var _ = Describe("a part sent again", func() {
 			// read takes 10 ms of it.
 			slow := func(ctx context.Context) *driver.Store {
 				GinkgoHelper()
-				ac := &aroundCluster{Cluster: w.c}
-				s, err := driver.Open(ctx, ac, conf(map[string]string{"rgw_mp_lock_max_time": "8"}), driver.Options{Release: &rel})
-				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(s.Close)
-				driver.SetClock(s, w.clock.Now)
-				ac.setBeforeRead(func(*radosclient.ReadOp) { w.clock.Advance(10 * time.Millisecond) })
+				s, tap := w.own(ctx, map[string]string{"rgw_mp_lock_max_time": "8"})
+				tap.Before(func(context.Context, cephtap.Op) { w.clock.Advance(10 * time.Millisecond) }, cephtap.Reads)
 				return s
 			}
 			It("is aborted within the lock's term however many earlier uploads it has, those not looked for retired by the last one's stripes", func(ctx SpecContext) {
@@ -635,8 +587,11 @@ var _ = Describe("a part sent again", func() {
 				w.collect(ctx)
 				Expect(w.state()).To(Equal(empty))
 
+				// Of two stripes each, small ones: the site keeps a copy of every write
+				// to the spec's end, and CI's cluster has its disk in memory too.
+				w = newPartWorld(ctx, rel, map[string]string{"rgw_max_chunk_size": "65536", "rgw_obj_stripe_size": "65536"})
 				up = w.create(ctx)
-				w.resend(ctx, up, 1, append(slices.Repeat([]int{4*mib + 1}, 200), 1)...)
+				w.resend(ctx, up, 1, append(slices.Repeat([]int{65537}, 200), 1)...)
 				log := gbytes.NewBuffer()
 				defer driver.CaptureLog(log)()
 				Expect(slow(ctx).Abort(ctx, up)).To(Succeed())
@@ -648,7 +603,7 @@ var _ = Describe("a part sent again", func() {
 				up := w.create(ctx)
 				part := w.resend(ctx, up, 1, slices.Repeat([]int{1}, 101)...)
 				written := false
-				w.c.BeforeWrite(testDataPool, "", w.rec.Info.Bucket.Marker+"_k", func(*fakerados.Object) {
+				w.c.BeforeWrite(testDataPool, "", w.rec.Info.Bucket.Marker+"_k", func(*cephstate.Object) {
 					if !written {
 						written = true
 						w.clock.Advance(5500 * time.Millisecond)
@@ -670,20 +625,11 @@ var _ = Describe("a part sent again", func() {
 			It("is aborted though no stat is ever answered", func(ctx SpecContext) {
 				up := w.create(ctx)
 				w.resend(ctx, up, 1, 9*mib, 1)
-				ac := &aroundCluster{Cluster: w.c}
-				s, err := driver.Open(ctx, ac, conf(map[string]string{"rgw_mp_lock_max_time": "1"}), driver.Options{Release: &rel})
-				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(s.Close)
-				driver.SetClock(s, w.clock.Now)
-				ac.setReadCtx(func(ctx context.Context, op *radosclient.ReadOp) error {
-					if _, ok := op.Steps()[0].(*radosclient.StatStep); !ok || len(op.Steps()) > 1 {
-						return nil
-					}
-					<-ctx.Done()
-					return ctx.Err()
-				})
+				s, tap := w.own(ctx, map[string]string{"rgw_mp_lock_max_time": "1"})
+				unanswered := tap.On(cephtap.Reads, func(o cephtap.Op) bool { return len(o.Steps()) == 1 && cephtap.Has[*radosclient.StatStep](o) }).Every().MayNotLand().Hold()
 				Expect(s.Abort(ctx, up)).To(Succeed())
 				settle(s)
+				Expect(unanswered.Hits()).NotTo(BeZero())
 				w.collect(ctx)
 				Expect(w.state().data).To(ConsistOf(stripeOID("k."+up.ID, 1, 1), stripeOID("k."+up.ID, 1, 2)))
 			}, SpecTimeout(time.Minute))
@@ -695,9 +641,8 @@ var _ = Describe("a part sent again", func() {
 			// seconds, or none, an upload of a versioned bucket whose part 1 was sent four
 			// times, and sends part 2 again once that completion begins to clean
 			// up. wait is how long op n of the cleanup takes, the head write being
-			// op 0, and refused has the GC take nothing of it. As soon as the lock lapsed a radosgw,
-			// played by an rgw-go that finds neither the record nor that the lock
-			// was ever held, completes the upload again, with the new part 2.
+			// op 0, and refused has the GC take nothing of it. As soon as the lock lapsed a
+			// radosgw completes the upload again, with the new part 2.
 			//
 			// late is how many ops that free an object of the upload the first
 			// completion sent after the lapse without having removed the upload
@@ -709,19 +654,15 @@ var _ = Describe("a part sent again", func() {
 				Expect(w.s.PutBucketInfo(ctx, w.rec)).To(Succeed())
 				up := w.create(ctx)
 				one, two := w.resend(ctx, up, 1, 1*mib, 1*mib, 1*mib, 5*mib), w.resend(ctx, up, 2, 9000)
-				first, second := *up, *up
-				first.Key.Instance, second.Key.Instance = "v1", "v2"
+				first := *up
+				first.Key.Instance = "v1"
 				if begun != "" {
 					w.dying(up, func() { Expect(w.complete(ctx, &first, one, two)).To(Succeed()) })
 					if begun == "by a radosgw" {
 						w.dropRecord(up)
 					}
 				}
-				ac := &aroundCluster{Cluster: w.c}
-				s, err := driver.Open(ctx, ac, conf(map[string]string{"rgw_mp_lock_max_time": term, "rgw_multi_obj_del_max_aio": "1"}), driver.Options{Release: &rel})
-				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(s.Close)
-				driver.SetClock(s, w.clock.Now)
+				s, tap := w.own(ctx, map[string]string{"rgw_mp_lock_max_time": term, "rgw_multi_obj_del_max_aio": "1"})
 
 				var (
 					mu      sync.Mutex
@@ -730,6 +671,7 @@ var _ = Describe("a part sent again", func() {
 					cleanup bool
 					removed bool
 					again   op.CompletePart
+					second  string // the version the radosgw made
 				)
 				lapsed := func() bool {
 					return term != "0" && w.clock.Now().Sub(locked) >= 8*time.Second
@@ -748,46 +690,51 @@ var _ = Describe("a part sent again", func() {
 						late++
 					}
 					ops++
-					w.clock.Advance(wait(ops))
-					if metaObj := w.c.Object(extraPoolName, "", metaOID(w.rec, "k", up.ID)); metaObj != nil && !radosgw && lapsed() {
+					w.passes(wait(ops))
+					if !radosgw && lapsed() && w.c.Object(extraPoolName, "", metaOID(w.rec, "k", up.ID)) != nil {
 						radosgw = true
-						w.dropRecord(up)
-						delete(metaObj.Xattrs, "lock.RGWCompleteMultipart")
-						Expect(w.complete(ctx, &second, one, again)).To(Succeed())
+						g := w.radosgw(ctx)
+						var gerr error
+						second, gerr = g.completes(ctx, up, one, again)
+						Expect(gerr).NotTo(HaveOccurred())
+						g.dies(ctx)
 					}
 				}
-				ac.setReadOID(func(oid string) error {
-					before(ofAPart(oid), false)
-					return nil
-				})
-				ac.set(func(op *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					queues, removes := callsMethod(op.Steps(), "rgw_gc_queue_enqueue"), callsMethod(op.Steps(), "obj_remove")
-					frees := queues || callsMethod(op.Steps(), "put")
+				tap.Before(func(_ context.Context, o cephtap.Op) { before(ofAPart(o.OID), false) }, cephtap.Reads)
+				tap.Before(func(_ context.Context, o cephtap.Op) {
+					queues, removes := callsMethod(o.Steps(), "rgw_gc_queue_enqueue"), callsMethod(o.Steps(), "obj_remove")
+					frees := queues || callsMethod(o.Steps(), "put")
 					before(frees || removes, frees)
-					if queues && refused {
-						return 0, &radosclient.Error{Errno: int32(syscall.ENOSPC), Op: "an enqueue on a full queue"}
-					}
-					ver, serr := send()
+				}, cephtap.Writes)
+				tap.After(func(_ context.Context, o cephtap.Op) {
 					mu.Lock()
 					defer mu.Unlock()
-					removed = removed || removes && serr == nil
-					return ver, serr
-				})
-				written := false
-				w.c.BeforeWrite(testDataPool, "", head, func(*fakerados.Object) {
-					if begun == "" && !written {
-						written = true
-						w.clock.Advance(wait(0))
-					}
-				})
-				_, err = s.Complete(ctx, &first, []op.CompletePart{one, two})
+					removed = removed || o.Err == nil
+				}, cephtap.Calls("obj_remove"))
+				var refusals *cephtap.Arm
+				if refused {
+					refusals = tap.On(cephtap.Calls("rgw_gc_queue_enqueue")).Every().MayTakeNone().Refuse(cephtap.EIO)
+				}
+				if begun == "" {
+					written := false
+					w.c.BeforeWrite(testDataPool, "", head, func(*cephstate.Object) {
+						if !written {
+							written = true
+							w.passes(wait(0))
+						}
+					})
+				}
+				_, err := s.Complete(ctx, &first, []op.CompletePart{one, two})
 				settle(s)
 				Expect(cleanup).To(BeTrue())
+				if refused {
+					Expect(refusals.Hits() > 0 || radosgw).To(BeTrue(), "a completion whose lock held sent the GC an entry")
+				}
 				w.collect(ctx)
 				if !radosgw {
 					Expect(err).NotTo(HaveOccurred())
 				} else {
-					rec := w.send(ctx, http.MethodGet, "/plain/k?versionId=v2", "")
+					rec := w.send(ctx, http.MethodGet, "/plain/k?versionId="+second, "")
 					Expect(rec.Code).To(Equal(http.StatusOK))
 					Expect(rec.Body.Len()).To(Equal(5*mib+9000), "what a radosgw completed and answered 200 for")
 				}
@@ -820,26 +767,28 @@ var _ = Describe("a part sent again", func() {
 					}
 				}
 				for _, refused := range []bool{false, true} {
-					It(fmt.Sprintf("costs nothing that another gateway completes when the lock of %s lapses at whatever op of its cleanup, the GC refusing it %t", what, refused), func(ctx SpecContext) {
-						came := 0
-						for k, ops := 1, 1; k <= ops; k++ {
-							var (
-								late    int
-								radosgw bool
-							)
-							late, ops, radosgw = lapsing(ctx, begun, "8", refused, func(n int) time.Duration {
-								if n != k {
-									return 0
+					for _, turn := range turns(3) {
+						It(fmt.Sprintf("costs nothing that another gateway completes when the lock of %s lapses at whatever op of its cleanup, the GC refusing it %t%s", what, refused, turn.name), func(ctx SpecContext) {
+							came := 0
+							for k, ops := turn.first, turn.first; k <= ops; k += turn.step {
+								var (
+									late    int
+									radosgw bool
+								)
+								late, ops, radosgw = lapsing(ctx, begun, "8", refused, func(n int) time.Duration {
+									if n != k {
+										return 0
+									}
+									return 9 * time.Second
+								})
+								if radosgw {
+									came++
 								}
-								return 9 * time.Second
-							})
-							if radosgw {
-								came++
+								Expect(late).To(BeZero(), "op %d", k)
 							}
-							Expect(late).To(BeZero(), "op %d", k)
-						}
-						Expect(came).To(BeNumerically(">=", 3), "the ops it lapsed at with the upload standing")
-					})
+							Expect(came).NotTo(BeZero(), "the ops it lapsed at with the upload standing")
+						})
+					}
 				}
 			}
 			// named is the uploads of parts, as "part prefix", that lines of msg in
@@ -875,30 +824,17 @@ var _ = Describe("a part sent again", func() {
 			}
 			// racing completes the upload of parts 1 and 2 on a gateway of its own and
 			// sends part 2 again before the first removal of the upload, by which it
-			// returns that part's prefix. at has the second removal sent.
-			racing := func(ctx context.Context, at func(send sendFunc) (uint64, error)) (prefix string, err error) {
+			// returns that part's prefix. second has a pick take the second removal.
+			racing := func(ctx context.Context, second func(removal cephtap.Pick)) (prefix string, err error) {
 				GinkgoHelper()
 				up := w.create(ctx)
 				parts := []op.CompletePart{w.resend(ctx, up, 1, 5*mib), w.resend(ctx, up, 2, 100)}
-				ac := &aroundCluster{Cluster: w.c}
-				s, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &rel})
-				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(s.Close)
-				driver.SetClock(s, w.clock.Now)
-				removals := 0
-				ac.set(func(op *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					if !callsMethod(op.Steps(), "obj_remove") {
-						return send()
-					}
-					switch removals++; removals {
-					case 1:
-						w.resend(ctx, up, 2, 100)
-						prefix = record(up, 2).Manifest.Prefix
-					case 2:
-						return at(send)
-					}
-					return send()
-				})
+				s, tap := w.own(ctx, nil)
+				tap.On(cephtap.Calls("obj_remove")).Before(func(context.Context, cephtap.Op) {
+					w.resend(ctx, up, 2, 100)
+					prefix = record(up, 2).Manifest.Prefix
+				}).Send()
+				second(tap.On(cephtap.Calls("obj_remove")))
 				_, err = s.Complete(ctx, up, parts)
 				settle(s)
 				Expect(w.c.Object(extraPoolName, "", metaOID(w.rec, "k", up.ID))).To(BeNil(), "a radosgw's abort of it would take the object's parts")
@@ -908,9 +844,8 @@ var _ = Describe("a part sent again", func() {
 			}
 			It("is left stored by a completion whose lock lapsed before it removed the upload, which it removes all the same", func(ctx SpecContext) {
 				logs := captured()
-				prefix, err := racing(ctx, func(send sendFunc) (uint64, error) {
-					w.clock.Advance(time.Hour)
-					return send()
+				prefix, err := racing(ctx, func(removal cephtap.Pick) {
+					removal.Before(func(context.Context, cephtap.Op) { w.passes(time.Hour) }).Send()
 				})
 				Expect(err).NotTo(HaveOccurred())
 				Expect(w.state().data).To(HaveLen(1+2+1+1), "the head, both parts, and the one sent since, which another completion may name")
@@ -921,10 +856,7 @@ var _ = Describe("a part sent again", func() {
 			})
 			It("is left stored by a completion that gets no answer to the removal of its upload, which may stand", func(ctx SpecContext) {
 				logs := captured()
-				prefix, err := racing(ctx, func(send sendFunc) (uint64, error) {
-					_, _ = send() //nolint:errcheck // the answer is lost
-					return 0, &radosclient.Error{Errno: int32(syscall.ETIMEDOUT), Op: "a removal whose answer was lost"}
-				})
+				prefix, err := racing(ctx, func(removal cephtap.Pick) { removal.LoseReply() })
 				Expect(err).NotTo(HaveOccurred(), "the object is written")
 				Expect(w.state().data).To(HaveLen(1 + 2 + 1 + 1))
 				uploads, _ := named(logs, "if it was removed, the parts sent since are leaked")
@@ -937,29 +869,27 @@ var _ = Describe("a part sent again", func() {
 					w.resend(ctx, up, 1, slices.Repeat([]int{1}, 30)...)
 					part := w.resend(ctx, up, 1, 13*mib) // four stripes, where each before has one
 					past := record(up, 1).PastPrefixes
-					ac := &aroundCluster{Cluster: w.c}
-					s, err := driver.Open(ctx, ac, conf(map[string]string{"rgw_max_chunk_size": "1024", "rgw_multi_obj_del_max_aio": "1"}), driver.Options{Release: &rel})
-					Expect(err).NotTo(HaveOccurred())
-					DeferCleanup(s.Close)
-					driver.SetClock(s, w.clock.Now)
+					s, tap := w.own(ctx, map[string]string{"rgw_max_chunk_size": "1024", "rgw_multi_obj_del_max_aio": "1"})
 					entries, deletes := 0, 0
-					ac.set(func(op *radosclient.WriteOp, send sendFunc) (uint64, error) {
+					tap.Before(func(_ context.Context, o cephtap.Op) {
 						switch {
-						case callsMethod(op.Steps(), "rgw_gc_queue_enqueue"):
+						case callsMethod(o.Steps(), "rgw_gc_queue_enqueue"):
 							if refused {
-								return 0, &radosclient.Error{Errno: int32(syscall.ENOSPC), Op: "an enqueue on a full queue"}
+								return
 							}
 							entries++
-						case callsMethod(op.Steps(), "put"):
+						case callsMethod(o.Steps(), "put"):
 							deletes++
 						default:
-							return send()
+							return
 						}
 						if entries == 3 || deletes == 8 {
 							w.clock.Advance(590 * time.Second)
 						}
-						return send()
-					})
+					}, cephtap.Writes)
+					if refused {
+						tap.On(cephtap.Calls("rgw_gc_queue_enqueue")).Every().Refuse(cephtap.EIO)
+					}
 					Expect(s.Complete(ctx, up, []op.CompletePart{part})).Error().NotTo(HaveOccurred())
 					settle(s)
 					freed := len(chainOIDs(allGCEntries(w.c)))
@@ -981,7 +911,7 @@ var _ = Describe("a part sent again", func() {
 				up := w.create(ctx)
 				parts := []op.CompletePart{w.resend(ctx, up, 1, 5*mib), w.resend(ctx, up, 2, 0)}
 				written := false
-				w.c.BeforeWrite(testDataPool, "", w.rec.Info.Bucket.Marker+"_k", func(*fakerados.Object) {
+				w.c.BeforeWrite(testDataPool, "", w.rec.Info.Bucket.Marker+"_k", func(*cephstate.Object) {
 					if !written {
 						written = true
 						w.clock.Advance(590 * time.Second)
@@ -1006,18 +936,8 @@ var _ = Describe("a part sent again", func() {
 					if end == "an abort" {
 						want = append(want, "1 k."+up.ID, "2 k."+up.ID)
 					}
-					ac := &aroundCluster{Cluster: w.c}
-					s, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &rel})
-					Expect(err).NotTo(HaveOccurred())
-					DeferCleanup(s.Close)
-					driver.SetClock(s, w.clock.Now)
-					ac.set(func(op *radosclient.WriteOp, send sendFunc) (uint64, error) {
-						ver, err := send()
-						if callsMethod(op.Steps(), "obj_remove") {
-							return 0, &radosclient.Error{Errno: int32(syscall.ETIMEDOUT), Op: "a removal whose answer was lost"}
-						}
-						return ver, err
-					})
+					s, tap := w.own(ctx, nil)
+					tap.On(cephtap.Calls("obj_remove")).Every().LoseReply()
 					logs := captured()
 					before := w.state().data
 					if end == "an abort" {
@@ -1035,55 +955,36 @@ var _ = Describe("a part sent again", func() {
 				})
 			}
 			// The first completion's head write outlasts its lock. Part 2 is sent again
-			// meanwhile, and a radosgw completes the upload with it, answers 200, fails to
-			// remove the upload, which it only logs, and gives the lock back.
+			// meanwhile, and a radosgw completes the upload with it, answers 200 and
+			// fails to remove the upload, which it only logs. It dies there, so the spec
+			// gives the lock back in its place.
 			It("costs nothing that another gateway completed before a completion took its lapsed lock again", func(ctx SpecContext) {
 				logs := captured()
-				w = newPartWorld(ctx, rel, nil)
 				w.rec.Info.Flags |= meta.BucketVersioned
 				Expect(w.s.PutBucketInfo(ctx, w.rec)).To(Succeed())
 				up := w.create(ctx)
 				one, two := w.resend(ctx, up, 1, 5*mib), w.resend(ctx, up, 2, 9000)
-				first, second := *up, *up
-				first.Key.Instance, second.Key.Instance = "v1", "v2"
-				s, err := driver.Open(ctx, w.c, conf(map[string]string{"rgw_mp_lock_max_time": "8"}), driver.Options{Release: &rel})
-				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(s.Close)
-				driver.SetClock(s, w.clock.Now)
+				first := *up
+				first.Key.Instance = "v1"
+				s, _ := w.own(ctx, map[string]string{"rgw_mp_lock_max_time": "8"})
 				s.SetHoldWaitForTest(time.Microsecond)
-				marker, oid := w.rec.Info.Bucket.Marker, metaOID(w.rec, "k", up.ID)
-				var came, completing, failed bool
-				var prefix string
-				w.c.BeforeWrite(extraPoolName, "", oid, func(*fakerados.Object) {
-					if completing && !failed && w.c.Object(testDataPool, "", marker+"__:v2_k") != nil {
-						failed = true
-						w.c.FailNextWrite(extraPoolName, "", oid, syscall.EIO)
-					}
-				})
-				w.c.BeforeWrite(testDataPool, "", marker+"__:v1_k", func(*fakerados.Object) {
-					if came {
+				var second, prefix string
+				w.c.BeforeWrite(testDataPool, "", w.rec.Info.Bucket.Marker+"__:v1_k", func(*cephstate.Object) {
+					if second != "" {
 						return
 					}
-					came = true
 					again := w.resend(ctx, up, 2, 9000)
 					prefix = record(up, 2).Manifest.Prefix
-					w.clock.Advance(9 * time.Second)
-					attrs := maps.Clone(w.c.Object(extraPoolName, "", oid).Xattrs)
-					w.dropRecord(up)
-					delete(w.c.Object(extraPoolName, "", oid).Xattrs, "lock.RGWCompleteMultipart")
-					completing = true
-					Expect(w.complete(ctx, &second, one, again)).To(Succeed())
-					completing = false
-					for _, name := range []string{"user.rgw.mp_completion_tag", "user.rgw.mp_completion_instance"} {
-						w.c.Object(extraPoolName, "", oid).Xattrs[name] = attrs[name] // which a radosgw leaves as it is
-					}
+					w.passes(9 * time.Second)
+					second = w.radosgw(ctx).completesAndDies(ctx, up, one, again)
+					w.dropAttrs(metaOID(w.rec, "k", up.ID), uploadLock)
 				})
 				Expect(s.Complete(ctx, &first, []op.CompletePart{one, two})).Error().NotTo(HaveOccurred())
 				settle(s)
-				Expect(failed).To(BeTrue())
-				Expect(w.c.Object(extraPoolName, "", oid)).To(BeNil())
+				Expect(second).NotTo(BeEmpty())
+				Expect(w.c.Object(extraPoolName, "", metaOID(w.rec, "k", up.ID))).To(BeNil())
 				w.collect(ctx)
-				get := w.send(ctx, http.MethodGet, "/plain/k?versionId=v2", "")
+				get := w.send(ctx, http.MethodGet, "/plain/k?versionId="+second, "")
 				Expect(get.Code).To(Equal(http.StatusOK))
 				Expect(get.Body.Len()).To(Equal(5*mib+9000), "what a radosgw completed and answered 200 for")
 				uploads, _ := named(logs, "the parts sent since are leaked")
@@ -1094,60 +995,26 @@ var _ = Describe("a part sent again", func() {
 			// third time, so that the first completion finds the second one in the part's
 			// history.
 			It("costs nothing that another gateway is completing, sent again since", func(ctx SpecContext) {
-				w = newPartWorld(ctx, rel, nil)
 				w.rec.Info.Flags |= meta.BucketVersioned
 				Expect(w.s.PutBucketInfo(ctx, w.rec)).To(Succeed())
 				up := w.create(ctx)
 				one, two := w.resend(ctx, up, 1, 5*mib), w.resend(ctx, up, 2, 9000)
-				first, second := *up, *up
-				first.Key.Instance, second.Key.Instance = "v1", "v2"
-				gateway := func(on func(op *radosclient.WriteOp, send sendFunc) (uint64, error)) *driver.Store {
-					ac := &aroundCluster{Cluster: w.c}
-					s, err := driver.Open(ctx, ac, conf(map[string]string{"rgw_mp_lock_max_time": "8"}), driver.Options{Release: &rel})
-					Expect(err).NotTo(HaveOccurred())
-					DeferCleanup(s.Close)
-					driver.SetClock(s, w.clock.Now)
-					ac.set(func(op *radosclient.WriteOp, send sendFunc) (uint64, error) {
-						if !callsMethod(op.Steps(), "obj_remove") {
-							return send()
-						}
-						return on(op, send)
-					})
-					return s
-				}
-				written, goOn, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-				var stopped atomic.Bool
-				radosgw := gateway(func(_ *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					if stopped.CompareAndSwap(false, true) {
-						close(written)
-						<-goOn
-					}
-					return send()
-				})
-				removals := 0
-				s := gateway(func(_ *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					if removals++; removals == 1 {
-						again := w.resend(ctx, up, 2, 9000)
-						w.clock.Advance(9 * time.Second)
-						w.dropRecord(up)
-						delete(w.c.Object(extraPoolName, "", metaOID(w.rec, "k", up.ID)).Xattrs, "lock.RGWCompleteMultipart")
-						go func() {
-							_, err := radosgw.Complete(ctx, &second, []op.CompletePart{one, again})
-							done <- err
-						}()
-						Eventually(ctx, written).Should(BeClosed())
-						w.resend(ctx, up, 2, 9000)
-					}
-					return send()
-				})
+				first := *up
+				first.Key.Instance = "v1"
+				s, tap := w.own(ctx, map[string]string{"rgw_mp_lock_max_time": "8"})
+				var second *stall
+				tap.On(cephtap.Calls("obj_remove")).Before(func(context.Context, cephtap.Op) {
+					again := w.resend(ctx, up, 2, 9000)
+					w.passes(9 * time.Second)
+					second = w.radosgw(ctx).removing(ctx, up, one, again)
+					w.resend(ctx, up, 2, 9000)
+				}).Send()
 				_, err := s.Complete(ctx, &first, []op.CompletePart{one, two})
-				close(goOn)
+				Expect(second.ends(ctx)).To(Succeed())
 				Expect(err).NotTo(HaveOccurred())
-				Expect(<-done).To(Succeed())
 				settle(s)
-				settle(radosgw)
 				w.collect(ctx)
-				get := w.send(ctx, http.MethodGet, "/plain/k?versionId=v2", "")
+				get := w.send(ctx, http.MethodGet, "/plain/k?versionId="+second.instance, "")
 				Expect(get.Code).To(Equal(http.StatusOK))
 				Expect(get.Body.Len()).To(Equal(5*mib + 9000))
 			})
@@ -1157,30 +1024,26 @@ var _ = Describe("a part sent again", func() {
 				Expect(w.state().data).To(HaveLen(whole))
 			})
 
-			// 500 uploads of a byte before one of 1280 stripes, as 5 GiB has, are
-			// 640,000 stripes by the count of the last, which a request that has
-			// no time to look for them queues.
+			// 300 uploads of a byte before one of 1280 stripes, as 5 GiB has, are
+			// 384,000 stripes by the count of the last, which a request that has
+			// no time to look for them queues. The GC's queue has room for some
+			// 480,000: it is one object, of 128 MiB.
 			for _, end := range []string{"a completion", "the retry of a completion", "an abort"} {
 				It("takes no memory for its stripes when "+end+" queues them by the last one's, whatever a client sent", func(ctx SpecContext) {
 					w = newPartWorld(ctx, rel, map[string]string{"rgw_max_chunk_size": "4096", "rgw_obj_stripe_size": "4096"})
 					up := w.create(ctx)
-					sent := append(slices.Repeat([]int{1}, 500), 5*mib)
+					uploads := 300
+					if end == "the retry of a completion" {
+						uploads /= 2 // sent twice
+					}
+					sent := append(slices.Repeat([]int{1}, uploads), 5*mib)
 					part := w.resend(ctx, up, 1, sent...)
 					if end == "the retry of a completion" {
 						w.dying(up, func() { Expect(w.complete(ctx, up, part)).To(Succeed()) })
 						w.resend(ctx, up, 1, sent...)
 					}
-					ac := &aroundCluster{Cluster: w.c}
-					s, err := driver.Open(ctx, ac, conf(nil), driver.Options{Release: &rel})
-					Expect(err).NotTo(HaveOccurred())
-					DeferCleanup(s.Close)
-					driver.SetClock(s, w.clock.Now)
-					ac.setReadOID(func(oid string) error {
-						if ofAPart(oid) {
-							w.clock.Advance(time.Minute)
-						}
-						return nil
-					})
+					s, tap := w.own(ctx, nil)
+					tap.Before(func(context.Context, cephtap.Op) { w.clock.Advance(10 * time.Second) }, cephtap.Reads, func(o cephtap.Op) bool { return ofAPart(o.OID) })
 					live := func() uint64 {
 						runtime.GC()
 						var m runtime.MemStats
@@ -1189,14 +1052,11 @@ var _ = Describe("a part sent again", func() {
 					}
 					var most uint64
 					queued, start := 0, live()
-					ac.set(func(op *radosclient.WriteOp, send sendFunc) (uint64, error) {
-						if !callsMethod(op.Steps(), "rgw_gc_queue_enqueue") {
-							return send()
-						}
+					tap.Before(func(context.Context, cephtap.Op) {
 						queued++
+						w.c.ResetCounters() // whose log holds the entries sent before
 						most = max(most, live())
-						return 0, nil
-					})
+					}, cephtap.Calls("rgw_gc_queue_enqueue"))
 					if end == "an abort" {
 						Expect(s.Abort(ctx, up)).To(Succeed())
 					} else {
@@ -1259,9 +1119,7 @@ var _ = Describe("a part sent again", func() {
 					up := w.create(ctx)
 					w.resend(ctx, up, 1, sent...)
 					if len(sent) > 1 {
-						for n := 1; n < 1280; n++ {
-							w.c.Put(testDataPool, "", stripeOID("k."+up.ID, 1, n), nil)
-						}
+						sideBySide(1279, func(i int) { w.c.Put(testDataPool, "", stripeOID("k."+up.ID, 1, i+1), nil) })
 					}
 					costs[i] = cost(ctx, func(s *driver.Store) error { return s.Abort(ctx, up) })
 					w.collect(ctx)
