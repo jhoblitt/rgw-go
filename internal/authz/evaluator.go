@@ -340,7 +340,7 @@ func (e *Evaluator) identityPolicies(r *op.Request) ([]*policy.Policy, error) {
 	if u := r.Identity.User; u != nil && u.AccountID != "" && r.Identity.Account == nil {
 		return nil, op.BeforeVerify(fmt.Errorf("%w: account %s of %s is not loaded", op.ErrAccessDenied, u.AccountID, u.UserID))
 	}
-	ids, err := identityPolicies(&r.Identity, e.cfg.Release)
+	ids, err := r.IdentityPolicies(e.cfg.Release, []string{attrUserPolicy, attrManagedPolicy}, identityPolicies)
 	if err != nil {
 		return nil, op.BeforeVerify(fmt.Errorf("%w: %w", op.ErrAccessDenied, err))
 	}
@@ -427,7 +427,7 @@ func suspended(rec *op.BucketRecord) bool { return rec.Info.Flags&meta.BucketSus
 func (e *Evaluator) requestBucket(ctx context.Context, r *op.Request) (bucketInputs, error) {
 	rec := r.BucketRec
 	admin := r.Identity.Admin
-	bp, perr := bucketPolicy(ctx, rec, rec.Info.Bucket.Tenant, e.cfg.Release)
+	bp, perr := r.BucketPolicy(ctx, rec, e.cfg.Release)
 	block, berr := publicAccess(rec)
 	if err := errors.Join(perr, berr); err != nil && !admin {
 		return bucketInputs{}, op.BeforeVerify(fmt.Errorf("%w: %w", op.ErrAccessDenied, err))
@@ -462,7 +462,7 @@ func (e *Evaluator) explicitBucket(ctx context.Context, r *op.Request, rec *op.B
 	if suspended(rec) && !r.Identity.Admin {
 		return bucketInputs{}, fmt.Errorf("%w: bucket %s", op.ErrUserSuspended, rec.Info.Bucket.Name)
 	}
-	bp, err := bucketPolicy(ctx, rec, rec.Info.Bucket.Tenant, e.cfg.Release)
+	bp, err := r.BucketPolicy(ctx, rec, e.cfg.Release)
 	if err != nil {
 		return bucketInputs{}, op.BeforeVerify(fmt.Errorf("%w: %w", op.ErrAccessDenied, err))
 	}

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/http"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"time"
@@ -77,18 +79,26 @@ type DeleteObjects struct {
 	// before the first key, to send that error's status line and nothing
 	// else.
 	Status func(err error)
-	// Begin is begin_response: called once, after the whole-request checks
-	// and before the first key is deleted, to send the status, the headers
-	// and the DeleteResult open tag. An error from it ends Execute.
+	// Begin is begin_response: called once, after the whole-request checks,
+	// to send the status, the headers and the DeleteResult open tag, while the
+	// first keys are deleted. An error from it is Execute's once every key is
+	// done, and no Result is called. It stops no key, as in radosgw, whose
+	// flush drops the error
+	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L316-L324 at v19.2.7 and v20.2.4);
+	// the end of the request's context does. A panic of Begin or Result is
+	// Execute's once every key is done.
 	Begin func() error
 	// Result is send_partial_response: called once per key, in completion
-	// order, never concurrently.
+	// order, after Begin and never concurrently. A client slow to take what
+	// Begin and Result write holds up no key.
 	Result func(DeleteResult)
 	// BypassHeader is x-amz-bypass-governance-retention as
 	// BypassGovernanceHeader reads it, bypass_governance_mode.
 	BypassHeader bool
 
 	body []byte
+	// stored is the bucket's record that its keys read again.
+	stored storedBucket
 	// updateGrace, when not zero, replaces skippedUpdateGrace.
 	updateGrace time.Duration
 }
@@ -147,7 +157,7 @@ func (o *DeleteObjects) VerifyPermission(ctx context.Context, r *Request) error 
 // error at v19.2.7; v20.2.4 returns and its send_response calls
 // send_status,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L8016-L8020),
-// then begin_response and the keys, at most max(1,
+// then the keys, begin_response beside the first of them, at most max(1,
 // rgw_multi_obj_del_max_aio) of them in flight, as handle_objects deletes
 // them
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L7008-L7017 at v19.2.7,
@@ -166,29 +176,28 @@ func (o *DeleteObjects) VerifyPermission(ctx context.Context, r *Request) error 
 func (o *DeleteObjects) Execute(ctx context.Context, r *Request) error {
 	objects, err := o.checkRequest(r)
 	if err != nil {
+		r.policies().end()
 		o.Status(err)
 		return err
 	}
-	if err := o.Begin(); err != nil {
-		return err
-	}
-	// Result writes the response, and with it the request's byte count,
-	// while other keys are still being deleted, so the keys read this copy
-	// of the request, taken before the first of them starts, and never the
-	// request itself.
+	// Begin and Result write the response, and with it the request's byte
+	// count, while keys are being deleted, so the keys read this copy of the
+	// request, taken before the first of them starts, and never the request
+	// itself.
 	kr := *r
 	kr.TagWarnings = NewWarnLimit(maxKeyErrorLogs)
 	var (
 		mu     sync.Mutex
 		failed keyFailures
 	)
+	answer := o.startAnswer(ctx, len(objects))
 	report := func(res DeleteResult) {
-		mu.Lock()
-		defer mu.Unlock()
 		if res.Err != nil {
+			mu.Lock()
 			failed.log(ctx, &kr, res)
+			mu.Unlock()
 		}
-		o.Result(res)
+		answer.results <- res
 	}
 	reportUpdate := func(key meta.ObjKey, err error) {
 		mu.Lock()
@@ -202,11 +211,26 @@ func (o *DeleteObjects) Execute(ctx context.Context, r *Request) error {
 				slog.String("bucket", kr.BucketRec.Info.Bucket.Name), slog.Int("unreported", n))
 		}
 	}()
-	if !kr.BucketRec.Info.Versioned() {
-		return o.deleteAll(&kr, objects, func(e DeleteObjectsEntry) {
-			res, _ := o.deleteOne(ctx, &kr, e, false)
+	func() {
+		defer answer.join()
+		defer kr.policies().end()
+		o.deleteKeys(ctx, &kr, objects, report, reportUpdate)
+	}()
+	answer.panicked.rethrow()
+	return answer.err
+}
+
+// deleteKeys deletes the keys as Execute has it, and hands each one's outcome
+// to report and the failure of a name's own update to reportUpdate.
+func (o *DeleteObjects) deleteKeys(ctx context.Context, r *Request, objects []DeleteObjectsEntry,
+	report func(DeleteResult), reportUpdate func(meta.ObjKey, error),
+) {
+	if !r.BucketRec.Info.Versioned() {
+		o.deleteAll(ctx, r, objects, func(e DeleteObjectsEntry) {
+			res, _ := o.deleteOne(ctx, r, e, false)
 			report(res)
 		})
+		return
 	}
 	rest, last := groupByName(objects)
 	// skipped holds the names a skipped delete of which passed its key's
@@ -217,7 +241,7 @@ func (o *DeleteObjects) Execute(ctx context.Context, r *Request) error {
 		skipped = map[string]bool{}
 	)
 	skip := func(e DeleteObjectsEntry) {
-		res, out := o.deleteOne(ctx, &kr, e, true)
+		res, out := o.deleteOne(ctx, r, e, true)
 		if out != deleteRefused {
 			skipMu.Lock()
 			skipped[e.Key.Name] = true
@@ -225,36 +249,110 @@ func (o *DeleteObjects) Execute(ctx context.Context, r *Request) error {
 		}
 		report(res)
 	}
-	if err := o.deleteAll(&kr, rest, skip); err != nil {
-		return err
-	}
+	o.deleteAll(ctx, r, rest, skip)
 	uctx, stop := o.updateContext(ctx)
 	defer stop()
-	return o.deleteAll(&kr, last, func(e DeleteObjectsEntry) {
-		res, out := o.deleteOne(ctx, &kr, e, false)
+	o.deleteAll(ctx, r, last, func(e DeleteObjectsEntry) {
+		res, out := o.deleteOne(ctx, r, e, false)
 		report(res)
 		if !skipped[e.Key.Name] || out == deleteDone {
 			return
 		}
-		if err := o.updateSkipped(uctx, &kr, e.Key); err != nil {
+		if err := o.updateSkipped(uctx, r, e.Key); err != nil {
 			reportUpdate(e.Key, err)
 		}
 	})
 }
 
+// deleteAnswer is the response of a DeleteObjects as its own goroutine writes
+// it, with room for every key's result, so that a client slow to read it holds
+// up no key, and no parsed policy with it.
+type deleteAnswer struct {
+	results chan DeleteResult
+	done    chan struct{}
+	// err is Begin's, and panicked Begin's or Result's, which done is closed
+	// after.
+	err      error
+	panicked carriedPanic
+}
+
+// startAnswer calls Begin, and then Result with each of up to n results.
+func (o *DeleteObjects) startAnswer(ctx context.Context, n int) *deleteAnswer {
+	a := &deleteAnswer{results: make(chan DeleteResult, n), done: make(chan struct{})}
+	go func() {
+		defer close(a.done)
+		defer a.panicked.catch(ctx)
+		if a.err = o.Begin(); a.err != nil {
+			return
+		}
+		for res := range a.results {
+			o.Result(res)
+		}
+	}()
+	return a
+}
+
+// join returns once the response holds every result there is, or has failed,
+// and nothing writes to it any more. No result may follow it.
+func (a *deleteAnswer) join() {
+	close(a.results)
+	<-a.done
+}
+
+// carriedPanic is the first panic of a goroutine that a request started, for
+// the request's own goroutine to panic with: the handler recovers there, and a
+// panic left to any other goroutine ends the process.
+type carriedPanic struct {
+	mu    sync.Mutex
+	found bool
+	value any
+}
+
+// catch is to be deferred by the goroutine. It logs the stack, which the panic
+// loses on its way, but for http.ErrAbortHandler, which reports no fault.
+func (p *carriedPanic) catch(ctx context.Context) {
+	v := recover()
+	if v == nil {
+		return
+	}
+	if err, ok := v.(error); !ok || !errors.Is(err, http.ErrAbortHandler) {
+		slog.ErrorContext(ctx, "a goroutine of a multi-object delete panicked",
+			slog.Any("panic", v), slog.String("stack", string(debug.Stack())))
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.found {
+		p.found, p.value = true, v
+	}
+}
+
+// rethrow panics as the goroutine did, once it has ended.
+func (p *carriedPanic) rethrow() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.found {
+		panic(p.value)
+	}
+}
+
 // deleteAll runs del on each of entries, at most maxAIO at once, and returns
-// once every one has returned. r is the request as Execute copied it before
-// the keys, which every key reads and none writes.
-func (o *DeleteObjects) deleteAll(r *Request, entries []DeleteObjectsEntry, del func(DeleteObjectsEntry)) error {
-	var g errgroup.Group
+// once every one has returned, or panics then if one did. r is the request as
+// Execute copied it before the keys, which every key reads and none writes.
+func (o *DeleteObjects) deleteAll(ctx context.Context, r *Request, entries []DeleteObjectsEntry, del func(DeleteObjectsEntry)) {
+	var (
+		g        errgroup.Group
+		panicked carriedPanic
+	)
 	g.SetLimit(o.maxAIO(r))
 	for _, e := range entries {
 		g.Go(func() error {
+			defer panicked.catch(ctx)
 			del(e)
 			return nil
 		})
 	}
-	return g.Wait()
+	_ = g.Wait() //nolint:errcheck // no key returns one
+	panicked.rethrow()
 }
 
 // updateSkipped runs the OLH update of key's name in r's bucket under ctx,
@@ -444,7 +542,7 @@ func (o *DeleteObjects) deleteOne(ctx context.Context, r *Request, e DeleteObjec
 		SkipOLHUpdate: skipOLHUpdate,
 	}
 	p.MarkerOwner, p.MarkerOwnerDisplayName = requesterOwner(r)
-	d, err := deleteUnderLock(ctx, r, e.Key, p, o.BypassHeader, &check)
+	d, err := deleteUnderLock(ctx, r, e.Key, p, o.BypassHeader, &check, &o.stored)
 	switch {
 	case errors.Is(err, ErrNoSuchKey):
 		return res, deleteUndone

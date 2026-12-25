@@ -150,12 +150,11 @@ var _ = Describe("DeleteObjects", cephtest.CheckCluster, func() {
 		Expect(op.Run(ctx, m.op(nil, nil), f.multiReq("x"))).To(Succeed())
 		Expect(m.events).To(Equal([]string{"parse x", "begin"}))
 	})
-	It("ends at a Begin that fails", func(ctx SpecContext) {
-		sent := f.written()
+	It("deletes its keys though Begin fails, and calls no Result", SpecTimeout(time.Minute), func(ctx SpecContext) {
 		o := m.op(entriesOf("small"), nil)
 		o.Begin = func() error { return io.ErrClosedPipe }
 		Expect(op.Run(ctx, o, f.multiReq("x"))).To(MatchError(io.ErrClosedPipe))
-		Expect(sent.Ops()).To(BeEmpty())
+		Expect(f.stat(ctx, "small").Exists).To(BeFalse())
 		Expect(m.results).To(BeEmpty())
 	})
 	Describe("Init reads the body as read_all_input does, chunked input included", func() {

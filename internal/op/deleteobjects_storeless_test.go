@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +37,23 @@ func (m *multiDelete) record(event string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.events = append(m.events, event)
+}
+
+// storeEvents are the events but those of the response, which is written beside
+// the keys.
+func (m *multiDelete) storeEvents() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(m.events), func(e string) bool {
+		return e == "begin" || e == "result" || strings.HasPrefix(e, "parse ")
+	})
+}
+
+// reported is how many results the response holds.
+func (m *multiDelete) reported() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.results)
 }
 
 // op returns a DeleteObjects whose Parse returns entries and err.
@@ -396,13 +414,18 @@ var _ = Describe("DeleteObjects", func() {
 					return &op.DeleteObjectResult{}, nil
 				}
 			}
-			DescribeTable("gets the name's update once its last delete has returned and its result is reported",
+			DescribeTable("gets the name's update once its last delete has returned, whose result does not wait for it",
 				func(ctx SpecContext, err, reported error) {
 					lastFails(err)
+					update := stub.UpdateOLHStub
+					stub.UpdateOLHStub = func(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) error {
+						defer GinkgoRecover()
+						Eventually(m.reported).WithTimeout(time.Minute).Should(Equal(3))
+						return update(ctx, rec, key)
+					}
 					Expect(op.Run(ctx, m.op(keys("k@v3", "k@v1", "k@v2"), nil), f.multiReq("x"))).To(Succeed())
-					Expect(m.events[2:]).To(Equal([]string{
-						"delete k@v3", "result", "delete k@v1", "result", "delete k@v2", "result", "update k@",
-					}), "the update names the key's name alone")
+					Expect(m.storeEvents()).To(Equal([]string{"delete k@v3", "delete k@v1", "delete k@v2", "update k@"}),
+						"the update names the key's name alone")
 					Expect(m.results[2]).To(Equal(op.DeleteResult{Key: meta.ObjKey{Name: "k", Instance: "v2"}, Err: reported}))
 				},
 				Entry("a version gone, answered Deleted", fmt.Errorf("version gone: %w", op.ErrNoSuchKey), nil),
@@ -433,7 +456,7 @@ var _ = Describe("DeleteObjects", func() {
 				}
 				f.env.Authz = authz
 				Expect(op.Run(ctx, m.op(keys("k@v1", "k@v3", "k@v2"), nil), f.multiReq("x"))).To(Succeed())
-				Expect(m.events[2:]).To(Equal([]string{"delete k@v1", "result", "delete k@v3", "result", "result", "update k@"}),
+				Expect(m.storeEvents()).To(Equal([]string{"delete k@v1", "delete k@v3", "update k@"}),
 					"the skipped deletes alone reach the store, and the update follows the refusal")
 				Expect(m.results).To(ContainElement(op.DeleteResult{Key: meta.ObjKey{Name: "k", Instance: "v2"}, Err: op.ErrAccessDenied}))
 			})

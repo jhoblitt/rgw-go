@@ -1082,6 +1082,8 @@ Found by the authorization sweep of 2026-11-21 (F-B and R-2), on main, and numbe
 
 Found by the authorization sweep of 2026-11-21 (F-C), on main, and numbered here (PP-12).
 
+- **Narrowed on 2026-12-24:** S40 parses the bucket's policy and the identity's once a request. What is left
+  here is the bucket's ACL and its public-access block, which every check still decodes.
 - **Layer:** authz and op. **Files:** the evaluator's preludes (`internal/authz/evaluator.go`,
   `internal/authz/load.go`), the request (`internal/op/request.go`), their specs. **Cluster:**
   no.
@@ -2165,15 +2167,17 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
 - **Why.** Each check parses the bucket's stored policy and the identity's policies again
   (`requestPrelude`, `explicitPrelude` and `VerifyUser`). S32 measured 15 to 130 ms for a parse of a
   1 MiB policy, the largest either release takes by default. A DeleteObjects makes a check for each of
-  its keys, up to 1000, so by multiplication 15 to 130 s of processor time for one request; not measured
-  whole. S32's limit counts the steps of an evaluation and not a parse. radosgw parses the bucket's
-  policy once for the request
+  its keys, up to 1000, so by multiplication 15 to 130 s of processor time for one request; "Measured"
+  below has it whole. S32's limit counts the steps of an evaluation and not a parse. radosgw parses the
+  bucket's policy once for the request
   ([rgw_op.cc:599](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L599),
   [rgw_op.cc:629](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L629)), and the
   identity's when it authenticates.
 - **Behaviour,** on both releases:
   1. A request parses the identity's policies at most once, and the policy of each bucket record it
-     checks at most once, however many checks it makes.
+     checks at most once, however many checks it makes. Three cases parse again: a bucket write that is
+     made again, at each retry; CreateBucket, once more after its body; and a website's error document,
+     which is a second read.
   2. A parsed policy belongs to the record it was read from. A check given another record, a copy's
      source or one read again within the request, never uses it.
   3. Every answer stays as it is: the refusal of a policy that does not parse, for each kind of
@@ -2181,12 +2185,34 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
      later one.
   4. Nothing outlives the request. A policy changed between two requests is seen by the second.
   5. Checks of one request that run side by side are safe, and no check changes a policy another reads.
+  6. No request holds a parsed policy while it reads from its client or writes to it, since a parse takes
+     up to 12 times its policy's size and a client may be slow. An op holds none from the start of Execute
+     unless one table names it, and none past its end. DeleteObjects, which the table names, writes its
+     response beside its keys, so that a slow client holds up neither them nor the parses.
+  7. The keys of a DeleteObjects that find the bucket's versioning set since the request began share one
+     read of its record, and so one parse.
 - **Specs:** the count of parses for a DeleteObjects of many keys, for a copy between two buckets and for
   one within a bucket; a record read again with another policy; each refusal at a second check; the race
   detector over checks side by side. Deliberate breaks: a parse for each check, the source judged by the
   destination's policy, a failure to parse forgotten at the second check, and a policy kept for the next
-  request.
-- **Measured:** a DeleteObjects of 1000 keys under a 1 MiB policy, before and after, on both releases.
+  request. A walk over every op's name shows which hold a parse in Execute.
+- **Measured** on 2026-12-24 with four processors: one DeleteObjects of 1000 keys under a policy of
+  1 MiB, on v19.2.7 and v20.2.4. The request under an empty policy takes 0.2 to 0.4 s of processor time.
+
+  | 1 MiB of | Release | Before: wall, processor | After: wall, processor |
+  | --- | --- | --- | --- |
+  | statements | v19.2.7 | 6.4 s, 21.9 s | 0.7 s, 1.0 s |
+  | statements | v20.2.4 | 5.2 s, 17.8 s | 0.3 s, 0.8 s |
+  | resources | v19.2.7 | 20.0 s, 70.9 s | 0.2 s, 0.2 s |
+  | resources | v20.2.4 | 14.0 s, 49.8 s | 0.1 s, 0.2 s |
+  | principals | v19.2.7 | 15.3 s, 55.2 s | 0.6 s, 2.2 s |
+  | principals | v20.2.4 | 15.6 s, 56.8 s | 0.7 s, 2.3 s |
+
+  With wildcard actions, the slowest to parse, 100 keys took 13.1 s and 12.1 s of processor time before
+  and 0.1 s after; 1000 keys were not measured before.
+
+  A PutBucketTagging whose client does not send its body holds 0 MiB of parsed policy, by a measurement of
+  40 at once.
 - **s3-tests (PP-19):** none; no answer changes.
 - **Depends on:** S32, which changes the same file. **PR:** one. **Brief:** about 40 lines.
 

@@ -3,6 +3,8 @@ package op
 import (
 	"context"
 	"io"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
@@ -19,6 +21,22 @@ const (
 	MaxKeyErrorLogsForTest = maxKeyErrorLogs
 	MaxLoggedLenForTest    = maxLoggedLen
 )
+
+// HeldPoliciesForTest is of how many bucket records and identities together r
+// holds the parsed policies.
+func HeldPoliciesForTest(r *Request) int {
+	return r.parsed.buckets.count() + r.parsed.identities.count()
+}
+
+func (ps *parses[K, T]) count() int {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return len(ps.held)
+}
+
+// OpsHoldingParsesForTest are the names of the ops that may hold a parsed
+// policy in Execute.
+func OpsHoldingParsesForTest() []string { return slices.Sorted(maps.Keys(parsesInExecute)) }
 
 // DeleteMarkerVersionForTest is deleteMarkerVersion, so that a spec can give
 // it more than one action.
