@@ -4,17 +4,22 @@ package op_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
+	clsuser "github.com/jhoblitt/rgw-go/internal/cls/user"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -84,6 +89,62 @@ var _ = Describe("ListBuckets", cephtest.CheckCluster, func() {
 		calls, err = run(ctx, &op.ListBuckets{Limit: -1, Marker: "a"}, &op.Request{Env: env, Identity: identity(alice)})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(calls).To(Equal([]string{"begin", "b"}))
+	})
+	It("reads the default chunk for a chunk option below zero or past an int32", func(ctx SpecContext) {
+		// With a and b, one bucket more than the default.
+		pool, ns, oid := store.OwnerBuckets(meta.UserOwner(alice.Info.UserID))
+		store.Site.Apply(pool, ns, oid, func(w *radosclient.WriteOp, r denc.Release) {
+			entries := make([]clsuser.BucketEntry, 999)
+			for i := range entries {
+				name := fmt.Sprintf("n%03d", i)
+				entries[i].Bucket = clsuser.Bucket{Name: name, Marker: name, BucketID: name}
+			}
+			clsuser.SetBucketsInfo(w, entries, true, smallMtime(), r)
+		})
+		for _, v := range []string{"-1", "4294967296"} {
+			env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": v})
+			calls, err := run(ctx, &op.ListBuckets{Limit: -1}, &op.Request{Env: env, Identity: identity(alice)})
+			Expect(err).NotTo(HaveOccurred(), v)
+			Expect(calls).To(HaveLen(3), v)
+			Expect(strings.Split(calls[1], ",")).To(HaveLen(1000), "rgw_list_buckets_max_chunk %s", v)
+			Expect(calls[2]).To(Equal("n998"), v)
+		}
+	})
+	It("begins an empty listing for a zero Limit without touching the store", func(ctx SpecContext) {
+		asked := store.Site.Record()
+		calls, err := run(ctx, &op.ListBuckets{Limit: 0}, &op.Request{Env: env, Identity: identity(alice)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(calls).To(Equal([]string{"begin"}))
+		Expect(asked.Ops()).To(BeEmpty())
+	})
+	It("begins an empty listing for an anonymous identity without touching the store", func(ctx SpecContext) {
+		asked := store.Site.Record()
+		calls, err := run(ctx, &op.ListBuckets{Limit: -1}, &op.Request{Env: env, Identity: op.Anonymous()})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(calls).To(Equal([]string{"begin"}))
+		Expect(asked.Ops()).To(BeEmpty(), "radosgw skips list_buckets() for the anonymous user")
+	})
+	It("lists the identity's owner, the account for an account user", func(ctx SpecContext) {
+		id := identity(alice)
+		id.Owner = meta.AccountOwner("RGW11111111111111111")
+		store.AddAccount(meta.AccountInfo{ID: "RGW11111111111111111", Name: "acct"})
+		_, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: "of-the-account", Owner: id.Owner})
+		Expect(err).NotTo(HaveOccurred())
+		calls, err := run(ctx, &op.ListBuckets{Limit: -1}, &op.Request{Env: env, Identity: id})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(calls).To(Equal([]string{"begin", "of-the-account"}))
+	})
+	It("returns a failed first page before Begin and a failed later page after it", func(ctx SpecContext) {
+		env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "1"})
+		list := store.Site.At(store.OwnerBuckets(meta.UserOwner(alice.Info.UserID)))
+		store.Site.On(cephtap.Reads, list).Refuse(cephtap.EIO)
+		calls, err := run(ctx, &op.ListBuckets{Limit: -1}, &op.Request{Env: env, Identity: identity(alice)})
+		Expect(err).To(MatchError(op.ErrUnknown))
+		Expect(calls).To(BeEmpty(), "send_response_begin renders the error document")
+		store.Site.On(cephtap.Reads, list).Skip(1).Refuse(cephtap.EIO)
+		calls, err = run(ctx, &op.ListBuckets{Limit: -1}, &op.Request{Env: env, Identity: identity(alice)})
+		Expect(err).To(MatchError(op.ErrUnknown))
+		Expect(calls).To(Equal([]string{"begin", "a"}), "the response is under way when the second page fails")
 	})
 	Describe("an admin identity", func() {
 		var authz *opfakes.FakeAuthorizer
