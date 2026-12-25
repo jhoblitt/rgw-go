@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -11,20 +13,20 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("the key holder index", func() {
+var _ = Describe("the key holder index", cephtest.CheckCluster, func() {
 	const holdersNS = "users.keys.rgw-go-key-holders"
 	var (
-		c *fakerados.Cluster
+		c *site
 		s *driver.Store
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = newIndexCluster()
-		st, err := driver.Open(ctx, c, conf(map[string]string{"rgw_cache_enabled": "false"}), driver.Options{})
+		c = newIndexSite(ctx)
+		st, err := openOn(ctx, c, map[string]string{"rgw_cache_enabled": "false"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(st.Close)
 		s = st
 	})
 	userWith := func(id string, keys ...meta.AccessKey) meta.UserInfo {
@@ -57,7 +59,7 @@ var _ = Describe("the key holder index", func() {
 
 	It("claims every access key, active or not, before it writes the user", func(ctx SpecContext) {
 		var claimed []string
-		c.BeforeWrite(rookMetaPool, "users.uid", "alice", func(*fakerados.Object) {
+		c.BeforeWrite(rookMetaPool, "users.uid", "alice", func(*cephstate.Object) {
 			claimed = []string{holderOf("AKON"), holderOf("AKOFF")}
 		})
 		Expect(put(ctx, userWith("alice",
@@ -71,7 +73,7 @@ var _ = Describe("the key holder index", func() {
 	})
 
 	It("refuses the second of two writes claiming one key id, writing nothing for it", func(ctx SpecContext) {
-		c.BeforeWrite(rookMetaPool, holdersNS, "AKRACE", func(*fakerados.Object) {
+		c.BeforeWrite(rookMetaPool, holdersNS, "AKRACE", func(*cephstate.Object) {
 			c.BeforeWrite(rookMetaPool, holdersNS, "AKRACE", nil)
 			Expect(put(ctx, userWith("carol", meta.AccessKey{ID: "AKRACE", Secret: "c", Active: false}))).To(Succeed())
 		})
@@ -206,7 +208,7 @@ var _ = Describe("the key holder index", func() {
 
 	It("keeps the entry of a key a release reads just before a write of the user touches it", func(ctx SpecContext) {
 		Expect(put(ctx, userWith("alice", meta.AccessKey{ID: "AKREL", Secret: "s", Active: true}))).To(Succeed())
-		c.BeforeWrite(rookMetaPool, holdersNS, "AKREL", func(o *fakerados.Object) {
+		c.BeforeWrite(rookMetaPool, holdersNS, "AKREL", func(o *cephstate.Object) {
 			c.BeforeWrite(rookMetaPool, holdersNS, "AKREL", nil)
 			Expect(put(ctx, userWith("alice", meta.AccessKey{ID: "AKREL", Secret: "s", Active: true}))).To(Succeed(),
 				"the key added back between the release's read and its removal")
@@ -219,7 +221,7 @@ var _ = Describe("the key holder index", func() {
 	})
 
 	It("creates a gained key's entry again when a release removes it after the claim and before the user is written", func(ctx SpecContext) {
-		c.BeforeWrite(rookMetaPool, "users.uid", "alice", func(*fakerados.Object) {
+		c.BeforeWrite(rookMetaPool, "users.uid", "alice", func(*cephstate.Object) {
 			c.BeforeWrite(rookMetaPool, "users.uid", "alice", nil)
 			c.Remove(rookMetaPool, holdersNS, "AKLATE")
 		})
@@ -239,7 +241,7 @@ var _ = Describe("the key holder index", func() {
 
 	It("claims a key again whose entry a release removes between the claim's read and its touch", func(ctx SpecContext) {
 		Expect(put(ctx, userWith("alice", meta.AccessKey{ID: "AKGAP", Secret: "s", Active: false}))).To(Succeed())
-		c.BeforeWrite(rookMetaPool, holdersNS, "AKGAP", func(*fakerados.Object) {
+		c.BeforeWrite(rookMetaPool, holdersNS, "AKGAP", func(*cephstate.Object) {
 			c.BeforeWrite(rookMetaPool, holdersNS, "AKGAP", nil)
 			c.Remove(rookMetaPool, holdersNS, "AKGAP")
 		})
@@ -259,16 +261,15 @@ var _ = Describe("the key holder index", func() {
 	})
 })
 
-var _ = Describe("the email index claim", func() {
+var _ = Describe("the email index claim", cephtest.CheckCluster, func() {
 	var (
-		c *fakerados.Cluster
+		c *site
 		s *driver.Store
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = newIndexCluster()
-		st, err := driver.Open(ctx, c, conf(map[string]string{"rgw_cache_enabled": "false"}), driver.Options{})
+		c = newIndexSite(ctx)
+		st, err := openOn(ctx, c, map[string]string{"rgw_cache_enabled": "false"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(st.Close)
 		s = st
 	})
 	userWith := func(id, email string) meta.UserInfo {
@@ -298,14 +299,14 @@ var _ = Describe("the email index claim", func() {
 
 	It("claims a new email before it writes the user", func(ctx SpecContext) {
 		var named string
-		c.BeforeWrite(rookMetaPool, "users.uid", "alice", func(*fakerados.Object) { named = indexNames("alice@example.com") })
+		c.BeforeWrite(rookMetaPool, "users.uid", "alice", func(*cephstate.Object) { named = indexNames("alice@example.com") })
 		Expect(put(ctx, userWith("alice", "Alice@Example.com"))).To(Succeed())
 		Expect(named).To(Equal("alice"))
 	})
 
 	It("refuses the second of two writes giving one email to two users, writing neither its user nor its index", func(ctx SpecContext) {
 		Expect(put(ctx, userWith("bob", ""))).To(Succeed())
-		c.BeforeWrite(rookMetaPool, "users.email", "shared@example.com", func(*fakerados.Object) {
+		c.BeforeWrite(rookMetaPool, "users.email", "shared@example.com", func(*cephstate.Object) {
 			c.BeforeWrite(rookMetaPool, "users.email", "shared@example.com", nil)
 			Expect(put(ctx, userWith("carol", "shared@example.com"))).To(Succeed())
 		})
@@ -355,7 +356,7 @@ var _ = Describe("the email index claim", func() {
 	It("never writes a shared email's index over an account that took it after the claim read it", func(ctx SpecContext) {
 		shared := op.PutUserOptions{Exclusive: true, SharedEmail: true}
 		Expect(s.PutUser(ctx, &op.UserRecord{Info: userWith("bob", "shared@example.com")}, shared)).To(Succeed())
-		c.BeforeWrite(rookMetaPool, "users.uid", "alice", func(*fakerados.Object) {
+		c.BeforeWrite(rookMetaPool, "users.uid", "alice", func(*cephstate.Object) {
 			c.BeforeWrite(rookMetaPool, "users.uid", "alice", nil)
 			bob, err := s.GetUser(ctx, meta.UserID{ID: "bob"})
 			Expect(err).NotTo(HaveOccurred())
@@ -375,7 +376,7 @@ var _ = Describe("the email index claim", func() {
 		alice := userWith("alice", "")
 		alice.AccessKeys = map[string]meta.AccessKey{"AKTWO": {ID: "AKTWO", Secret: "s", Active: true}}
 		Expect(s.PutUser(ctx, &op.UserRecord{Info: alice}, op.PutUserOptions{Exclusive: true})).To(Succeed())
-		c.BeforeWrite(rookMetaPool, "users.uid", "alice", func(*fakerados.Object) {
+		c.BeforeWrite(rookMetaPool, "users.uid", "alice", func(*cephstate.Object) {
 			c.BeforeWrite(rookMetaPool, "users.uid", "alice", nil)
 			bob, err := s.GetUser(ctx, meta.UserID{ID: "bob"})
 			Expect(err).NotTo(HaveOccurred())
@@ -401,7 +402,7 @@ var _ = Describe("the email index claim", func() {
 	It("writes a shared email's index over another sharer's that changed after the claim read it", func(ctx SpecContext) {
 		shared := op.PutUserOptions{Exclusive: true, SharedEmail: true}
 		Expect(s.PutUser(ctx, &op.UserRecord{Info: userWith("bob", "shared@example.com")}, shared)).To(Succeed())
-		c.BeforeWrite(rookMetaPool, "users.uid", "alice", func(*fakerados.Object) {
+		c.BeforeWrite(rookMetaPool, "users.uid", "alice", func(*cephstate.Object) {
 			c.BeforeWrite(rookMetaPool, "users.uid", "alice", nil)
 			Expect(s.PutUser(ctx, &op.UserRecord{Info: userWith("carol", "shared@example.com")}, shared)).To(Succeed())
 		})
@@ -412,7 +413,7 @@ var _ = Describe("the email index claim", func() {
 	It("keeps an email's index another sharer writes between a removal's read and its removal", func(ctx SpecContext) {
 		shared := op.PutUserOptions{Exclusive: true, SharedEmail: true}
 		Expect(s.PutUser(ctx, &op.UserRecord{Info: userWith("bob", "shared@example.com")}, shared)).To(Succeed())
-		c.BeforeWrite(rookMetaPool, "users.email", "shared@example.com", func(*fakerados.Object) {
+		c.BeforeWrite(rookMetaPool, "users.email", "shared@example.com", func(*cephstate.Object) {
 			c.BeforeWrite(rookMetaPool, "users.email", "shared@example.com", nil)
 			Expect(s.PutUser(ctx, &op.UserRecord{Info: userWith("carol", "shared@example.com")}, shared)).To(Succeed())
 		})
@@ -425,7 +426,7 @@ var _ = Describe("the email index claim", func() {
 	It("writes over another user's index after the user when users may share an email, but never an account's", func(ctx SpecContext) {
 		c.Put(rookMetaPool, "users.email", "shared@example.com", encode(meta.UID("carol")))
 		var before string
-		c.BeforeWrite(rookMetaPool, "users.uid", "bob", func(*fakerados.Object) { before = indexNames("shared@example.com") })
+		c.BeforeWrite(rookMetaPool, "users.uid", "bob", func(*cephstate.Object) { before = indexNames("shared@example.com") })
 		shared := op.PutUserOptions{SharedEmail: true}
 		Expect(s.PutUser(ctx, &op.UserRecord{Info: userWith("bob", "shared@example.com")}, shared)).To(Succeed())
 		Expect(before).To(Equal("carol"), "radosgw writes the index after the user")

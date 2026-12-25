@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -16,11 +18,12 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("AccountStore", func() {
+var _ = Describe("AccountStore", cephtest.CheckCluster, func() {
 	const (
 		id1        = "RGW00000000000000001"
 		id2        = "RGW00000000000000002"
@@ -30,29 +33,25 @@ var _ = Describe("AccountStore", func() {
 		writeTag   = `^_[A-Za-z0-9_-]{23}$`
 	)
 	var (
-		c    *fakerados.Cluster
+		c    *site
 		s    *driver.Store
 		logs *bytes.Buffer
 	)
 	BeforeEach(func(ctx SpecContext) {
 		logs = &bytes.Buffer{}
 		DeferCleanup(driver.CaptureLog(logs))
-		c = driver.NewCluster()
-		c.SetRequiredOSDRelease("squid")
-		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
-		c.RegisterClass("user", fakerados.UserClass(), fakerados.UserWriteMethods...)
+		c = newSite(ctx)
 		seedRookZone(c, "ceph-objectstore", true)
 		var err error
-		s, err = driver.Open(ctx, c, conf(map[string]string{"rgw_zone": "ceph-objectstore"}), driver.Options{})
+		s, err = openOn(ctx, c, map[string]string{"rgw_zone": "ceph-objectstore"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(s.Close)
 	})
 	newAccount := func(id, tenant, name, email string) meta.AccountInfo {
 		a := meta.NewAccountInfo()
 		a.ID, a.Tenant, a.Name, a.Email = id, tenant, name, email
 		return a
 	}
-	object := func(ns, oid string) *fakerados.Object { return c.Object(rookMetaPool, ns, oid) }
+	object := func(ns, oid string) *cephstate.Object { return c.Object(rookMetaPool, ns, oid) }
 	exists := func(ns, oid string) bool { return object(ns, oid) != nil }
 	redirectTo := func(ns, oid string) string {
 		GinkgoHelper()
@@ -295,7 +294,7 @@ var _ = Describe("AccountStore", func() {
 			create(ctx, newAccount(id1, "", "acme", ""))
 			two := newAccount(id2, "", "acme", "")
 			c.Put(rookMetaPool, accountsNS, "account."+id2, encode(two))
-			object(accountsNS, "account."+id2).Xattrs[version.XattrName] = encode(meta.ObjVersion{Ver: 1, Tag: "t"})
+			c.Edit(rookMetaPool, accountsNS, "account."+id2, func(o *cephstate.Object) { o.Xattrs[version.XattrName] = encode(meta.ObjVersion{Ver: 1, Tag: "t"}) })
 			c.Put(rookMetaPool, accountsNS, "name.$acme", encode(meta.UID(id2)))
 			_, err := modify(ctx, id1, func(a *meta.AccountInfo) { a.MaxUsers = 3 })
 			Expect(err).To(MatchError(op.ErrAccountAlreadyExists), "radosgw's two holders: never 200 for the one the redirect does not name")
@@ -407,7 +406,7 @@ var _ = Describe("AccountStore", func() {
 			_, err := modify(ctx, id1, func(a *meta.AccountInfo) { a.Name = "new" })
 			Expect(err).To(HaveOccurred())
 			landed := false
-			c.BeforeWrite(rookMetaPool, accountsNS, "account."+id1, func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, accountsNS, "account."+id1, func(*cephstate.Object) {
 				if landed {
 					return
 				}
@@ -415,7 +414,7 @@ var _ = Describe("AccountStore", func() {
 				// A write of id1 that lands the name without its redirect,
 				// as a gateway predating the claim would, just before the fence.
 				c.Put(rookMetaPool, accountsNS, "account."+id1, encode(newAccount(id1, "", "new", "")))
-				object(accountsNS, "account."+id1).Xattrs[version.XattrName] = encode(meta.ObjVersion{Ver: 50, Tag: "peer"})
+				c.Edit(rookMetaPool, accountsNS, "account."+id1, func(o *cephstate.Object) { o.Xattrs[version.XattrName] = encode(meta.ObjVersion{Ver: 50, Tag: "peer"}) })
 			})
 			err = s.PutAccount(ctx, &op.AccountRecord{Info: newAccount(id2, "", "new", "")}, nil, op.PutAccountOptions{Exclusive: true})
 			Expect(landed).To(BeTrue())
@@ -429,7 +428,7 @@ var _ = Describe("AccountStore", func() {
 			_, err := modify(ctx, id1, func(a *meta.AccountInfo) { a.Name = "new" })
 			Expect(err).To(HaveOccurred())
 			raced := false
-			c.BeforeWrite(rookMetaPool, accountsNS, "name.$new", func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, accountsNS, "name.$new", func(*cephstate.Object) {
 				if raced {
 					return
 				}
@@ -462,7 +461,7 @@ var _ = Describe("AccountStore", func() {
 			go func() { done <- s.Run(runCtx) }()
 			DeferCleanup(func() {
 				cancel()
-				Eventually(done).WithTimeout(time.Second).Should(Receive())
+				Eventually(done).WithTimeout(soon).Should(Receive())
 			})
 			cached := func() bool {
 				_, lerr := s.GetAccountByName(ctx, "", "new")
@@ -472,12 +471,12 @@ var _ = Describe("AccountStore", func() {
 				Expect(lerr).To(MatchError(op.ErrNoSuchEntity))
 				return c.Reads(rookMetaPool, accountsNS, "name.$new") == n
 			}
-			Eventually(cached).WithTimeout(time.Second).WithPolling(5*time.Millisecond).Should(BeTrue(), "this gateway caches name.$new naming id1")
+			Eventually(cached).WithTimeout(soon).WithPolling(5*time.Millisecond).Should(BeTrue(), "this gateway caches name.$new naming id1")
 			// Another gateway gave the name to id3; this one missed the notify.
 			c.Put(rookMetaPool, accountsNS, "account."+id3, encode(newAccount(id3, "", "new", "")))
-			object(accountsNS, "account."+id3).Xattrs[version.XattrName] = encode(meta.ObjVersion{Ver: 2, Tag: "peer"})
+			c.Edit(rookMetaPool, accountsNS, "account."+id3, func(o *cephstate.Object) { o.Xattrs[version.XattrName] = encode(meta.ObjVersion{Ver: 2, Tag: "peer"}) })
 			c.Put(rookMetaPool, accountsNS, "name.$new", encode(meta.UID(id3)))
-			object(accountsNS, "name.$new").Xattrs[version.XattrName] = encode(meta.ObjVersion{Ver: 1, Tag: "peer"})
+			c.Edit(rookMetaPool, accountsNS, "name.$new", func(o *cephstate.Object) { o.Xattrs[version.XattrName] = encode(meta.ObjVersion{Ver: 1, Tag: "peer"}) })
 			err = s.PutAccount(ctx, &op.AccountRecord{Info: newAccount(id2, "", "new", "")}, nil, op.PutAccountOptions{Exclusive: true})
 			Expect(err).To(MatchError(op.ErrAccountAlreadyExists), "id3 holds new in RADOS")
 			Expect(redirectTo(accountsNS, "name.$new")).To(Equal(id3))
@@ -494,16 +493,16 @@ var _ = Describe("AccountStore", func() {
 					return
 				}
 				fired = true
-				c.BeforeWrite(rookMetaPool, accountsNS, "name.$new", func(*fakerados.Object) {
+				c.BeforeWrite(rookMetaPool, accountsNS, "name.$new", func(*cephstate.Object) {
 					if took {
 						return
 					}
 					took = true
 					// A peer took the redirect over for id3, which holds new.
 					c.Put(rookMetaPool, accountsNS, "account."+id3, encode(newAccount(id3, "", "new", "")))
-					object(accountsNS, "account."+id3).Xattrs[version.XattrName] = encode(meta.ObjVersion{Ver: 2, Tag: "peer"})
+					c.Edit(rookMetaPool, accountsNS, "account."+id3, func(o *cephstate.Object) { o.Xattrs[version.XattrName] = encode(meta.ObjVersion{Ver: 2, Tag: "peer"}) })
 					c.Put(rookMetaPool, accountsNS, "name.$new", encode(meta.UID(id3)))
-					object(accountsNS, "name.$new").Xattrs[version.XattrName] = encode(meta.ObjVersion{Ver: 1, Tag: "peer"})
+					c.Edit(rookMetaPool, accountsNS, "name.$new", func(o *cephstate.Object) { o.Xattrs[version.XattrName] = encode(meta.ObjVersion{Ver: 1, Tag: "peer"}) })
 				})
 				_, rerr := modify(ctx, id1, func(a *meta.AccountInfo) { a.Name = "new" })
 				Expect(rerr).To(MatchError(op.ErrAccountAlreadyExists), "id1's rewrite under the version it read failed, and id3 holds new")
@@ -538,7 +537,7 @@ var _ = Describe("AccountStore", func() {
 
 		It("leaves one holder when two creates both read a name's redirect missing", func(ctx SpecContext) {
 			fired := false
-			c.BeforeWrite(rookMetaPool, accountsNS, "name.$new", func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, accountsNS, "name.$new", func(*cephstate.Object) {
 				if fired {
 					return
 				}
@@ -624,7 +623,7 @@ var _ = Describe("AccountStore", func() {
 			go func() { done <- s.Run(runCtx) }()
 			DeferCleanup(func() {
 				cancel()
-				Eventually(done).WithTimeout(time.Second).Should(Receive())
+				Eventually(done).WithTimeout(soon).Should(Receive())
 			})
 			cached := func() bool {
 				_, err := s.GetAccount(ctx, id1)
@@ -634,11 +633,11 @@ var _ = Describe("AccountStore", func() {
 				Expect(err).NotTo(HaveOccurred())
 				return c.Reads(rookMetaPool, accountsNS, "account."+id1) == n
 			}
-			Eventually(cached).WithTimeout(time.Second).WithPolling(5*time.Millisecond).Should(BeTrue(), "this gateway caches id1 named y")
+			Eventually(cached).WithTimeout(soon).WithPolling(5*time.Millisecond).Should(BeTrue(), "this gateway caches id1 named y")
 			// Another gateway renamed id1 to x; this one missed the notify.
 			renamed := newAccount(id1, "", "x", "")
 			c.Put(rookMetaPool, accountsNS, "account."+id1, encode(renamed))
-			object(accountsNS, "account."+id1).Xattrs[version.XattrName] = encode(meta.ObjVersion{Ver: 9, Tag: "peer"})
+			c.Edit(rookMetaPool, accountsNS, "account."+id1, func(o *cephstate.Object) { o.Xattrs[version.XattrName] = encode(meta.ObjVersion{Ver: 9, Tag: "peer"}) })
 			c.Put(rookMetaPool, accountsNS, "name.$x", encode(meta.UID(id1)))
 			writes := c.Writes(rookMetaPool, accountsNS, "account."+id1)
 			err := s.PutAccount(ctx, &op.AccountRecord{Info: newAccount(id2, "", "x", "")}, nil, op.PutAccountOptions{Exclusive: true})
@@ -720,10 +719,8 @@ var _ = Describe("AccountStore", func() {
 
 		It("refuses the removal when the oidc pool cannot be listed", func(ctx SpecContext) {
 			rec := create(ctx, newAccount(id1, "", "acme", ""))
-			failing, err := driver.Open(ctx, oidcListFails{c}, conf(map[string]string{"rgw_zone": "ceph-objectstore"}), driver.Options{})
-			Expect(err).NotTo(HaveOccurred())
-			DeferCleanup(failing.Close)
-			Expect(failing.RemoveAccount(ctx, rec)).To(HaveOccurred())
+			c.On(cephtap.Is(cephtap.KindList), cephtap.In(c.Place(rookMetaPool, "oidc"))).Refuse(cephtap.EIO)
+			Expect(s.RemoveAccount(ctx, rec)).To(HaveOccurred())
 			Expect(exists(accountsNS, "account."+id1)).To(BeTrue())
 		})
 
@@ -739,7 +736,7 @@ var _ = Describe("AccountStore", func() {
 			stale := create(ctx, newAccount(id1, "", "acme", ""))
 			_, err := modify(ctx, id1, func(a *meta.AccountInfo) { a.MaxUsers = 5 })
 			Expect(err).NotTo(HaveOccurred())
-			c.BeforeWrite(rookMetaPool, accountsNS, "account."+id1, func(*fakerados.Object) {
+			c.BeforeWrite(rookMetaPool, accountsNS, "account."+id1, func(*cephstate.Object) {
 				c.FailNextRead(rookMetaPool, accountsNS, "account."+id1, syscall.EIO)
 			})
 			Expect(s.RemoveAccount(ctx, stale)).To(MatchError(op.ErrConcurrentModification))
@@ -760,9 +757,8 @@ var _ = Describe("AccountStore", func() {
 			c.Put(rookMetaPool, accountsNS, "name.$acme", encode(meta.UID(id2)))
 			c.Put(rookMetaPool, emailNS, "ops@acme.example", encode(meta.UID("alice")))
 			// A gateway that has not cached the redirects reads what RADOS holds.
-			cold, err := driver.Open(ctx, c, conf(map[string]string{"rgw_zone": "ceph-objectstore"}), driver.Options{})
+			cold, err := openOn(ctx, c, map[string]string{"rgw_zone": "ceph-objectstore"}, driver.Options{})
 			Expect(err).NotTo(HaveOccurred())
-			DeferCleanup(cold.Close)
 			Expect(cold.RemoveAccount(ctx, rec)).To(Succeed())
 			Expect(redirectTo(accountsNS, "name.$acme")).To(Equal(id2), "radosgw removes it unread, account.cc:409-417")
 			Expect(redirectTo(emailNS, "ops@acme.example")).To(Equal("alice"), "radosgw removes it unread, account.cc:418-426")
@@ -775,7 +771,7 @@ var _ = Describe("AccountStore", func() {
 			go func() { done <- s.Run(runCtx) }()
 			DeferCleanup(func() {
 				cancel()
-				Eventually(done).WithTimeout(time.Second).Should(Receive())
+				Eventually(done).WithTimeout(soon).Should(Receive())
 			})
 			cached := func() bool {
 				_, err := s.GetAccountByName(ctx, "", "acme")
@@ -785,7 +781,7 @@ var _ = Describe("AccountStore", func() {
 				Expect(err).NotTo(HaveOccurred())
 				return c.Reads(rookMetaPool, accountsNS, "name.$acme") == n
 			}
-			Eventually(cached).WithTimeout(time.Second).WithPolling(5*time.Millisecond).Should(BeTrue(), "the cache serves the redirect")
+			Eventually(cached).WithTimeout(soon).WithPolling(5*time.Millisecond).Should(BeTrue(), "the cache serves the redirect")
 			c.Put(rookMetaPool, accountsNS, "name.$acme", encode(meta.UID(id2)))
 			Expect(s.RemoveAccount(ctx, rec)).To(Succeed())
 			Expect(redirectTo(accountsNS, "name.$acme")).To(Equal(id2), "rewritten behind the cache; read past it, it names id2")
@@ -872,7 +868,7 @@ var _ = Describe("AccountStore", func() {
 			Expect(s.AddAccountUser(ctx, id1, meta.UserInfo{UserID: meta.UserID{ID: "u1"}, DisplayName: "a"})).To(Succeed())
 			e := denc.NewEncoder()
 			user.AccountResource{Name: "b", Metadata: []byte{1}}.Encode(e, denc.Squid)
-			object(accountsNS, "users."+id1).Omap["b"] = e.Bytes()
+			c.Edit(rookMetaPool, accountsNS, "users."+id1, func(o *cephstate.Object) { o.Omap["b"] = e.Bytes() })
 			_, _, err := s.ListAccountUsers(ctx, id1, "", 10)
 			Expect(err).To(MatchError(op.ErrInternalError), "users.cc:143-150's -EIO")
 		})
@@ -889,27 +885,9 @@ var _ = Describe("AccountStore", func() {
 
 // seedResource stores one cls_user account resource named name in the
 // account pool's index object oid.
-func seedResource(c *fakerados.Cluster, oid, name string) {
+func seedResource(c *site, oid, name string) {
 	if c.Object(rookMetaPool, "accounts", oid) == nil {
 		c.Put(rookMetaPool, "accounts", oid, nil)
 	}
-	c.Object(rookMetaPool, "accounts", oid).Omap[name] = encode(user.AccountResource{Name: name, Path: "/"})
-}
-
-// oidcListFails is the cluster with every listing of the oidc namespace
-// failing with EIO.
-type oidcListFails struct{ *fakerados.Cluster }
-
-func (c oidcListFails) Pool(ctx context.Context, pool, ns string) (radosclient.Pool, error) {
-	p, err := c.Cluster.Pool(ctx, pool, ns)
-	if err != nil || ns != "oidc" {
-		return p, err
-	}
-	return listFails{Pool: p}, nil
-}
-
-type listFails struct{ radosclient.Pool }
-
-func (listFails) ListObjects(context.Context, func(oid, locator string) error) error {
-	return &radosclient.Error{Errno: int32(syscall.EIO), Op: "list objects"}
+	c.Edit(rookMetaPool, "accounts", oid, func(o *cephstate.Object) { o.Omap[name] = encode(user.AccountResource{Name: name, Path: "/"}) })
 }

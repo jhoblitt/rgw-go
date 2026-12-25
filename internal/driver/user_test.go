@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -12,29 +14,26 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("UserStore", func() {
+var _ = Describe("UserStore", cephtest.CheckCluster, func() {
 	// writeTag is generate_new_write_ver's tag: an underscore and 23
 	// characters of gen_rand_alphanumeric's table
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_common.h#L1621-L1628,
 	// https://github.com/ceph/ceph/blob/v19.2.6/src/common/random_string.cc#L45-L51).
 	const writeTag = `^_[A-Za-z0-9_-]{23}$`
 	var (
-		c *fakerados.Cluster
+		c *site
 		s *driver.Store
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = driver.NewCluster()
-		c.SetRequiredOSDRelease("squid")
-		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
-		c.RegisterClass("user", fakerados.UserClass(), fakerados.UserWriteMethods...)
+		c = newSite(ctx)
 		seedRookZone(c, "ceph-objectstore", true)
 		var err error
-		s, err = driver.Open(ctx, c, conf(map[string]string{"rgw_zone": "ceph-objectstore"}), driver.Options{})
+		s, err = openOn(ctx, c, map[string]string{"rgw_zone": "ceph-objectstore"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(s.Close)
 	})
 	alice := func() meta.UserInfo {
 		u := meta.NewUserInfo()
@@ -43,7 +42,7 @@ var _ = Describe("UserStore", func() {
 		u.AccessKeys = map[string]meta.AccessKey{"AKALICE": {ID: "AKALICE", Secret: "s", Active: true}}
 		return u
 	}
-	object := func(ns, oid string) *fakerados.Object { return c.Object(rookMetaPool, ns, oid) }
+	object := func(ns, oid string) *cephstate.Object { return c.Object(rookMetaPool, ns, oid) }
 	create := func(ctx SpecContext, info meta.UserInfo) *op.UserRecord {
 		GinkgoHelper()
 		rec := &op.UserRecord{Info: info}
@@ -59,8 +58,6 @@ var _ = Describe("UserStore", func() {
 
 	Describe("reading", func() {
 		It("reads a radosgw-written user with its rgw attrs, version and mtime", func(ctx SpecContext) {
-			mtime := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
-			c.SetClock(func() time.Time { return mtime })
 			seedUser(c, alice(), map[string][]byte{"user.rgw.iam-policy": []byte("{}"), "ceph.other": {1}}, meta.ObjVersion{Ver: 3, Tag: "t"})
 			rec, err := s.GetUser(ctx, meta.UserID{ID: "alice"})
 			Expect(err).NotTo(HaveOccurred())
@@ -69,7 +66,7 @@ var _ = Describe("UserStore", func() {
 			Expect(rec.Attrs).To(HaveKey("user.rgw.iam-policy"))
 			Expect(rec.Attrs).NotTo(HaveKey("ceph.other"), "rgw_filter_attrset keeps user.rgw.*")
 			Expect(rec.Version).To(Equal(meta.ObjVersion{Ver: 3, Tag: "t"}))
-			Expect(rec.Mtime).To(BeTemporally("==", mtime))
+			Expect(rec.Mtime).To(BeTemporally("==", object("users.uid", "alice").Mtime))
 		})
 
 		It("is NoSuchUser for a missing or anonymous user", func(ctx SpecContext) {
@@ -180,8 +177,8 @@ var _ = Describe("UserStore", func() {
 			key, email := object("users.keys", "AKALICE"), object("users.email", "alice@example.com")
 			rec.Info.Email = "ALICE@example.com"
 			Expect(s.PutUser(ctx, rec, op.PutUserOptions{})).To(Succeed())
-			Expect(object("users.keys", "AKALICE")).To(BeIdenticalTo(key), "an already active key is skipped, :332-333")
-			Expect(object("users.email", "alice@example.com")).To(BeIdenticalTo(email), "boost::iequals, :317 and :416")
+			Expect(object("users.keys", "AKALICE")).To(Equal(key), "an already active key is skipped, :332-333")
+			Expect(object("users.email", "alice@example.com")).To(Equal(email), "boost::iequals, :317 and :416")
 		})
 
 		It("overwrites without a check under a zero IfVersion, writing a fresh version", func(ctx SpecContext) {
@@ -327,7 +324,7 @@ var _ = Describe("UserStore", func() {
 			go func() { done <- s.Run(runCtx) }()
 			DeferCleanup(func() {
 				cancel()
-				Eventually(done).WithTimeout(time.Second).Should(Receive())
+				Eventually(done).WithTimeout(soon).Should(Receive())
 			})
 			cached := func() bool {
 				_, err := s.GetUser(ctx, meta.UserID{ID: "alice"})
@@ -337,7 +334,7 @@ var _ = Describe("UserStore", func() {
 				Expect(err).NotTo(HaveOccurred())
 				return c.Reads(rookMetaPool, "users.uid", "alice") == n
 			}
-			Eventually(cached).WithTimeout(time.Second).WithPolling(5*time.Millisecond).Should(BeTrue(), "the cache serves the user")
+			Eventually(cached).WithTimeout(soon).WithPolling(5*time.Millisecond).Should(BeTrue(), "the cache serves the user")
 			p, err := c.Pool(ctx, rookMetaPool, "users.uid")
 			Expect(err).NotTo(HaveOccurred())
 			DeferCleanup(p.Close)
@@ -351,9 +348,9 @@ var _ = Describe("UserStore", func() {
 
 	It("names an owner's bucket list: <uid>.buckets in users.uid, buckets.<id> in the account pool", func() {
 		pool, oid := driver.OwnerBucketsObj(s, meta.UserOwner(meta.UserID{Tenant: "t", ID: "alice"}))
-		Expect([]any{pool, oid}).To(Equal([]any{meta.ParsePool(rookMetaPool + ":users.uid"), "t$alice.buckets"}), "svc_user_rados.cc:109-113")
+		Expect([]any{pool, oid}).To(Equal([]any{c.Place(rookMetaPool, "users.uid"), "t$alice.buckets"}), "svc_user_rados.cc:109-113")
 		pool, oid = driver.OwnerBucketsObj(s, meta.AccountOwner("RGW12345678901234567"))
-		Expect([]any{pool, oid}).To(Equal([]any{meta.ParsePool(rookMetaPool + ":accounts"), "buckets.RGW12345678901234567"}), "account.cc:44-50")
+		Expect([]any{pool, oid}).To(Equal([]any{c.Place(rookMetaPool, "accounts"), "buckets.RGW12345678901234567"}), "account.cc:44-50")
 	})
 
 	Describe("reading an account", func() {
