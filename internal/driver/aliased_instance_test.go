@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -16,25 +18,16 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
-)
-
-// aliasedKey is the version a request names, whose instance holds an
-// underscore, and aliasedOwner the version whose head its name spells: OID
-// joins the instance and the name with "_" and escapes neither, so both name
-// "_:x_y_k", which parse_raw_oid reads back as aliasedOwner.
-var (
-	aliasedKey   = meta.ObjKey{Name: "k", Instance: "x_y"}
-	aliasedOwner = meta.ObjKey{Name: "y_k", Instance: "x"}
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // The driver answers aliasedKey as a version that does not exist and refuses
 // to name its head, so no request authorized on "k" reaches aliasedOwner's
 // version (docs/differences.md, "A version id holding an underscore names no
 // version").
-var _ = Describe("a version id holding an underscore", func() {
+var _ = Describe("a version id holding an underscore", cephtest.CheckCluster, func() {
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		s     *driver.Store
 		rec   *op.BucketRecord
 		logs  *gbytes.Buffer
@@ -91,12 +84,13 @@ var _ = Describe("a version id holding an underscore", func() {
 	unseedEntries := func(name string) []string {
 		GinkgoHelper()
 		settle(s)
-		obj := c.Object(rookIndexPool, "", indexShardOID(rec, name))
+		oid := indexShardOID(rec, name)
+		obj := c.Object(rookIndexPool, "", oid)
 		Expect(obj).NotTo(BeNil(), "the shard of %s", name)
 		var out []string
 		for k := range obj.Omap {
 			if strings.HasPrefix(k, name) {
-				delete(obj.Omap, k)
+				c.RemoveEntry(rookIndexPool, "", oid, k)
 				out = append(out, strconv.Quote(k))
 			}
 		}
@@ -117,15 +111,13 @@ var _ = Describe("a version id holding an underscore", func() {
 	}
 
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe("on "+rel.String(), func() {
+		Describe("on "+rel.String(), Label(rel.String()), func() {
 			BeforeEach(func(ctx SpecContext) {
 				mtime = time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 				logs = gbytes.NewBuffer()
 				DeferCleanup(driver.CaptureLog(logs))
-				c = newPutCluster()
-				c.SetClock(func() time.Time { return mtime })
+				c = newPutSite(ctx)
 				s = openPutStore(ctx, c, rel, map[string]string{"rgw_cache_enabled": "false"}, mtime)
-				DeferCleanup(s.Close)
 				rec = testBucket(putBucketID, 11)
 				rec.Info.Flags |= meta.BucketVersioned
 				seedShards(c, rec)

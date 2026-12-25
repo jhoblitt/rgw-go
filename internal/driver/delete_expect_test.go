@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -12,7 +14,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	. "github.com/onsi/ginkgo/v2"
+	"github.com/onsi/ginkgo/v2/types"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
@@ -23,116 +28,46 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/objectlock"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
+	"github.com/jhoblitt/rgw-go/internal/testutil/rgwpause"
 )
 
-// writeHook runs fn once, around the n-th write op match takes, counted
-// across every write the cluster sees, those fn itself sends included: after
-// the op lands, or before it when before is set. With late set it sends
-// nothing: the op answers success at once and late keeps its send, to land
-// it later. With abandoned set the op lands and its sender is answered
-// abandoned's error in place of the op's success.
-type writeHook struct {
-	match     func(*radosclient.WriteOp) bool
-	n         int
-	before    bool
-	fn        func()
-	late      func(send sendFunc)
-	abandoned func() error
-	seen      int
-}
-
-// writeHooks is the aroundCluster hook list a spec arms, each run once.
-type writeHooks struct {
-	mu    sync.Mutex
-	hooks []*writeHook
-}
-
-func (h *writeHooks) add(w *writeHook) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.hooks = append(h.hooks, w)
-}
-
-// take counts op against every hook it matches and returns the first whose
-// count it completes, removing it.
-func (h *writeHooks) take(op *radosclient.WriteOp) *writeHook {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	var done *writeHook
-	for _, w := range h.hooks {
-		if !w.match(op) {
-			continue
-		}
-		if w.seen++; w.seen == w.n && done == nil {
-			done = w
-		}
-	}
-	h.hooks = slices.DeleteFunc(h.hooks, func(w *writeHook) bool { return w == done })
-	return done
-}
-
-func (h *writeHooks) around(op *radosclient.WriteOp, send sendFunc) (uint64, error) {
-	w := h.take(op)
-	switch {
-	case w == nil:
-		return send()
-	case w.late != nil:
-		w.late(send)
-		return 0, nil
-	case w.abandoned != nil:
-		if ver, err := send(); err != nil {
-			return ver, err
-		}
-		return 0, w.abandoned()
-	case w.before:
-		w.fn()
-		return send()
-	}
-	ver, err := send()
-	w.fn()
-	return ver, err
-}
-
-// removalPrepareKey is the instance whose removal w prepares, when w is a
-// replay's prepare of a version's removal, the one prepare DEL that compares
-// index entries; a relist's reset compares the OLH entry in a prepare ADD.
-func removalPrepareKey(w *radosclient.WriteOp) (string, bool) {
-	steps := w.Steps()
-	if !slices.ContainsFunc(steps, func(st radosclient.Step) bool {
-		return comparesEntry(st)
-	}) {
-		return "", false
-	}
-	for _, st := range steps {
-		if e, ok := st.(*radosclient.ExecStep); ok && e.Method == "bucket_prepare_op" {
-			p := rgwcls.DecodePrepareOp(denc.NewDecoder(e.In))
-			return p.Key.Instance, p.Op == rgwcls.OpDel
-		}
-	}
-	return "", false
-}
-
-var _ = Describe("DeleteObject with an expected state", func() {
+var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, func() {
 	var (
-		c      *fakerados.Cluster
-		ac     *aroundCluster
-		hooks  *writeHooks
+		c      *site
 		s      *driver.Store
 		rec    *op.BucketRecord
 		clock  atomic.Int64
 		shard  string
 		olhOID string
 		attrs  map[string][]byte
+		ends   []func()
 	)
+	// atEnd has fn run once the spec's body is over, the last given first. What
+	// lets a parked request go is given here and not to DeferCleanup: the site
+	// waits, in cleanups of its own, for every request the spec disturbed.
+	atEnd := func(fn func()) { ends = append(ends, fn) }
+	AfterEach(func() {
+		for _, fn := range slices.Backward(ends) {
+			fn()
+		}
+	})
 	now := func() time.Time { return time.Unix(0, clock.Load()).UTC() }
 	version := func(instance string) meta.ObjKey { return meta.ObjKey{Name: "k", Instance: instance} }
-	// openWith opens the store at r with the options kv over conf's.
+	// openWith opens the store at r, the cluster's release, with the options kv
+	// over conf's.
 	openWith := func(ctx context.Context, r denc.Release, kv map[string]string) {
 		GinkgoHelper()
-		var err error
-		s, err = driver.Open(ctx, ac, conf(kv), driver.Options{Release: &r})
+		opened, err := openOn(ctx, c, kv, driver.Options{Release: &r})
 		Expect(err).NotTo(HaveOccurred())
+		s = opened
+		atEnd(func() {
+			settle(opened)
+			settleSuggestions(opened)
+		})
 		driver.SetClock(s, now)
 		s.SetReshardWaitForTest(0)
 		driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error { return nil })
@@ -141,27 +76,20 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		GinkgoHelper()
 		openWith(ctx, r, nil)
 	}
+	// The spec's clock starts at the hosts' time, as the OSD stamps a pending
+	// removal by its own, against which a reader tells the removal's age.
 	BeforeEach(func(ctx SpecContext) {
-		clock.Store(time.Date(2026, 10, 23, 12, 0, 0, 0, time.UTC).UnixNano())
-		c = newPutCluster()
-		c.SetClock(now)
-		hooks = &writeHooks{}
-		ac = &aroundCluster{Cluster: c}
-		ac.set(hooks.around)
-		open(ctx, denc.Squid)
-		rec = testBucket(putBucketID, 11)
+		ends = nil
+		clock.Store(time.Now().UnixNano())
+		c = newPutSite(ctx)
+		open(ctx, cephlink.Release())
+		rec = testBucket(putBucketID, 1) // a listing reads every shard, and k is in one
 		rec.Info.Flags |= meta.BucketVersioned
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
 		shard = indexShardOID(rec, "k")
 		olhOID = olhHeadOID(version(""))
 		attrs = map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(alice, "Alice"))}
-		// Cleanups run last registered first, so a spec's releases of the
-		// completions it holds (hold) run before this settle.
-		DeferCleanup(func() {
-			ac.set(nil)
-			settle(s)
-		})
 	})
 
 	suspend := func() { rec.Info.Flags |= meta.BucketVersionsSuspended }
@@ -213,53 +141,54 @@ var _ = Describe("DeleteObject with an expected state", func() {
 	// inits takes an OLH init's op: a null write's head write sets the
 	// pending attrs again too, with its data.
 	inits := func(w *radosclient.WriteOp) bool { return initsOLHSteps(w.Steps()) && !writesData(w) }
-	// at arms fn to run once the n-th later write op match takes has landed.
+	// just is fn as cephtap runs it around an operation.
+	just := func(fn func()) cephtap.Hook { return func(context.Context, cephtap.Op) { fn() } }
+	// writes picks the write ops match takes that no earlier pick does.
+	writes := func(match func(*radosclient.WriteOp) bool) cephtap.Pick {
+		GinkgoHelper()
+		return c.On(cephtap.Writes, func(o cephtap.Op) bool { return match(o.Write) })
+	}
+	// at arms fn to run once the n-th later write op match takes has landed,
+	// counted among those no at, before or late armed earlier takes. The spec
+	// fails when it never comes.
 	at := func(match func(*radosclient.WriteOp) bool, n int, fn func()) {
-		hooks.add(&writeHook{match: match, n: n, fn: fn})
+		GinkgoHelper()
+		writes(match).Skip(n - 1).After(just(fn)).Send()
 	}
-	// before arms fn to run once just before the n-th later write op match
-	// takes.
+	// before is at with fn run just before that op.
 	before := func(match func(*radosclient.WriteOp) bool, n int, fn func()) {
-		hooks.add(&writeHook{match: match, n: n, before: true, fn: fn})
+		GinkgoHelper()
+		writes(match).Skip(n - 1).Before(just(fn)).Send()
 	}
-	// late holds back the first later write op match takes: the op answers
-	// success at once, as another gateway's write that has not yet reached
-	// the shard looks to rgw-go, and reaches it at land, which answers the
+	// beforeRead arms fn to run once, just before the first later read is
+	// takes. The spec fails when it never comes.
+	beforeRead := func(is func(*radosclient.ReadOp) bool, fn func()) {
+		GinkgoHelper()
+		var ran atomic.Bool
+		c.Before(func(_ context.Context, o cephtap.Op) {
+			if !ran.Load() && is(o.Read) && ran.CompareAndSwap(false, true) {
+				fn()
+			}
+		}, cephtap.Reads)
+		at := types.NewCodeLocation(0)
+		atEnd(func() { Expect(ran.Load()).To(BeTrue(), "the read armed at %s never came", at) })
+	}
+	// late keeps back the first later write op match takes: its sender is told
+	// that it timed out, which for an index completion rgw-go logs and leaves,
+	// as radosgw does, and it reaches the shard at land, which answers the
 	// write's own result. rgw-go awaits its own replay's removal completion,
 	// but radosgw's goes to the shard while its head op goes to the head
 	// object, and nothing orders the two. land first waits for the write to
 	// arrive, which a completion rgw-go sends unawaited does from the
 	// completion manager's goroutine, some time after the call that sent it
 	// has returned.
-	late := func(match func(*radosclient.WriteOp) bool) (land func() error) {
-		var send sendFunc
-		arrived := make(chan struct{})
-		hooks.add(&writeHook{match: match, n: 1, late: func(s sendFunc) {
-			send = s
-			close(arrived)
-		}})
-		land = sync.OnceValue(func() error {
-			select {
-			case <-arrived:
-			case <-time.After(5 * time.Second):
-				return errors.New("the write held back never came")
-			}
-			_, err := send()
+	late := func(ctx context.Context, match func(*radosclient.WriteOp) bool) (land func() error) {
+		GinkgoHelper()
+		kept := writes(match).SendLate()
+		return func() error {
+			_, err := kept.Send(ctx)
 			return err
-		})
-		DeferCleanup(land)
-		return land
-	}
-	// abandon makes the n-th later write op match takes one whose sender's
-	// context ended while it was in flight: the op lands, and d later its
-	// sender is answered a context's error, as goceph's asynchronous
-	// completion modes answer a call whose context ends before its completion
-	// and leave the operation to librados.
-	abandon := func(match func(*radosclient.WriteOp) bool, n int, d time.Duration) {
-		hooks.add(&writeHook{match: match, n: n, abandoned: func() error {
-			time.Sleep(d)
-			return context.Canceled
-		}})
+		}
 	}
 	// holdWrite is attrWrite with a legal hold ON.
 	holdWrite := func(ctx context.Context, instance string) {
@@ -323,26 +252,33 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			return create && set
 		}
 	}
+	// theirPut is a PUT of k, not sent yet, by a radosgw on the spec's site,
+	// which reads the bucket's record as rec is now: a spec that suspends the
+	// bucket does so first. radosgw stamps what it writes with the hosts' time,
+	// so the spec's clock goes on from there.
+	theirPut := func(ctx context.Context) *radosgwPut {
+		GinkgoHelper()
+		gw, client := startRadosgw(ctx, c, rec)
+		clock.Store(time.Now().UnixNano())
+		return &radosgwPut{gw: gw, client: client, c: c, shard: shard, olhOID: olhOID, done: make(chan struct{})}
+	}
+	// getsOLHEntry reports whether st reads a key's OLH entry.
+	getsOLHEntry := func(st radosclient.Step) bool {
+		x, ok := st.(*radosclient.ExecStep)
+		return ok && x.Method == "bi_get" && rgwcls.DecodeBIGetOp(denc.NewDecoder(x.In)).Type == rgwcls.BIIndexOLH
+	}
 	// afterListing arms fn to run once, just before the first later read of
 	// the key's OLH entry that directly follows a read of the listing: the
-	// read a named version's relist sends before its epoch-0 link
-	// (relinkOLHEntry), in a round that did not wait. A round that waits goes
-	// from the listing to the next round's reads.
+	// first of the two a named version's relist sends before its epoch-0 link
+	// (heldNewer, then relinkOLHEntry), in a round that did not wait. A round
+	// that waits goes from the listing to the next round's reads.
 	afterListing := func(fn func()) {
+		GinkgoHelper()
 		var lastListed atomic.Bool
-		ac.setBeforeRead(func(r *radosclient.ReadOp) {
+		beforeRead(func(r *radosclient.ReadOp) bool {
 			steps := r.Steps()
-			if !lastListed.Swap(callsMethod(steps, "bucket_list")) {
-				return
-			}
-			for _, st := range steps {
-				if x, ok := st.(*radosclient.ExecStep); ok && x.Method == "bi_get" && rgwcls.DecodeBIGetOp(denc.NewDecoder(x.In)).Type == rgwcls.BIIndexOLH {
-					ac.setBeforeRead(nil)
-					fn()
-					return
-				}
-			}
-		})
+			return lastListed.Swap(callsMethod(steps, "bucket_list")) && slices.ContainsFunc(steps, getsOLHEntry)
+		}, fn)
 	}
 	// attrWriteLate is attrWrite whose index completion, which radosgw sends
 	// unawaited, lands only at release, as another gateway's attr write that
@@ -350,7 +286,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 	// version's instance record keeps the flags the unlink left on it.
 	attrWriteLate := func(ctx context.Context, instance string) (release func()) {
 		GinkgoHelper()
-		land := late(func(w *radosclient.WriteOp) bool {
+		land := late(ctx, func(w *radosclient.WriteOp) bool {
 			for _, st := range w.Steps() {
 				if x, ok := st.(*radosclient.ExecStep); ok && x.Method == "bucket_complete_op" {
 					c := rgwcls.DecodeCompleteOp(denc.NewDecoder(x.In))
@@ -367,8 +303,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		}
 	}
 
-	olhHead := func() *fakerados.Object { return c.Object(testDataPool, "", olhOID) }
-	versionHead := func(instance string) *fakerados.Object {
+	olhHead := func() *cephstate.Object { return c.Object(testDataPool, "", olhOID) }
+	versionHead := func(instance string) *cephstate.Object {
 		return c.Object(testDataPool, "", instanceHeadOID(version(instance)))
 	}
 	pending := func() []string {
@@ -423,7 +359,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 	}
 	// recordObject is the bucket's unlisted-version object, and records its
 	// omap keys, in order.
-	recordObject := func() *fakerados.Object {
+	recordObject := func() *cephstate.Object {
 		return c.Object(rookIndexPool, "", driver.UnlistedOIDForTest(&rec.Info))
 	}
 	records := func() []string {
@@ -465,6 +401,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		GinkgoHelper()
 		res, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 100, ListVersions: versions})
 		Expect(err).NotTo(HaveOccurred())
+		settleSuggestions(s)
 		return versionIDs(res.Entries)
 	}
 	concurrent := func(err error) {
@@ -508,13 +445,13 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(c.Writes(rookIndexPool, "", shard)).To(BeZero(), "nothing written to the index")
 				Expect(listed()).To(Equal([]string{"v2", "v1"}))
 			},
-			Entry("another tag, on squid", denc.Squid, func() *op.ObjectState {
+			Entry("another tag, on squid", cephtest.On(denc.Squid), denc.Squid, func() *op.ObjectState {
 				return &op.ObjectState{Attrs: map[string][]byte{meta.AttrIDTag: []byte("idtag-other")}}
 			}),
-			Entry("another tag, on tentacle", denc.Tentacle, func() *op.ObjectState {
+			Entry("another tag, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, func() *op.ObjectState {
 				return &op.ObjectState{Attrs: map[string][]byte{meta.AttrIDTag: []byte("idtag-other")}}
 			}),
-			Entry("no tag, which reads as empty", denc.Squid, func() *op.ObjectState { return &op.ObjectState{} }),
+			Entry("no tag, which reads as empty", cephtest.On(denc.Squid), denc.Squid, func() *op.ObjectState { return &op.ObjectState{} }),
 		)
 
 		DescribeTable("identifies a delete marker by its entry's versioned_epoch and mtime, which its state read by its version carries",
@@ -679,10 +616,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(listEntry(other).Flags).To(Equal(rgwcls.FlagVer), "the version the unlink promoted, demoted")
 				settledOn(ctx, target)
 			},
-			Entry("a noncurrent version, on squid", denc.Squid, false),
-			Entry("a noncurrent version, on tentacle", denc.Tentacle, false),
-			Entry("the current version, on squid", denc.Squid, true),
-			Entry("the current version, on tentacle", denc.Tentacle, true),
+			Entry("a noncurrent version, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("a noncurrent version, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("the current version, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("the current version, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 
 		It("re-links nothing after a refusal returned with an error, leaving the removal in the log", func(ctx SpecContext) {
@@ -691,12 +628,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			expect := head(ctx, "v1")
 			at(calls("bucket_unlink_instance"), 1, func() {
 				attrWrite(ctx, "v1")
-				ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					if callsMethod(w.Steps(), "bucket_trim_olh_log") {
-						return 0, &radosclient.Error{Errno: int32(syscall.EIO), Op: "write"}
-					}
-					return send()
-				})
+				writes(calls("bucket_trim_olh_log")).Every().Refuse(cephtap.EIO)
 			})
 			c.ResetCounters()
 			_, err := del(ctx, "v1", op.DeleteParams{Expect: expect})
@@ -718,7 +650,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v1") })
 				land := func() error { return nil }
 				if !landed {
-					land = late(completesDel)
+					land = late(ctx, completesDel)
 				}
 				// The own replay's head op is the first write to set olh.ver, the
 				// unlink's init on a head with an OLH tag setting none; another
@@ -806,7 +738,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		It("waits for another writer's pending modification before a round's link, and re-links at epoch 0 once it leaves", func(ctx SpecContext) {
 			put(ctx, "v1")
 			put(ctx, "v2")
-			rw := newRGWWriter(c, s, rec, denc.Squid, "slow")
+			rw := newRGWWriter(c, s, rec, cephlink.Release(), "slow")
 			rw.ReadHead(ctx)
 			Expect(rw.Init(ctx)).To(BeTrue(), "a writer whose modification is pending")
 			Expect(pending()).To(HaveLen(1))
@@ -833,7 +765,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		It("re-links at epoch 0 past a pending attr expired since, removing it first", func(ctx SpecContext) {
 			put(ctx, "v1")
 			put(ctx, "v2")
-			rw := newRGWWriter(c, s, rec, denc.Squid, "dead")
+			rw := newRGWWriter(c, s, rec, cephlink.Release(), "dead")
 			rw.ReadHead(ctx)
 			Expect(rw.Init(ctx)).To(BeTrue(), "a writer that dies after its init")
 			clock.Add(int64(2 * time.Hour))
@@ -851,7 +783,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		It("re-links at epoch 0 past a pending attr no writer removes, once its wait has passed", func(ctx SpecContext) {
 			put(ctx, "v1")
 			put(ctx, "v2")
-			rw := newRGWWriter(c, s, rec, denc.Squid, "dead")
+			rw := newRGWWriter(c, s, rec, cephlink.Release(), "dead")
 			rw.ReadHead(ctx)
 			Expect(rw.Init(ctx)).To(BeTrue(), "a writer that dies after its init")
 			stuck := pending()
@@ -1002,7 +934,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				expect := head(ctx, target)
 				at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, target) })
 				for k := 1; k <= n; k++ {
-					before(relinks, k, func() { put(ctx, fmt.Sprintf("w%02d", k)) })
+					before(relinks, 1, func() { put(ctx, fmt.Sprintf("w%02d", k)) })
 				}
 				_, err := del(ctx, target, op.DeleteParams{Expect: expect})
 				concurrent(err)
@@ -1026,7 +958,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			expect := head(ctx, "v1")
 			at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v1") })
 			for k := 1; k <= 3; k++ {
-				before(relinks, k, func() {
+				before(relinks, 1, func() {
 					put(ctx, fmt.Sprintf("w%02d", k))
 					if k == 3 {
 						cancel()
@@ -1041,6 +973,24 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			settledOn(ctx, "w03")
 		})
 
+		// contend has another writer link its one version w of the key, again
+		// and again, just before each of the relist's links, until contending is
+		// disarmed; sent counts its links. The relist's other bound, the cap on
+		// its time, is put out of reach: a hundred tries on a busy cluster can
+		// take longer than relistCap.
+		contend := func(ctx context.Context) (contending *cephtap.Arm, sent *atomic.Int32) {
+			GinkgoHelper()
+			driver.SetRelistCapForTest(s, driver.RelistBackstop)
+			sent = new(atomic.Int32)
+			return writes(relinks).Every().Before(just(func() {
+				if sent.Add(1) == 1 {
+					put(ctx, "w")
+					return
+				}
+				Expect(s.SetOLHForTest(ctx, rec, version("w"), driver.OLHLink{})).To(Succeed())
+			})).Send(), sent
+		}
+
 		// Each of the relist's links meets another writer's link of the key
 		// first: the relist stops at its bound, olhAttempts tries, and the
 		// version stays stored and unlisted, the window the differences entry
@@ -1050,18 +1000,12 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			put(ctx, "v2")
 			expect := head(ctx, "v1")
 			at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v1") })
-			sent := 0
-			for k := 1; k <= 2*driver.OLHAttempts; k++ {
-				before(relinks, k, func() {
-					sent++
-					put(ctx, fmt.Sprintf("w%03d", k))
-				})
-			}
+			_, sent := contend(ctx)
 			_, err := del(ctx, "v1", op.DeleteParams{Expect: expect})
 			concurrent(err)
 			settle(s)
-			Expect(sent).To(BeNumerically(">=", driver.OLHAttempts), "relist links sent")
-			Expect(sent).To(BeNumerically("<", 2*driver.OLHAttempts), "the relist stopped at its bound")
+			Expect(sent.Load()).To(BeNumerically(">=", driver.OLHAttempts), "relist links sent")
+			Expect(sent.Load()).To(BeNumerically("<", 2*driver.OLHAttempts), "the relist stopped at its bound")
 			Expect(versionHead("v1")).NotTo(BeNil(), "stored")
 			_, ok := instanceEntry("v1")
 			Expect(ok).To(BeTrue(), "its instance entry")
@@ -1078,13 +1022,11 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				put(ctx, "v2")
 				expect := head(ctx, "v1")
 				at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v1") })
-				for k := 1; k <= 2*driver.OLHAttempts; k++ {
-					before(relinks, k, func() { put(ctx, fmt.Sprintf("w%03d", k)) })
-				}
+				contending, _ := contend(ctx)
 				_, err := del(ctx, "v1", op.DeleteParams{Expect: expect})
 				concurrent(err)
 				settle(s)
-				ac.set(nil)
+				contending.Disarm()
 				Expect(listed()).NotTo(ContainElement("v1"))
 				for _, instance := range listed() {
 					_, derr := del(ctx, instance, op.DeleteParams{})
@@ -1113,8 +1055,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(c.Object(rookIndexPool, "", shard)).To(BeNil(), "clean_index")
 				Expect(c.Object(rookMetaPool, rookRoot, ".bucket.meta.plain:"+rec.Info.Bucket.ID)).To(BeNil())
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// A versioned write whose link never landed, its outcome unknown,
@@ -1137,8 +1079,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(stats.NumObjects).To(BeEquivalentTo(1))
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// A writer's unlink of a version under a legal hold, logged and left to
@@ -1172,8 +1114,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(stats.NumObjects).To(BeEquivalentTo(1))
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// The relist's bound left v1 unlisted, the bucket's last version, and
@@ -1189,13 +1131,11 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				put(ctx, "v2")
 				expect := head(ctx, "v1")
 				at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v1") })
-				for k := 1; k <= 2*driver.OLHAttempts; k++ {
-					before(relinks, k, func() { put(ctx, fmt.Sprintf("w%03d", k)) })
-				}
+				contending, _ := contend(ctx)
 				_, err := del(ctx, "v1", op.DeleteParams{Expect: expect})
 				concurrent(err)
 				settle(s)
-				ac.set(nil)
+				contending.Disarm()
 				for _, instance := range listed() {
 					_, derr := del(ctx, instance, op.DeleteParams{})
 					Expect(derr).NotTo(HaveOccurred(), instance)
@@ -1228,8 +1168,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(recordObject()).To(BeNil(), "the record object goes with the bucket")
 				Expect(c.Object(rookMetaPool, rookRoot, ".bucket.meta.plain:"+rec.Info.Bucket.ID)).To(BeNil())
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// As above for a version another reader's replay kept for its legal
@@ -1272,8 +1212,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(c.Object(rookIndexPool, "", shard)).To(BeNil())
 				Expect(recordObject()).To(BeNil())
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		DescribeTable("takes the record of a version listed again or gone, and of one that does not parse, and keeps one not yet settled",
@@ -1300,8 +1240,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(records()).To(Equal([]string{recordOf("v8")}), "v1 listed and v9 gone take theirs; v8's has not settled")
 				Expect(listed()).To(Equal([]string{"v1"}))
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		It("removes the record object with a purged bucket", func(ctx SpecContext) {
@@ -1355,8 +1295,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(n).To(BeZero())
 				Expect(records()).To(BeEmpty(), "the next pass takes v2's, v2 listed")
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// onlyVersionRefused leaves v2, the key's only version, unlisted and
@@ -1410,10 +1350,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				}
 				listedOnceCurrent(ctx)
 			},
-			Entry("on Squid, the reader first", denc.Squid, []string{"reader", "writer"}, 1),
-			Entry("on Tentacle, the reader first", denc.Tentacle, []string{"reader", "writer"}, 1),
-			Entry("on Squid, the writer first", denc.Squid, []string{"writer", "reader"}, 0),
-			Entry("on Tentacle, the writer first", denc.Tentacle, []string{"writer", "reader"}, 0),
+			Entry("on Squid, the reader first", cephtest.On(denc.Squid), denc.Squid, []string{"reader", "writer"}, 1),
+			Entry("on Tentacle, the reader first", cephtest.On(denc.Tentacle), denc.Tentacle, []string{"reader", "writer"}, 1),
+			Entry("on Squid, the writer first", cephtest.On(denc.Squid), denc.Squid, []string{"writer", "reader"}, 0),
+			Entry("on Tentacle, the writer first", cephtest.On(denc.Tentacle), denc.Tentacle, []string{"writer", "reader"}, 0),
 		)
 
 		// The second reader runs just before the first reader's link, having
@@ -1433,8 +1373,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect([]int{first, second}).To(Equal([]int{1, 0}), "the second reader finds the record claimed and leaves it")
 				listedOnceCurrent(ctx)
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// The writer's relist goes below v3, the newest listed, and is parked
@@ -1476,8 +1416,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(ok).To(BeTrue())
 				Expect(en.Flags&rgwcls.FlagCurrent).NotTo(BeZero(), "v2's instance entry stays flagged current")
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// A reader's client leaves once its claim has landed; the relist, the
@@ -1505,10 +1445,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(records()).To(Equal([]string{recordOf("v2")}), "the record stays for the next reader")
 				Expect(string(recordObject().Omap[recordOf("v2")])).NotTo(ContainSubstring(`"claim"`), "without the claim")
 			},
-			Entry("on Squid, the relist listing the version", denc.Squid, true),
-			Entry("on Tentacle, the relist listing the version", denc.Tentacle, true),
-			Entry("on Squid, the relist ending at its backstop", denc.Squid, false),
-			Entry("on Tentacle, the relist ending at its backstop", denc.Tentacle, false),
+			Entry("on Squid, the relist listing the version", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("on Tentacle, the relist listing the version", cephtest.On(denc.Tentacle), denc.Tentacle, true),
+			Entry("on Squid, the relist ending at its backstop", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("on Tentacle, the relist ending at its backstop", cephtest.On(denc.Tentacle), denc.Tentacle, false),
 		)
 
 		// One write that records several versions has its prune examine two
@@ -1540,8 +1480,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				s.PruneUnlistedForTest(ctx, rec, second)
 				Expect(records()).To(Equal(recorded("g3", "g4", "g5", "g6", "h1", "h2")), "four examined: h1 and h2, then g1 and g2, whose versions are gone")
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// Each round's refusal is won by its delete's own relist, and a delete
@@ -1566,8 +1506,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				}
 				Expect(len(records())).To(BeNumerically("<=", 2), "records of ten versions gone, pruned as later records were written")
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// The purge lists again every recorded version, however recent its
@@ -1612,8 +1552,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(recordObject()).To(BeNil(), "the record object")
 				Expect(c.Object(rookMetaPool, rookRoot, ".bucket.meta.plain:"+rec.Info.Bucket.ID)).To(BeNil(), "the bucket")
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// As above, each of the relist's links meets another writer's link of
@@ -1631,13 +1571,11 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			expect := head(ctx, "v1")
 			at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v1") })
 			sent := 0
-			for k := 1; k <= 2*driver.OLHAttempts; k++ {
-				before(relinks, k, func() {
-					sent++
-					put(ctx, fmt.Sprintf("w%03d", k))
-					time.Sleep(slow)
-				})
-			}
+			writes(relinks).Every().Before(just(func() {
+				sent++
+				put(ctx, fmt.Sprintf("w%03d", sent))
+				time.Sleep(slow)
+			})).Send()
 			_, err := del(ctx, "v1", op.DeleteParams{Expect: expect})
 			concurrent(err)
 			settle(s)
@@ -1647,10 +1585,6 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			_, ok := instanceEntry("v1")
 			Expect(ok).To(BeTrue(), "its instance entry")
 			Expect(listed()).NotTo(ContainElement("v1"), "listed nowhere")
-		})
-
-		It("caps a relist at 32 s, the figure the differences entry gives", func() {
-			Expect(driver.RelistCap).To(Equal(32 * time.Second))
 		})
 
 		// No other writer refuses the relist, so no retry starts the cap's
@@ -1669,24 +1603,23 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			expect := head(ctx, "v2")
 			at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v2") })
 			var stalled atomic.Int32
+			var stop func()
 			at(calls("bucket_trim_olh_log"), 1, func() {
-				ac.setReadCtx(func(ctx context.Context, _ *radosclient.ReadOp) error {
+				stop = c.Before(func(ctx context.Context, _ cephtap.Op) {
 					if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > time.Second {
-						return nil
+						return
 					}
 					stalled.Add(1)
 					select {
 					case <-ctx.Done():
-						return ctx.Err()
 					case <-time.After(10 * time.Second):
-						return errors.New("the stalled read outlived its spec")
+						Fail("the stalled read outlived its spec")
 					}
-				})
+				}, cephtap.Reads)
 			})
-			DeferCleanup(func() { ac.setReadCtx(nil) })
 			start := time.Now()
 			_, err := del(ctx, "v2", op.DeleteParams{Expect: expect})
-			ac.setReadCtx(nil)
+			stop()
 			concurrent(err)
 			Expect(time.Since(start)).To(BeNumerically(">=", backstop), "the relist waited for its backstop")
 			settle(s)
@@ -1696,27 +1629,6 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			_, ok := instanceEntry("v2")
 			Expect(ok).To(BeTrue(), "its instance entry")
 			Expect(listed()).To(Equal([]string{"v1"}), "listed nowhere, v1 current")
-		})
-
-		// The second write of a pair is sent past the cap on the relist's
-		// retries, and a call that stalls there still ends at the backstop.
-		It("sends the second write of a relist's pair past its cap, under its backstop", func() {
-			relist, stop := context.WithTimeout(context.Background(), time.Hour)
-			defer stop()
-			retries, capPassed := context.WithCancelCause(relist)
-			pair, done := driver.PairContextForTest(retries)
-			defer done()
-			capPassed(driver.ErrRelistCap)
-			Expect(pair.Err()).NotTo(HaveOccurred(), "the pair's context once the cap has passed")
-			backstop, _ := relist.Deadline()
-			deadline, ok := pair.Deadline()
-			Expect(ok).To(BeTrue(), "the pair's context has a deadline")
-			Expect(deadline).To(Equal(backstop), "the relist's backstop")
-		})
-
-		It("bounds a relist up to its link at 512 s, sixteen times its cap, the figure the differences entry gives", func() {
-			Expect(driver.RelistBackstop).To(Equal(16 * driver.RelistCap))
-			Expect(driver.RelistBackstop).To(Equal(512 * time.Second))
 		})
 
 		// The relist's first link meets a reshard of the bucket's index that
@@ -1739,15 +1651,13 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			put(ctx, "v2")
 			expect := head(ctx, "v2")
 			at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v2") })
+			index, err := c.Pool(ctx, rookIndexPool, "")
+			Expect(err).NotTo(HaveOccurred())
 			reshard := func(status uint8) error {
-				p, err := c.Pool(context.Background(), rookIndexPool, "")
-				if err != nil {
-					return err
-				}
 				w := radosclient.NewWriteOp()
-				rgwcls.SetBucketResharding(w, rgwcls.InstanceEntry{ReshardStatus: status}, denc.Squid)
-				_, err = p.Write(context.Background(), shard, w, radosclient.OpFlagNone)
-				return err
+				rgwcls.SetBucketResharding(w, rgwcls.InstanceEntry{ReshardStatus: status}, cephlink.Release())
+				_, werr := index.Write(context.Background(), shard, w, radosclient.OpFlagNone)
+				return werr
 			}
 			var started time.Time
 			ended := make(chan error, 1)
@@ -1756,8 +1666,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				started = time.Now()
 				time.AfterFunc(lasts, func() { ended <- reshard(rgwcls.ReshardNone) })
 			})
-			DeferCleanup(func() error { return reshard(rgwcls.ReshardNone) })
-			_, err := del(ctx, "v2", op.DeleteParams{Expect: expect})
+			atEnd(func() { Expect(reshard(rgwcls.ReshardNone)).To(Succeed()) })
+			_, err = del(ctx, "v2", op.DeleteParams{Expect: expect})
 			concurrent(err)
 			Expect(started).NotTo(BeZero(), "the reshard began at the relist's link")
 			Expect(<-ended).To(Succeed(), "the reshard's end")
@@ -1774,10 +1684,12 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		// and the cap then passes at the retry's prepare: the cancel is sent all
 		// the same. Left without it, the prepare's pending tag stays on the
 		// record, which nothing expires, and a delete of the version then
-		// leaves the record behind, marked as not existing.
+		// leaves the record behind, marked as not existing. A cap is a second in
+		// these specs, which the round trips between the lost link and the
+		// request the cap is to pass at stay well below.
 		DescribeTable("cancels a retry's reset though the cap passes at its prepare, leaving no pending tag on the version's record",
 			func(ctx SpecContext, cut func(limit time.Duration)) {
-				const limit = 20 * time.Millisecond
+				const limit = time.Second
 				driver.SetRelistCapForTest(s, limit)
 				put(ctx, "v1")
 				put(ctx, "v2")
@@ -1801,10 +1713,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			// The prepares of an ADD of v1 are the attr write's, the first try's
 			// reset's, then the retry's.
 			Entry("the cap passes between the prepare and the cancel", func(limit time.Duration) {
-				at(prepares("v1", rgwcls.OpAdd), 3, func() { time.Sleep(5 * limit) })
+				at(prepares("v1", rgwcls.OpAdd), 3, func() { time.Sleep(limit) })
 			}),
 			Entry("the cap abandons the prepare in flight, and it lands", func(limit time.Duration) {
-				abandon(prepares("v1", rgwcls.OpAdd), 3, 5*limit)
+				writes(prepares("v1", rgwcls.OpAdd)).Skip(2).After(just(func() { time.Sleep(limit) })).LoseReply()
 			}),
 		)
 
@@ -1815,12 +1727,12 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		// attr stays.
 		DescribeTable("sends a retry's link though the cap passes after its init, leaving no pending attr on the head",
 			func(ctx SpecContext, arm func(ctx context.Context, past time.Duration) (target string, want []string, current string)) {
-				const limit = 20 * time.Millisecond
+				const limit = time.Second
 				driver.SetRelistCapForTest(s, limit)
 				put(ctx, "v0")
 				put(ctx, "v1")
 				put(ctx, "v2")
-				target, want, current := arm(ctx, 5*limit)
+				target, want, current := arm(ctx, limit)
 				expect := head(ctx, target)
 				at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, target) })
 				_, err := del(ctx, target, op.DeleteParams{Expect: expect})
@@ -1834,7 +1746,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			// the version below that writer's, at its own epoch.
 			Entry("a link at the version's own epoch", func(ctx context.Context, past time.Duration) (string, []string, string) {
 				before(relinks, 1, func() { put(ctx, "w01") })
-				before(relinks, 2, func() { time.Sleep(past) })
+				before(relinks, 1, func() { time.Sleep(past) })
 				return "v1", []string{"w01", "v2", "v1", "v0"}, "w01"
 			}),
 			// The inits are the refused delete's unlink's, then the first try's,
@@ -1853,16 +1765,16 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		// retry's link is refused by its compare: the cancel of its pending
 		// modification is sent past the cap too.
 		It("cancels a retry's pending modification when the cap passes after its init and its link is then refused", func(ctx SpecContext) {
-			const limit = 20 * time.Millisecond
+			const limit = time.Second
 			driver.SetRelistCapForTest(s, limit)
 			put(ctx, "v1")
 			put(ctx, "v2")
 			expect := head(ctx, "v1")
 			at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v1") })
 			before(relinks, 1, func() { put(ctx, "w01") })
-			before(relinks, 2, func() {
+			before(relinks, 1, func() {
 				put(ctx, "w02")
-				time.Sleep(5 * limit)
+				time.Sleep(limit)
 			})
 			_, err := del(ctx, "v1", op.DeleteParams{Expect: expect})
 			concurrent(err)
@@ -1880,31 +1792,21 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		// link follows, and no pending attr stays. The inits are the refused
 		// delete's unlink's, the first try's, the writer's, then the retry's.
 		It("sends a retry's init and its link though the cap passes while the init is in flight, leaving no pending attr", func(ctx SpecContext) {
-			const limit = 20 * time.Millisecond
+			const limit = time.Second
 			driver.SetRelistCapForTest(s, limit)
 			put(ctx, "v1")
 			put(ctx, "v2")
 			expect := head(ctx, "v1")
 			at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v1") })
 			before(relinks, 1, func() { put(ctx, "w01") })
-			var n atomic.Int32
-			ac.setWriteCtx(func(ctx context.Context, w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-				if !inits(w) || n.Add(1) != 4 {
-					return send()
-				}
-				ver, err := send()
-				time.Sleep(5 * limit)
-				if cerr := ctx.Err(); err == nil && cerr != nil {
-					return 0, cerr
-				}
-				return ver, err
-			})
-			DeferCleanup(func() { ac.setWriteCtx(nil) })
+			writes(inits).Skip(3).After(func(ctx context.Context, o cephtap.Op) {
+				Expect(o.Err).NotTo(HaveOccurred(), "the retry's init landed")
+				time.Sleep(limit)
+				Expect(ctx.Err()).NotTo(HaveOccurred(), "the context the init was sent on, once the cap has passed")
+			}).Send()
 			_, err := del(ctx, "v1", op.DeleteParams{Expect: expect})
-			ac.setWriteCtx(nil)
 			concurrent(err)
 			settle(s)
-			Expect(n.Load()).To(BeNumerically(">=", 4), "the retry's init was sent")
 			Expect(pending()).To(BeEmpty(), "the pending attrs on the OLH head")
 			Expect(listed()).To(Equal([]string{"w01", "v2", "v1"}), "the retry's link landed")
 			settledOn(ctx, "w01")
@@ -1916,31 +1818,21 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		// expires it, as a writer's that stops between its init and its link.
 		// The inits are the refused delete's unlink's, then the relist's.
 		It("leaves the pending attr of an init the backstop cuts in flight, until it expires", func(ctx SpecContext) {
-			const backstop = 50 * time.Millisecond
+			const backstop = time.Second
 			driver.SetRelistBackstopForTest(s, backstop)
 			put(ctx, "v1")
 			put(ctx, "v2")
 			expect := head(ctx, "v2")
 			at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v2") })
-			var n atomic.Int32
-			ac.setWriteCtx(func(ctx context.Context, w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-				if !inits(w) || n.Add(1) != 2 {
-					return send()
-				}
-				ver, err := send()
-				if err != nil {
-					return ver, err
-				}
+			writes(inits).Skip(1).After(func(ctx context.Context, o cephtap.Op) {
+				Expect(o.Err).NotTo(HaveOccurred(), "the relist's init landed")
 				select {
 				case <-ctx.Done():
-					return 0, ctx.Err()
 				case <-time.After(10 * time.Second):
-					return 0, errors.New("the stalled init outlived its spec")
+					Fail("the stalled init outlived its spec")
 				}
-			})
-			DeferCleanup(func() { ac.setWriteCtx(nil) })
+			}).LoseReply()
 			_, err := del(ctx, "v2", op.DeleteParams{Expect: expect})
-			ac.setWriteCtx(nil)
 			concurrent(err)
 			settle(s)
 			Expect(pending()).To(HaveLen(1), "the cut init's pending attr")
@@ -1966,29 +1858,24 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			put(ctx, "v2")
 			expect := head(ctx, "v2")
 			at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v2") })
-			w := newRGWWriter(c, s, rec, denc.Squid, "w")
+			w := theirPut(ctx)
 			linked := false
 			at(calls("bucket_trim_olh_log"), 1, func() {
-				w.Prepare(ctx)
-				w.HeadWrite(ctx)
-				w.Complete(ctx)
-				w.ReadHead(ctx)
-				Expect(w.Init(ctx)).To(BeTrue(), "the writer's modification is pending")
+				w.beforeLink(ctx)
+				Expect(pending()).To(HaveLen(1), "the writer's modification is pending")
 				afterListing(func() {
-					w.Link(ctx)
+					w.beforeReplay(ctx)
 					linked = true
 				})
 			})
 			_, err := del(ctx, "v2", op.DeleteParams{Expect: expect})
 			concurrent(err)
 			Expect(linked).To(BeTrue(), "the writer linked between the relist's two reads")
-			w.ReadLog(ctx)
-			w.Apply(ctx)
-			w.Trim(ctx)
+			theirs := w.finish(ctx)
 			settle(s)
-			Expect(listed()).To(Equal([]string{"w", "v2", "v1"}), "the writer's version current, v2 listed below it")
+			Expect(listed()).To(Equal([]string{theirs, "v2", "v1"}), "the writer's version current, v2 listed below it")
 			Expect(listEntry("v2").Flags).To(Equal(rgwcls.FlagVer), "v2 non-current")
-			settledOn(ctx, "w")
+			settledOn(ctx, theirs)
 		})
 
 		// A link of the version logged after the delete's removal makes the
@@ -2063,8 +1950,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				}
 				linked, resume, atRemoval, removeNow := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 				resumePut, removeAfter := sync.OnceFunc(func() { close(resume) }), sync.OnceFunc(func() { close(removeNow) })
-				DeferCleanup(removeAfter)
-				DeferCleanup(resumePut)
+				atEnd(removeAfter)
+				atEnd(resumePut)
 				putDone := make(chan error, 1)
 				at(calls("bucket_link_olh"), 1, func() {
 					close(linked)
@@ -2111,10 +1998,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				}
 				settledOn(ctx, "v2")
 			},
-			Entry("v3 listed above it, on squid", denc.Squid, true),
-			Entry("v3 listed above it, on tentacle", denc.Tentacle, true),
-			Entry("nothing listed above it, on squid", denc.Squid, false),
-			Entry("nothing listed above it, on tentacle", denc.Tentacle, false),
+			Entry("v3 listed above it, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("v3 listed above it, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
+			Entry("nothing listed above it, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("nothing listed above it, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
 		)
 
 		// removalPrepareOf takes a replay's prepare of x's removal.
@@ -2161,17 +2048,17 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				parked1, go1, parked2, go2 := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 				done, finished := make(chan error, 1), make(chan struct{})
 				letGo1, letGo2 := sync.OnceFunc(func() { close(go1) }), sync.OnceFunc(func() { close(go2) })
-				DeferCleanup(letGo2)
-				DeferCleanup(letGo1)
+				atEnd(letGo2)
+				atEnd(letGo1)
 				before(removalPrepare, 1, func() {
 					close(parked1)
 					<-go1
 					Expect(changer.Prepare(ctx, rgwcls.OpAdd)).To(Succeed(), "another writer's prepare, which changes x's instance entry")
 				})
-				at(removalPrepare, 2, func() {
+				second := writes(removalPrepare).MayTakeNone().After(just(func() {
 					close(parked2)
 					<-go2
-				})
+				})).Send()
 				at(calls("bucket_unlink_instance"), 1, func() {
 					attrWrite(ctx, x)
 					at(calls("bucket_trim_olh_log"), 1, func() {
@@ -2193,6 +2080,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				concurrent(err)
 				letGo2()
 				Eventually(done).WithTimeout(10 * time.Second).Should(Receive())
+				Expect(second.Hits()).To(BeZero(), "the other replay prepares no removal of x once the log holds none")
 				changer.Cancel()
 				settle(s)
 				Expect(versionHead(x)).NotTo(BeNil(), "x, which no delete was acknowledged for")
@@ -2208,10 +2096,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(err).NotTo(HaveOccurred(), "a later write of the key links")
 				settledOn(ctx, "v9")
 			},
-			Entry("a reader's replay, on squid", denc.Squid, false),
-			Entry("a reader's replay, on tentacle", denc.Tentacle, false),
-			Entry("a null delete marker's replay, on squid", denc.Squid, true),
-			Entry("a null delete marker's replay, on tentacle", denc.Tentacle, true),
+			Entry("a reader's replay, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("a reader's replay, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("a null delete marker's replay, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("a null delete marker's replay, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 
 		// The harness's H1 writers=2 seed 626: another request's replay of a
@@ -2233,8 +2121,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				inBackoff, trimmed, parked2, go2 := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 				done, finished := make(chan error, 1), make(chan struct{})
 				letGo2, letTrimmed := sync.OnceFunc(func() { close(go2) }), sync.OnceFunc(func() { close(trimmed) })
-				DeferCleanup(letGo2)
-				DeferCleanup(letTrimmed)
+				atEnd(letGo2)
+				atEnd(letTrimmed)
 				var sleeps atomic.Int32
 				driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error {
 					if sleeps.Add(1) == 1 {
@@ -2246,10 +2134,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				before(removalPrepare, 1, func() {
 					Expect(changer.Prepare(ctx, rgwcls.OpAdd)).To(Succeed(), "another writer's prepare, which changes v2's instance entry")
 				})
-				at(removalPrepare, 2, func() {
+				second := writes(removalPrepare).MayTakeNone().After(just(func() {
 					close(parked2)
 					<-go2
-				})
+				})).Send()
 				at(calls("bucket_unlink_instance"), 1, func() {
 					attrWrite(ctx, "v2")
 					at(calls("bucket_trim_olh_log"), 1, func() {
@@ -2271,6 +2159,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				concurrent(err)
 				letGo2()
 				Eventually(done).WithTimeout(10 * time.Second).Should(Receive())
+				Expect(second.Hits()).To(BeZero(), "the other replay prepares no removal of v2 once the log holds none")
 				changer.Cancel()
 				settle(s)
 				Expect(versionHead("v2")).NotTo(BeNil(), "v2, which no delete was acknowledged for")
@@ -2281,8 +2170,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(err).NotTo(HaveOccurred(), "a later write of the key links")
 				settledOn(ctx, "v9")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// The harness's H1 writers=2 seed 668 and H10 seeds 392 and 1441:
@@ -2317,8 +2206,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				inBackoff, trimmed, parked2, go2 := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 				done, finished := make(chan error, 1), make(chan struct{})
 				letGo2, letTrimmed := sync.OnceFunc(func() { close(go2) }), sync.OnceFunc(func() { close(trimmed) })
-				DeferCleanup(letGo2)
-				DeferCleanup(letTrimmed)
+				atEnd(letGo2)
+				atEnd(letTrimmed)
 				var sleeps atomic.Int32
 				driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error {
 					if sleeps.Add(1) == 1 {
@@ -2330,10 +2219,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				before(removalPrepareOf(first), 1, func() {
 					Expect(changer.Prepare(ctx, rgwcls.OpAdd)).To(Succeed(), "another writer's prepare, which changes first's index entry")
 				})
-				at(removalPrepareOf(x), 1, func() {
+				second := writes(removalPrepareOf(x)).MayTakeNone().After(just(func() {
 					close(parked2)
 					<-go2
-				})
+				})).Send()
 				at(calls("bucket_unlink_instance"), 1, func() {
 					attrWrite(ctx, x)
 					at(calls("bucket_trim_olh_log"), 1, func() {
@@ -2355,6 +2244,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				concurrent(err)
 				letGo2()
 				Eventually(done).WithTimeout(10 * time.Second).Should(Receive())
+				Expect(second.Hits()).To(BeZero(), "the other replay prepares no removal of x once the log holds none")
 				changer.Cancel()
 				settle(s)
 				Expect(versionHead(x)).NotTo(BeNil(), "x, which no delete was acknowledged for")
@@ -2371,10 +2261,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(err).NotTo(HaveOccurred(), "a later write of the key links")
 				settledOn(ctx, "v9")
 			},
-			Entry("a named version first (H1 writers=2:668), on squid", denc.Squid, false),
-			Entry("a named version first (H1 writers=2:668), on tentacle", denc.Tentacle, false),
-			Entry("the null version first (H10:392, :1441), on squid", denc.Squid, true),
-			Entry("the null version first (H10:392, :1441), on tentacle", denc.Tentacle, true),
+			Entry("a named version first (H1 writers=2:668), on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("a named version first (H1 writers=2:668), on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("the null version first (H10:392, :1441), on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("the null version first (H10:392, :1441), on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 
 		// An attribute write's head write lands; then a delete unlinks v2 and
@@ -2402,7 +2292,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 					// until the second has removed the head and completed.
 					parked, release := make(chan struct{}), make(chan struct{})
 					var removes atomic.Int32
-					c.BeforeWrite(testDataPool, "", v2Head, func(*fakerados.Object) {
+					c.BeforeWrite(testDataPool, "", v2Head, func(*cephstate.Object) {
 						if removes.Add(1) == 1 {
 							close(parked)
 							<-release
@@ -2434,8 +2324,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(listed()).NotTo(ContainElement("v2"))
 				settledOn(ctx, "v1")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// Another writer changes the version's instance entry between each of
@@ -2452,18 +2342,17 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				sleeps.Add(1)
 				return nil
 			})
-			ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-				if callsMethod(w.Steps(), "bucket_prepare_op") && slices.ContainsFunc(w.Steps(), func(st radosclient.Step) bool {
+			keepsRefusing := writes(func(w *radosclient.WriteOp) bool {
+				return callsMethod(w.Steps(), "bucket_prepare_op") && slices.ContainsFunc(w.Steps(), func(st radosclient.Step) bool {
 					return comparesEntry(st)
-				}) {
-					x := s.NewIndexOpForTest(rec, version("v2"), fmt.Sprintf("changer-%d", len(changers)))
-					changers = append(changers, x)
-					Expect(x.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
-				}
-				return hooks.around(w, send)
-			})
+				})
+			}).Every().Before(just(func() {
+				x := s.NewIndexOpForTest(rec, version("v2"), fmt.Sprintf("changer-%d", len(changers)))
+				changers = append(changers, x)
+				Expect(x.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+			})).Send()
 			res, err := del(ctx, "v2", op.DeleteParams{})
-			ac.set(hooks.around)
+			keepsRefusing.Disarm()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(res).To(Equal(&op.DeleteObjectResult{VersionID: "v2"}))
 			Expect(changers).To(HaveLen(driver.OLHAttempts), "one refused prepare a round, up to the bound")
@@ -2501,17 +2390,20 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			})
 			refused := map[string]int{}
 			var changers []*driver.IndexOp
-			ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-				if x, ok := removalPrepareKey(w); ok && (x == "v3" || x == "v2" && refused["v2"] < 20) {
+			removalPrepares := func(w *radosclient.WriteOp) bool {
+				_, ok := removalPrepareKey(w)
+				return ok
+			}
+			keepsRefusing := writes(removalPrepares).Every().Before(func(_ context.Context, o cephtap.Op) {
+				if x, _ := removalPrepareKey(o.Write); x == "v3" || x == "v2" && refused["v2"] < 20 {
 					refused[x]++
 					ch := s.NewIndexOpForTest(rec, version(x), fmt.Sprintf("changer-%d", len(changers)))
 					changers = append(changers, ch)
 					Expect(ch.Prepare(ctx, rgwcls.OpAdd)).To(Succeed(), "another writer's prepare, which changes %s's instance entry", x)
 				}
-				return hooks.around(w, send)
-			})
+			}).Send()
 			res, err := del(ctx, "v3", op.DeleteParams{})
-			ac.set(hooks.around)
+			keepsRefusing.Disarm()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(res).To(Equal(&op.DeleteObjectResult{VersionID: "v3"}))
 			Expect(refused).To(Equal(map[string]int{"v2": 20, "v3": 14}), "v3's last refused round, past the deadline, defers it")
@@ -2561,16 +2453,19 @@ var _ = Describe("DeleteObject with an expected state", func() {
 					return nil
 				})
 				var changers []*driver.IndexOp
-				ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					if x, ok := removalPrepareKey(w); ok && !other.Load() {
+				removalPrepares := func(w *radosclient.WriteOp) bool {
+					_, ok := removalPrepareKey(w)
+					return ok
+				}
+				refusesOnce := writes(removalPrepares).Every().Before(func(_ context.Context, o cephtap.Op) {
+					if x, _ := removalPrepareKey(o.Write); !other.Load() {
 						ch := s.NewIndexOpForTest(rec, version(x), fmt.Sprintf("changer-%d", len(changers)))
 						changers = append(changers, ch)
 						Expect(ch.Prepare(ctx, rgwcls.OpAdd)).To(Succeed(), "another writer's prepare, which changes %s's instance entry", x)
 					}
-					return hooks.around(w, send)
-				})
+				}).Send()
 				st, err := s.StatObject(ctx, rec, version(""))
-				ac.set(hooks.around)
+				refusesOnce.Disarm()
 				Expect(changers).To(HaveLen(removals), "one refused prepare a pass")
 				Expect(next).To(Equal(removals), "every removal carried out by the other replays")
 				for _, x := range changers {
@@ -2591,10 +2486,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(err).NotTo(HaveOccurred(), "a later read")
 				Expect(st.Key.Instance).To(Equal("vtop"))
 			},
-			Entry("a pass to spare, on squid", denc.Squid, driver.OLHReplayRetries),
-			Entry("a pass to spare, on tentacle", denc.Tentacle, driver.OLHReplayRetries),
-			Entry("out of passes, on squid", denc.Squid, driver.OLHReplayRetries+1),
-			Entry("out of passes, on tentacle", denc.Tentacle, driver.OLHReplayRetries+1),
+			Entry("a pass to spare, on squid", cephtest.On(denc.Squid), denc.Squid, driver.OLHReplayRetries),
+			Entry("a pass to spare, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, driver.OLHReplayRetries),
+			Entry("out of passes, on squid", cephtest.On(denc.Squid), denc.Squid, driver.OLHReplayRetries+1),
+			Entry("out of passes, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, driver.OLHReplayRetries+1),
 		)
 	})
 
@@ -2777,22 +2672,16 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		// PutObject's link removed, so nothing is unlinked.
 		It("refuses the unlink when a null PutObject replaced the expected null marker before its init, leaving the PutObject as it linked", func(ctx SpecContext) {
 			expect := nullMarkerOverV1(ctx)
-			rw := newRGWWriter(c, s, rec, denc.Squid, "")
-			rw.Prepare(ctx)
-			rw.HeadWrite(ctx)
-			rw.Complete(ctx)
+			w := theirPut(ctx)
+			w.beforeOLH(ctx)
 			var linked uint64
 			before(inits, 1, func() {
-				rw.ReadHead(ctx)
-				rw.InitRetrying(ctx)
-				rw.Link(ctx)
+				w.beforeReplay(ctx)
 				linked = listEntry("").VersionedEpoch
 			})
 			_, err := del(ctx, "null", op.DeleteParams{Expect: expect})
 			concurrent(err)
-			rw.ReadLog(ctx)
-			rw.Apply(ctx)
-			rw.Trim(ctx)
+			w.finish(ctx)
 			settle(s)
 			Expect(olhHead().Data).To(Equal([]byte("data-")), "the PutObject's data")
 			_, ok := instanceEntry("")
@@ -3004,16 +2893,15 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(ok).To(BeTrue(), "its instance entry")
 				settledOn(ctx, "")
 			},
-			Entry("a suspended PutObject, on squid", denc.Squid, func(ctx context.Context) { nullPut(ctx, "tag-new", "new") }),
-			Entry("a suspended PutObject, on tentacle", denc.Tentacle, func(ctx context.Context) { nullPut(ctx, "tag-new", "new") }),
-			Entry("an attr-only write, on squid", denc.Squid, func(ctx context.Context) { attrWrite(ctx, "") }),
+			Entry("a suspended PutObject, on squid", cephtest.On(denc.Squid), denc.Squid, func(ctx context.Context) { nullPut(ctx, "tag-new", "new") }),
+			Entry("a suspended PutObject, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, func(ctx context.Context) { nullPut(ctx, "tag-new", "new") }),
+			Entry("an attr-only write, on squid", cephtest.On(denc.Squid), denc.Squid, func(ctx context.Context) { attrWrite(ctx, "") }),
 		)
 
-		// The marker linking first, the null write's link follows its removal
-		// of the null version in the log, so the replay drops that removal and
-		// the delete succeeds: it came first, and the write's data survives.
+		// The specs in which the marker links first are in
+		// radosgw_steps_delete_expect_test.go.
 		DescribeTable("a null write after the marker's init and before its link ends current, with no marker",
-			func(ctx SpecContext, r denc.Release, linkFirst, alongside, conditional bool) {
+			func(ctx SpecContext, r denc.Release, conditional bool) {
 				open(ctx, r)
 				nullCurrent(ctx)
 				expect := head(ctx, "")
@@ -3023,54 +2911,62 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				if conditional {
 					params = op.DeleteParams{IfMatch: md5hex("old")}
 				}
-				var rw *rgwWriter
-				if linkFirst {
-					at(inits, 1, func() { nullPut(ctx, "tag-new", "new") })
-				} else {
-					rw = newRGWWriter(c, s, rec, r, "")
-					at(inits, 1, func() {
-						rw.Prepare(ctx)
-						rw.HeadWrite(ctx)
-						rw.Complete(ctx)
-					})
-					at(calls("bucket_link_olh"), 1, func() {
-						rw.ReadHead(ctx)
-						rw.InitRetrying(ctx)
-						rw.Link(ctx)
-						if alongside {
-							Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed(), "another reader's replay, before the marker's own")
-						}
-					})
-				}
-				res, err := del(ctx, "", params)
-				want := []byte("new")
-				if linkFirst {
-					concurrent(err)
-				} else {
-					Expect(err).NotTo(HaveOccurred())
-					Expect(res).To(Equal(&op.DeleteObjectResult{VersionID: "null", DeleteMarker: true}))
-					rw.ReadLog(ctx)
-					rw.Apply(ctx)
-					rw.Trim(ctx)
-					want = []byte("data-")
-				}
+				at(inits, 1, func() { nullPut(ctx, "tag-new", "new") })
+				_, err := del(ctx, "", params)
+				concurrent(err)
 				settle(s)
 				Expect(nullMarker()).To(BeFalse(), "no null delete marker")
-				Expect(olhHead().Data).To(Equal(want), "the new null version's data")
+				Expect(olhHead().Data).To(Equal([]byte("new")), "the new null version's data")
 				_, ok := instanceEntry("")
 				Expect(ok).To(BeTrue(), "its instance entry")
 				Expect(listed()).To(Equal([]string{"", "v1"}))
 				settledOn(ctx, "")
 			},
-			Entry("the null write linking first, on squid", denc.Squid, true, false, false),
-			Entry("the null write linking first, on tentacle", denc.Tentacle, true, false, false),
-			Entry("the marker linking first, on squid", denc.Squid, false, false, false),
-			Entry("the marker linking first, on tentacle", denc.Tentacle, false, false, false),
-			Entry("the marker linking first, another replay running alongside the marker's own", denc.Squid, false, true, false),
-			Entry("a marker with conditions, the null write linking first, on squid", denc.Squid, true, false, true),
-			Entry("a marker with conditions, the null write linking first, on tentacle", denc.Tentacle, true, false, true),
-			Entry("a marker with conditions, the marker linking first, on squid", denc.Squid, false, false, true),
-			Entry("a marker with conditions, the marker linking first, on tentacle", denc.Tentacle, false, false, true),
+			Entry("the null write linking first, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("the null write linking first, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("a marker with conditions, the null write linking first, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("a marker with conditions, the null write linking first, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
+		)
+
+		// The marker linking first, the null write's link follows its removal
+		// of the null version in the log, so the replay drops that removal and
+		// the delete succeeds: it came first, and the write's data survives.
+		DescribeTable("a null write after the marker's init and before its link ends current, with no marker",
+			func(ctx SpecContext, r denc.Release, alongside, conditional bool) {
+				open(ctx, r)
+				nullCurrent(ctx)
+				expect := head(ctx, "")
+				// A marker with conditions and no Expect takes the write tag of
+				// the head its attempt followed (olhLink.ExpectHead).
+				params := op.DeleteParams{Expect: expect}
+				if conditional {
+					params = op.DeleteParams{IfMatch: md5hex("old")}
+				}
+				w := theirPut(ctx)
+				at(inits, 1, func() { w.beforeOLH(ctx) })
+				at(calls("bucket_link_olh"), 1, func() {
+					w.beforeReplay(ctx)
+					if alongside {
+						Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed(), "another reader's replay, before the marker's own")
+					}
+				})
+				res, err := del(ctx, "", params)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(res).To(Equal(&op.DeleteObjectResult{VersionID: "null", DeleteMarker: true}))
+				w.finish(ctx)
+				settle(s)
+				Expect(nullMarker()).To(BeFalse(), "no null delete marker")
+				Expect(olhHead().Data).To(Equal([]byte("data-")), "the new null version's data")
+				_, ok := instanceEntry("")
+				Expect(ok).To(BeTrue(), "its instance entry")
+				Expect(listed()).To(Equal([]string{"", "v1"}))
+				settledOn(ctx, "")
+			},
+			Entry("the marker linking first, on squid", cephtest.On(denc.Squid), denc.Squid, false, false),
+			Entry("the marker linking first, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, false),
+			Entry("the marker linking first, another replay running alongside the marker's own", cephtest.On(denc.Squid), denc.Squid, true, false),
+			Entry("a marker with conditions, the marker linking first, on squid", cephtest.On(denc.Squid), denc.Squid, false, true),
+			Entry("a marker with conditions, the marker linking first, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, true),
 		)
 
 		DescribeTable("another replay removes the refused null version before the re-link, which re-links nothing",
@@ -3080,7 +2976,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
 				land := func() error { return nil }
 				if !landed {
-					land = late(completesDel)
+					land = late(ctx, completesDel)
 				}
 				// The marker's replay's head op is the first write to set olh.ver.
 				before(func(w *radosclient.WriteOp) bool { return setsXattr(w, meta.AttrOLHVer) }, 1, func() {
@@ -3146,7 +3042,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		// these two leaves olh.info as the re-link read it and moves olh.ver.
 		It("restores the null data past a pending attr expired since, removing it first", func(ctx SpecContext) {
 			nullCurrent(ctx)
-			rw := newRGWWriter(c, s, rec, denc.Squid, "dead")
+			rw := newRGWWriter(c, s, rec, cephlink.Release(), "dead")
 			rw.ReadHead(ctx)
 			Expect(rw.Init(ctx)).To(BeTrue(), "a writer that dies after its init")
 			clock.Add(int64(2 * time.Hour))
@@ -3162,7 +3058,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 
 		It("restores the null data past a pending attr no writer removes, once its wait has passed", func(ctx SpecContext) {
 			nullCurrent(ctx)
-			rw := newRGWWriter(c, s, rec, denc.Squid, "dead")
+			rw := newRGWWriter(c, s, rec, cephlink.Release(), "dead")
 			rw.ReadHead(ctx)
 			Expect(rw.Init(ctx)).To(BeTrue(), "a writer that dies after its init")
 			stuck := pending()
@@ -3185,7 +3081,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
 			var land func() error
 			before(inits, 2, func() {
-				land = late(completesDel)
+				land = late(ctx, completesDel)
 				Expect(del(ctx, "v2", op.DeleteParams{})).To(Equal(&op.DeleteObjectResult{VersionID: "v2"}))
 			})
 			_, err := del(ctx, "", op.DeleteParams{Expect: expect})
@@ -3201,17 +3097,16 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		})
 
 		// atOLHRead arms fn to run once, just before the first later read of
-		// the key's OLH entry, the relist's (relinkOLHEntry).
+		// the key's OLH entry that a relist's link follows (relinkOLHEntry). The
+		// one that directly follows a read of the listing is an earlier step of
+		// the relist's round (heldNewer).
 		atOLHRead := func(fn func()) {
-			ac.setBeforeRead(func(r *radosclient.ReadOp) {
-				for _, st := range r.Steps() {
-					if x, ok := st.(*radosclient.ExecStep); ok && x.Method == "bi_get" && rgwcls.DecodeBIGetOp(denc.NewDecoder(x.In)).Type == rgwcls.BIIndexOLH {
-						ac.setBeforeRead(nil)
-						fn()
-						return
-					}
-				}
-			})
+			GinkgoHelper()
+			var lastListed atomic.Bool
+			beforeRead(func(r *radosclient.ReadOp) bool {
+				steps := r.Steps()
+				return !lastListed.Swap(callsMethod(steps, "bucket_list")) && slices.ContainsFunc(steps, getsOLHEntry)
+			}, fn)
 		}
 
 		// v2 > v1 > the null data: the null marker demotes v2, and another
@@ -3285,26 +3180,21 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			nullCurrent(ctx)
 			expect := head(ctx, "")
 			at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
-			w := newRGWWriter(c, s, rec, denc.Squid, "")
+			w := theirPut(ctx)
 			linked := false
 			at(calls("bucket_trim_olh_log"), 1, func() {
 				put(ctx, "v3")
-				w.Prepare(ctx)
-				w.HeadWrite(ctx)
-				w.Complete(ctx)
-				w.ReadHead(ctx)
-				Expect(w.Init(ctx)).To(BeTrue(), "the null writer's modification is pending")
+				w.beforeLink(ctx)
+				Expect(pending()).To(HaveLen(1), "the null writer's modification is pending")
 				atOLHRead(func() {
-					w.Link(ctx)
+					w.beforeReplay(ctx)
 					linked = true
 				})
 			})
 			_, err := del(ctx, "", op.DeleteParams{Expect: expect})
 			concurrent(err)
 			Expect(linked).To(BeTrue(), "the null writer linked before the fallback's read of the OLH entry")
-			w.ReadLog(ctx)
-			w.Apply(ctx)
-			w.Trim(ctx)
+			w.finish(ctx)
 			settle(s)
 			Expect(olhHead().Data).To(Equal([]byte("data-")), "the null writer's data")
 			Expect(nullMarker()).To(BeFalse())
@@ -3317,7 +3207,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			expect := head(ctx, "")
 			at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
 			for k := 1; k <= 6; k++ {
-				before(relinks, k, func() { put(ctx, fmt.Sprintf("w%02d", k)) })
+				before(relinks, 1, func() { put(ctx, fmt.Sprintf("w%02d", k)) })
 			}
 			_, err := del(ctx, "", op.DeleteParams{Expect: expect})
 			concurrent(err)
@@ -3355,7 +3245,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			put(ctx, "v2")
 			expect := head(ctx, "")
 			at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
-			before(calls("bucket_link_olh"), 2, func() {
+			before(calls("bucket_link_olh"), 1, func() {
 				Expect(del(ctx, "v2", op.DeleteParams{SkipOLHUpdate: true})).To(Equal(&op.DeleteObjectResult{VersionID: "v2"}))
 			})
 			_, err := del(ctx, "", op.DeleteParams{Expect: expect})
@@ -3377,7 +3267,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
 			var land func() error
 			before(inits, 2, func() {
-				land = late(completesDel)
+				land = late(ctx, completesDel)
 				Expect(del(ctx, "", op.DeleteParams{})).To(Equal(&op.DeleteObjectResult{VersionID: "null", DeleteMarker: true}))
 			})
 			_, err := del(ctx, "", op.DeleteParams{Expect: expect})
@@ -3401,7 +3291,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			// rides in its head write. The delete of v1 moves the OLH entry's
 			// epoch past P2's, so a reset of P2's record and a link at its
 			// epoch would leave it non-current.
-			before(inits, 2, func() {
+			before(inits, 1, func() {
 				nullPut(ctx, "tag-p2", "p2")
 				Expect(del(ctx, "v1", op.DeleteParams{})).To(Equal(&op.DeleteObjectResult{VersionID: "v1"}))
 			})
@@ -3536,12 +3426,12 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(ok).To(BeFalse(), "the key's plain entry")
 				Expect(list()).To(BeEmpty(), "the key's list entries")
 			},
-			Entry("the key's only version, on squid", denc.Squid, false, false),
-			Entry("the key's only version, on tentacle", denc.Tentacle, false, false),
-			Entry("over an older version, on squid", denc.Squid, true, false),
-			Entry("over an older version, on tentacle", denc.Tentacle, true, false),
-			Entry("over an older version deleted once the marker is gone, on squid", denc.Squid, true, true),
-			Entry("over an older version deleted once the marker is gone, on tentacle", denc.Tentacle, true, true),
+			Entry("the key's only version, on squid", cephtest.On(denc.Squid), denc.Squid, false, false),
+			Entry("the key's only version, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, false),
+			Entry("over an older version, on squid", cephtest.On(denc.Squid), denc.Squid, true, false),
+			Entry("over an older version, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, false),
+			Entry("over an older version deleted once the marker is gone, on squid", cephtest.On(denc.Squid), denc.Squid, true, true),
+			Entry("over an older version deleted once the marker is gone, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, true),
 		)
 
 		// The null data a refused null delete kept, its relist ended, is the
@@ -3572,8 +3462,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(c.Object(rookIndexPool, "", shard)).To(BeNil())
 				Expect(recordObject()).To(BeNil())
 			},
-			Entry("on Squid", denc.Squid),
-			Entry("on Tentacle", denc.Tentacle),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// A radosgw null write prepares its record, writes the OLH head and
@@ -3584,7 +3474,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		It("clears the OLH, the head included, when the null data the head holds has a record not marked as existing", func(ctx SpecContext) {
 			put(ctx, "v1")
 			suspend()
-			rw := newRGWWriter(c, s, rec, denc.Squid, "")
+			rw := newRGWWriter(c, s, rec, cephlink.Release(), "")
 			rw.Prepare(ctx)
 			rw.HeadWrite(ctx)
 			placeholder, ok := instanceEntry("")
@@ -3641,20 +3531,20 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				}
 				Expect(c.Header(rookIndexPool, "", shard).Stats[rgwcls.CategoryMain].NumEntries).To(BeEquivalentTo(want), "the index header's count of the versions stored")
 			},
-			Entry("the key's only version, a hold first, another replay first, on squid", denc.Squid, false, "first", true),
-			Entry("the key's only version, a hold first, another replay first, on tentacle", denc.Tentacle, false, "first", true),
-			Entry("over an older version, a hold first, another replay first, on squid", denc.Squid, true, "first", true),
-			Entry("over an older version, a hold first, another replay first, on tentacle", denc.Tentacle, true, "first", true),
-			Entry("the key's only version, a hold first, its own replay, on squid", denc.Squid, false, "first", false),
-			Entry("the key's only version, a hold first, its own replay, on tentacle", denc.Tentacle, false, "first", false),
-			Entry("over an older version, a hold first, its own replay, on squid", denc.Squid, true, "first", false),
-			Entry("over an older version, a hold first, its own replay, on tentacle", denc.Tentacle, true, "first", false),
-			Entry("the key's only version, a hold after the init, another replay first, on squid", denc.Squid, false, "after-init", true),
-			Entry("the key's only version, a hold after the init, another replay first, on tentacle", denc.Tentacle, false, "after-init", true),
-			Entry("over an older version, a hold after the init, another replay first, on squid", denc.Squid, true, "after-init", true),
-			Entry("over an older version, a hold after the init, another replay first, on tentacle", denc.Tentacle, true, "after-init", true),
-			Entry("the key's only version, no lock, another replay first, on squid", denc.Squid, false, "none", true),
-			Entry("the key's only version, no lock, another replay first, on tentacle", denc.Tentacle, false, "none", true),
+			Entry("the key's only version, a hold first, another replay first, on squid", cephtest.On(denc.Squid), denc.Squid, false, "first", true),
+			Entry("the key's only version, a hold first, another replay first, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, "first", true),
+			Entry("over an older version, a hold first, another replay first, on squid", cephtest.On(denc.Squid), denc.Squid, true, "first", true),
+			Entry("over an older version, a hold first, another replay first, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, "first", true),
+			Entry("the key's only version, a hold first, its own replay, on squid", cephtest.On(denc.Squid), denc.Squid, false, "first", false),
+			Entry("the key's only version, a hold first, its own replay, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, "first", false),
+			Entry("over an older version, a hold first, its own replay, on squid", cephtest.On(denc.Squid), denc.Squid, true, "first", false),
+			Entry("over an older version, a hold first, its own replay, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, "first", false),
+			Entry("the key's only version, a hold after the init, another replay first, on squid", cephtest.On(denc.Squid), denc.Squid, false, "after-init", true),
+			Entry("the key's only version, a hold after the init, another replay first, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, "after-init", true),
+			Entry("over an older version, a hold after the init, another replay first, on squid", cephtest.On(denc.Squid), denc.Squid, true, "after-init", true),
+			Entry("over an older version, a hold after the init, another replay first, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, "after-init", true),
+			Entry("the key's only version, no lock, another replay first, on squid", cephtest.On(denc.Squid), denc.Squid, false, "none", true),
+			Entry("the key's only version, no lock, another replay first, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, "none", true),
 		)
 
 		// A delete naming null without Expect reads the null marker; before its
@@ -3703,15 +3593,15 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(list()).To(BeEmpty(), "the key's list entries")
 				Expect(c.Header(rookIndexPool, "", shard).Stats[rgwcls.CategoryMain].NumEntries).To(BeZero(), "the index header's count")
 			},
-			Entry("a second null marker, over an older version, on squid", denc.Squid, true, "marker"),
-			Entry("a second null marker, over an older version, on tentacle", denc.Tentacle, true, "marker"),
-			Entry("a second null marker, the key's only version, on squid", denc.Squid, false, "marker"),
-			Entry("a null write, over an older version, on squid", denc.Squid, true, "write"),
-			Entry("a null write, over an older version, on tentacle", denc.Tentacle, true, "write"),
-			Entry("a conditional null write, over an older version, on squid", denc.Squid, true, "conditional write"),
-			Entry("a conditional null write, over an older version, on tentacle", denc.Tentacle, true, "conditional write"),
-			Entry("a conditional null write, the key's only version, on squid", denc.Squid, false, "conditional write"),
-			Entry("a conditional null write, the key's only version, on tentacle", denc.Tentacle, false, "conditional write"),
+			Entry("a second null marker, over an older version, on squid", cephtest.On(denc.Squid), denc.Squid, true, "marker"),
+			Entry("a second null marker, over an older version, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, "marker"),
+			Entry("a second null marker, the key's only version, on squid", cephtest.On(denc.Squid), denc.Squid, false, "marker"),
+			Entry("a null write, over an older version, on squid", cephtest.On(denc.Squid), denc.Squid, true, "write"),
+			Entry("a null write, over an older version, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, "write"),
+			Entry("a conditional null write, over an older version, on squid", cephtest.On(denc.Squid), denc.Squid, true, "conditional write"),
+			Entry("a conditional null write, over an older version, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, "conditional write"),
+			Entry("a conditional null write, the key's only version, on squid", cephtest.On(denc.Squid), denc.Squid, false, "conditional write"),
+			Entry("a conditional null write, the key's only version, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, "conditional write"),
 		)
 
 		// A null delete marker's instance entry left under a plain entry that
@@ -3729,7 +3619,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(ok).To(BeTrue(), "the plain entry")
 				Expect(pe.Flags&rgwcls.FlagVerMarker).To(BeZero(), "no version marker")
 				orphan := rgwcls.DirEntry{Key: rgwcls.ObjKey{Name: "k"}, Flags: rgwcls.FlagVer | rgwcls.FlagDeleteMarker, VersionedEpoch: 3}
-				c.Object(rookIndexPool, "", shard).Omap[rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, true)] = encode(orphan)
+				c.PutEntry(rookIndexPool, "", shard, rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, true), orphan)
 				_, err := del(ctx, "null", op.DeleteParams{})
 				Expect(err).To(MatchError(op.ErrConcurrentModification))
 				Expect(err).NotTo(MatchError(op.ErrUnknown), "never UnknownError, 500")
@@ -3739,8 +3629,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				_, ok = c.Entry(rookIndexPool, "", shard, "k")
 				Expect(ok).To(BeTrue(), "the plain entry")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// A delete naming null with neither Expect nor a condition on the data
@@ -3783,10 +3673,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(ok).To(BeFalse(), "the null data's record")
 				Expect(c.Header(rookIndexPool, "", shard).Stats[rgwcls.CategoryMain].NumEntries).To(BeEquivalentTo(want-1), "the index header's count")
 			},
-			Entry("the key's only version, on squid", denc.Squid, false),
-			Entry("the key's only version, on tentacle", denc.Tentacle, false),
-			Entry("over an older version, on squid", denc.Squid, true),
-			Entry("over an older version, on tentacle", denc.Tentacle, true),
+			Entry("the key's only version, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("the key's only version, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("over an older version, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("over an older version, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 
 		// The removal of versionId=null held to the version as StatForRemoval
@@ -3825,10 +3715,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(ok).To(BeFalse(), "the null data's record")
 				Expect(c.Header(rookIndexPool, "", shard).Stats[rgwcls.CategoryMain].NumEntries).To(BeEquivalentTo(want-1), "the index header's count")
 			},
-			Entry("the key's only version, on squid", denc.Squid, false),
-			Entry("the key's only version, on tentacle", denc.Tentacle, false),
-			Entry("over an older version, on squid", denc.Squid, true),
-			Entry("over an older version, on tentacle", denc.Tentacle, true),
+			Entry("the key's only version, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("the key's only version, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("over an older version, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("over an older version, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 
 		// An Expect that found no version, as a delete marker read by its
@@ -3846,16 +3736,18 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				suspend()
 				nullPut(ctx, "tag-old", "null-body")
 				settle(s)
-				target := olhHead()
+				oid := olhOID
 				if instance != "" {
-					target = versionHead(instance)
+					oid = instanceHeadOID(version(instance))
 				}
-				Expect(target.Xattrs).To(HaveKey(meta.AttrIDTag))
-				delete(target.Xattrs, meta.AttrIDTag)
-				if noETag {
-					Expect(target.Xattrs).To(HaveKey(meta.AttrManifest), "the null data's manifest")
-					delete(target.Xattrs, meta.AttrETag)
-				}
+				c.Edit(testDataPool, "", oid, func(target *cephstate.Object) {
+					Expect(target.Xattrs).To(HaveKey(meta.AttrIDTag))
+					delete(target.Xattrs, meta.AttrIDTag)
+					if noETag {
+						Expect(target.Xattrs).To(HaveKey(meta.AttrManifest), "the null data's manifest")
+						delete(target.Xattrs, meta.AttrETag)
+					}
+				})
 				rec.Info.Flags &^= meta.BucketVersionsSuspended
 				c.ResetCounters()
 				_, err := del(ctx, orNull(instance), op.DeleteParams{Expect: &op.ObjectState{Bucket: rec, Key: version(orNull(instance))}})
@@ -3871,12 +3763,12 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				}
 				Expect(versionHead(instance)).NotTo(BeNil(), "the version's head")
 			},
-			Entry("the null data, on squid", denc.Squid, "", false),
-			Entry("the null data, on tentacle", denc.Tentacle, "", false),
-			Entry("the null data, its head carrying no ETag either, on squid", denc.Squid, "", true),
-			Entry("the null data, its head carrying no ETag either, on tentacle", denc.Tentacle, "", true),
-			Entry("a named version, on squid", denc.Squid, "v1", false),
-			Entry("a named version, on tentacle", denc.Tentacle, "v1", false),
+			Entry("the null data, on squid", cephtest.On(denc.Squid), denc.Squid, "", false),
+			Entry("the null data, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "", false),
+			Entry("the null data, its head carrying no ETag either, on squid", cephtest.On(denc.Squid), denc.Squid, "", true),
+			Entry("the null data, its head carrying no ETag either, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "", true),
+			Entry("a named version, on squid", cephtest.On(denc.Squid), denc.Squid, "v1", false),
+			Entry("a named version, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "v1", false),
 		)
 	})
 
@@ -3904,19 +3796,15 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				r := arrange(ctx)
 				expect := head(ctx, r.instance)
 				at(r.first, 1, func() { attrWrite(ctx, r.instance) })
+				var stop func()
 				at(calls("bucket_trim_olh_log"), 1, func() {
 					if r.atTrim != nil {
 						r.atTrim()
 					}
-					ac.setBeforeRead(func(*radosclient.ReadOp) { time.Sleep(slow) })
-					ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-						time.Sleep(slow)
-						return hooks.around(w, send)
-					})
+					stop = c.Before(just(func() { time.Sleep(slow) }))
 				})
 				_, err := del(ctx, r.instance, op.DeleteParams{Expect: expect})
-				ac.setBeforeRead(nil)
-				ac.set(hooks.around)
+				stop()
 				concurrent(err)
 				settle(s)
 				Expect(logs.String()).NotTo(ContainSubstring("it stays unlisted"), "the relist's end, as logged")
@@ -3939,7 +3827,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			Entry("a named version whose rounds first wait on another writer's pending modification", func(ctx context.Context) slowRelist {
 				put(ctx, "v1")
 				put(ctx, "v2")
-				rw := newRGWWriter(c, s, rec, denc.Squid, "dead")
+				rw := newRGWWriter(c, s, rec, cephlink.Release(), "dead")
 				rw.ReadHead(ctx)
 				Expect(rw.Init(ctx)).To(BeTrue(), "a writer that stops after its init")
 				stuck := pending()
@@ -4031,10 +3919,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				settledOn(ctx, "v3")
 				reads(ctx, "v3")
 			},
-			Entry("v2's relist linking before v3's reads the listing, on squid", denc.Squid, "v3", "v2"),
-			Entry("v2's relist linking before v3's reads the listing, on tentacle", denc.Tentacle, "v3", "v2"),
-			Entry("v3's relist first, on squid", denc.Squid, "v2", "v3"),
-			Entry("v3's relist first, on tentacle", denc.Tentacle, "v2", "v3"),
+			Entry("v2's relist linking before v3's reads the listing, on squid", cephtest.On(denc.Squid), denc.Squid, "v3", "v2"),
+			Entry("v2's relist linking before v3's reads the listing, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "v3", "v2"),
+			Entry("v3's relist first, on squid", cephtest.On(denc.Squid), denc.Squid, "v2", "v3"),
+			Entry("v3's relist first, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "v2", "v3"),
 		)
 
 		DescribeTable("keep v1 current over the older null data",
@@ -4068,10 +3956,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				settledOn(ctx, "v1")
 				reads(ctx, "v1")
 			},
-			Entry("the null marker's link and v1's unlink before either relist, the null relist linking first, on squid", denc.Squid, true),
-			Entry("the null marker's link and v1's unlink before either relist, the null relist linking first, on tentacle", denc.Tentacle, true),
-			Entry("v1's relist first, on squid", denc.Squid, false),
-			Entry("v1's relist first, on tentacle", denc.Tentacle, false),
+			Entry("the null marker's link and v1's unlink before either relist, the null relist linking first, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("the null marker's link and v1's unlink before either relist, the null relist linking first, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
+			Entry("v1's relist first, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("v1's relist first, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
 		)
 
 		// refusedAlone is a guarded delete of version instance refused for an
@@ -4115,8 +4003,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				reads(ctx, "v3")
 				Expect(records()).NotTo(ContainElement(recordOf("v3")), "v3's record, taken once v3 was listed")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// Once v2's relist has listed v3 and gone below it, a client deletes
@@ -4146,8 +4034,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				settledOn(ctx, "v2")
 				reads(ctx, "v2")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// holdOff is a legal hold OFF written on version instance.
@@ -4185,8 +4073,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				settledOn(ctx, "v2")
 				Expect(records()).To(ContainElement(recordOf("v3")), "v3's record, for its writer's check or a later reader")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// A delete with no Expect unlinks v3; within its unlink-to-check gap a
@@ -4225,8 +4113,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(listed()).To(Equal([]string{"v2", "v1"}))
 				settledOn(ctx, "v2")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// v3's guarded delete is refused for a legal hold written after its
@@ -4256,8 +4144,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				settledOn(ctx, "v3")
 				reads(ctx, "v3")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// v3's refused record is rewritten as a gateway that named no removals
@@ -4286,10 +4174,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				settledOn(ctx, "v2")
 				Expect(records()).To(ContainElement(recordOf("v3")))
 			},
-			Entry("no reason, on squid", denc.Squid, `{"time":%q}`),
-			Entry("no reason, on tentacle", denc.Tentacle, `{"time":%q}`),
-			Entry("a reason of refused, on squid", denc.Squid, `{"time":%q,"reason":"refused"}`),
-			Entry("a reason of refused, on tentacle", denc.Tentacle, `{"time":%q,"reason":"refused"}`),
+			Entry("no reason, on squid", cephtest.On(denc.Squid), denc.Squid, `{"time":%q}`),
+			Entry("no reason, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, `{"time":%q}`),
+			Entry("a reason of refused, on squid", cephtest.On(denc.Squid), denc.Squid, `{"time":%q,"reason":"refused"}`),
+			Entry("a reason of refused, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, `{"time":%q,"reason":"refused"}`),
 		)
 
 		// Each replay's record is merged into the version's, by its writer's
@@ -4314,8 +4202,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				rm, _ = s.UnlistedRemovalsForTest(ctx, rec, v3)
 				Expect(rm).To(HaveKeyWithValue("go-p", driver.RemovalRefused), "its own writer's refusal is final")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// v3 is under a legal hold, unlinked by a writer with no Expect whose
@@ -4341,10 +4229,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				isRecord := recordWrite("v3")
 				var arrived, landed atomic.Int32
 				all := make(chan struct{})
-				ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					if !isRecord(w) {
-						return hooks.around(w, send)
-					}
+				together := writes(isRecord).Every().Before(just(func() {
 					if n := arrived.Add(1); n == replays {
 						close(all)
 					} else if n < replays {
@@ -4353,12 +4238,11 @@ var _ = Describe("DeleteObject with an expected state", func() {
 						case <-time.After(10 * time.Second):
 						}
 					}
-					ver, err := send()
-					if err == nil {
+				})).After(func(_ context.Context, o cephtap.Op) {
+					if o.Err == nil {
 						landed.Add(1)
 					}
-					return ver, err
-				})
+				}).Send()
 				errs := make([]error, replays)
 				var wg sync.WaitGroup
 				for i := range replays {
@@ -4368,7 +4252,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 					})
 				}
 				wg.Wait()
-				ac.set(hooks.around)
+				together.Disarm()
 				settle(s)
 				Expect(arrived.Load()).To(BeNumerically(">=", replays), "every replay reached its record")
 				for i, err := range errs {
@@ -4382,8 +4266,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(listed()).To(Equal([]string{"v2", "v1"}), "v3, kept for its hold, unlisted")
 				settledOn(ctx, "v2")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// A delete with no Expect unlinks v3, and its replay waits. A guarded
@@ -4442,10 +4326,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				rm, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v3"))
 				Expect(rm).To(ConsistOf(driver.RemovalRefused), "the first delete's removal, taken out by its check")
 			},
-			Entry("one replay keeping one removal and refusing the other, on squid", denc.Squid, false),
-			Entry("one replay keeping one removal and refusing the other, on tentacle", denc.Tentacle, false),
-			Entry("a reader's replay keeping the first removal, on squid", denc.Squid, true),
-			Entry("a reader's replay keeping the first removal, on tentacle", denc.Tentacle, true),
+			Entry("one replay keeping one removal and refusing the other, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("one replay keeping one removal and refusing the other, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("a reader's replay keeping the first removal, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("a reader's replay keeping the first removal, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 
 		// A delete with no Expect unlinks v3, and its replay waits; a guarded
@@ -4483,8 +4367,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				rm, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v3"))
 				Expect(rm).To(ConsistOf(driver.RemovalRefused), "the first delete's removal, taken out by its check")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// v3's guarded delete is refused for a legal hold written after its
@@ -4533,10 +4417,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				settledOn(ctx, "v3")
 				reads(ctx, "v3")
 			},
-			Entry("a reader's replay, on squid", denc.Squid, true),
-			Entry("a reader's replay, on tentacle", denc.Tentacle, true),
-			Entry("the replay of v2's refused delete, on squid", denc.Squid, false),
-			Entry("the replay of v2's refused delete, on tentacle", denc.Tentacle, false),
+			Entry("a reader's replay, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("a reader's replay, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
+			Entry("the replay of v2's refused delete, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("the replay of v2's refused delete, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
 		)
 
 		// v3's guarded delete is refused for a legal hold written after its
@@ -4576,8 +4460,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				settledOn(ctx, "v3")
 				reads(ctx, "v3")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// v3's delete is refused and its relist never links, its record naming
@@ -4611,8 +4495,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(ok).To(BeTrue(), "v3's record, naming a pending removal")
 				Expect(rm).To(Equal(map[string]string{"go-kept": driver.RemovalPending}))
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// v3's delete is refused and its relist never links; another replay
@@ -4642,8 +4526,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				s.PruneUnlistedForTest(ctx, rec, []meta.ObjKey{version("v1")})
 				Expect(records()).NotTo(ContainElement(recordOf("v3")), "pruned once the settle age old")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// v3's guarded delete is refused for a legal hold written after its
@@ -4684,8 +4568,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				settledOn(ctx, "v3")
 				reads(ctx, "v3")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// v3 is listed, and its record names a removal still pending: a
@@ -4706,8 +4590,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				s.PruneUnlistedForTest(ctx, rec, []meta.ObjKey{version("v1")})
 				Expect(records()).To(BeEmpty())
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// The deletes of v4, v3 and v2 each run whole once the one before has
@@ -4739,8 +4623,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				settledOn(ctx, "v4")
 				reads(ctx, "v4")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// beforeBelowRead arms fn to run once, just before the first later read
@@ -4748,21 +4632,14 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		// that read v3 listed newer and goes below it reads the entry in
 		// relistBelow next.
 		beforeBelowRead := func(fn func()) {
+			GinkgoHelper()
 			var listing atomic.Bool
-			ac.setBeforeRead(func(r *radosclient.ReadOp) {
-				for _, st := range r.Steps() {
-					x, ok := st.(*radosclient.ExecStep)
-					switch {
-					case !ok:
-					case x.Method == "bucket_list":
-						listing.Store(true)
-					case listing.Load() && x.Method == "bi_get" && rgwcls.DecodeBIGetOp(denc.NewDecoder(x.In)).Type == rgwcls.BIIndexOLH:
-						ac.setBeforeRead(nil)
-						fn()
-						return
-					}
+			beforeRead(func(r *radosclient.ReadOp) bool {
+				if callsMethod(r.Steps(), "bucket_list") {
+					listing.Store(true)
 				}
-			})
+				return listing.Load() && slices.ContainsFunc(r.Steps(), getsOLHEntry)
+			}, fn)
 		}
 
 		// v2's refused relist reads v3 listed newer and goes below it; a
@@ -4791,8 +4668,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				settledOn(ctx, "v2")
 				reads(ctx, "v2")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// A delete naming null unlinks the null data and v1's delete unlinks
@@ -4828,10 +4705,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				settledOn(ctx, "v1")
 				reads(ctx, "v1")
 			},
-			Entry("the null relist first, on squid", denc.Squid, true),
-			Entry("the null relist first, on tentacle", denc.Tentacle, true),
-			Entry("v1's relist first, on squid", denc.Squid, false),
-			Entry("v1's relist first, on tentacle", denc.Tentacle, false),
+			Entry("the null relist first, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("the null relist first, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
+			Entry("v1's relist first, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("v1's relist first, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
 		)
 
 		// unlinkOnly is the unlink of version instance by a writer whose replay
@@ -4888,8 +4765,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(listed()).To(Equal([]string{"v3", "v2", "v1"}))
 				settledOn(ctx, "v3")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// v3 was refused and listed again before, its record left, and a
@@ -4921,8 +4798,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(listed()).To(Equal([]string{"v2", "v1"}))
 				settledOn(ctx, "v2")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// v3's writer never replays: the relist links past its wait, and its
@@ -4949,8 +4826,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(listed()).To(Equal([]string{"v2", "v1"}))
 				settledOn(ctx, "v2")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// beforeRelinkRead arms fn to run once, just before the first later
@@ -4958,23 +4835,17 @@ var _ = Describe("DeleteObject with an expected state", func() {
 		// key's records of unlisted versions: a read the relist of the held
 		// version makes, after the look for held versions.
 		beforeRelinkRead := func(fn func()) {
+			GinkgoHelper()
 			var records atomic.Bool
-			ac.setBeforeRead(func(r *radosclient.ReadOp) {
-				for _, st := range r.Steps() {
-					switch x := st.(type) {
-					case *radosclient.OmapGetValsStep:
-						if x.FilterPrefix == "k/" {
-							records.Store(true)
-						}
-					case *radosclient.ExecStep:
-						if records.Load() && x.Method == "bi_get" && rgwcls.DecodeBIGetOp(denc.NewDecoder(x.In)).Type == rgwcls.BIIndexOLH {
-							ac.setBeforeRead(nil)
-							fn()
-							return
-						}
-					}
+			beforeRead(func(r *radosclient.ReadOp) bool {
+				if slices.ContainsFunc(r.Steps(), func(st radosclient.Step) bool {
+					x, ok := st.(*radosclient.OmapGetValsStep)
+					return ok && x.FilterPrefix == "k/"
+				}) {
+					records.Store(true)
 				}
-			})
+				return records.Load() && slices.ContainsFunc(r.Steps(), getsOLHEntry)
+			}, fn)
 		}
 
 		// Another replay, which read v1's removal before v1's refused replay
@@ -5011,8 +4882,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(listed()).To(Equal([]string{""}))
 				settledOn(ctx, "")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// v1's relist ends before it links. The null relist makes v1 current
@@ -5038,8 +4909,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				settledOn(ctx, "v1")
 				reads(ctx, "v1")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 	})
 	Describe("a link of a version whose removal has sent its prepare", func() {
@@ -5076,7 +4947,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			r := &remover{parked: make(chan struct{}), done: make(chan error, 1)}
 			goOn := make(chan struct{})
 			r.release = sync.OnceFunc(func() { close(goOn) })
-			DeferCleanup(r.release)
+			atEnd(r.release)
 			park := func() {
 				close(r.parked)
 				<-goOn
@@ -5207,14 +5078,14 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(rmv).To(ConsistOf(driver.RemovalRefused), "the refusing replay's record alone: a give-way to a removal that completed records nothing")
 				laterPut(ctx)
 			},
-			Entry("at epoch 0, the removal parked before its head removal, on squid", denc.Squid, false, false),
-			Entry("at epoch 0, the removal parked before its head removal, on tentacle", denc.Tentacle, false, false),
-			Entry("at epoch 0, the removal parked before its index completion, on squid", denc.Squid, false, true),
-			Entry("at epoch 0, the removal parked before its index completion, on tentacle", denc.Tentacle, false, true),
-			Entry("below v3, the removal parked before its head removal, on squid", denc.Squid, true, false),
-			Entry("below v3, the removal parked before its head removal, on tentacle", denc.Tentacle, true, false),
-			Entry("below v3, the removal parked before its index completion, on squid", denc.Squid, true, true),
-			Entry("below v3, the removal parked before its index completion, on tentacle", denc.Tentacle, true, true),
+			Entry("at epoch 0, the removal parked before its head removal, on squid", cephtest.On(denc.Squid), denc.Squid, false, false),
+			Entry("at epoch 0, the removal parked before its head removal, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, false),
+			Entry("at epoch 0, the removal parked before its index completion, on squid", cephtest.On(denc.Squid), denc.Squid, false, true),
+			Entry("at epoch 0, the removal parked before its index completion, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, true),
+			Entry("below v3, the removal parked before its head removal, on squid", cephtest.On(denc.Squid), denc.Squid, true, false),
+			Entry("below v3, the removal parked before its head removal, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, false),
+			Entry("below v3, the removal parked before its index completion, on squid", cephtest.On(denc.Squid), denc.Squid, true, true),
+			Entry("below v3, the removal parked before its index completion, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, true),
 		)
 
 		// As above with the removal held past the wait, as one whose gateway
@@ -5257,14 +5128,14 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				gone("v2")
 				laterPut(ctx)
 			},
-			Entry("at epoch 0, before its head removal, on squid", denc.Squid, false, false),
-			Entry("at epoch 0, before its head removal, on tentacle", denc.Tentacle, false, false),
-			Entry("at epoch 0, before its index completion, on squid", denc.Squid, false, true),
-			Entry("at epoch 0, before its index completion, on tentacle", denc.Tentacle, false, true),
-			Entry("below v3, before its head removal, on squid", denc.Squid, true, false),
-			Entry("below v3, before its head removal, on tentacle", denc.Tentacle, true, false),
-			Entry("below v3, before its index completion, on squid", denc.Squid, true, true),
-			Entry("below v3, before its index completion, on tentacle", denc.Tentacle, true, true),
+			Entry("at epoch 0, before its head removal, on squid", cephtest.On(denc.Squid), denc.Squid, false, false),
+			Entry("at epoch 0, before its head removal, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, false),
+			Entry("at epoch 0, before its index completion, on squid", cephtest.On(denc.Squid), denc.Squid, false, true),
+			Entry("at epoch 0, before its index completion, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, true),
+			Entry("below v3, before its head removal, on squid", cephtest.On(denc.Squid), denc.Squid, true, false),
+			Entry("below v3, before its head removal, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, false),
+			Entry("below v3, before its index completion, on squid", cephtest.On(denc.Squid), denc.Squid, true, true),
+			Entry("below v3, before its index completion, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, true),
 		)
 		// olhEntryTag is the OLH tag k's OLH entry carries now, the one a
 		// transition reads its epoch under.
@@ -5289,6 +5160,26 @@ var _ = Describe("DeleteObject with an expected state", func() {
 			w.Remove()
 			_, err = pool.Write(ctx, driver.UnlistedOIDForTest(&rec.Info), w, radosclient.OpFlagNone)
 			Expect(err).NotTo(HaveOccurred())
+		}
+		// clearsOrTrims takes the write that ends a replay: a clear of a key
+		// whose last version went, a trim of its log otherwise.
+		clearsOrTrims := func(w *radosclient.WriteOp) bool {
+			return callsMethod(w.Steps(), "bucket_clear_olh") || callsMethod(w.Steps(), "bucket_trim_olh_log")
+		}
+		// youngDel is the prepare of a removal of version x under tag at the
+		// spec's time, which has moved past the OSD's, by whose clock the class
+		// stamps a pending op.
+		youngDel := func(ctx context.Context, x, tag string) {
+			GinkgoHelper()
+			Expect(s.NewIndexOpForTest(rec, version(x), tag).Prepare(ctx, rgwcls.OpDel)).To(Succeed())
+			en, ok := instanceEntry(x)
+			Expect(ok).To(BeTrue(), "the entry the prepare is pending on")
+			for i := range en.PendingMap {
+				if en.PendingMap[i].Tag == tag {
+					en.PendingMap[i].Info.Timestamp = now()
+				}
+			}
+			c.PutEntry(rookIndexPool, "", shard, rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: x}, false), en)
 		}
 		// dataListed reports whether version x of data, never a delete
 		// marker, is listed.
@@ -5372,10 +5263,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				gone("v2")
 				laterPut(ctx)
 			},
-			Entry("the removal completing, on squid", denc.Squid, false),
-			Entry("the removal completing, on tentacle", denc.Tentacle, false),
-			Entry("the removal held, on squid", denc.Squid, true),
-			Entry("the removal held, on tentacle", denc.Tentacle, true),
+			Entry("the removal completing, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("the removal completing, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("the removal held, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("the removal held, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 
 		// keepCurrent's link of v2 at the OLH entry's epoch meets a removal's
@@ -5410,10 +5301,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(ok).To(BeFalse(), "the removal took v2's instance entry")
 				Expect(records()).To(BeEmpty())
 			},
-			Entry("the removal completing, on squid", denc.Squid, false),
-			Entry("the removal completing, on tentacle", denc.Tentacle, false),
-			Entry("the removal held, on squid", denc.Squid, true),
-			Entry("the removal held, on tentacle", denc.Tentacle, true),
+			Entry("the removal completing, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("the removal completing, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("the removal held, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("the removal held, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 
 		// A prepare that lands between a linker's read of the version's data
@@ -5460,14 +5351,14 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
 				Expect(rmv).To(HaveKeyWithValue("stopped-v2", driver.RemovalStalled), "the DEL it gave way to")
 			},
-			Entry("the relist at epoch 0, on squid", denc.Squid, "the relist at epoch 0"),
-			Entry("the relist at epoch 0, on tentacle", denc.Tentacle, "the relist at epoch 0"),
-			Entry("the relist below v3, on squid", denc.Squid, "the relist below v3"),
-			Entry("the relist below v3, on tentacle", denc.Tentacle, "the relist below v3"),
-			Entry("the transition, on squid", denc.Squid, "the transition"),
-			Entry("the transition, on tentacle", denc.Tentacle, "the transition"),
-			Entry("keepCurrent, on squid", denc.Squid, "keepCurrent"),
-			Entry("keepCurrent, on tentacle", denc.Tentacle, "keepCurrent"),
+			Entry("the relist at epoch 0, on squid", cephtest.On(denc.Squid), denc.Squid, "the relist at epoch 0"),
+			Entry("the relist at epoch 0, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "the relist at epoch 0"),
+			Entry("the relist below v3, on squid", cephtest.On(denc.Squid), denc.Squid, "the relist below v3"),
+			Entry("the relist below v3, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "the relist below v3"),
+			Entry("the transition, on squid", cephtest.On(denc.Squid), denc.Squid, "the transition"),
+			Entry("the transition, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "the transition"),
+			Entry("keepCurrent, on squid", cephtest.On(denc.Squid), denc.Squid, "keepCurrent"),
+			Entry("keepCurrent, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "keepCurrent"),
 		)
 
 		DescribeTable("links past an attribute write's pending op on the entry without waiting",
@@ -5483,8 +5374,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				aw.Cancel()
 				settledOn(ctx, "v2")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// The relist below v3 of a version whose head another replay removed,
@@ -5504,8 +5395,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
 				Expect(rmv).To(ConsistOf(driver.RemovalRefused), "no give-way recorded")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// H5's shape: once the relist's round has read v2, another removal
@@ -5537,8 +5428,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				gone("v2")
 				laterPut(ctx)
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// A record the give-way writes that fails leaves the relist's answer.
@@ -5564,8 +5455,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
 				Expect(rmv).To(ConsistOf(driver.RemovalRefused), "the give-way's record failed")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// The relist's give-way to a removal whose gateway stopped after its
@@ -5631,14 +5522,14 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(versionHead("v2")).To(BeNil())
 				Expect(olhHead()).To(BeNil())
 			},
-			Entry("a named version, lifecycle's relist, on squid", denc.Squid, false, false),
-			Entry("a named version, lifecycle's relist, on tentacle", denc.Tentacle, false, false),
-			Entry("a named version, DeleteBucket, on squid", denc.Squid, false, true),
-			Entry("a named version, DeleteBucket, on tentacle", denc.Tentacle, false, true),
-			Entry("the null version, lifecycle's relist, on squid", denc.Squid, true, false),
-			Entry("the null version, lifecycle's relist, on tentacle", denc.Tentacle, true, false),
-			Entry("the null version, DeleteBucket, on squid", denc.Squid, true, true),
-			Entry("the null version, DeleteBucket, on tentacle", denc.Tentacle, true, true),
+			Entry("a named version, lifecycle's relist, on squid", cephtest.On(denc.Squid), denc.Squid, false, false),
+			Entry("a named version, lifecycle's relist, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, false),
+			Entry("a named version, DeleteBucket, on squid", cephtest.On(denc.Squid), denc.Squid, false, true),
+			Entry("a named version, DeleteBucket, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, true),
+			Entry("the null version, lifecycle's relist, on squid", cephtest.On(denc.Squid), denc.Squid, true, false),
+			Entry("the null version, lifecycle's relist, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, false),
+			Entry("the null version, DeleteBucket, on squid", cephtest.On(denc.Squid), denc.Squid, true, true),
+			Entry("the null version, DeleteBucket, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, true),
 		)
 
 		// The transition's give-way to a stopped removal records the version
@@ -5678,10 +5569,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(pendingDels(x)).To(BeEmpty(), "the stale DEL, canceled")
 				Expect(listing(ctx, true)).To(ContainElement("k@" + orNull(x)))
 			},
-			Entry("a named version, on squid", denc.Squid, false),
-			Entry("a named version, on tentacle", denc.Tentacle, false),
-			Entry("the null version, on squid", denc.Squid, true),
-			Entry("the null version, on tentacle", denc.Tentacle, true),
+			Entry("a named version, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("a named version, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("the null version, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("the null version, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 
 		// A DEL younger than the tag timeout when the reader runs, one a
@@ -5696,8 +5587,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				concurrent(refusedDelete(ctx, "v2", func() { stoppedRemoval(ctx, "v2") }))
 				before1, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v2"))
 				clock.Add(int64(driver.UnlistedSettle))
-				later := s.NewIndexOpForTest(rec, version("v2"), "later")
-				Expect(later.Prepare(ctx, rgwcls.OpDel)).To(Succeed())
+				youngDel(ctx, "v2", "later")
 				logs := &syncBuffer{}
 				restore := driver.CaptureDebugLog(logs)
 				n, err := s.RelistUnlistedForTest(ctx, rec)
@@ -5717,8 +5607,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(pendingDels("v2")).To(BeEmpty())
 				settledOn(ctx, "v2")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// The relist of the null data waits for another replay's removal of
@@ -5746,8 +5636,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(olhInfo().Target.Key.Instance).To(BeEmpty(), "a later write of the key links")
 				Expect(olhInfo().Removed).To(BeFalse())
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 		// A delete marker's instance entry is not marked as existing, as the
 		// class writes it, and is no placeholder: the null relist links again
@@ -5778,8 +5668,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(dataListed("")).To(BeTrue(), "the null data, listed below it")
 				Expect(nullMarker()).To(BeFalse(), "the refused delete's null marker, taken by the null data's link")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// v3's refused delete's relist ended before its link, leaving v3
@@ -5819,10 +5709,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				rmv, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v3"))
 				Expect(rmv).To(ConsistOf(driver.RemovalRefused), "v3's record, given back")
 			},
-			Entry("its DEL young, on squid", denc.Squid, false),
-			Entry("its DEL young, on tentacle", denc.Tentacle, false),
-			Entry("its DEL stale, on squid", denc.Squid, true),
-			Entry("its DEL stale, on tentacle", denc.Tentacle, true),
+			Entry("its DEL young, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("its DEL young, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("its DEL stale, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("its DEL stale, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 		// instanceCurrent reports whether version x's instance entry is flagged
 		// current.
@@ -5948,7 +5838,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 					Expect(instanceCurrent("v2")).To(BeFalse(), "nothing linked")
 				case "a young DEL":
 					clock.Add(int64(driver.UnlistedSettle))
-					Expect(s.NewIndexOpForTest(rec, version("v2"), "later-v2").Prepare(ctx, rgwcls.OpDel)).To(Succeed())
+					youngDel(ctx, "v2", "later-v2")
 					logs := &syncBuffer{}
 					restore := driver.CaptureDebugLog(logs)
 					reader(ctx)
@@ -6000,20 +5890,20 @@ var _ = Describe("DeleteObject with an expected state", func() {
 					Expect(records()).To(BeEmpty())
 				}
 			},
-			Entry("the DEL stale, on squid", denc.Squid, "the DEL stale"),
-			Entry("the DEL stale, on tentacle", denc.Tentacle, "the DEL stale"),
-			Entry("its claim lost, on squid", denc.Squid, "its claim lost"),
-			Entry("its claim lost, on tentacle", denc.Tentacle, "its claim lost"),
-			Entry("a young DEL, on squid", denc.Squid, "a young DEL"),
-			Entry("a young DEL, on tentacle", denc.Tentacle, "a young DEL"),
-			Entry("a newer write since, on squid", denc.Squid, "a newer write since"),
-			Entry("a newer write since, on tentacle", denc.Tentacle, "a newer write since"),
-			Entry("the OLH under another tag, on squid", denc.Squid, "the OLH under another tag"),
-			Entry("the OLH under another tag, on tentacle", denc.Tentacle, "the OLH under another tag"),
-			Entry("a give-way inside its link, on squid", denc.Squid, "a give-way inside its link"),
-			Entry("a give-way inside its link, on tentacle", denc.Tentacle, "a give-way inside its link"),
-			Entry("a listed version whose record holds no give-way's entry, on squid", denc.Squid, "a listed version whose record holds no give-way's entry"),
-			Entry("a listed version whose record holds no give-way's entry, on tentacle", denc.Tentacle, "a listed version whose record holds no give-way's entry"),
+			Entry("the DEL stale, on squid", cephtest.On(denc.Squid), denc.Squid, "the DEL stale"),
+			Entry("the DEL stale, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "the DEL stale"),
+			Entry("its claim lost, on squid", cephtest.On(denc.Squid), denc.Squid, "its claim lost"),
+			Entry("its claim lost, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "its claim lost"),
+			Entry("a young DEL, on squid", cephtest.On(denc.Squid), denc.Squid, "a young DEL"),
+			Entry("a young DEL, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "a young DEL"),
+			Entry("a newer write since, on squid", cephtest.On(denc.Squid), denc.Squid, "a newer write since"),
+			Entry("a newer write since, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "a newer write since"),
+			Entry("the OLH under another tag, on squid", cephtest.On(denc.Squid), denc.Squid, "the OLH under another tag"),
+			Entry("the OLH under another tag, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "the OLH under another tag"),
+			Entry("a give-way inside its link, on squid", cephtest.On(denc.Squid), denc.Squid, "a give-way inside its link"),
+			Entry("a give-way inside its link, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "a give-way inside its link"),
+			Entry("a listed version whose record holds no give-way's entry, on squid", cephtest.On(denc.Squid), denc.Squid, "a listed version whose record holds no give-way's entry"),
+			Entry("a listed version whose record holds no give-way's entry, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "a listed version whose record holds no give-way's entry"),
 		)
 
 		// A remover parked after its prepare, a reader acting past the tag
@@ -6045,7 +5935,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 					driver.SetRelistBackstopForTest(s, 0)
 					rm, start := newRemover(ctx, "v3", false)
 					start()
-					clock.Add(int64(121 * time.Second))
+					clock.Add(int64(3 * time.Minute))
 					noWaits()
 					concurrent(refusedDelete(ctx, "v2", func() {}))
 					Expect(rm.finished()).To(MatchError(op.ErrConcurrentModification), "the resumed remover of v3, fenced")
@@ -6095,16 +5985,16 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				}
 				settledOn(ctx, "v2")
 			},
-			Entry("lifecycle's reader, on squid", denc.Squid, "lifecycle's reader"),
-			Entry("lifecycle's reader, on tentacle", denc.Tentacle, "lifecycle's reader"),
-			Entry("lifecycle's reader, below v3, on squid", denc.Squid, "lifecycle's reader, below v3"),
-			Entry("lifecycle's reader, below v3, on tentacle", denc.Tentacle, "lifecycle's reader, below v3"),
-			Entry("DeleteBucket, on squid", denc.Squid, "DeleteBucket"),
-			Entry("DeleteBucket, on tentacle", denc.Tentacle, "DeleteBucket"),
-			Entry("listHeld, on squid", denc.Squid, "listHeld"),
-			Entry("listHeld, on tentacle", denc.Tentacle, "listHeld"),
-			Entry("keepCurrent's reader, on squid", denc.Squid, "keepCurrent's reader"),
-			Entry("keepCurrent's reader, on tentacle", denc.Tentacle, "keepCurrent's reader"),
+			Entry("lifecycle's reader, on squid", cephtest.On(denc.Squid), denc.Squid, "lifecycle's reader"),
+			Entry("lifecycle's reader, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "lifecycle's reader"),
+			Entry("lifecycle's reader, below v3, on squid", cephtest.On(denc.Squid), denc.Squid, "lifecycle's reader, below v3"),
+			Entry("lifecycle's reader, below v3, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "lifecycle's reader, below v3"),
+			Entry("DeleteBucket, on squid", cephtest.On(denc.Squid), denc.Squid, "DeleteBucket"),
+			Entry("DeleteBucket, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "DeleteBucket"),
+			Entry("listHeld, on squid", cephtest.On(denc.Squid), denc.Squid, "listHeld"),
+			Entry("listHeld, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "listHeld"),
+			Entry("keepCurrent's reader, on squid", cephtest.On(denc.Squid), denc.Squid, "keepCurrent's reader"),
+			Entry("keepCurrent's reader, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "keepCurrent's reader"),
 		)
 
 		// The remover resumes between the reader's read of the version and its
@@ -6118,8 +6008,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				put(ctx, "v2")
 				parked1, go1, parked2, go2, done := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan error, 1)
 				release1, release2 := sync.OnceFunc(func() { close(go1) }), sync.OnceFunc(func() { close(go2) })
-				DeferCleanup(release2)
-				DeferCleanup(release1)
+				atEnd(release2)
+				atEnd(release1)
 				at(removalPrepareOf("v2"), 1, func() {
 					close(parked1)
 					<-go1
@@ -6148,8 +6038,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(records()).To(BeEmpty(), "the record, dropped")
 				settledOn(ctx, "v1")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// v2's refused delete clears the OLH, v2 its last version, while a
@@ -6168,14 +6058,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				noWaits()
 				expect := head(ctx, "v2")
 				at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v2") })
-				var placed atomic.Bool
-				place := func() {
-					if placed.CompareAndSwap(false, true) {
-						stoppedRemoval(ctx, "v2")
-					}
-				}
-				at(calls("bucket_clear_olh"), 1, place)
-				at(calls("bucket_trim_olh_log"), 1, place)
+				at(clearsOrTrims, 1, func() { stoppedRemoval(ctx, "v2") })
 				_, err = del(ctx, "v2", op.DeleteParams{Expect: expect})
 				concurrent(err)
 				settle(s)
@@ -6201,12 +6084,12 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(listed()).To(Equal([]string{"v9", "v2"}), "v2 below v9, of the OLH made again")
 				settledOn(ctx, "v9")
 			},
-			Entry("no transition, on squid", denc.Squid, "no transition"),
-			Entry("no transition, on tentacle", denc.Tentacle, "no transition"),
-			Entry("the transition before the write, on squid", denc.Squid, "the transition before the write"),
-			Entry("the transition before the write, on tentacle", denc.Tentacle, "the transition before the write"),
-			Entry("the transition after the write, on squid", denc.Squid, "the transition after the write"),
-			Entry("the transition after the write, on tentacle", denc.Tentacle, "the transition after the write"),
+			Entry("no transition, on squid", cephtest.On(denc.Squid), denc.Squid, "no transition"),
+			Entry("no transition, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "no transition"),
+			Entry("the transition before the write, on squid", cephtest.On(denc.Squid), denc.Squid, "the transition before the write"),
+			Entry("the transition before the write, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "the transition before the write"),
+			Entry("the transition after the write, on squid", cephtest.On(denc.Squid), denc.Squid, "the transition after the write"),
+			Entry("the transition after the write, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "the transition after the write"),
 		)
 
 		// As above with no earlier record, each give-way writing the record:
@@ -6262,10 +6145,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(listed()).To(Equal([]string{"v9", "v2"}), "v2 below v9, of the OLH made again")
 				settledOn(ctx, "v9")
 			},
-			Entry("the relist, on squid", denc.Squid, "the relist"),
-			Entry("the relist, on tentacle", denc.Tentacle, "the relist"),
-			Entry("the transition, on squid", denc.Squid, "the transition"),
-			Entry("the transition, on tentacle", denc.Tentacle, "the transition"),
+			Entry("the relist, on squid", cephtest.On(denc.Squid), denc.Squid, "the relist"),
+			Entry("the relist, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "the relist"),
+			Entry("the transition, on squid", cephtest.On(denc.Squid), denc.Squid, "the transition"),
+			Entry("the transition, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "the transition"),
 		)
 
 		// v3's delete was refused and its relist ended before its link; a
@@ -6295,8 +6178,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				readsKey(ctx, "v2")
 				laterPut(ctx)
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// A purge deletes every version, so its reader cancels a DEL whatever
@@ -6335,12 +6218,12 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(c.Object(rookIndexPool, "", shard)).To(BeNil(), "the index shard")
 				Expect(recordObject()).To(BeNil(), "the record object")
 			},
-			Entry("the remover stopped, on squid", denc.Squid, "the remover stopped"),
-			Entry("the remover stopped, on tentacle", denc.Tentacle, "the remover stopped"),
-			Entry("a live remover, its head removal before the purge's, on squid", denc.Squid, "a live remover, its head removal before the purge's"),
-			Entry("a live remover, its head removal before the purge's, on tentacle", denc.Tentacle, "a live remover, its head removal before the purge's"),
-			Entry("a live remover, its head removal after the purge's, on squid", denc.Squid, "a live remover, its head removal after the purge's"),
-			Entry("a live remover, its head removal after the purge's, on tentacle", denc.Tentacle, "a live remover, its head removal after the purge's"),
+			Entry("the remover stopped, on squid", cephtest.On(denc.Squid), denc.Squid, "the remover stopped"),
+			Entry("the remover stopped, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "the remover stopped"),
+			Entry("a live remover, its head removal before the purge's, on squid", cephtest.On(denc.Squid), denc.Squid, "a live remover, its head removal before the purge's"),
+			Entry("a live remover, its head removal before the purge's, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "a live remover, its head removal before the purge's"),
+			Entry("a live remover, its head removal after the purge's, on squid", cephtest.On(denc.Squid), denc.Squid, "a live remover, its head removal after the purge's"),
+			Entry("a live remover, its head removal after the purge's, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "a live remover, its head removal after the purge's"),
 		)
 
 		// The remover's DEL completes after the give-way recorded v2: the
@@ -6361,8 +6244,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(reader(ctx)).To(BeZero())
 				Expect(records()).To(BeEmpty(), "the record of a version gone, dropped")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// The reader that canceled the stale DEL and listed v2 takes out of
@@ -6381,8 +6264,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(records()).To(BeEmpty(), "no removal left in the record, nor the record")
 				settledOn(ctx, "v2")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// The epoch-0 relist reads v2's head after its data entry and before
@@ -6401,8 +6284,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(ok).To(BeTrue(), "v2's instance entry stays")
 				Expect(currents()).To(Equal([]string{"v1"}))
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// radosgw's removal of the version a null delete marker demoted,
@@ -6438,8 +6321,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(nullMarker()).To(BeFalse())
 				Expect(records()).NotTo(ContainElement(recordOf("v1")), "no record of the demoted version")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 		// radosgw's remover, stopped after its prepare, left a DEL on v1, the
 		// version the null marker demoted, which only radosgw's removal can
@@ -6482,8 +6365,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				settle(s)
 				held("after a reader pass")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 		// v3's refused delete's relist gave way to a stopped remover's DEL,
 		// recording v3 with that DEL stalled. A refused delete of v2 past the
@@ -6511,8 +6394,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(listed()).To(Equal([]string{"v2", "v3", "v1"}), "v3 below v2")
 				Expect(currents()).To(Equal([]string{"v2"}))
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// A replay's prune passes over keepCurrent's record, its version
@@ -6529,8 +6412,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				s.PruneUnlistedForTest(ctx, rec, []meta.ObjKey{version("other")})
 				Expect(records()).NotTo(ContainElement(recordOf("v2")), "taken once v2 is gone")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 		// v2 is left stored and unlisted with a record, its OLH cleared by
 		// that unlink, a later write of the key makes the OLH again, and a
@@ -6551,14 +6434,7 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				noWaits()
 				expect := head(ctx, "v2")
 				at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, "v2") })
-				var placed atomic.Bool
-				place := func() {
-					if placed.CompareAndSwap(false, true) {
-						stoppedRemoval(ctx, "v2")
-					}
-				}
-				at(calls("bucket_clear_olh"), 1, place)
-				at(calls("bucket_trim_olh_log"), 1, place)
+				at(clearsOrTrims, 1, func() { stoppedRemoval(ctx, "v2") })
 				_, err = del(ctx, "v2", op.DeleteParams{Expect: expect})
 				concurrent(err)
 				settle(s)
@@ -6582,10 +6458,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(currents()).To(Equal([]string{"v9"}), "the acknowledged write stays current")
 				readsKey(ctx, "v9")
 			},
-			Entry("the give-way's record alone, on squid", denc.Squid, false),
-			Entry("the give-way's record alone, on tentacle", denc.Tentacle, false),
-			Entry("a second refused delete recording the new generation's tag, on squid", denc.Squid, true),
-			Entry("a second refused delete recording the new generation's tag, on tentacle", denc.Tentacle, true),
+			Entry("the give-way's record alone, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("the give-way's record alone, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("a second refused delete recording the new generation's tag, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("a second refused delete recording the new generation's tag, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 
 		// The fence moves the head's write tag, which every request that read
@@ -6625,8 +6501,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(s.ReadObject(ctx, fresh, op.ByteRange{Length: fresh.Size}, &again)).To(Succeed(), "a read from a fresh state")
 				Expect(again.String()).To(Equal("data-v2"), "the version's data, unchanged")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		// A head that carries no write tag, which no release of radosgw or
@@ -6667,10 +6543,10 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(versionHead("v2")).To(BeNil(), "v2's head, removed")
 				Expect(dataListed("v2")).To(BeFalse(), "v2's list entry")
 			},
-			Entry("the reader having fenced it, on squid", denc.Squid, true),
-			Entry("the reader having fenced it, on tentacle", denc.Tentacle, true),
-			Entry("nothing having fenced it, on squid", denc.Squid, false),
-			Entry("nothing having fenced it, on tentacle", denc.Tentacle, false),
+			Entry("the reader having fenced it, on squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("the reader having fenced it, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
+			Entry("nothing having fenced it, on squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("nothing having fenced it, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
 		)
 		// The version a keepCurrent give-way recorded can be current again
 		// before the pass runs, another writer's link having made it so: the
@@ -6698,8 +6574,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(instanceCurrent("v2")).To(BeTrue(), "v2 still current")
 				settledOn(ctx, "v2")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 		// A fence that finds the head of a recorded version gone leaves the
 		// reader nothing to link: a link under the tag the record holds would
@@ -6727,8 +6603,8 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(logs.String()).NotTo(ContainSubstring("listed current again a version a linker gave way to"))
 				Expect(logs.String()).NotTo(ContainSubstring("did not link it"))
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 		// A record with no OLH tag at all says nothing about the generation
 		// its version's epoch belongs to, so the reader links nothing under
@@ -6757,25 +6633,11 @@ var _ = Describe("DeleteObject with an expected state", func() {
 				Expect(logs.String()).NotTo(ContainSubstring("listed current again a version a linker gave way to"))
 				Expect(records()).To(BeEmpty(), "the record, dropped")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 	})
 })
-
-// prepares is a writeHook match of a bucket index prepare of mod for k's
-// version instance.
-func prepares(instance string, mod rgwcls.ModifyOp) func(*radosclient.WriteOp) bool {
-	return func(w *radosclient.WriteOp) bool {
-		for _, st := range w.Steps() {
-			if x, ok := st.(*radosclient.ExecStep); ok && x.Method == "bucket_prepare_op" {
-				p := rgwcls.DecodePrepareOp(denc.NewDecoder(x.In))
-				return p.Op == mod && p.Key == rgwcls.ObjKey{Name: "k", Instance: instance}
-			}
-		}
-		return false
-	}
-}
 
 // completesDel reports whether w sends a bucket index DEL completion.
 func completesDel(w *radosclient.WriteOp) bool {
@@ -6795,4 +6657,73 @@ func setsXattr(w *radosclient.WriteOp, name string) bool {
 		}
 	}
 	return false
+}
+
+// radosgwPut is a real radosgw's PUT of k with the data "data-", which stops
+// between two of its requests where the spec has it stop. Each method lets it
+// go on from its last stop, the first one from its start.
+type radosgwPut struct {
+	c             *site
+	gw            *rgwpause.Gateway
+	client        *s3.Client
+	shard, olhOID string
+	at            *rgwpause.Hold
+	done          chan struct{} // closed once it is answered, out and err
+	out           *s3.PutObjectOutput
+	err           error
+}
+
+// stopBefore stops the PUT before the first later request at names.
+func (w *radosgwPut) stopBefore(ctx context.Context, at rgwpause.At) {
+	GinkgoHelper()
+	next := w.gw.Hold(at)
+	w.goOn(ctx)
+	_, err := next.Reached(ctx)
+	Expect(err).NotTo(HaveOccurred(), "radosgw's PUT before %+v", at)
+	w.at = next
+}
+
+func (w *radosgwPut) goOn(ctx context.Context) {
+	GinkgoHelper()
+	if w.at != nil {
+		Expect(w.at.Release()).To(Succeed())
+		return
+	}
+	go func() {
+		defer close(w.done)
+		w.out, w.err = w.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("plain"), Key: aws.String("k"), Body: strings.NewReader("data-")})
+	}()
+}
+
+// beforeOLH stops the PUT between its version and set_olh: the head is written
+// and the index entry complete, which radosgw does not wait for.
+func (w *radosgwPut) beforeOLH(ctx context.Context) {
+	GinkgoHelper()
+	w.stopBefore(ctx, rgwpause.At{Object: w.shard, Step: "exec rgw.bucket_complete_op"})
+	w.stopBefore(ctx, rgwpause.At{Object: w.olhOID})
+	Eventually(w.c.PendingEntries).WithArguments(rookIndexPool, "", w.shard).WithContext(ctx).
+		WithTimeout(10*time.Second).WithPolling(5*time.Millisecond).Should(BeEmpty(), "radosgw's completion")
+}
+
+// beforeLink stops the PUT once its OLH modification is pending.
+func (w *radosgwPut) beforeLink(ctx context.Context) {
+	GinkgoHelper()
+	w.stopBefore(ctx, rgwpause.At{Object: w.shard, Step: "exec rgw.bucket_link_olh"})
+}
+
+// beforeReplay stops the PUT once its version is linked.
+func (w *radosgwPut) beforeReplay(ctx context.Context) {
+	GinkgoHelper()
+	w.stopBefore(ctx, rgwpause.At{Object: w.shard, Step: "exec rgw.bucket_read_olh_log"})
+	sent := slices.DeleteFunc(w.gw.Calls(), func(call rgwpause.Call) bool { return call.Object != w.shard })
+	Expect(sent[len(sent)-2].Steps).To(ContainElement("exec rgw.bucket_link_olh"), "the request before %v", sent[len(sent)-1])
+}
+
+// finish has the PUT end, and returns its version.
+func (w *radosgwPut) finish(ctx context.Context) string {
+	GinkgoHelper()
+	w.goOn(ctx)
+	Eventually(w.done).WithContext(ctx).WithTimeout(30 * time.Second).WithPolling(5 * time.Millisecond).Should(BeClosed())
+	Expect(w.err).NotTo(HaveOccurred(), "radosgw's PUT")
+	return aws.ToString(w.out.VersionId)
 }

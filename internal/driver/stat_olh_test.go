@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -17,12 +19,14 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("StatObject and PrefetchObject of a versioned key", func() {
+var _ = Describe("StatObject and PrefetchObject of a versioned key", cephtest.CheckCluster, func() {
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		s     *driver.Store
 		rec   *op.BucketRecord
 		clock atomic.Int64
@@ -32,11 +36,9 @@ var _ = Describe("StatObject and PrefetchObject of a versioned key", func() {
 	version := func(instance string) meta.ObjKey { return meta.ObjKey{Name: "k", Instance: instance} }
 	BeforeEach(func(ctx SpecContext) {
 		clock.Store(time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC).UnixNano())
-		c = newPutCluster()
-		c.SetClock(now)
-		rel := denc.Squid
+		c = newPutSite(ctx)
 		var err error
-		s, err = driver.Open(ctx, c, conf(nil), driver.Options{Release: &rel})
+		s, err = openOn(ctx, c, nil, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
 		driver.SetClock(s, now)
 		rec = testBucket(putBucketID, 11)
@@ -74,9 +76,13 @@ var _ = Describe("StatObject and PrefetchObject of a versioned key", func() {
 		GinkgoHelper()
 		Expect(s.UnlinkObjInstanceForTest(ctx, rec, version(instance), p)).To(Succeed())
 	}
-	olhHead := func() *fakerados.Object { return c.Object(testDataPool, "", olhHeadOID(version(""))) }
-	versionHead := func(instance string) *fakerados.Object {
+	olhHead := func() *cephstate.Object { return c.Object(testDataPool, "", olhHeadOID(version(""))) }
+	versionHead := func(instance string) *cephstate.Object {
 		return c.Object(testDataPool, "", instanceHeadOID(version(instance)))
+	}
+	editOLH := func(fn func(o *cephstate.Object)) {
+		GinkgoHelper()
+		c.Edit(testDataPool, "", olhHeadOID(version("")), fn)
 	}
 	pending := func() []string {
 		var out []string
@@ -107,11 +113,12 @@ var _ = Describe("StatObject and PrefetchObject of a versioned key", func() {
 	// data, as every head radosgw's PUT writes carries one.
 	withManifest := func() {
 		GinkgoHelper()
-		o := olhHead()
-		m := meta.NewManifest()
-		m.Obj = meta.Obj{Bucket: rec.Info.Bucket, Key: version("")}
-		m.ObjSize, m.HeadSize, m.MaxHeadSize = uint64(len(o.Data)), uint64(len(o.Data)), 4<<20
-		o.Xattrs[meta.AttrManifest] = encode(m)
+		editOLH(func(o *cephstate.Object) {
+			m := meta.NewManifest()
+			m.Obj = meta.Obj{Bucket: rec.Info.Bucket, Key: version("")}
+			m.ObjSize, m.HeadSize, m.MaxHeadSize = uint64(len(o.Data)), uint64(len(o.Data)), 4<<20
+			o.Xattrs[meta.AttrManifest] = encode(m)
+		})
 	}
 
 	Describe("a key named without an instance", func() {
@@ -174,7 +181,7 @@ var _ = Describe("StatObject and PrefetchObject of a versioned key", func() {
 		})
 
 		It("answers an OLH head that no link reached as not existing", func(ctx SpecContext) {
-			rw := newRGWWriter(c, s, rec, denc.Squid, "rgw")
+			rw := newRGWWriter(c, s, rec, cephlink.Release(), "rgw")
 			rw.ReadHead(ctx)
 			Expect(rw.Init(ctx)).To(BeTrue())
 			Expect(pending()).To(HaveLen(1))
@@ -249,7 +256,10 @@ var _ = Describe("StatObject and PrefetchObject of a versioned key", func() {
 		Describe("gives back the prefetch of the OLH head when the follow discards it", func() {
 			// withBytes gives the OLH head 3 MiB of data, so that its prefetch is
 			// served from a buffer of the free list and holds a share of the budget.
-			withBytes := func() { olhHead().Data = mibPattern(3) }
+			withBytes := func() {
+				GinkgoHelper()
+				editOLH(func(o *cephstate.Object) { o.Data = mibPattern(3) })
+			}
 			noneKept := func() {
 				GinkgoHelper()
 				Expect(s.MemoryBudgetStats().PrefetchHeld).To(BeZero(), "the share, though the request's context is live")
@@ -269,7 +279,7 @@ var _ = Describe("StatObject and PrefetchObject of a versioned key", func() {
 			It("when the follow fails", func(ctx SpecContext) {
 				put(ctx, "v1")
 				withBytes()
-				olhHead().Xattrs[meta.AttrOLHInfo] = []byte{0xff}
+				editOLH(func(o *cephstate.Object) { o.Xattrs[meta.AttrOLHInfo] = []byte{0xff} })
 				_, err := s.PrefetchObject(ctx, rec, version(""))
 				Expect(err).To(HaveOccurred())
 				noneKept()
@@ -296,7 +306,7 @@ var _ = Describe("StatObject and PrefetchObject of a versioned key", func() {
 
 		It("decodes the OLH head as any head before it follows it", func(ctx SpecContext) {
 			put(ctx, "v1")
-			olhHead().Xattrs[meta.AttrCompression] = []byte{0xff}
+			editOLH(func(o *cephstate.Object) { o.Xattrs[meta.AttrCompression] = []byte{0xff} })
 			_, err := s.StatObject(ctx, rec, version(""))
 			Expect(err).To(MatchError(op.ErrUnknown), "get_obj_state_impl decodes the compression info before it checks is_olh")
 		})
@@ -370,7 +380,7 @@ var _ = Describe("StatObject and PrefetchObject of a versioned key", func() {
 
 			It("gives back the prefetch of an OLH head without a manifest, which it discards, at once", func(ctx SpecContext) {
 				put(ctx, "v1")
-				olhHead().Data = mibPattern(3)
+				editOLH(func(o *cephstate.Object) { o.Data = mibPattern(3) })
 				held := func() int64 { return s.MemoryBudgetStats().PrefetchHeld }
 				st, err := s.PrefetchObject(ctx, rec, version(meta.NullInstance))
 				Expect(err).NotTo(HaveOccurred())
@@ -397,9 +407,8 @@ var _ = Describe("StatObject and PrefetchObject of a versioned key", func() {
 	Describe("SetObjectAttrs on a version", func() {
 		const attr = meta.AttrPrefix + "x-amz-meta-color"
 		// unchanged checks, when the func it returns is called, that the
-		// object get finds still holds the xattrs it holds now: a write op
-		// replaces the cluster's object, so it is found again each time.
-		unchanged := func(get func() *fakerados.Object, what string) func() {
+		// object get finds still holds the xattrs it holds now.
+		unchanged := func(get func() *cephstate.Object, what string) func() {
 			want := maps.Clone(get().Xattrs)
 			return func() {
 				GinkgoHelper()
@@ -411,7 +420,7 @@ var _ = Describe("StatObject and PrefetchObject of a versioned key", func() {
 			put(ctx, "v1")
 			put(ctx, "v2")
 			settle(s)
-			current := unchanged(func() *fakerados.Object { return versionHead("v2") }, "the current version's head")
+			current := unchanged(func() *cephstate.Object { return versionHead("v2") }, "the current version's head")
 			olh := unchanged(olhHead, "the OLH head")
 			st := stat(ctx, version("v1"))
 			c.ResetCounters()
@@ -502,7 +511,7 @@ var _ = Describe("StatObject and PrefetchObject of a versioned key", func() {
 
 		It("removes no OLH attr it is asked to remove, and the others it is", func(ctx SpecContext) {
 			Expect(s.SetOLHForTest(ctx, rec, write(ctx, ""), driver.OLHLink{})).To(Succeed())
-			olhHead().Xattrs[attr] = []byte("old")
+			editOLH(func(o *cephstate.Object) { o.Xattrs[attr] = []byte("old") })
 			st := stat(ctx, version(""))
 			info := slices.Clone(olhHead().Xattrs[meta.AttrOLHInfo])
 			Expect(s.SetObjectAttrs(ctx, st, nil, []string{meta.AttrOLHInfo, attr})).To(Succeed())

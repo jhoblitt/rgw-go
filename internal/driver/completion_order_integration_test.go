@@ -67,6 +67,24 @@ func removesHead(o *radosclient.WriteOp) bool {
 	return false
 }
 
+// headWritesOf numbers the head writes sent while it is armed, from 1, and
+// runs fn just before each: the first of an unconditional write is its
+// exclusive create, the second its first guarded write. A head write fn
+// itself sends is not counted.
+type headWritesOf struct {
+	n    atomic.Int32
+	busy atomic.Bool
+	fn   func(attempt int)
+}
+
+func (h *headWritesOf) around(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
+	if storesHead(w) && h.busy.CompareAndSwap(false, true) {
+		h.fn(int(h.n.Add(1)))
+		h.busy.Store(false)
+	}
+	return send()
+}
+
 // lateCompletions holds a gateway's index completions until after closes, and
 // then sends them in the order they came, as librados would have.
 type lateCompletions struct {

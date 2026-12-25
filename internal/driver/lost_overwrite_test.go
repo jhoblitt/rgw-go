@@ -1,8 +1,11 @@
+//go:build integration
+
 package driver_test
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -23,26 +26,10 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// headWritesOf numbers the head writes sent while it is armed, from 1, and
-// runs fn just before each: the first of an unconditional write is its
-// exclusive create, the second its first guarded write. A head write fn
-// itself sends is not counted.
-type headWritesOf struct {
-	n    atomic.Int32
-	busy atomic.Bool
-	fn   func(attempt int)
-}
-
-func (h *headWritesOf) around(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-	if storesHead(w) && h.busy.CompareAndSwap(false, true) {
-		h.fn(int(h.n.Add(1)))
-		h.busy.Store(false)
-	}
-	return send()
-}
 
 // The bodies of the old object, of a write over it and of a copy's source,
 // each with three tails at overwriteStripe.
@@ -59,10 +46,9 @@ const overwriteStripe = "4096"
 // write, a reader's fence and the key's first OLH modification move that tag
 // and leave the object's data, so a refused compare alone does not say that
 // another write won.
-var _ = Describe("an overwrite whose compare is refused", func() {
+var _ = Describe("an overwrite whose compare is refused", cephtest.CheckCluster, func() {
 	var (
-		c     *fakerados.Cluster
-		ac    *aroundCluster
+		c     *site
 		s     *driver.Store
 		rec   *op.BucketRecord
 		clock atomic.Int64
@@ -70,7 +56,19 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 		attrs map[string][]byte
 
 		key, src meta.ObjKey
+
+		ends []func()
 	)
+	// atEnd has fn run once the spec's body is over, the last given first. What
+	// lets a parked request go is given here and not to DeferCleanup: the site
+	// waits, in cleanups of its own, for every request the spec disturbed.
+	atEnd := func(fn func()) { ends = append(ends, fn) }
+	AfterEach(func() {
+		for _, fn := range slices.Backward(ends) {
+			fn()
+		}
+	})
+	const headOID = putBucketID + "_k"
 	now := func() time.Time { return time.Unix(0, clock.Add(int64(time.Millisecond))).UTC() }
 
 	put := func(ctx context.Context, k meta.ObjKey, tag, body string, p op.PutParams) error {
@@ -186,8 +184,9 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 				return s.SetObjectAttrs(ctx, st, nil, []string{tags.Attr})
 			}},
 			{"tags another gateway writes", func(context.Context) error {
-				x := c.Object(testDataPool, "", putBucketID+"_k").Xattrs
-				x[meta.AttrIDTag], x[tags.Attr] = []byte("another-gateway\x00"), []byte("old-tags")
+				c.Edit(testDataPool, "", headOID, func(o *cephstate.Object) {
+					o.Xattrs[meta.AttrIDTag], o.Xattrs[tags.Attr] = []byte("another-gateway\x00"), []byte("old-tags")
+				})
 				return nil
 			}},
 			{"a reader's fence", func(ctx context.Context) error {
@@ -225,9 +224,11 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 			// v20.2.4's restore from the cloud: the ETag header as the remote
 			// sent it, the old mtime.
 			{"a cloud restore", func(context.Context) error {
-				x := c.Object(testDataPool, "", putBucketID+"_k").Xattrs
-				x[meta.AttrIDTag], x[meta.AttrTailTag] = []byte("restore\x00"), []byte("restore\x00")
-				x[meta.AttrETag] = []byte(`"` + string(x[meta.AttrETag]) + `"`)
+				c.Edit(testDataPool, "", headOID, func(o *cephstate.Object) {
+					x := o.Xattrs
+					x[meta.AttrIDTag], x[meta.AttrTailTag] = []byte("restore\x00"), []byte("restore\x00")
+					x[meta.AttrETag] = []byte(`"` + string(x[meta.AttrETag]) + `"`)
+				})
 				return nil
 			}},
 			{"a DeleteObject", func(ctx context.Context) error {
@@ -241,12 +242,13 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 		}
 	}
 
-	setUp := func() {
+	// The spec's clock starts at the hosts' time, as the OSD stamps a pending op
+	// by its own, against which a reader tells the op's age.
+	setUp := func(ctx context.Context) {
+		GinkgoHelper()
 		key, src = meta.ObjKey{Name: "k"}, meta.ObjKey{Name: "src"}
-		clock.Store(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC).UnixNano())
-		c = newPutCluster()
-		c.SetClock(now)
-		ac = &aroundCluster{Cluster: c}
+		clock.Store(time.Now().UnixNano())
+		c = newPutSite(ctx)
 		rec = testBucket(putBucketID, 11)
 		rec.Info.Quota = meta.Quota{MaxSize: -1, MaxObjects: -1, Enabled: true}
 		seedShards(c, rec)
@@ -254,28 +256,61 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 		shard = indexShardOID(rec, "k")
 		attrs = map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(alice, "Alice"))}
 	}
-	BeforeEach(func() {
-		setUp()
-		DeferCleanup(func() {
-			ac.set(nil)
-			settle(s)
-		})
+	BeforeEach(func(ctx SpecContext) {
+		ends = nil
+		setUp(ctx)
 	})
 	open := func(ctx context.Context, r denc.Release) {
 		GinkgoHelper()
-		var err error
-		s, err = driver.Open(ctx, ac, conf(map[string]string{"rgw_max_chunk_size": overwriteStripe, "rgw_obj_stripe_size": overwriteStripe}), driver.Options{Release: &r})
+		opened, err := openOn(ctx, c, map[string]string{"rgw_max_chunk_size": overwriteStripe, "rgw_obj_stripe_size": overwriteStripe}, driver.Options{Release: &r})
 		Expect(err).NotTo(HaveOccurred())
+		s = opened
+		atEnd(func() {
+			settle(opened)
+			settleSuggestions(opened)
+		})
 		driver.SetClock(s, now)
 		s.SetReshardWaitForTest(0)
 		s.SetRandForTest(uniqueRand())
 		driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error { return nil })
 	}
-	// atHeadWrites runs fn just before every head write from here on.
-	atHeadWrites := func(fn func(attempt int)) *headWritesOf {
-		h := &headWritesOf{fn: fn}
-		ac.set(h.around)
-		return h
+	// headWrites takes the writes that store a head. The first of an
+	// unconditional write is its exclusive create, the second its first guarded
+	// write.
+	headWrites := func(o cephtap.Op) bool { return o.Kind == cephtap.KindWrite && storesHead(o.Write) }
+	// under takes the head writes of the write whose tag is tag, and of no other
+	// that a spec sends between them.
+	under := func(tag string) cephtap.Match {
+		return func(o cephtap.Op) bool {
+			return headWrites(o) && slices.ContainsFunc(o.Write.Steps(), func(st radosclient.Step) bool {
+				x, ok := st.(*radosclient.SetXattrStep)
+				return ok && x.Name == meta.AttrIDTag && string(x.Value) == tag+"\x00"
+			})
+		}
+	}
+	// just is fn as cephtap runs it around an operation.
+	just := func(fn func()) cephtap.Hook { return func(context.Context, cephtap.Op) { fn() } }
+	// atHeadWrites runs fn just before each of the next n head writes, numbered
+	// from 1. The spec fails when fewer come. A head write fn itself sends is one
+	// of the n, unless fn runs for the last of them.
+	atHeadWrites := func(n int, fn func(attempt int)) {
+		GinkgoHelper()
+		attempt := 0
+		c.On(headWrites).Times(n).Before(just(func() {
+			attempt++
+			fn(attempt)
+		})).Send()
+	}
+	// atHeadWrite runs fn just before the n'th of the next head writes, those
+	// left out that an earlier pick takes. The spec fails when it never comes.
+	atHeadWrite := func(n int, fn func()) {
+		GinkgoHelper()
+		c.On(headWrites).Skip(n - 1).Before(just(fn)).Send()
+	}
+	// without takes the attribute name off k's head.
+	without := func(name string) {
+		GinkgoHelper()
+		c.Edit(testDataPool, "", headOID, func(o *cephstate.Object) { delete(o.Xattrs, name) })
 	}
 	// stored is what a GET of k returns.
 	stored := func(ctx context.Context) string {
@@ -354,7 +389,7 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 		for _, r := range releases() {
 			for _, kind := range kinds() {
 				for _, w := range ws {
-					It(fmt.Sprintf("%s: %s in %s on %s", what, w.name, kind.name, r), func(ctx SpecContext) {
+					It(fmt.Sprintf("%s: %s in %s on %s", what, w.name, kind.name, r), cephtest.On(r), func(ctx SpecContext) {
 						open(ctx, r)
 						kind.seed(ctx)
 						body(ctx, kind, w)
@@ -375,16 +410,9 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 		each("lands over "+t.name, func(ctx SpecContext, kind bucketKind, w writer) {
 			write := w.prepare(ctx)
 			var terr error
-			ran := false
-			atHeadWrites(func(attempt int) {
-				if attempt == first(w) {
-					ran, terr = true, t.do(ctx)
-				}
-			})
+			atHeadWrite(first(w), func() { terr = t.do(ctx) })
 			err := write(ctx)
-			ac.set(nil)
 			settle(s)
-			Expect(ran).To(BeTrue(), "%s ran", t.name)
 			Expect(terr).NotTo(HaveOccurred(), "%s", t.name)
 			if strings.Contains(w.name, "If-Match") && t.name == "a DeleteObject" && kind.name != kinds()[2].name {
 				// On the OLH head the key's version v1 is current again, and
@@ -410,7 +438,7 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 	for _, r := range releases() {
 		for _, w := range writers() {
 			for _, purge := range []bool{false, true} {
-				It(fmt.Sprintf("lands over the fence of a reader that lists the null version again: %s, purge %t, on %s", w.name, purge, r), func(ctx SpecContext) {
+				It(fmt.Sprintf("lands over the fence of a reader that lists the null version again: %s, purge %t, on %s", w.name, purge, r), cephtest.On(r), func(ctx SpecContext) {
 					open(ctx, r)
 					kinds()[2].seed(ctx)
 					write := w.prepare(ctx)
@@ -419,10 +447,7 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 					clock.Add(int64(130*time.Second) + int64(driver.UnlistedSettle))
 					settle(s)
 					var before, after string
-					atHeadWrites(func(attempt int) {
-						if attempt != first(w) {
-							return
-						}
+					atHeadWrite(first(w), func() {
 						before = stat(ctx).WriteTag
 						relist := s.RelistUnlistedForTest
 						if purge {
@@ -433,7 +458,6 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 						after = stat(ctx).WriteTag
 					})
 					Expect(write(ctx)).To(Succeed())
-					ac.set(nil)
 					settle(s)
 					Expect(after).NotTo(Equal(before), "the reader fenced the head")
 					Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(w.body)), "a write answered 200 has its data")
@@ -455,7 +479,7 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 					"a fence and a replay":           {2, 2},
 					"a fence, and then by a replay,": {2, 3},
 				} {
-					It(fmt.Sprintf("lands on the head %s of a logged removal emptied: %s, the key's one version %t, on %s", what, w.name, alone, r), func(ctx SpecContext) {
+					It(fmt.Sprintf("lands on the head %s of a logged removal emptied: %s, the key's one version %t, on %s", what, w.name, alone, r), cephtest.On(r), func(ctx SpecContext) {
 						open(ctx, r)
 						kinds()[2].seed(ctx)
 						if alone {
@@ -464,7 +488,8 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 							settle(s)
 						}
 						write := w.prepare(ctx)
-						h := atHeadWrites(func(attempt int) {
+						sent := c.Record(headWrites)
+						atHeadWrites(at.replay, func(attempt int) {
 							if attempt == 1 {
 								Expect(s.UnlinkObjInstanceForTest(ctx, rec, key, driver.OLHUnlink{NullVersion: true, SkipUpdate: true})).To(Succeed())
 							}
@@ -483,9 +508,8 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 							}
 						})
 						Expect(write(ctx)).To(Succeed())
-						ac.set(nil)
 						settle(s)
-						Expect(int(h.n.Load())).To(Equal(at.replay+1), "head writes sent")
+						Expect(sent.Ops()).To(HaveLen(at.replay+1), "head writes sent")
 						Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(w.body)), "a write answered 200 has its data")
 						intact(ctx)
 					})
@@ -496,13 +520,10 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 
 	each("leaves another write's data", func(ctx SpecContext, _ bucketKind, w writer) {
 		write := w.prepare(ctx)
-		atHeadWrites(func(attempt int) {
-			if attempt == first(w) {
-				mustPut(ctx, key, "tag-other", "another write's")
-			}
+		atHeadWrite(first(w), func() {
+			mustPut(ctx, key, "tag-other", "another write's")
 		})
 		Expect(write(ctx)).To(Succeed(), "radosgw's answer to a lost race")
-		ac.set(nil)
 		settle(s)
 		Expect(stored(ctx)).To(Equal("another write's"))
 		intact(ctx)
@@ -513,14 +534,14 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 
 	each("answers SlowDown once a fence has met every attempt", func(ctx SpecContext, _ bucketKind, w writer) {
 		write := w.prepare(ctx)
-		h := atHeadWrites(func(int) {
+		fenced := c.On(headWrites).Every().Before(just(func() {
 			_, err := s.FenceHeadForTest(ctx, rec, key)
 			Expect(err).NotTo(HaveOccurred())
-		})
+		})).Send()
 		Expect(write(ctx)).To(MatchError(op.ErrSlowDown))
-		ac.set(nil)
+		fenced.Disarm()
 		settle(s)
-		Expect(int(h.n.Load())).To(Equal(driver.OLHAttempts+first(w)-1), "head writes sent")
+		Expect(fenced.Hits()).To(Equal(driver.OLHAttempts+first(w)-1), "head writes sent")
 		Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(oldBody)), "the old object stands")
 		Expect(entry().PendingMap).To(BeEmpty(), "ops pending on k's entry")
 		if w.name != "CompleteMultipartUpload" {
@@ -534,75 +555,45 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 
 	each("sends nothing more after an attempt that timed out and may land yet", func(ctx SpecContext, _ bucketKind, w writer) {
 		write := w.prepare(ctx)
-		h := &headWritesOf{fn: func(attempt int) {
-			if attempt == first(w) {
-				Expect(touchers()[0].do(ctx)).To(Succeed())
-			}
-		}}
-		ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-			before := h.n.Load()
-			return h.around(o, func() (uint64, error) {
-				if h.n.Load() == int32(first(w)+1) && before != h.n.Load() {
-					return 0, &radosclient.Error{Errno: int32(syscall.ETIMEDOUT), Op: "write"}
-				}
-				return send()
-			})
-		})
+		sent := c.Record(headWrites)
+		atHeadWrite(first(w), func() { Expect(touchers()[0].do(ctx)).To(Succeed()) })
+		c.On(headWrites).Skip(first(w) - 1).Refuse(cephtap.ETIMEDOUT) // the one after it
 		Expect(write(ctx)).To(MatchError(op.ErrRequestTimedOut))
-		ac.set(nil)
 		settle(s)
-		Expect(int(h.n.Load())).To(Equal(first(w)+1), "head writes sent")
+		Expect(sent.Ops()).To(HaveLen(first(w)+1), "head writes sent")
 		Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(oldBody)))
 		Expect(chainOIDs(allGCEntries(c))).To(BeEmpty(), "the tails the write names once it lands")
 	})
 
 	each("sends nothing more once an attempt's outcome is unknown", func(ctx SpecContext, _ bucketKind, w writer) {
 		write := w.prepare(ctx)
-		h := &headWritesOf{fn: func(attempt int) {
-			if attempt == first(w) {
-				Expect(touchers()[0].do(ctx)).To(Succeed())
-			}
-		}}
-		ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-			before := h.n.Load()
-			ver, err := h.around(o, send)
-			if h.n.Load() == int32(first(w)+1) && before != h.n.Load() {
-				Expect(err).NotTo(HaveOccurred(), "the second guarded write lands")
-				return 0, &radosclient.Error{Errno: int32(syscall.ETIMEDOUT), Op: "write"}
-			}
-			return ver, err
-		})
+		sent := c.Record(headWrites)
+		atHeadWrite(first(w), func() { Expect(touchers()[0].do(ctx)).To(Succeed()) })
+		c.On(headWrites).Skip(first(w) - 1).After(func(_ context.Context, o cephtap.Op) {
+			Expect(o.Err).NotTo(HaveOccurred(), "the second guarded write lands")
+		}).LoseReply()
 		Expect(write(ctx)).To(MatchError(op.ErrRequestTimedOut))
-		ac.set(nil)
 		settle(s)
-		Expect(int(h.n.Load())).To(Equal(first(w)+1), "head writes sent")
+		Expect(sent.Ops()).To(HaveLen(first(w)+1), "head writes sent")
 		Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(w.body)), "the write that timed out had landed")
 		Expect(chainOIDs(allGCEntries(c))).To(BeEmpty(), "nothing the head names, and nothing twice, is queued")
 		Expect(entry().PendingMap).To(HaveLen(1), "the one prepared op is left for a listing to judge")
 	})
 
+	// firstRun checks that the first run of a write that runs twice landed.
+	firstRun := func(_ context.Context, o cephtap.Op) {
+		Expect(o.Err).NotTo(HaveOccurred(), "the write's first run")
+	}
 	// An OSD that lost the reply of a write it ran can run it again, and the
 	// second run is refused by what the first one wrote.
 	twice := func(ctx context.Context, w writer, attempt int, write func(context.Context) error) {
 		GinkgoHelper()
-		h := &headWritesOf{fn: func(int) {}}
-		ran := false
-		ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-			before := h.n.Load()
-			ver, err := h.around(o, send)
-			if int(h.n.Load()) == attempt && int(before) == attempt-1 {
-				Expect(err).NotTo(HaveOccurred(), "the write's first run")
-				ran = true
-				return send()
-			}
-			return ver, err
-		})
+		sent := c.Record(headWrites)
+		c.On(headWrites).Skip(attempt - 1).After(firstRun).SendTwice()
 		err := write(ctx)
-		ac.set(nil)
 		settle(s)
-		Expect(ran).To(BeTrue(), "a head write ran twice")
 		Expect(err).To(MatchError(op.ErrRequestTimedOut))
-		Expect(int(h.n.Load())).To(Equal(attempt), "head writes sent")
+		Expect(sent.Ops()).To(HaveLen(attempt), "head writes sent")
 		Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(w.body)))
 		Expect(chainOIDs(allGCEntries(c))).NotTo(ContainElement(BeElementOf(append(manifestOIDs(stat(ctx)), "none"))), "a tail the head names")
 	}
@@ -611,40 +602,44 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 	})
 	for _, r := range releases() {
 		for _, w := range unconditional() {
-			It(fmt.Sprintf("keeps its tails when it finds the head it created itself: %s on %s", w.name, r), func(ctx SpecContext) {
+			It(fmt.Sprintf("keeps its tails when it finds the head it created itself: %s on %s", w.name, r), cephtest.On(r), func(ctx SpecContext) {
 				open(ctx, r)
 				twice(ctx, w, 1, w.prepare(ctx))
 			})
 		}
 	}
 
-	// failReads fails every read of a head from here on with errno.
+	// failReads fails every read of a head with errno until endFailures, which
+	// checks that there was one.
+	var failing *cephtap.Arm
 	failReads := func(errno syscall.Errno) {
-		ac.setReadCtx(func(_ context.Context, o *radosclient.ReadOp) error {
-			if gatedRead(o) {
-				return &radosclient.Error{Errno: int32(errno), Op: "read"}
-			}
-			return nil
-		})
+		GinkgoHelper()
+		why := map[syscall.Errno]cephtap.Refusal{syscall.EIO: cephtap.EIO, syscall.ETIMEDOUT: cephtap.ETIMEDOUT}[errno]
+		failing = c.On(cephtap.Reads, func(o cephtap.Op) bool { return gatedRead(o.Read) }).Every().Refuse(why)
+	}
+	endFailures := func() {
+		GinkgoHelper()
+		Expect(failing).NotTo(BeNil(), "the reads were to fail")
+		failing.Disarm()
+		Expect(failing.Hits()).NotTo(BeZero(), "the head was read")
+		failing = nil
 	}
 	// What refused a head write is only known from the head. Unread, it may be
 	// the write's own first run, whose head names the write's tails.
 	for _, errno := range []syscall.Errno{syscall.EIO, syscall.ETIMEDOUT} {
 		each(fmt.Sprintf("keeps its data and answers that its outcome is unknown when reading the head again fails with %v", errno), func(ctx SpecContext, _ bucketKind, w writer) {
 			write := w.prepare(ctx)
-			h := atHeadWrites(func(attempt int) {
-				if attempt == first(w) {
-					Expect(touchers()[0].do(ctx)).To(Succeed())
-					failReads(errno)
-				}
+			sent := c.Record(headWrites)
+			atHeadWrite(first(w), func() {
+				Expect(touchers()[0].do(ctx)).To(Succeed())
+				failReads(errno)
 			})
 			err := write(ctx)
-			ac.setReadCtx(nil)
-			ac.set(nil)
+			endFailures()
 			settle(s)
 			Expect(err).To(MatchError(op.ErrRequestTimedOut))
 			Expect(err).To(MatchError(ContainSubstring("may have landed")))
-			Expect(int(h.n.Load())).To(Equal(first(w)), "head writes sent")
+			Expect(sent.Ops()).To(HaveLen(first(w)), "head writes sent")
 			Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(oldBody)), "the old object stands")
 			Expect(chainOIDs(allGCEntries(c))).To(BeEmpty(), "tails queued")
 			if w.body == newBody {
@@ -658,20 +653,12 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 		})
 		each(fmt.Sprintf("keeps the tails of the head it wrote itself when reading it fails with %v", errno), func(ctx SpecContext, _ bucketKind, w writer) {
 			write := w.prepare(ctx)
-			h := &headWritesOf{fn: func(int) {}}
-			ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-				before := h.n.Load()
-				ver, err := h.around(o, send)
-				if int(before) == first(w)-1 && int(h.n.Load()) == first(w) {
-					Expect(err).NotTo(HaveOccurred(), "the write's first run")
-					failReads(errno)
-					return send()
-				}
-				return ver, err
-			})
+			c.On(headWrites).Skip(first(w) - 1).After(func(ctx context.Context, o cephtap.Op) {
+				firstRun(ctx, o)
+				failReads(errno)
+			}).SendTwice()
 			Expect(write(ctx)).To(MatchError(op.ErrRequestTimedOut))
-			ac.setReadCtx(nil)
-			ac.set(nil)
+			endFailures()
 			settle(s)
 			Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(w.body)))
 			for _, oid := range manifestOIDs(stat(ctx)) {
@@ -727,15 +714,13 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 				if strings.Contains(w.name, "If-None-Match") {
 					at = 1
 				}
-				h := atHeadWrites(func(attempt int) {
-					if attempt == at {
-						st, err := s.StatObject(ctx, rec, key)
-						Expect(err).NotTo(HaveOccurred())
-						Expect(s.SetObjectAttrs(ctx, st, locks()[lock], nil)).To(Succeed())
-					}
+				sent := c.Record(headWrites)
+				atHeadWrite(at, func() {
+					st, err := s.StatObject(ctx, rec, key)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(s.SetObjectAttrs(ctx, st, locks()[lock], nil)).To(Succeed())
 				})
 				err := write(ctx)
-				ac.set(nil)
 				settle(s)
 				if current {
 					Expect(err).To(MatchError(op.ErrAccessDenied))
@@ -743,7 +728,7 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 				} else {
 					Expect(err).To(MatchError(op.ErrSlowDown), "the next attempt has a record with the lock")
 				}
-				Expect(int(h.n.Load())).To(Equal(at), "head writes sent")
+				Expect(sent.Ops()).To(HaveLen(at), "head writes sent")
 				Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(oldBody)), "the locked data")
 				for name, v := range locks()[lock] {
 					Expect(stat(ctx).Attrs).To(HaveKeyWithValue(name, v))
@@ -761,14 +746,11 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 		}
 	}
 	for _, r := range releases() {
-		It(fmt.Sprintf("leaves a null version held since it read the head when an OLH guard refuses the write, on %s", r), func(ctx SpecContext) {
+		It(fmt.Sprintf("leaves a null version held since it read the head when an OLH guard refuses the write, on %s", r), cephtest.On(r), func(ctx SpecContext) {
 			open(ctx, r)
 			nullBehindMarker(ctx)
 			hold := locks()["a legal hold"]
-			atHeadWrites(func(attempt int) {
-				if attempt != 1 {
-					return
-				}
+			atHeadWrite(1, func() {
 				st, rerr := s.ReadOLHHeadForTest(ctx, rec, key)
 				Expect(rerr).NotTo(HaveOccurred())
 				_, _, rerr = s.OLHInitModificationForTest(ctx, st, nil)
@@ -778,7 +760,6 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 				Expect(s.SetObjectAttrs(ctx, st, hold, nil)).To(Succeed())
 			})
 			Expect(put(ctx, key, "tag-w", newBody, op.PutParams{IfNoneMatch: "*"})).To(MatchError(op.ErrSlowDown))
-			ac.set(nil)
 			settle(s)
 			st, err := s.ReadOLHHeadForTest(ctx, rec, key)
 			Expect(err).NotTo(HaveOccurred())
@@ -790,40 +771,35 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 				if !ran && !unread {
 					continue
 				}
-				It(fmt.Sprintf("keeps its data when an OLH guard refuses the write, which ran before %t, and the head is unread %t, on %s", ran, unread, r), func(ctx SpecContext) {
+				It(fmt.Sprintf("keeps its data when an OLH guard refuses the write, which ran before %t, and the head is unread %t, on %s", ran, unread, r), cephtest.On(r), func(ctx SpecContext) {
 					open(ctx, r)
 					nullBehindMarker(ctx)
-					h := &headWritesOf{fn: func(int) {}}
-					ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-						before := h.n.Load()
-						if before == 0 && !ran && storesHead(o) {
+					sent := c.Record(headWrites)
+					if ran {
+						c.On(headWrites).After(func(ctx context.Context, o cephtap.Op) {
+							firstRun(ctx, o)
+							if unread {
+								failReads(syscall.EIO)
+							}
+						}).SendTwice()
+					} else {
+						c.On(headWrites).Before(func(ctx context.Context, _ cephtap.Op) {
 							st, err := s.ReadOLHHeadForTest(ctx, rec, key)
 							Expect(err).NotTo(HaveOccurred())
-							h.busy.Store(true)
 							_, _, err = s.OLHInitModificationForTest(ctx, st, nil)
-							h.busy.Store(false)
 							Expect(err).NotTo(HaveOccurred())
-						}
-						ver, err := h.around(o, send)
-						if before == h.n.Load() || before != 0 {
-							return ver, err
-						}
-						if ran {
-							Expect(err).NotTo(HaveOccurred(), "the write's first run")
-							ver, err = send()
-						}
-						Expect(err).To(HaveOccurred(), "the run its writer hears of")
-						if unread {
+						}).After(func(_ context.Context, o cephtap.Op) {
+							Expect(o.Err).To(HaveOccurred(), "the run its writer hears of")
 							failReads(syscall.EIO)
-						}
-						return ver, err
-					})
+						}).Send()
+					}
 					err := put(ctx, key, "tag-w", newBody, op.PutParams{IfNoneMatch: "*"})
-					ac.setReadCtx(nil)
-					ac.set(nil)
+					if unread {
+						endFailures()
+					}
 					settle(s)
 					Expect(err).To(MatchError(op.ErrRequestTimedOut))
-					Expect(int(h.n.Load())).To(Equal(1), "head writes sent")
+					Expect(sent.Ops()).To(HaveLen(1), "head writes sent")
 					Expect(chainOIDs(allGCEntries(c))).NotTo(ContainElement(ContainSubstring("shadow")), "tails queued")
 					if ran {
 						st, rerr := s.ReadOLHHeadForTest(ctx, rec, key)
@@ -851,19 +827,15 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 	})
 	for _, r := range releases() {
 		for errno, answer := range map[syscall.Errno]error{syscall.EIO: op.ErrUnknown, syscall.ETIMEDOUT: op.ErrRequestTimedOut} {
-			It(fmt.Sprintf("frees its data when the read of the head before any head write fails with %v, on %s", errno, r), func(ctx SpecContext) {
+			It(fmt.Sprintf("frees its data when the read of the head before any head write fails with %v, on %s", errno, r), cephtest.On(r), func(ctx SpecContext) {
 				open(ctx, r)
 				kinds()[0].seed(ctx)
-				h := &headWritesOf{fn: func(int) {}}
-				ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					failReads(errno) // from the write's first tail on
-					return h.around(o, send)
-				})
+				sent := c.Record(headWrites)
+				c.On(cephtap.Writes).Before(just(func() { failReads(errno) })).Send() // from the write's first tail on
 				Expect(put(ctx, key, "tag-w", newBody, op.PutParams{IfMatch: "*"})).To(MatchError(answer))
-				ac.setReadCtx(nil)
-				ac.set(nil)
+				endFailures()
 				settle(s)
-				Expect(h.n.Load()).To(BeZero(), "head writes sent")
+				Expect(sent.Ops()).To(BeEmpty(), "head writes sent")
 				Expect(orphans(ctx)).To(BeEmpty(), "data nothing names")
 				intact(ctx)
 			})
@@ -874,13 +846,10 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 		rec.Info.Flags |= meta.BucketObjLockEnabled
 		write := w.prepare(ctx)
 		past := encode(meta.ObjectRetention{Mode: "COMPLIANCE", RetainUntil: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)})
-		atHeadWrites(func(attempt int) {
-			if attempt == first(w) {
-				Expect(setAttr(meta.AttrObjectRetention, string(past))(ctx)).To(Succeed())
-			}
+		atHeadWrite(first(w), func() {
+			Expect(setAttr(meta.AttrObjectRetention, string(past))(ctx)).To(Succeed())
 		})
 		Expect(write(ctx)).To(Succeed())
-		ac.set(nil)
 		settle(s)
 		Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(w.body)))
 		Expect(stat(ctx).Attrs).NotTo(HaveKey(meta.AttrObjectRetention), "the old object's retention")
@@ -890,17 +859,10 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 	// Writers of one content take each other for the winner. On main each
 	// sends two head writes, the create and the guarded one.
 	for _, r := range releases() {
-		It(fmt.Sprintf("costs 50 writers of the same bytes two head writes each, on %s", r), func(ctx SpecContext) {
+		It(fmt.Sprintf("costs 50 writers of the same bytes two head writes each, on %s", r), cephtest.On(r), func(ctx SpecContext) {
 			open(ctx, r)
 			mustPut(ctx, key, "tag-old", "health")
-			var heads atomic.Int64
-			ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-				if storesHead(o) {
-					heads.Add(1)
-					time.Sleep(time.Millisecond)
-				}
-				return send()
-			})
+			heads := c.Record(headWrites)
 			var wg sync.WaitGroup
 			errs, writeTags := make([]error, 50), make([]string, 50)
 			for i := range errs {
@@ -908,19 +870,19 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 				wg.Go(func() { errs[i] = put(ctx, key, writeTags[i], "health", op.PutParams{}) })
 			}
 			wg.Wait()
-			ac.set(nil)
 			settle(s)
 			Expect(errs).To(HaveEach(Succeed()))
-			Expect(heads.Load()).To(BeEquivalentTo(2 * len(errs)))
+			Expect(heads.Ops()).To(HaveLen(2 * len(errs)))
+			Expect(slices.ContainsFunc(heads.Ops(), func(o cephtap.Op) bool { return errors.Is(o.Err, radosclient.ErrCanceled) })).
+				To(BeTrue(), "a writer found another's head in place of the one it had read")
 			Expect(stored(ctx)).To(Equal("health"))
 
 			// Which writer's completion the entry keeps is not decided: behind a
 			// loser's cancel the class applies one at any epoch (tracker #80894; the
 			// next spec forces it). The gateway sends an older one as a cancel
-			// (entryOrder), but the emulator lands completions in any order, where
-			// librados keeps that of their submission, and three can change places.
-			// So the entry may hold another writer's tag and mtime than the head's,
-			// and all the rest is the same whichever it is.
+			// (entryOrder), but three completions can change places before they
+			// reach librados. So the entry may hold another writer's tag and mtime
+			// than the head's, and all the rest is the same whichever it is.
 			st, e := stat(ctx), entry()
 			Expect(e.PendingMap).To(BeEmpty(), "ops pending on k's entry")
 			Expect([]any{e.Exists, e.Meta.ETag, e.Meta.AccountedSize}).To(Equal([]any{true, st.ETag, st.Size}), "k's entry describes its head")
@@ -931,45 +893,43 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 			tailsIntact(st)
 		})
 	}
+	// holdFirst writes k and holds the write's index completion until release.
+	holdFirst := func(ctx context.Context) (release func()) {
+		GinkgoHelper()
+		gate := c.On(func(o cephtap.Op) bool {
+			if o.Kind != cephtap.KindWrite {
+				return false
+			}
+			cp, ok := completionOf(o.Write)
+			return ok && cp.Tag == "tag-first"
+		}).Hold()
+		atEnd(gate.Open)
+		Expect(put(ctx, key, "tag-first", "the first", op.PutParams{})).To(Succeed())
+		return gate.Next(ctx).Send
+	}
 	// One gateway answers a write and is slow to complete it. Through another
 	// a second write follows, and a third loses to that one, whose cancel takes
 	// the entry's version back. The class then applies the first's completion
 	// over the second's (tracker #80894), and only another change of the key
 	// puts the entry right.
 	for _, r := range releases() {
-		It(fmt.Sprintf("is listed as the write before it when that one's completion lands behind the cancel of a loser on a third gateway, on %s", r), func(ctx SpecContext) {
+		It(fmt.Sprintf("is listed as the write before it when that one's completion lands behind the cancel of a loser on a third gateway, on %s", r), cephtest.On(r), func(ctx SpecContext) {
 			open(ctx, r)
 			mustPut(ctx, key, "tag-old", "old")
-			slow, sent, held := s, make(chan struct{}), make(chan struct{})
-			release := sync.OnceFunc(func() { close(held) })
-			DeferCleanup(release)
-			ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-				if cp, ok := completionOf(o); ok && cp.Tag == "tag-first" {
-					close(sent)
-					<-held
-				}
-				return send()
-			})
-			Expect(put(ctx, key, "tag-first", "the first", op.PutParams{})).To(Succeed())
-			Eventually(sent).Should(BeClosed(), "the first write's completion, held")
+			slow, release := s, holdFirst(ctx)
 
-			ac = &aroundCluster{Cluster: c}
 			open(ctx, r)
 			second := s
-			ac = &aroundCluster{Cluster: c}
 			open(ctx, r)
 			third := s
-			atHeadWrites(func(attempt int) {
-				if attempt == 2 {
-					s = second
-					Expect(put(ctx, key, "tag-second", "the second one", op.PutParams{})).To(Succeed())
-					settle(second)
-					s = third
-					Eventually(func() string { return entry().Tag }).Should(Equal("tag-second"), "the second write is completed before the loser cancels")
-				}
+			atHeadWrite(2, func() {
+				s = second
+				Expect(put(ctx, key, "tag-second", "the second one", op.PutParams{})).To(Succeed())
+				settle(second)
+				s = third
+				Eventually(func() string { return entry().Tag }).WithTimeout(5*time.Second).Should(Equal("tag-second"), "the second write is completed before the loser cancels")
 			})
 			Expect(put(ctx, key, "tag-loser", "a loser", op.PutParams{})).To(Succeed(), "radosgw answers a write that lost 200")
-			ac.set(nil)
 			settle(s)
 			Expect(stored(ctx)).To(Equal("the second one"))
 			Expect(entry().Ver).To(Equal(rgwcls.EntryVer{Pool: -1, Epoch: 0}), "the cancel's version")
@@ -980,6 +940,7 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 				GinkgoHelper()
 				res, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10})
 				Expect(err).NotTo(HaveOccurred())
+				settleSuggestions(s)
 				settle(s)
 				Expect(res.Entries).To(HaveLen(1))
 				return []any{res.Entries[0].ETag, res.Entries[0].Size}
@@ -1001,34 +962,19 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 	// The gateway of the second write knows it when the loser is one of its own,
 	// and its cancel then leaves the entry one epoch below the second's.
 	for _, r := range releases() {
-		It(fmt.Sprintf("is listed as itself when the completion of the write before it, on another gateway, lands behind its own loser's cancel, on %s", r), func(ctx SpecContext) {
+		It(fmt.Sprintf("is listed as itself when the completion of the write before it, on another gateway, lands behind its own loser's cancel, on %s", r), cephtest.On(r), func(ctx SpecContext) {
 			open(ctx, r)
 			mustPut(ctx, key, "tag-old", "old")
-			slow, sent, held := s, make(chan struct{}), make(chan struct{})
-			release := sync.OnceFunc(func() { close(held) })
-			DeferCleanup(release)
-			ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-				if cp, ok := completionOf(o); ok && cp.Tag == "tag-first" {
-					close(sent)
-					<-held
-				}
-				return send()
-			})
-			Expect(put(ctx, key, "tag-first", "the first", op.PutParams{})).To(Succeed())
-			Eventually(sent).Should(BeClosed(), "the first write's completion, held")
+			slow, release := s, holdFirst(ctx)
 
-			ac = &aroundCluster{Cluster: c}
 			open(ctx, r)
 			var completed rgwcls.EntryVer
-			atHeadWrites(func(attempt int) {
-				if attempt == 2 {
-					Expect(put(ctx, key, "tag-second", "the second one", op.PutParams{})).To(Succeed())
-					Eventually(func() string { return entry().Tag }).Should(Equal("tag-second"), "the second write is completed before the loser cancels")
-					completed = entry().Ver
-				}
+			atHeadWrite(2, func() {
+				Expect(put(ctx, key, "tag-second", "the second one", op.PutParams{})).To(Succeed())
+				Eventually(func() string { return entry().Tag }).WithTimeout(5*time.Second).Should(Equal("tag-second"), "the second write is completed before the loser cancels")
+				completed = entry().Ver
 			})
 			Expect(put(ctx, key, "tag-loser", "a loser", op.PutParams{})).To(Succeed(), "radosgw answers a write that lost 200")
-			ac.set(nil)
 			settle(s)
 			Expect(stored(ctx)).To(Equal("the second one"))
 			completed.Epoch--
@@ -1046,34 +992,13 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 	}
 	// The same through one gateway, which knows an entry's newest completion.
 	for _, r := range releases() {
-		It(fmt.Sprintf("is listed as itself when the write before it, through the same gateway, is slow to complete, on %s", r), func(ctx SpecContext) {
+		It(fmt.Sprintf("is listed as itself when the write before it, through the same gateway, is slow to complete, on %s", r), cephtest.On(r), func(ctx SpecContext) {
 			open(ctx, r)
 			mustPut(ctx, key, "tag-old", "old")
-			sent, held := make(chan struct{}), make(chan struct{})
-			release := sync.OnceFunc(func() { close(held) })
-			DeferCleanup(release)
-			h := &headWritesOf{fn: func(attempt int) {
-				if attempt == 2 {
-					Expect(put(ctx, key, "tag-second", "the second one", op.PutParams{})).To(Succeed())
-				}
-			}}
-			var racing atomic.Bool
-			ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-				cp, ok := completionOf(o)
-				switch {
-				case !ok && racing.Load():
-					return h.around(o, send)
-				case !ok:
-					return send()
-				case cp.Tag == "tag-first":
-					close(sent)
-					<-held
-				}
-				return send()
+			release := holdFirst(ctx)
+			atHeadWrite(2, func() {
+				Expect(put(ctx, key, "tag-second", "the second one", op.PutParams{})).To(Succeed())
 			})
-			Expect(put(ctx, key, "tag-first", "the first", op.PutParams{})).To(Succeed())
-			Eventually(sent).Should(BeClosed(), "the first write's completion, held")
-			racing.Store(true)
 			Expect(put(ctx, key, "tag-loser", "a loser", op.PutParams{})).To(Succeed(), "radosgw answers a write that lost 200")
 			release()
 			settle(s)
@@ -1085,57 +1010,37 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 	// The bytes there are the write's own too, but no other write put them.
 	for _, r := range releases() {
 		for _, t := range append(touchers()[:len(touchers())-1], toucher{"v19.2.7's cloud transition", func(context.Context) error {
-			o := c.Object(testDataPool, "", putBucketID+"_k")
-			m := meta.DecodeManifest(denc.NewDecoder(o.Xattrs[meta.AttrManifest]))
-			m.TierType = meta.TierTypeCloudS3
-			o.Xattrs[meta.AttrManifest] = encode(m)
-			o.Xattrs[meta.AttrIDTag], o.Xattrs[meta.AttrTailTag] = []byte("cloud\x00"), []byte("cloud\x00")
-			o.Mtime = now()
+			c.Edit(testDataPool, "", headOID, func(o *cephstate.Object) {
+				m := meta.DecodeManifest(denc.NewDecoder(o.Xattrs[meta.AttrManifest]))
+				m.TierType = meta.TierTypeCloudS3
+				o.Xattrs[meta.AttrManifest] = encode(m)
+				o.Xattrs[meta.AttrIDTag], o.Xattrs[meta.AttrTailTag] = []byte("cloud\x00"), []byte("cloud\x00")
+				o.Mtime = now()
+			})
 			return nil
 		}}) {
-			It(fmt.Sprintf("lands with the old object's own bytes over %s, on %s", t.name, r), func(ctx SpecContext) {
+			It(fmt.Sprintf("lands with the old object's own bytes over %s, on %s", t.name, r), cephtest.On(r), func(ctx SpecContext) {
 				open(ctx, r)
 				kinds()[0].seed(ctx)
-				atHeadWrites(func(attempt int) {
-					if attempt == 2 {
-						Expect(t.do(ctx)).To(Succeed())
-					}
+				atHeadWrite(2, func() {
+					Expect(t.do(ctx)).To(Succeed())
 				})
 				Expect(put(ctx, key, "tag-w", oldBody, op.PutParams{})).To(Succeed())
-				ac.set(nil)
 				settle(s)
 				Expect(stat(ctx).WriteTag).To(Equal("tag-w\x00"), "the write's own head, with its own attrs")
 			})
 		}
 	}
 
-	// afterHeadWrite runs fn once the attempt'th head write has answered.
-	afterHeadWrite := func(at int, fn func()) *headWritesOf {
-		h := &headWritesOf{fn: func(int) {}}
-		ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-			before := h.n.Load()
-			ver, err := h.around(o, send)
-			if int(before) == at-1 && int(h.n.Load()) == at {
-				h.busy.Store(true)
-				fn()
-				h.busy.Store(false)
-			}
-			return ver, err
-		})
-		return h
-	}
 	for _, r := range releases() {
 		for _, kind := range kinds() {
-			It(fmt.Sprintf("lands with If-None-Match and another ETag over an attribute write, in %s on %s", kind.name, r), func(ctx SpecContext) {
+			It(fmt.Sprintf("lands with If-None-Match and another ETag over an attribute write, in %s on %s", kind.name, r), cephtest.On(r), func(ctx SpecContext) {
 				open(ctx, r)
 				kind.seed(ctx)
-				atHeadWrites(func(attempt int) {
-					if attempt == 1 {
-						Expect(touchers()[0].do(ctx)).To(Succeed())
-					}
+				atHeadWrite(1, func() {
+					Expect(touchers()[0].do(ctx)).To(Succeed())
 				})
 				Expect(put(ctx, key, "tag-w", newBody, op.PutParams{IfNoneMatch: md5hex("other")})).To(Succeed())
-				ac.set(nil)
 				settle(s)
 				Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(newBody)))
 				intact(ctx)
@@ -1143,85 +1048,60 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 		}
 		for _, kind := range kinds()[:2] {
 			for _, match := range []string{"*", md5hex(oldBody)} {
-				It(fmt.Sprintf("judges If-Match %s again when a delete follows what refused the write, in %s on %s", match, kind.name, r), func(ctx SpecContext) {
+				It(fmt.Sprintf("judges If-Match %s again when a delete follows what refused the write, in %s on %s", match, kind.name, r), cephtest.On(r), func(ctx SpecContext) {
 					open(ctx, r)
 					kind.seed(ctx)
-					send := false
-					ac.set(func(o *radosclient.WriteOp, sendOp sendFunc) (uint64, error) {
-						if send || !storesHead(o) {
-							return sendOp()
-						}
-						send = true
+					c.On(headWrites).Before(just(func() {
 						Expect(touchers()[0].do(ctx)).To(Succeed())
-						ver, err := sendOp()
-						Expect(err).To(MatchError(radosclient.ErrCanceled))
+					})).After(func(_ context.Context, o cephtap.Op) {
+						Expect(o.Err).To(MatchError(radosclient.ErrCanceled))
 						Expect(touchers()[len(touchers())-1].do(ctx)).To(Succeed())
-						return ver, err
-					})
+					}).Send()
 					Expect(put(ctx, key, "tag-w", newBody, op.PutParams{IfMatch: match})).To(MatchError(op.ErrNoSuchKey))
-					ac.set(nil)
 					settle(s)
-					Expect(c.Object(testDataPool, "", putBucketID+"_k")).To(BeNil(), "the deleted object stays deleted")
+					Expect(c.Object(testDataPool, "", headOID)).To(BeNil(), "the deleted object stays deleted")
 					Expect(orphans(ctx)).To(BeEmpty(), "the refused write's data is freed")
 				})
 			}
 		}
-		It(fmt.Sprintf("keeps its tails when it finds the head it created itself where a delete left none, on %s", r), func(ctx SpecContext) {
+		It(fmt.Sprintf("keeps its tails when it finds the head it created itself where a delete left none, on %s", r), cephtest.On(r), func(ctx SpecContext) {
 			open(ctx, r)
 			kinds()[0].seed(ctx)
-			h := &headWritesOf{fn: func(int) {}}
-			ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-				before := h.n.Load()
-				ver, err := h.around(o, send)
-				if before == h.n.Load() {
-					return ver, err
-				}
-				switch h.n.Load() {
-				case 1:
-					Expect(err).To(MatchError(radosclient.ErrExists))
-					h.busy.Store(true)
-					Expect(touchers()[len(touchers())-1].do(ctx)).To(Succeed())
-					h.busy.Store(false)
-				case 2:
-					Expect(err).NotTo(HaveOccurred(), "the guarded pass creates the head")
-					return send()
-				}
-				return ver, err
-			})
+			c.On(headWrites).After(func(_ context.Context, o cephtap.Op) {
+				Expect(o.Err).To(MatchError(radosclient.ErrExists))
+				Expect(touchers()[len(touchers())-1].do(ctx)).To(Succeed())
+			}).Send()
+			c.On(headWrites).After(func(_ context.Context, o cephtap.Op) {
+				Expect(o.Err).NotTo(HaveOccurred(), "the guarded pass creates the head")
+			}).SendTwice()
 			Expect(put(ctx, key, "tag-w", newBody, op.PutParams{})).To(MatchError(op.ErrRequestTimedOut))
-			ac.set(nil)
 			settle(s)
 			Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(newBody)))
 			Expect(chainOIDs(allGCEntries(c))).NotTo(ContainElement(BeElementOf(manifestOIDs(stat(ctx)))), "a tail the head names")
 		})
-		It(fmt.Sprintf("lands on the OLH head without data another gateway's version made where a delete left none, on %s", r), func(ctx SpecContext) {
+		It(fmt.Sprintf("lands on the OLH head without data another gateway's version made where a delete left none, on %s", r), cephtest.On(r), func(ctx SpecContext) {
 			open(ctx, r)
 			kinds()[1].seed(ctx)
 			enabled := *rec
 			enabled.Info.Flags &^= meta.BucketVersionsSuspended
-			h := afterHeadWrite(1, func() { Expect(touchers()[len(touchers())-1].do(ctx)).To(Succeed()) })
-			h.fn = func(attempt int) {
-				if attempt == 2 {
-					_, err := s.PutObject(ctx, &enabled, meta.ObjKey{Name: "k", Instance: "v9"}, strings.NewReader("nine"), op.PutParams{Attrs: attrs, Size: 4, Tag: "tag-v9"})
-					Expect(err).NotTo(HaveOccurred())
-				}
-			}
+			sent := c.Record(under("tag-w"))
+			c.On(headWrites).After(just(func() { Expect(touchers()[len(touchers())-1].do(ctx)).To(Succeed()) })).Send()
+			c.On(headWrites).Before(just(func() {
+				_, err := s.PutObject(ctx, &enabled, meta.ObjKey{Name: "k", Instance: "v9"}, strings.NewReader("nine"), op.PutParams{Attrs: attrs, Size: 4, Tag: "tag-v9"})
+				Expect(err).NotTo(HaveOccurred())
+			})).Send()
 			Expect(put(ctx, key, "tag-w", newBody, op.PutParams{})).To(Succeed())
-			ac.set(nil)
 			settle(s)
-			Expect(int(h.n.Load())).To(Equal(3), "head writes sent")
+			Expect(sent.Ops()).To(HaveLen(3), "head writes sent")
 			Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(newBody)))
 			intact(ctx)
 		})
-		It(fmt.Sprintf("waits once for other writers' modifications, however often its head write is refused, on %s", r), func(ctx SpecContext) {
+		It(fmt.Sprintf("waits once for other writers' modifications, however often its head write is refused, on %s", r), cephtest.On(r), func(ctx SpecContext) {
 			open(ctx, r)
 			kinds()[2].seed(ctx)
 			waits := 0
 			driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error { waits++; return nil })
-			atHeadWrites(func(attempt int) {
-				if attempt > 5 {
-					return
-				}
+			atHeadWrites(5, func(int) {
 				st, err := s.ReadOLHHeadForTest(ctx, rec, key)
 				Expect(err).NotTo(HaveOccurred())
 				_, _, err = s.OLHInitModificationForTest(ctx, st, nil)
@@ -1230,7 +1110,6 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 				Expect(err).NotTo(HaveOccurred())
 			})
 			Expect(put(ctx, key, "tag-w", newBody, op.PutParams{IfMatch: "*"})).To(Succeed())
-			ac.set(nil)
 			settle(s)
 			Expect(waits).To(Equal(driver.OLHCondBackoffs), "backoffs in all")
 			Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(newBody)))
@@ -1243,19 +1122,15 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 				write := w.prepare(ctx)
 				if at == 0 {
 					Expect(t.do(ctx)).To(Succeed())
+				} else {
+					atHeadWrite(at, func() { Expect(t.do(ctx)).To(Succeed()) })
 				}
-				atHeadWrites(func(attempt int) {
-					if attempt == at {
-						Expect(t.do(ctx)).To(Succeed())
-					}
-				})
 				Expect(write(ctx)).To(Succeed())
-				ac.set(nil)
 				settle(s)
 				return driver.CachedBucketStatsForTest(s, rec)
 			}
 			got := counted(first(w))
-			setUp()
+			setUp(ctx)
 			open(ctx, s.Release())
 			kind.seed(ctx)
 			Expect(got).To(Equal(counted(0)))
@@ -1296,9 +1171,8 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 		c.ResetCounters()
 		Expect(write(ctx)).To(Succeed())
 		settle(s)
-		head := putBucketID + "_k"
 		got := ops{
-			c.Writes(testDataPool, "", head), c.Reads(testDataPool, "", head),
+			c.Writes(testDataPool, "", headOID), c.Reads(testDataPool, "", headOID),
 			c.Writes(rookIndexPool, "", shard), c.Reads(rookIndexPool, "", shard),
 		}
 		Expect(got).To(Equal(unrefused()[kind.name][w.name]))
@@ -1306,7 +1180,7 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 
 	for _, r := range releases() {
 		for _, kind := range kinds() {
-			It(fmt.Sprintf("keeps an attribute write refused by a data write refused, in %s on %s", kind.name, r), func(ctx SpecContext) {
+			It(fmt.Sprintf("keeps an attribute write refused by a data write refused, in %s on %s", kind.name, r), cephtest.On(r), func(ctx SpecContext) {
 				open(ctx, r)
 				kind.seed(ctx)
 				st := stat(ctx)
@@ -1316,7 +1190,7 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 				Expect(stat(ctx).Attrs).NotTo(HaveKey(tags.Attr))
 				intact(ctx)
 			})
-			It(fmt.Sprintf("answers If-None-Match * on a key another write creates 412, in %s on %s", kind.name, r), func(ctx SpecContext) {
+			It(fmt.Sprintf("answers If-None-Match * on a key another write creates 412, in %s on %s", kind.name, r), cephtest.On(r), func(ctx SpecContext) {
 				open(ctx, r)
 				kind.seed(ctx)
 				Expect(touchers()[len(touchers())-1].do(ctx)).To(Succeed(), "the key is empty")
@@ -1325,29 +1199,23 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 					Expect(err).NotTo(HaveOccurred())
 				}
 				settle(s)
-				atHeadWrites(func(attempt int) {
-					if attempt == 1 {
-						mustPut(ctx, key, "tag-other", "another write's")
-						Expect(touchers()[0].do(ctx)).To(Succeed(), "an attribute write moves the tag too")
-					}
+				atHeadWrite(1, func() {
+					mustPut(ctx, key, "tag-other", "another write's")
+					Expect(touchers()[0].do(ctx)).To(Succeed(), "an attribute write moves the tag too")
 				})
 				Expect(put(ctx, key, "tag-w", newBody, op.PutParams{IfNoneMatch: "*"})).To(MatchError(op.ErrPreconditionFailed))
-				ac.set(nil)
 				settle(s)
 				Expect(stored(ctx)).To(Equal("another write's"))
 				intact(ctx)
 			})
 			for _, t := range touchers() {
-				It(fmt.Sprintf("judges If-Match with an ETag again on the head %s leaves, in %s on %s", t.name, kind.name, r), func(ctx SpecContext) {
+				It(fmt.Sprintf("judges If-Match with an ETag again on the head %s leaves, in %s on %s", t.name, kind.name, r), cephtest.On(r), func(ctx SpecContext) {
 					open(ctx, r)
 					kind.seed(ctx)
-					atHeadWrites(func(attempt int) {
-						if attempt == 1 {
-							Expect(t.do(ctx)).To(Succeed())
-						}
+					atHeadWrite(1, func() {
+						Expect(t.do(ctx)).To(Succeed())
 					})
 					err := put(ctx, key, "tag-w", newBody, op.PutParams{IfMatch: md5hex(oldBody)})
-					ac.set(nil)
 					settle(s)
 					if t.name == "a DeleteObject" || t.name == "a cloud restore" {
 						Expect(err).To(Or(MatchError(op.ErrNoSuchKey), MatchError(op.ErrPreconditionFailed)))
@@ -1358,16 +1226,13 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 					intact(ctx)
 				})
 			}
-			It(fmt.Sprintf("answers If-Match with an ETag 409 when another write's data is there, in %s on %s", kind.name, r), func(ctx SpecContext) {
+			It(fmt.Sprintf("answers If-Match with an ETag 409 when another write's data is there, in %s on %s", kind.name, r), cephtest.On(r), func(ctx SpecContext) {
 				open(ctx, r)
 				kind.seed(ctx)
-				atHeadWrites(func(attempt int) {
-					if attempt == 1 {
-						mustPut(ctx, key, "tag-other", "another write's")
-					}
+				atHeadWrite(1, func() {
+					mustPut(ctx, key, "tag-other", "another write's")
 				})
 				Expect(put(ctx, key, "tag-w", newBody, op.PutParams{IfMatch: md5hex(oldBody)})).To(MatchError(op.ErrConcurrentModification))
-				ac.set(nil)
 				settle(s)
 				Expect(stored(ctx)).To(Equal("another write's"))
 				intact(ctx)
@@ -1380,28 +1245,25 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 	// that takes the other's for the old object, whose bytes and so ETag were
 	// the same, queues the parts for the GC under its own head.
 	for _, r := range releases() {
-		It(fmt.Sprintf("leaves the head another completion of its upload wrote, on %s", r), func(ctx SpecContext) {
+		It(fmt.Sprintf("leaves the head another completion of its upload wrote, on %s", r), cephtest.On(r), func(ctx SpecContext) {
 			open(ctx, r)
 			kinds()[0].seed(ctx)
 			w := writers()[len(writers())-1]
 			Expect(w.prepare(ctx)(ctx)).To(Succeed(), "the old object, of the same bytes")
 			settle(s)
 			again := w.prepare(ctx)
-			h := &headWritesOf{fn: func(int) {}}
-			ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-				if before := h.n.Load(); before == 1 {
-					x := c.Object(testDataPool, "", putBucketID+"_k").Xattrs
+			c.On(headWrites).Skip(1).Before(func(_ context.Context, o cephtap.Op) {
+				c.Edit(testDataPool, "", headOID, func(head *cephstate.Object) {
+					x := head.Xattrs
 					for _, st := range o.Steps() {
 						if set, ok := st.(*radosclient.SetXattrStep); ok && set.Name == meta.AttrManifest {
 							x[meta.AttrManifest] = set.Value
 							x[meta.AttrIDTag], x[meta.AttrTailTag] = []byte("other\x00"), []byte("other\x00")
 						}
 					}
-				}
-				return h.around(o, send)
-			})
+				})
+			}).Send()
 			Expect(again(ctx)).To(Succeed())
-			ac.set(nil)
 			settle(s)
 			st := stat(ctx)
 			Expect(st.WriteTag).To(Equal("other\x00"), "the other completion's head")
@@ -1413,33 +1275,27 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 	// A Tentacle radosgw's bucket log has no tail tag.
 	for _, missing := range [][]string{{meta.AttrTailTag}, {meta.AttrETag}} {
 		for _, r := range releases() {
-			It(fmt.Sprintf("tells a head without %s by the rest, on %s", strings.Join(missing, " and "), r), func(ctx SpecContext) {
+			It(fmt.Sprintf("tells a head without %s by the rest, on %s", strings.Join(missing, " and "), r), cephtest.On(r), func(ctx SpecContext) {
 				open(ctx, r)
 				kinds()[0].seed(ctx)
 				for _, name := range missing {
-					delete(c.Object(testDataPool, "", putBucketID+"_k").Xattrs, name)
+					without(name)
 				}
-				atHeadWrites(func(attempt int) {
-					if attempt == 2 {
-						Expect(touchers()[0].do(ctx)).To(Succeed())
-					}
+				atHeadWrite(2, func() {
+					Expect(touchers()[0].do(ctx)).To(Succeed())
 				})
 				Expect(put(ctx, key, "tag-w", newBody, op.PutParams{})).To(Succeed())
-				ac.set(nil)
 				settle(s)
 				Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(newBody)))
 				intact(ctx)
 
 				for _, name := range missing {
-					delete(c.Object(testDataPool, "", putBucketID+"_k").Xattrs, name)
+					without(name)
 				}
-				atHeadWrites(func(attempt int) {
-					if attempt == 2 {
-						mustPut(ctx, key, "tag-other", "another write's")
-					}
+				atHeadWrite(2, func() {
+					mustPut(ctx, key, "tag-other", "another write's")
 				})
 				Expect(put(ctx, key, "tag-x", oldBody, op.PutParams{})).To(Succeed())
-				ac.set(nil)
 				settle(s)
 				Expect(stored(ctx)).To(Equal("another write's"), "another write is still told")
 			})
@@ -1448,10 +1304,11 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 
 	for _, r := range releases() {
 		for _, kind := range kinds()[:2] {
-			It(fmt.Sprintf("leaves the data another write stores on the key a delete emptied, in %s on %s", kind.name, r), func(ctx SpecContext) {
+			It(fmt.Sprintf("leaves the data another write stores on the key a delete emptied, in %s on %s", kind.name, r), cephtest.On(r), func(ctx SpecContext) {
 				open(ctx, r)
 				kind.seed(ctx)
-				h := atHeadWrites(func(attempt int) {
+				sent := c.Record(under("tag-w"))
+				atHeadWrites(3, func(attempt int) {
 					switch attempt {
 					case 2:
 						Expect(touchers()[len(touchers())-1].do(ctx)).To(Succeed())
@@ -1460,24 +1317,20 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 					}
 				})
 				Expect(put(ctx, key, "tag-w", newBody, op.PutParams{})).To(Succeed())
-				ac.set(nil)
 				settle(s)
-				Expect(int(h.n.Load())).To(Equal(3), "head writes sent")
+				Expect(sent.Ops()).To(HaveLen(3), "head writes sent")
 				Expect(stored(ctx)).To(Equal("another write's"))
 				intact(ctx)
 				Expect(orphans(ctx)).To(BeEmpty(), "data nothing names")
 			})
-			It(fmt.Sprintf("is listed over the same bytes written again after a delete, in %s on %s", kind.name, r), func(ctx SpecContext) {
+			It(fmt.Sprintf("is listed over the same bytes written again after a delete, in %s on %s", kind.name, r), cephtest.On(r), func(ctx SpecContext) {
 				open(ctx, r)
 				kind.seed(ctx)
-				atHeadWrites(func(attempt int) {
-					if attempt == 2 {
-						Expect(touchers()[len(touchers())-1].do(ctx)).To(Succeed())
-						mustPut(ctx, key, "tag-again", oldBody)
-					}
+				atHeadWrite(2, func() {
+					Expect(touchers()[len(touchers())-1].do(ctx)).To(Succeed())
+					mustPut(ctx, key, "tag-again", oldBody)
 				})
 				Expect(put(ctx, key, "tag-w", newBody, op.PutParams{})).To(Succeed())
-				ac.set(nil)
 				settle(s)
 				Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(newBody)))
 				intact(ctx)
@@ -1485,49 +1338,40 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 		}
 	}
 
-	It("tells another short object of the same size on a head without an ETag", func(ctx SpecContext) {
+	It("tells another short object of the same size on a head without an ETag", cephtest.On(denc.Squid), func(ctx SpecContext) {
 		open(ctx, denc.Squid)
 		mustPut(ctx, key, "tag-old", "short one")
-		delete(c.Object(testDataPool, "", putBucketID+"_k").Xattrs, meta.AttrETag)
-		atHeadWrites(func(attempt int) {
-			if attempt == 2 {
-				mustPut(ctx, key, "tag-other", "short two")
-				delete(c.Object(testDataPool, "", putBucketID+"_k").Xattrs, meta.AttrETag)
-			}
+		without(meta.AttrETag)
+		atHeadWrite(2, func() {
+			mustPut(ctx, key, "tag-other", "short two")
+			without(meta.AttrETag)
 		})
 		Expect(put(ctx, key, "tag-w", newBody, op.PutParams{})).To(Succeed())
-		ac.set(nil)
 		settle(s)
 		Expect(stored(ctx)).To(Equal("short two"))
 	})
 
-	It("lands after another write of the same bytes, as if it had read that write's head", func(ctx SpecContext) {
+	It("lands after another write of the same bytes, as if it had read that write's head", cephtest.On(denc.Squid), func(ctx SpecContext) {
 		open(ctx, denc.Squid)
 		kinds()[0].seed(ctx)
-		atHeadWrites(func(attempt int) {
-			if attempt == 2 {
-				mustPut(ctx, key, "tag-again", oldBody)
-			}
+		atHeadWrite(2, func() {
+			mustPut(ctx, key, "tag-again", oldBody)
 		})
 		Expect(put(ctx, key, "tag-w", newBody, op.PutParams{})).To(Succeed())
-		ac.set(nil)
 		settle(s)
 		Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(newBody)))
 		intact(ctx)
 		Expect(orphans(ctx)).To(BeEmpty(), "the other write's tails are queued for the GC")
 	})
 
-	It("logs its retried entry as a plain write once the OLH it first met is gone", func(ctx SpecContext) {
+	It("logs its retried entry as a plain write once the OLH it first met is gone", cephtest.On(denc.Squid), func(ctx SpecContext) {
 		open(ctx, denc.Squid)
 		kinds()[1].seed(ctx)
 		Expect(touchers()[5].do(ctx)).To(Succeed(), "the plain object becomes an OLH head")
-		atHeadWrites(func(attempt int) {
-			if attempt == 2 {
-				c.Remove(testDataPool, "", putBucketID+"_k")
-			}
+		atHeadWrite(2, func() {
+			c.Remove(testDataPool, "", headOID)
 		})
 		Expect(put(ctx, key, "tag-w", newBody, op.PutParams{})).To(Succeed())
-		ac.set(nil)
 		settle(s)
 		var flags []uint16
 		for _, w := range c.WritesTo(rookIndexPool, "", shard) {
@@ -1543,47 +1387,10 @@ var _ = Describe("an overwrite whose compare is refused", func() {
 	})
 })
 
-// manifestOIDs is the oids of the stripes st's manifest names, its head left
-// out.
-func manifestOIDs(st *op.ObjectState) []string {
-	GinkgoHelper()
-	if st.Manifest == nil {
-		return nil
-	}
-	var out []string
-	it, err := st.Manifest.Seek(0)
-	Expect(err).NotTo(HaveOccurred())
-	for !it.Done() {
-		if obj, _, inHead := it.Location(); !inHead {
-			out = append(out, meta.Stripe{Obj: obj}.OID())
-		}
-		Expect(it.Next()).To(Succeed())
-	}
-	return out
-}
-
 // storesHead reports whether o stores a head: only a head write sets a manifest.
 func storesHead(o *radosclient.WriteOp) bool {
 	return slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
 		x, ok := st.(*radosclient.SetXattrStep)
 		return ok && x.Name == meta.AttrManifest
-	})
-}
-
-// completionOf is the index completion o carries, if it carries one.
-func completionOf(o *radosclient.WriteOp) (rgwcls.CompleteOp, bool) {
-	for _, st := range o.Steps() {
-		if x, ok := st.(*radosclient.ExecStep); ok && x.Method == "bucket_complete_op" {
-			return rgwcls.DecodeCompleteOp(denc.NewDecoder(x.In)), true
-		}
-	}
-	return rgwcls.CompleteOp{}, false
-}
-
-// gatedRead reports whether o reads a head.
-func gatedRead(o *radosclient.ReadOp) bool {
-	return slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
-		_, ok := st.(*radosclient.GetXattrsStep)
-		return ok
 	})
 }

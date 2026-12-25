@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -14,23 +16,24 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // This pins docs/differences.md, "OLH epochs differ by OSD release": every
 // link and unlink an S3 request makes sends epoch 0, as radosgw does for a
 // requester that is not a system user, so the class takes the name's next
 // epoch.
-var _ = Describe("the OLH epoch an S3 request sends", func() {
+var _ = Describe("the OLH epoch an S3 request sends", cephtest.CheckCluster, func() {
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		s     *driver.Store
 		rec   *op.BucketRecord
 		shard string
 	)
 	BeforeEach(func(ctx SpecContext) {
-		c = newPutCluster()
-		s = openPutStore(ctx, c, denc.Squid, nil, time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC))
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC))
 		rec = testBucket(putBucketID, 11)
 		rec.Info.Flags |= meta.BucketVersioned
 		seedShards(c, rec)

@@ -1,6 +1,9 @@
+//go:build integration
+
 package driver_test
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
@@ -26,45 +29,45 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/tags"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // A version whose attrs were written after it was linked, and one whose data
 // was written again since it was listed, over one key k of a bucket ever
 // versioned: the lifecycle acts on the first and leaves the second.
-var _ = Describe("the lifecycle pass on a version written since it was linked", func() {
+var _ = Describe("the lifecycle pass on a version written since it was linked", cephtest.CheckCluster, func() {
 	const suspended = meta.BucketVersioned | meta.BucketVersionsSuspended
 	for _, r := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe(fmt.Sprintf("on %s", r), func() {
+		Describe(fmt.Sprintf("on %s", r), cephtest.On(r), func() {
 			var (
-				c     *fakerados.Cluster
+				c     *site
 				clk   *specClock
-				hooks *writeHooks
 				s     *driver.Store // the gateway whose worker runs
 				other *driver.Store // the gateway the clients write through
 				h     *driver.LCHarness
 				alice op.Identity
 			)
+			// The spec's clock starts at the hosts' time: the class stamps a
+			// pending op by the OSD's, and tells the age of one the spec stages by
+			// it.
 			BeforeEach(func(ctx SpecContext) {
-				c = newPutCluster()
+				c = newPutSite(ctx)
 				editRoot(c, meta.PeriodOID("period-ceph-objectstore", 1), meta.DecodePeriod, func(p *meta.Period) {
 					p.PeriodConfig.BucketQuota = meta.Quota{MaxSize: -1, MaxObjects: -1}
 				})
-				clk = &specClock{t: time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)}
-				c.SetClock(clk.Now)
-				hooks = &writeHooks{}
-				ac := &aroundCluster{Cluster: c}
-				ac.set(hooks.around)
+				clk = &specClock{t: time.Now().UTC().Truncate(time.Second)}
 				kv := map[string]string{
 					"rgw_lc_debug_interval": "10", "rgw_lc_max_objs": "1", "rgw_lc_max_wp_worker": "1", "rgw_cache_enabled": "false",
+					// A listing reads every shard, and k is in one.
+					"rgw_override_bucket_index_max_shards": "1",
 				}
 				var err error
-				s, err = driver.Open(ctx, c, conf(kv), driver.Options{Release: &r})
+				s, err = openOn(ctx, c, kv, driver.Options{Release: &r})
 				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(s.Close)
-				other, err = driver.Open(ctx, ac, conf(kv), driver.Options{Release: &r})
+				other, err = openOn(ctx, c, kv, driver.Options{Release: &r})
 				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(other.Close)
 				for _, st := range []*driver.Store{s, other} {
 					driver.SetClock(st, clk.Now)
 					driver.SetCondSleepForTest(st, func(context.Context, time.Duration) error { return nil })
@@ -73,6 +76,13 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 				u := meta.NewUserInfo()
 				u.UserID, u.DisplayName = meta.UserID{ID: "alice"}, "Alice"
 				alice = op.Identity{User: &u, Owner: initiator, OpMask: op.OpTypeAll}
+			})
+			// A listing sends its suggestions to the index past its end.
+			AfterEach(func() {
+				for _, st := range []*driver.Store{s, other} {
+					settle(st)
+					settleSuggestions(st)
+				}
 			})
 			record := func(ctx context.Context) *op.BucketRecord {
 				GinkgoHelper()
@@ -130,16 +140,54 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 			tagged := func(v string) map[string][]byte {
 				return map[string][]byte{tags.Attr: encode(tags.Set{Tags: []tags.Tag{{Key: "keep", Value: v}}})}
 			}
+			// olhHead is the oid of k's OLH head, and shard the index shard of k.
+			olhHead := func(ctx context.Context) string { return record(ctx).Info.Bucket.Marker + "_k" }
+			shard := func(ctx context.Context) string { return indexShardOID(record(ctx), "k") }
+			// setHead has edit change k's OLH head past the gateways, its mtime
+			// kept unless edit sets it.
+			setHead := func(ctx context.Context, edit func(o *cephstate.Object)) {
+				GinkgoHelper()
+				c.Edit(testDataPool, "", olhHead(ctx), edit)
+			}
 			// drift is a radosgw gateway's removal of a pending attr from k's
 			// OLH head, which stamps the head with its clock's time.
 			drift := func(ctx context.Context) {
 				GinkgoHelper()
-				pool, err := c.Pool(ctx, testDataPool, "")
-				Expect(err).NotTo(HaveOccurred())
-				w := radosclient.NewWriteOp()
-				w.RmXattr(meta.AttrOLHPendingPrefix + "00000000000000000radosgwpending")
-				_, err = pool.Write(ctx, record(ctx).Info.Bucket.Marker+"_k", w, radosclient.OpFlagNone)
-				Expect(err).NotTo(HaveOccurred())
+				c.Apply(testDataPool, "", olhHead(ctx), func(w *radosclient.WriteOp, _ denc.Release) {
+					w.RmXattr(meta.AttrOLHPendingPrefix + "00000000000000000radosgwpending")
+					w.SetMtime(clk.Now())
+				})
+			}
+			// diedAfterInit leaves on k's head, which has no OLH, what a write of a
+			// radosgw gateway that dies after its OLH init leaves there: a pending
+			// attr, an olh.info that names the head itself, an empty olh.ver and new
+			// tags, one of them the write tag
+			// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7799-L7910 at v19.2.7,
+			// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8462-L8573 at v20.2.4).
+			diedAfterInit := func(ctx context.Context) {
+				GinkgoHelper()
+				at := clk.Now()
+				self := meta.OLHInfo{Target: meta.Obj{Bucket: record(ctx).Info.Bucket, Key: version("")}}
+				setHead(ctx, func(o *cephstate.Object) {
+					Expect(o.Xattrs).To(HaveKey(meta.AttrIDTag))
+					Expect(o.Xattrs).NotTo(HaveKey(meta.AttrOLHIDTag), "the head has an OLH")
+					maps.Copy(o.Xattrs, map[string][]byte{
+						meta.AttrIDTag: []byte(meta.NewOLHTag()), meta.AttrOLHIDTag: []byte(meta.NewOLHTag()),
+						meta.AttrOLHInfo: encodeAt(self, r), meta.AttrOLHVer: {},
+						meta.AttrOLHPendingPrefix + meta.NewOLHOpTag(at): encodeAt(meta.OLHPendingInfo{Time: at}, r),
+					})
+				})
+			}
+			// asRadosgw takes the pending attrs off k's OLH head, if it has any: a
+			// radosgw gateway's head write carries none.
+			asRadosgw := func(ctx context.Context) {
+				GinkgoHelper()
+				pending := func(n string, _ []byte) bool { return strings.HasPrefix(n, meta.AttrOLHPendingPrefix) }
+				o := c.Object(testDataPool, "", olhHead(ctx))
+				if o == nil || !slices.ContainsFunc(slices.Collect(maps.Keys(o.Xattrs)), func(n string) bool { return pending(n, nil) }) {
+					return
+				}
+				setHead(ctx, func(o *cephstate.Object) { maps.DeleteFunc(o.Xattrs, pending) })
 			}
 			list := func(ctx context.Context) []op.ObjectEntry {
 				GinkgoHelper()
@@ -147,6 +195,7 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 				settle(other)
 				res, err := other.ListObjects(ctx, record(ctx), op.ListObjectsParams{MaxKeys: 1000, ListVersions: true})
 				Expect(err).NotTo(HaveOccurred())
+				settleSuggestions(other)
 				return res.Entries
 			}
 			// versions is k's versions as listed, newest first: each one's
@@ -233,18 +282,24 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 			editEntries := func(ctx context.Context, edit func(idx string, en *rgwcls.DirEntry)) {
 				GinkgoHelper()
 				settle(other)
-				shard := c.Object(rookIndexPool, "", indexShardOID(record(ctx), "k"))
-				for idx, v := range shard.Omap {
+				encoded := func(en rgwcls.DirEntry) []byte {
+					e := denc.NewEncoder()
+					en.Encode(e, r)
+					return e.Bytes()
+				}
+				oid := shard(ctx)
+				for idx, v := range c.Object(rookIndexPool, "", oid).Omap {
 					if strings.Contains(idx, "1001_") {
 						continue
 					}
 					d := denc.NewDecoder(v)
 					en := rgwcls.DecodeDirEntry(d)
 					Expect(d.Err()).NotTo(HaveOccurred())
+					was := encoded(en)
 					edit(idx, &en)
-					e := denc.NewEncoder()
-					en.Encode(e, r)
-					shard.Omap[idx] = e.Bytes()
+					if !bytes.Equal(encoded(en), was) {
+						c.PutEntry(rookIndexPool, "", oid, idx, en)
+					}
 				}
 			}
 			// upload uploads the one part of an upload of k's version instance
@@ -510,28 +565,23 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 						Entry("a completion of the same parts", byUpload),
 					)
 					for _, w := range []struct {
-						name  string
-						match func(*radosclient.WriteOp) bool
+						name   string
+						before string // the class method whose write is held back
 					}{
-						{"head written and its index completion still to come", func(w *radosclient.WriteOp) bool { return callsMethod(w.Steps(), "bucket_complete_op") }},
-						{"index completion made and its link still to come", func(w *radosclient.WriteOp) bool { return callsMethod(w.Steps(), "bucket_link_olh") }},
+						{"head written and its index completion still to come", "bucket_complete_op"},
+						{"index completion made and its link still to come", "bucket_link_olh"},
 					} {
 						DescribeTable("the write's "+w.name, func(ctx SpecContext, wr writer, byRadosgw bool) {
 							again := start(ctx, wr)
 							wrote := clk.Now()
-							ran := false
-							hooks.add(&writeHook{match: w.match, n: 1, before: true, fn: func() {
-								defer GinkgoRecover()
-								ran = true
-								// radosgw's head write carries no pending attr.
-								if o := c.Object(testDataPool, "", record(ctx).Info.Bucket.Marker+"_k"); byRadosgw {
-									maps.DeleteFunc(o.Xattrs, func(n string, _ []byte) bool { return strings.HasPrefix(n, meta.AttrOLHPendingPrefix) })
+							c.On(cephtap.Writes, cephtap.Calls(w.before)).Before(func(context.Context, cephtap.Op) {
+								if byRadosgw {
+									asRadosgw(ctx)
 								}
 								h.Pass(ctx)
 								settle(s)
-							}})
+							}).Send()
 							again(ctx)
-							Expect(ran).To(BeTrue())
 							rewritten(ctx, wrote)
 						},
 							Entry("a radosgw gateway's put", byPut, true),
@@ -663,32 +713,27 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 			// has, so a pass that runs meanwhile, or acts long after on what it
 			// listed before, may remove none of it.
 			Describe("keeps a write the listing did not show", func() {
-				type window struct {
-					name  string
-					match func(*radosclient.WriteOp) bool
-				}
+				// A window is just before the write of the class method before.
+				type window struct{ name, before string }
 				windows := func() []window {
 					return []window{
-						{"before its index completion", func(w *radosclient.WriteOp) bool { return callsMethod(w.Steps(), "bucket_complete_op") }},
-						{"before its link", func(w *radosclient.WriteOp) bool { return callsMethod(w.Steps(), "bucket_link_olh") }},
+						{"before its index completion", "bucket_complete_op"},
+						{"before its link", "bucket_link_olh"},
 					}
 				}
 				// during runs do once, at w of write, which byRadosgw makes a
-				// radosgw gateway's, whose head write carries no pending attr.
+				// radosgw gateway's.
 				during := func(ctx context.Context, w window, byRadosgw bool, write, do func()) {
 					GinkgoHelper()
-					ran := false
-					hooks.add(&writeHook{match: w.match, n: 1, before: true, fn: func() {
-						defer GinkgoRecover()
-						ran = true
-						if o := c.Object(testDataPool, "", record(ctx).Info.Bucket.Marker+"_k"); byRadosgw && o != nil {
-							maps.DeleteFunc(o.Xattrs, func(n string, _ []byte) bool { return strings.HasPrefix(n, meta.AttrOLHPendingPrefix) })
+					held := c.On(cephtap.Writes, cephtap.Calls(w.before)).Before(func(context.Context, cephtap.Op) {
+						if byRadosgw {
+							asRadosgw(ctx)
 						}
 						do()
 						settle(s)
-					}})
+					}).Send()
 					write()
-					Expect(ran).To(BeTrue())
+					Expect(held.Hits()).To(Equal(1))
 				}
 				kept := func(ctx context.Context, instance, data string) {
 					GinkgoHelper()
@@ -791,7 +836,7 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 						was := stat(ctx, "").Mtime
 						clk.Advance(lcDay)
 						during(ctx, w, true, func() { put(ctx, "", nil) }, func() {
-							c.Object(testDataPool, "", record(ctx).Info.Bucket.Marker+"_k").Mtime = was
+							setHead(ctx, func(o *cephstate.Object) { o.Mtime = was })
 							h.Pass(ctx)
 						})
 						kept(ctx, "", "v")
@@ -807,9 +852,7 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 					clk.Advance(lcDay)
 					ran := at(driver.LCStepDecided, func(ctx context.Context) {
 						during(ctx, windows()[0], false, func() { put(ctx, "", nil) }, func() {
-							init := newRGWWriter(c, s, record(ctx), r, "v2")
-							init.ReadHead(ctx)
-							Expect(init.Init(ctx)).To(BeTrue())
+							diedAfterInit(ctx)
 							h.SetHook(nil)
 							h.Pass(ctx)
 						})
@@ -818,7 +861,6 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 					Expect(*ran).To(BeTrue())
 					kept(ctx, "", "v")
 				})
-
 				for _, late := range []time.Duration{time.Minute, 2 * time.Hour} {
 					// The key's first null write after its removal starts its
 					// epochs again.
@@ -878,7 +920,7 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 					put(ctx, "v1", nil)
 					clk.Advance(lcDay)
 					during(ctx, windows()[1], true, func() { put(ctx, "", nil) }, func() {
-						delete(c.Object(testDataPool, "", record(ctx).Info.Bucket.Marker+"_k").Xattrs, meta.AttrETag)
+						setHead(ctx, func(o *cephstate.Object) { delete(o.Xattrs, meta.AttrETag) })
 						h.Pass(ctx)
 					})
 					kept(ctx, "", "v")
@@ -888,7 +930,7 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 					create(ctx, suspended, expireRule("expire", ""))
 					put(ctx, "", nil)
 					newRGWWriter(c, other, record(ctx), r, "").Prepare(ctx)
-					c.Object(testDataPool, "", record(ctx).Info.Bucket.Marker+"_k").Mtime = clk.Now().Add(-30 * lcDay)
+					setHead(ctx, func(o *cephstate.Object) { o.Mtime = clk.Now().Add(-30 * lcDay) })
 					pass(ctx)
 					kept(ctx, "", "v")
 				})
@@ -931,7 +973,7 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 						clk.Advance(lcDay)
 						pass(ctx)
 						Expect(versions(ctx)).To(Equal([]string{"DM*", "v1"}))
-						Expect(c.Object(testDataPool, "", record(ctx).Info.Bucket.Marker+"_k").Data).To(BeEmpty())
+						Expect(c.Object(testDataPool, "", olhHead(ctx)).Data).To(BeEmpty())
 					})
 				}
 			})
@@ -953,8 +995,10 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 					It("by "+sh.name+" on a version without an ETag", func(ctx SpecContext) {
 						setUp(ctx, sh, 0)
 						editEntries(ctx, func(_ string, en *rgwcls.DirEntry) { en.Meta.ETag = "" })
-						for _, o := range c.Objects(testDataPool, "") {
-							delete(o.Xattrs, meta.AttrETag)
+						for oid, o := range c.Objects(testDataPool, "") {
+							if _, ok := o.Xattrs[meta.AttrETag]; ok {
+								c.Edit(testDataPool, "", oid, func(o *cephstate.Object) { delete(o.Xattrs, meta.AttrETag) })
+							}
 						}
 						setAttrs(ctx, sh.target, note())
 						Expect(stat(ctx, sh.target).ETag).To(BeEmpty())
@@ -983,7 +1027,7 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 								was := indexShardOID(rec, "k")
 								rec.Info.Layout.Current.Gen++
 								seedShards(c, rec)
-								maps.Copy(c.Object(rookIndexPool, "", indexShardOID(rec, "k")).Omap, c.Object(rookIndexPool, "", was).Omap)
+								c.CopyShard(rookIndexPool, "", was, indexShardOID(rec, "k"))
 								Expect(other.PutBucketInfo(ctx, rec)).To(Succeed())
 								c.Remove(rookIndexPool, "", was)
 							})
@@ -1008,16 +1052,18 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 						setAttrs(ctx, puts[len(puts)-1], note())
 					}
 					clk.Advance(lcDay)
-					reads, shard := 0, indexShardOID(record(ctx), "k")
+					reads, before, decided, oid := 0, 0, 0, shard(ctx)
 					h.SetHook(func(_ context.Context, at driver.LCStep, _ meta.ObjKey) {
 						switch at {
 						case driver.LCStepDecided:
-							c.BeforeRead(rookIndexPool, "", shard, func() { reads++ })
+							decided++
+							before = c.Reads(rookIndexPool, "", oid)
 						case driver.LCStepReread:
-							c.BeforeRead(rookIndexPool, "", shard, nil)
+							reads += c.Reads(rookIndexPool, "", oid) - before
 						}
 					})
 					pass(ctx)
+					Expect(decided).To(Equal(1), "the versions acted on")
 					Expect(versions(ctx)[0]).To(Equal("DM*"))
 					Expect(reads).To(Equal(want))
 				},
@@ -1031,9 +1077,11 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 				create(ctx, meta.BucketVersioned, expireRule("expire", ""))
 				put(ctx, "v1", nil)
 				editEntries(ctx, func(_ string, en *rgwcls.DirEntry) { en.Tag = "" })
-				for _, o := range c.Objects(testDataPool, "") {
-					delete(o.Xattrs, meta.AttrIDTag)
-					o.Mtime = o.Mtime.Add(time.Minute)
+				for oid := range c.Objects(testDataPool, "") {
+					c.Edit(testDataPool, "", oid, func(o *cephstate.Object) {
+						delete(o.Xattrs, meta.AttrIDTag)
+						o.Mtime = o.Mtime.Add(time.Minute)
+					})
 				}
 				clk.Advance(lcDay)
 				pass(ctx)
@@ -1214,7 +1262,7 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 						putAt(ctx, "", "other", nil, time.Time{})
 						linkedEarly(ctx, "", &was)
 						if setBack {
-							c.Object(testDataPool, "", record(ctx).Info.Bucket.Marker+"_k").Mtime = was.Meta.Mtime
+							setHead(ctx, func(o *cephstate.Object) { o.Mtime = was.Meta.Mtime })
 						}
 						if edit != nil {
 							edit(ctx)
@@ -1246,7 +1294,7 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 									en.Tag = ""
 								}
 							})
-							delete(c.Object(testDataPool, "", record(ctx).Info.Bucket.Marker+"_k").Xattrs, meta.AttrIDTag)
+							setHead(ctx, func(o *cephstate.Object) { delete(o.Xattrs, meta.AttrIDTag) })
 							instanceEntry(ctx, "", func(en *rgwcls.DirEntry) {
 								en.PendingMap = opOf("other")
 								en.Tag, en.Meta.Mtime = "", en.Meta.Mtime.Add(-5*lcDay)
@@ -1254,10 +1302,8 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 						}, []string{"null*", "v2"}),
 					Entry("its head set back, its instance entry gone", true,
 						func(ctx context.Context) {
-							shard := c.Object(rookIndexPool, "", indexShardOID(record(ctx), "k"))
-							n := len(shard.Omap)
-							maps.DeleteFunc(shard.Omap, func(idx string, _ []byte) bool { return idx == "\x801000_k\x00i" })
-							Expect(shard.Omap).To(HaveLen(n - 1))
+							settle(other)
+							c.RemoveEntry(rookIndexPool, "", shard(ctx), "\x801000_k\x00i")
 						}, []string{"null*", "v2"}),
 				)
 
@@ -1277,7 +1323,9 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 					put(ctx, "v1", nil)
 					put(ctx, "v2", nil)
 					linkedEarly(ctx, "v2", nil)
-					c.Object(testDataPool, "", record(ctx).Info.Bucket.Marker+"_"+(meta.ObjKey{Name: "k", Instance: "v2"}).OID()).Mtime = time.Unix(0, 0)
+					// The OSD keeps the stored mtime when a write sets the epoch itself.
+					none := time.Unix(0, 1)
+					c.Edit(testDataPool, "", record(ctx).Info.Bucket.Marker+"_"+version("v2").OID(), func(o *cephstate.Object) { o.Mtime = none })
 					clk.Advance(5 * lcDay)
 					buf := gbytes.NewBuffer()
 					restore := driver.CaptureLog(buf)
@@ -1383,10 +1431,8 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 						})
 					}),
 					Entry("its instance entry gone", func(ctx context.Context) {
-						shard := c.Object(rookIndexPool, "", indexShardOID(record(ctx), "k"))
-						maps.DeleteFunc(shard.Omap, func(idx string, _ []byte) bool {
-							return strings.Contains(idx, "1000_") && strings.Contains(idx, "v1")
-						})
+						settle(other)
+						c.RemoveEntry(rookIndexPool, "", shard(ctx), rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "v1"}, false))
 					}),
 				)
 
@@ -1424,22 +1470,20 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 				create(ctx, suspended, expireRule("expire", ""))
 				put(ctx, "", nil)
 				put(ctx, "v1", nil)
-				settle(other)
-				shard := c.Object(rookIndexPool, "", indexShardOID(record(ctx), "k"))
-				kept := 0
-				for idx, v := range shard.Omap {
-					d := denc.NewDecoder(v)
-					en := rgwcls.DecodeDirEntry(d)
-					if !strings.Contains(idx, "1001_") && en.Key.Instance == "" && en.Flags&rgwcls.FlagVerMarker == 0 {
-						delete(shard.Omap, idx)
-						kept++
+				var gone []string
+				editEntries(ctx, func(idx string, en *rgwcls.DirEntry) {
+					if en.Key.Instance == "" && en.Flags&rgwcls.FlagVerMarker == 0 {
+						gone = append(gone, idx)
 					}
+				})
+				Expect(gone).To(HaveLen(2), "the null version's instance and list entries")
+				for _, idx := range gone {
+					c.RemoveEntry(rookIndexPool, "", shard(ctx), idx)
 				}
-				Expect(kept).To(Equal(2), "the null version's instance and list entries")
 				clk.Advance(lcDay)
 				pass(ctx)
 				Expect(versions(ctx)).To(Equal([]string{"v1*"}))
-				Expect(c.Object(testDataPool, "", record(ctx).Info.Bucket.Marker+"_k").Data).To(Equal([]byte("v")))
+				Expect(c.Object(testDataPool, "", olhHead(ctx)).Data).To(Equal([]byte("v")))
 			})
 
 			// What the worker takes from the other writers of a null version, each
@@ -1534,7 +1578,7 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 			Describe("lists a transitioned current version current", func() {
 				links := func(ctx context.Context) int {
 					n := 0
-					for _, w := range c.WritesTo(rookIndexPool, "", indexShardOID(record(ctx), "k")) {
+					for _, w := range c.WritesTo(rookIndexPool, "", shard(ctx)) {
 						if callsMethod(w.Steps(), "bucket_link_olh") {
 							n++
 						}
@@ -1544,7 +1588,7 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 				current := func(ctx context.Context) {
 					GinkgoHelper()
 					Expect(versions(ctx)).To(Equal([]string{"v1 COLD*"}))
-					en, ok := c.InstanceEntry(rookIndexPool, "", indexShardOID(record(ctx), "k"), rgwcls.ObjKey{Name: "k", Instance: "v1"})
+					en, ok := c.InstanceEntry(rookIndexPool, "", shard(ctx), rgwcls.ObjKey{Name: "k", Instance: "v1"})
 					Expect(ok).To(BeTrue())
 					Expect(en.VersionedEpoch).To(Equal(list(ctx)[0].VersionedEpoch))
 				}
@@ -1564,9 +1608,7 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 					setAttrs(ctx, "v1", note())
 					clk.Advance(lcDay)
 					before, ran := links(ctx), false
-					olh := record(ctx).Info.Bucket.Marker + "_k"
-					c.AfterWrite(testDataPool, "", olh, func() {
-						defer GinkgoRecover()
+					c.AfterWrite(testDataPool, "", olhHead(ctx), func() {
 						if links(ctx) == before || ran {
 							return
 						}
