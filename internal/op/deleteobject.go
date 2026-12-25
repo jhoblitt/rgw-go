@@ -180,7 +180,7 @@ func (o *DeleteObject) Execute(ctx context.Context, r *Request) error {
 	if o.permitted && !r.Identity.Admin {
 		check = &o.check
 	}
-	res, err := deleteUnderLock(ctx, r, r.Object, o.params, o.BypassHeader && o.permitted, check)
+	res, err := deleteUnderLock(ctx, r, r.Object, o.params, o.BypassHeader && o.permitted, check, new(storedBucket))
 	switch {
 	case errors.Is(err, ErrNoSuchKey), errors.Is(err, ErrConcurrentModification):
 		return nil

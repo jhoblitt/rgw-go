@@ -564,6 +564,7 @@ func (o *DeleteBucket) Execute(ctx context.Context, r *Request) error {
 		return err
 	}
 	err := r.Env.Buckets.DeleteBucketAuthorized(ctx, r.BucketRec, func(now *BucketRecord) error {
+		r.policies().forgetBucket(r.BucketRec)
 		r.BucketRec = now
 		return reauthorize(r, func() error { return o.VerifyPermission(ctx, r) })
 	})

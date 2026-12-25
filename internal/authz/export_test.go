@@ -1,8 +1,10 @@
 package authz
 
 import (
+	"context"
 	"slices"
 
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/policy"
@@ -16,7 +18,6 @@ func ViewOf(id *op.Identity) View { return identity{id: id} }
 
 // The loaders and the tag helpers, reached directly.
 var (
-	BucketPolicy     = bucketPolicy
 	IdentityPolicies = identityPolicies
 	PublicAccess     = publicAccess
 	AddTags          = addTags
@@ -24,6 +25,17 @@ var (
 	NeedsTags        = needsTags
 	BaseEnv          = baseEnv
 )
+
+// BucketPolicy is op.Request.BucketPolicy of rec, a bucket of tenant's, outside
+// any request's run.
+func BucketPolicy(ctx context.Context, rec *op.BucketRecord, tenant string, r denc.Release) (*policy.Policy, error) {
+	if rec != nil {
+		own := *rec
+		own.Info.Bucket.Tenant = tenant
+		rec = &own
+	}
+	return new(op.Request).BucketPolicy(ctx, rec, r)
+}
 
 // EnvPairs returns the keys BuildEnv adds, as key and value, in the order
 // radosgw emplaces them, then the write's ACL and tag keys and the

@@ -1,7 +1,6 @@
 package authz
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
@@ -16,17 +15,12 @@ import (
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_common.h#L155-L157 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.h#L174-L176 at v20.2.4).
 // The ACLs are op.BucketACLFor's and op.ObjectACLFor's, the bucket policy
-// op.BucketPolicyFor's, and the tags tags.Attr.
+// op.Request.BucketPolicy's, and the tags tags.Attr.
 const (
 	attrUserPolicy    = meta.AttrPrefix + "user-policy"
 	attrManagedPolicy = meta.AttrPrefix + "managed-policy"
 	attrPublicAccess  = meta.AttrPrefix + "public-access"
 )
-
-// bucketPolicy is op.BucketPolicyFor, get_iam_policy_from_attr.
-func bucketPolicy(ctx context.Context, rec *op.BucketRecord, tenant string, r denc.Release) (*policy.Policy, error) {
-	return op.BucketPolicyFor(ctx, rec, tenant, r)
-}
 
 // identityPolicies are the identity's own policies as
 // load_account_and_policies loads them

@@ -2,10 +2,8 @@ package op
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
@@ -69,42 +67,18 @@ func (*GetBucketPolicyStatus) Complete(context.Context, *Request) {}
 const maxPolicyErrorLogged = 1024
 
 // storedBucketPolicy is the request's bucket's policy as the authorizer reads
-// it: BucketPolicyFor with the bucket's tenant under the cluster's release,
-// nil for a bucket without one. One that does not parse is nil too: the
-// authorizer refuses every requester but an admin for it, and radosgw leaves
-// s->iam_policy unset for the requester it exempts, a system request on Squid
-// and an admin on Tentacle
+// it: Request.BucketPolicy under the cluster's release, nil for a bucket
+// without one. One that does not parse is nil too: the authorizer refuses every
+// requester but an admin for it, and radosgw leaves s->iam_policy unset for the
+// requester it exempts, a system request on Squid and an admin on Tentacle
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L598-L615 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L628-L645 at v20.2.4).
 func storedBucketPolicy(ctx context.Context, r *Request) *policy.Policy {
-	p, err := BucketPolicyFor(ctx, r.BucketRec, r.BucketRec.Info.Bucket.Tenant, r.Env.Zone.Release())
+	p, err := r.BucketPolicy(ctx, r.BucketRec, r.Env.Zone.Release())
 	if err != nil {
 		slog.WarnContext(ctx, "the bucket's stored policy does not parse, judging the bucket without it",
 			slog.String("bucket", r.BucketRec.Info.Bucket.Name), slog.String("error", rgwtext.Clip(err.Error(), maxPolicyErrorLogged)))
 		return nil
 	}
 	return p
-}
-
-// BucketPolicyFor is get_iam_policy_from_attr
-// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L329-L338 at v19.2.7,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L3276-L3285 at v20.2.4):
-// rec's stored policy parsed with tenant under rel and, as for every stored
-// policy, unsupported principals dropped; nil for a bucket without one. A
-// policy that does not parse is the *policy.ParseError, wrapped. The
-// authorizer and GetBucketPolicyStatus both read the policy through it, so
-// the status judges the policy the checks enforce.
-func BucketPolicyFor(ctx context.Context, rec *BucketRecord, tenant string, rel denc.Release) (*policy.Policy, error) {
-	if rec == nil {
-		return nil, nil
-	}
-	b, ok := rec.Attrs[AttrIAMPolicy]
-	if !ok {
-		return nil, nil
-	}
-	p, err := policy.Parse(string(b), policy.ParseOptions{Tenant: &tenant, Release: rel, Context: ctx})
-	if err != nil {
-		return nil, fmt.Errorf("parsing the policy of bucket %s: %w", rec.Info.Bucket.Name, err)
-	}
-	return p, nil
 }

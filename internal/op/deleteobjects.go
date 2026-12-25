@@ -97,6 +97,8 @@ type DeleteObjects struct {
 	BypassHeader bool
 
 	body []byte
+	// stored is the bucket's record that its keys read again.
+	stored storedBucket
 	// updateGrace, when not zero, replaces skippedUpdateGrace.
 	updateGrace time.Duration
 }
@@ -174,6 +176,7 @@ func (o *DeleteObjects) VerifyPermission(ctx context.Context, r *Request) error 
 func (o *DeleteObjects) Execute(ctx context.Context, r *Request) error {
 	objects, err := o.checkRequest(r)
 	if err != nil {
+		r.policies().end()
 		o.Status(err)
 		return err
 	}
@@ -210,6 +213,7 @@ func (o *DeleteObjects) Execute(ctx context.Context, r *Request) error {
 	}()
 	func() {
 		defer answer.join()
+		defer kr.policies().end()
 		o.deleteKeys(ctx, &kr, objects, report, reportUpdate)
 	}()
 	answer.panicked.rethrow()
@@ -262,7 +266,7 @@ func (o *DeleteObjects) deleteKeys(ctx context.Context, r *Request, objects []De
 
 // deleteAnswer is the response of a DeleteObjects as its own goroutine writes
 // it, with room for every key's result, so that a client slow to read it holds
-// up no key.
+// up no key, and no parsed policy with it.
 type deleteAnswer struct {
 	results chan DeleteResult
 	done    chan struct{}
@@ -538,7 +542,7 @@ func (o *DeleteObjects) deleteOne(ctx context.Context, r *Request, e DeleteObjec
 		SkipOLHUpdate: skipOLHUpdate,
 	}
 	p.MarkerOwner, p.MarkerOwnerDisplayName = requesterOwner(r)
-	d, err := deleteUnderLock(ctx, r, e.Key, p, o.BypassHeader, &check)
+	d, err := deleteUnderLock(ctx, r, e.Key, p, o.BypassHeader, &check, &o.stored)
 	switch {
 	case errors.Is(err, ErrNoSuchKey):
 		return res, deleteUndone

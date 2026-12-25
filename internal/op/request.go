@@ -178,6 +178,9 @@ type Request struct {
 	// the authorizer's checks for the request share, those of copies of it too.
 	// Run sets it.
 	PolicyBudget *policy.Budget
+	// parsed are the policies the checks of the op Run is driving have parsed,
+	// which copies of the request share. Run sets it anew for each op.
+	parsed *parsedPolicies
 	// heads are the states the op read with PrefetchObject, whose Head Run
 	// gives back once the op is over (prefetchObject).
 	heads []*ObjectState

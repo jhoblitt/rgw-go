@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/meta"
@@ -70,16 +73,17 @@ const removalRetries = 3
 //
 // A delete the store answers ErrVersioningSet was checked, and would have
 // been made, as one of a bucket never versioned. It is made again from the
-// start under the bucket's stored record, its check of the tags included: a
-// delete naming no version then writes a delete marker, one naming null meets
-// MFA delete, and either meets the object lock the bucket may have since. r is
-// left as it is, since other keys of a DeleteObjects read it.
-func deleteUnderLock(ctx context.Context, r *Request, key meta.ObjKey, p DeleteParams, bypass bool, check *deleteCheck) (*DeleteObjectResult, error) {
+// start under the bucket's stored record, which stored reads once for all the
+// keys of a DeleteObjects, its check of the tags included: a delete naming no
+// version then writes a delete marker, one naming null meets MFA delete, and
+// either meets the object lock the bucket may have since. r is left as it is,
+// since other keys of a DeleteObjects read it.
+func deleteUnderLock(ctx context.Context, r *Request, key meta.ObjKey, p DeleteParams, bypass bool, check *deleteCheck, stored *storedBucket) (*DeleteObjectResult, error) {
 	res, err := deleteChecked(ctx, r, key, p, bypass, check)
 	if !errors.Is(err, ErrVersioningSet) {
 		return res, err
 	}
-	rec, err := r.Env.Buckets.GetBucketInstanceUncached(ctx, r.BucketRec.Info.Bucket)
+	rec, err := stored.read(ctx, r)
 	if err != nil {
 		return nil, fmt.Errorf("reading the bucket of %s again: %w", versionName(r.BucketRec, key), err)
 	}
@@ -94,6 +98,34 @@ func deleteUnderLock(ctx context.Context, r *Request, key meta.ObjKey, p DeleteP
 		return nil, fmt.Errorf("%w: deleting %s needs the bucket owner's verified x-amz-mfa", ErrMFARequired, versionName(rec, key))
 	}
 	return deleteChecked(ctx, &fresh, key, p, bypass, check)
+}
+
+// storedBucket is the stored record of a request's bucket, whose versioning was
+// set since the request loaded it. One read serves every delete of the request,
+// as the record it loaded does: versioning once set is never unset, so no
+// delete finds that record overtaken in the same way, and each parses no policy
+// of its own. A read that fails is only the answer of the deletes that wait for
+// it.
+type storedBucket struct {
+	reads singleflight.Group
+	rec   atomic.Pointer[BucketRecord]
+}
+
+func (s *storedBucket) read(ctx context.Context, r *Request) (*BucketRecord, error) {
+	_, err, _ := s.reads.Do("", func() (any, error) {
+		if s.rec.Load() != nil {
+			return nil, nil
+		}
+		rec, err := r.Env.Buckets.GetBucketInstanceUncached(ctx, r.BucketRec.Info.Bucket)
+		if err == nil {
+			s.rec.Store(rec)
+		}
+		return nil, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.rec.Load(), nil
 }
 
 // deleteChecked is deleteUnderLock under r's bucket record as it is.

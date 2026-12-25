@@ -76,11 +76,15 @@ type Op interface {
 // may still be reading a Head and nothing joined it; the buffers are left to
 // the GC and forgotten, so the free list stops counting them lent.
 //
-// Each request has one PolicyBudget, however many ops Run drives for it.
+// Each request has one PolicyBudget, however many ops Run drives for it. The
+// checks of one run parse each policy once, and hold the parses for no longer
+// than parsesInExecute has them.
 func Run(ctx context.Context, o Op, r *Request) error {
 	if r.PolicyBudget == nil {
 		r.PolicyBudget = policy.NewBudget()
 	}
+	r.parsed = &parsedPolicies{}
+	defer r.parsed.end()
 	over := false
 	defer func() {
 		if !over {
@@ -146,6 +150,7 @@ func run(ctx context.Context, o Op, r *Request) error {
 		}
 		slog.DebugContext(ctx, "overriding permissions for an admin identity", slog.String("op", o.Name()))
 	}
+	r.policies().beforeExecute(o.Name())
 	defer o.Complete(ctx, r)
 	return o.Execute(ctx, r)
 }
