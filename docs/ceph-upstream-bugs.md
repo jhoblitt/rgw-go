@@ -22345,8 +22345,9 @@ Every new entry adds its row to this table, in document order.
   2026-10-20 by seven s3-tests in jhoblitt/ceph 7a946ba5086, merged into
   `rgw-go-s3tests` by
   [jhoblitt/ceph#15](https://github.com/jhoblitt/ceph/pull/15): each
-  deleted the empty bucket (Evidence). The GET and PUT fall-throughs are
-  derived from the source.
+  deleted the empty bucket (Evidence). For `ownershipControls` the GET and
+  PUT fall-throughs are reproduced on both too, on 2026-12-24; for the
+  other keys they are derived from the source.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - Amazon S3's client, aws-sdk-go-v2's `service/s3` v1.114.3, sends each
     configuration's requests to the bucket with one query key
@@ -22407,7 +22408,17 @@ Every new entry adds its row to this table, in document order.
     bucket for all seven, and the HeadBucket after the request answered
     404. Each test failed in both recording runs at the s3-tests pin
     462c9b03344 (`test/s3tests/baseline/squid.json` and `tentacle.json`).
-    rgw-go passes all seven on both releases, answering each request 501.
+    rgw-go passes all seven on both releases, answering
+    DeleteBucketOwnershipControls 204 and the other six 501.
+  - Reproduced again for `ownershipControls`, each method, on radosgw
+    v19.2.7 and v20.2.4 on 2026-12-24 by a spec of `make check-cluster`
+    (`internal/s3/ownership_integration_test.go`, "keeps an empty bucket
+    whose controls are removed, which radosgw deletes"). For an empty bucket
+    with no setting, radosgw answered the GET with a ListBucketResult, the
+    PUT of a document 400 InvalidArgument and the DELETE 204, after which
+    the bucket was gone; a PUT with no body to a free name created a bucket.
+    rgw-go's own DELETE of that bucket's setting, sent before, answered 204
+    and kept the bucket.
 - **Impact:** a client that removes one of these configurations from an
   empty bucket loses the bucket with all of its own settings, its policy,
   ACL, lifecycle, CORS, tags, versioning, website and the rest, and its
@@ -22441,7 +22452,7 @@ Every new entry adds its row to this table, in document order.
   intelligent-tiering, inventory and metrics keys; the metadata keys by
   BC-28b's review, 2026-10-20. Derived from the source; the DELETEs
   reproduced on running v19.2.7 and v20.2.4 by BC-28b's s3-tests,
-  2026-10-20.
+  2026-10-20, and `ownershipControls`' GET and PUT by BC-28f, 2026-12-24.
 
 ## radosgw serves PutObjectAnnotation and DeleteObjectAnnotation as PutObject and DeleteObject, overwriting or deleting the object
 
