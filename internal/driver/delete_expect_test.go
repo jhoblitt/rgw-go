@@ -720,9 +720,11 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 			before(inits, 2, func() {
 				Expect(del(ctx, "v0", op.DeleteParams{})).To(Equal(&op.DeleteObjectResult{VersionID: "v0"}))
 			})
+			linked := links()
 			_, err := del(ctx, "v2", op.DeleteParams{Expect: expect})
 			concurrent(err)
 			settle(s)
+			Expect(links()-linked).To(Equal(1), "the first round links nothing over a head whose olh.ver alone moved")
 			Expect(listed()).To(Equal([]string{"v2", "v1"}))
 			Expect(listEntry("v2").VersionedEpoch).To(BeNumerically(">", was.VersionedEpoch), "current again at a fresh epoch")
 			settledOn(ctx, "v2")

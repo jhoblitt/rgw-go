@@ -1,14 +1,13 @@
+//go:build integration
+
 package driver_test
 
 import (
 	"context"
 	"fmt"
 	"maps"
-	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
-	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -17,49 +16,29 @@ import (
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
-	"github.com/jhoblitt/rgw-go/internal/driver/driverfakes"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// versionIDs is the listed entries as name@instance, "null" for an empty
-// instance, in listing order.
-func versionIDs(entries []op.ObjectEntry) []string {
-	out := make([]string, 0, len(entries))
-	for _, e := range entries {
-		out = append(out, e.Key.Name+"@"+orNull(e.Key.Instance))
-	}
-	return out
-}
-
-// orNull is instance, or "null" for the null version's empty one, as S3
-// names it.
-func orNull(instance string) string {
-	if instance == "" {
-		return "null"
-	}
-	return instance
-}
-
-var _ = Describe("ListObjects with versions", func() {
+var _ = Describe("ListObjects with versions", cephtest.CheckCluster, func() {
 	const (
 		bucketID = "zone-ceph-objectstore.4158.1"
 		olhTag   = "olhtag-olhtag-olhtag-olhtag-0001"
 	)
 	var (
-		c      *fakerados.Cluster
-		s      *driver.Store
-		rec    *op.BucketRecord
-		stater *driverfakes.FakeHeadStater
+		c   *site
+		s   *driver.Store
+		rec *op.BucketRecord
 	)
 	open := func(ctx context.Context, kv map[string]string) *driver.Store {
 		GinkgoHelper()
-		st, err := driver.Open(ctx, c, conf(kv), driver.Options{})
+		st, err := openOn(ctx, c, kv, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
 		st.SetReshardWaitForTest(time.Millisecond)
-		driver.SetHeadStaterForTest(st, stater)
 		return st
 	}
 	useBucket := func(shards uint32) {
@@ -68,8 +47,7 @@ var _ = Describe("ListObjects with versions", func() {
 		seedRecordInstance(c, rec)
 	}
 	BeforeEach(func(ctx SpecContext) {
-		c = newIndexCluster()
-		stater = &driverfakes.FakeHeadStater{}
+		c = newIndexSite(ctx)
 		s = open(ctx, nil)
 		useBucket(1)
 	})
@@ -318,33 +296,6 @@ var _ = Describe("ListObjects with versions", func() {
 			// answers advance-and-retry again from its marker").
 			Entry("unordered", true),
 		)
-		DescribeTable("fails a listing whose shard answers advance-and-retry with no marker past its start",
-			func(ctx SpecContext, marker string) {
-				rgw := fakerados.RGWClass()
-				c.RegisterClassMethods("rgw", func(call *fakerados.ClassCall) ([]byte, int32) {
-					if call.Method != "bucket_list" {
-						return rgw(call)
-					}
-					d := denc.NewDecoder(call.In)
-					l := rgwcls.DecodeListOp(d)
-					if d.Err() != nil {
-						return nil, -int32(syscall.EINVAL)
-					}
-					return encode(rgwcls.ListRet{IsTruncated: true, Marker: l.StartObj}), -int32(syscall.EFBIG)
-				}, fakerados.RGWMethods, fakerados.RGWWriteMethods)
-				for _, unordered := range []bool{false, true} {
-					_, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10, Marker: marker, AllowUnordered: unordered})
-					Expect(err).To(MatchError(op.ErrUnknown), "unordered %v", unordered)
-					Expect(err).To(MatchError(ContainSubstring("advance-and-retry with no marker past")), "unordered %v", unordered)
-				}
-			},
-			// ListReader lists such a shard again from its start key without
-			// end
-			// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bi_rados.cc#L954-L956 at v20.2.4);
-			// the timeout fails a listing that does so here in seconds.
-			Entry("an empty marker", "", SpecTimeout(5*time.Second)),
-			Entry("the start key again", "d05", SpecTimeout(5*time.Second)),
-		)
 		// The reply's marker past a name's versions is the name and 0x01,
 		// cls_rgw_after_versions
 		// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L617-L618 at v19.2.7,
@@ -355,7 +306,7 @@ var _ = Describe("ListObjects with versions", func() {
 				pool, err := c.Pool(ctx, rookIndexPool, "")
 				Expect(err).NotTo(HaveOccurred())
 				rop := radosclient.NewReadOp()
-				r := rgwcls.BucketList(rop, rgwcls.ListOp{NumEntries: numEntries}, denc.Squid)
+				r := rgwcls.BucketList(rop, rgwcls.ListOp{NumEntries: numEntries}, cephlink.Release())
 				_, err = pool.Read(ctx, shardOID("zz"), rop, radosclient.OpFlagNone)
 				Expect(err).To(MatchError(radosclient.ErrTooBig), "the class answers advance-and-retry with -EFBIG")
 				ret, retry, err := r.Reply()
@@ -512,9 +463,16 @@ var _ = Describe("ListObjects with versions", func() {
 			old := rec.Info.Layout.Current
 			for i := range max(old.Layout.Normal.NumShards, 1) {
 				oid := rec.Info.IndexShardOID(old, i)
+				moved := map[uint32]map[string][]byte{}
 				for k, v := range c.Object(rookIndexPool, "", oid).Omap {
 					sh, _ := meta.IndexShard(indexKeyObjectName(k), n)
-					c.Object(rookIndexPool, "", next.Info.IndexShardOID(next.Info.Layout.Current, sh)).Omap[k] = v
+					if moved[sh] == nil {
+						moved[sh] = map[string][]byte{}
+					}
+					moved[sh][k] = v
+				}
+				for sh, entries := range moved {
+					c.Edit(rookIndexPool, "", next.Info.IndexShardOID(next.Info.Layout.Current, sh), func(o *cephstate.Object) { maps.Copy(o.Omap, entries) })
 				}
 				c.Remove(rookIndexPool, "", oid)
 			}
@@ -603,12 +561,17 @@ var _ = Describe("ListObjects with versions", func() {
 			en := rgwcls.DecodeDirEntry(d)
 			Expect(d.Err()).NotTo(HaveOccurred())
 			en.PendingMap = []rgwcls.PendingEntry{{Tag: "t", Info: rgwcls.PendingInfo{State: rgwcls.PendingModify, Timestamp: indexMtime, Op: uint8(rgwcls.OpAdd)}}}
-			c.Object(rookIndexPool, "", oid).Omap[k] = encode(en)
+			c.PutEntry(rookIndexPool, "", oid, k, en)
 			return oid
 		}
-		BeforeEach(func() {
-			stater.StatObjectReturns(&op.ObjectState{Exists: true, Size: 9, Mtime: indexMtime, Epoch: 3}, nil)
-		})
+		// nineBytes stores a head of nine bytes at oid, a size no entry of
+		// version's has.
+		nineBytes := func(oid string) {
+			GinkgoHelper()
+			c.Store(testDataPool, "", oid, &cephstate.Object{
+				Data: []byte("nine byte"), Xattrs: map[string][]byte{meta.AttrIDTag: []byte("headtagheadtagheadtagheadtaghead")},
+			})
+		}
 		// rgw_dir_suggest_changes applies a change under encode_obj_index_key
 		// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L2249-L2250 at v19.2.7,
 		// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2419-L2420 at v20.2.4):
@@ -618,13 +581,12 @@ var _ = Describe("ListObjects with versions", func() {
 			version(ctx, "k", "v1")
 			version(ctx, "k", "")
 			oid := pendingListEntry("k", "", 3)
+			nineBytes(bucketID + "_k")
 			writes := c.Writes(rookIndexPool, "", oid)
 			res := list(ctx, s, op.ListObjectsParams{MaxKeys: 10, ListVersions: true})
 			Expect(versionIDs(res.Entries)).To(Equal([]string{"k@null", "k@v1"}))
 			Expect(res.Entries[0].Size).To(BeEquivalentTo(9), "the page shows the head's state, rgw_rados.cc:10581-10583 at v19.2.7")
-			Expect(stater.StatObjectCallCount()).To(Equal(1))
-			_, _, key := stater.StatObjectArgsForCall(0)
-			Expect(key).To(Equal(meta.ObjKey{Name: "k"}), "check_disk_state reads the null version's head, its key without an instance")
+			Expect(c.Reads(testDataPool, "", bucketID+"_k")).To(Equal(1), "check_disk_state reads the null version's head, its key without an instance")
 			Consistently(func() int { return c.Writes(rookIndexPool, "", oid) }).
 				WithTimeout(50*time.Millisecond).WithPolling(5*time.Millisecond).Should(Equal(writes),
 				"docs/differences.md, \"A listing sends no repair for the null version's list entry\"")
@@ -640,16 +602,15 @@ var _ = Describe("ListObjects with versions", func() {
 			version(ctx, "k", "")
 			marker(ctx, "k", "dm3")
 			pendingListEntry("k", "", 2)
-			c.Put("ceph-objectstore.rgw.buckets.data", "", bucketID+"_k", nil)
-			maps.Copy(c.Object("ceph-objectstore.rgw.buckets.data", "", bucketID+"_k").Xattrs, map[string][]byte{
+			c.Store(testDataPool, "", bucketID+"_k", &cephstate.Object{Xattrs: map[string][]byte{
 				meta.AttrIDTag:    []byte("headtagheadtagheadtagheadtaghead"),
 				meta.AttrOLHIDTag: []byte(olhTag),
 				meta.AttrOLHVer:   []byte("3"),
 				meta.AttrOLHInfo: encode(meta.OLHInfo{
 					Target: meta.Obj{Bucket: rec.Info.Bucket, Key: meta.ObjKey{Name: "k", Instance: "dm3"}}, Removed: true,
 				}),
-			})
-			real, err := driver.Open(ctx, c, conf(nil), driver.Options{})
+			}})
+			real, err := openOn(ctx, c, nil, driver.Options{})
 			Expect(err).NotTo(HaveOccurred())
 			res := list(ctx, real, op.ListObjectsParams{MaxKeys: 10, ListVersions: true})
 			Expect(versionIDs(res.Entries)).To(Equal([]string{"k@dm3", "k@null"}),
@@ -658,895 +619,20 @@ var _ = Describe("ListObjects with versions", func() {
 		It("suggests a named version's repair under its key, which the class applies to its instance entry", func(ctx SpecContext) {
 			version(ctx, "k", "v1")
 			oid := pendingListEntry("k", "v1", 2)
+			nineBytes(bucketID + "__:v1_k")
 			list(ctx, s, op.ListObjectsParams{MaxKeys: 10, ListVersions: true})
-			Eventually(func() []rgwcls.Suggestion { return c.Suggestions(rookIndexPool, "", oid) }).
-				WithTimeout(time.Second).WithPolling(time.Millisecond).Should(ContainElement(And(
+			Eventually(func() []rgwcls.Suggestion { return suggestionsTo(c, oid) }).
+				WithTimeout(30*time.Second).WithPolling(time.Millisecond).Should(ContainElement(And(
 				HaveField("Op", rgwcls.SuggestUpdate),
 				HaveField("Entry.Key", rgwcls.ObjKey{Name: "k", Instance: "v1"}),
 				HaveField("Entry.Meta.Size", BeEquivalentTo(9)),
 			)), "rgw_rados.cc:10519-10671 at v19.2.7 suggests under the listed entry's own key")
+			Eventually(func() uint64 {
+				en, _ := c.InstanceEntry(rookIndexPool, "", oid, rgwcls.ObjKey{Name: "k", Instance: "v1"})
+				return en.Meta.Size
+			}).WithTimeout(30*time.Second).Should(BeEquivalentTo(9), "and the class applies it to the instance entry")
 		})
 	})
-})
-
-var _ = Describe("the null version's data and its plain entry, as a delete judges them", func() {
-	olh := func(more ...string) map[string][]byte {
-		attrs := map[string][]byte{meta.AttrOLHIDTag: []byte("tag")}
-		for _, name := range more {
-			attrs[name] = nil
-		}
-		return attrs
-	}
-	DescribeTable("a head stores null data",
-		func(st *op.ObjectState, stores bool) { Expect(driver.StoresNullForTest(st)).To(Equal(stores)) },
-		Entry("none", &op.ObjectState{}, false),
-		Entry("an OLH alone", &op.ObjectState{Exists: true, Attrs: olh()}, false),
-		Entry("an OLH without its tag", &op.ObjectState{Exists: true, Attrs: map[string][]byte{meta.AttrOLHVer: []byte("1")}}, false),
-		Entry("one with no OLH, empty and without an ETag", &op.ObjectState{Exists: true}, true),
-		Entry("an OLH with a manifest", &op.ObjectState{Exists: true, Attrs: olh(), Manifest: &meta.Manifest{}}, true),
-		Entry("an OLH with bytes", &op.ObjectState{Exists: true, Attrs: olh(), Size: 1}, true),
-		Entry("an OLH with an ETag", &op.ObjectState{Exists: true, Attrs: olh(meta.AttrETag)}, true),
-	)
-	plain := func(change func(en *rgwcls.DirEntry)) rgwcls.DirEntry {
-		en := rgwcls.NewDirEntry()
-		en.Key.Name, en.Exists = "k", true
-		change(&en)
-		return en
-	}
-	DescribeTable("a plain entry's write has ended",
-		func(en rgwcls.DirEntry, idx string, settled bool) {
-			Expect(driver.SettledPlainForTest(en, rgwcls.BIEntry{Idx: idx})).To(Equal(settled))
-		},
-		Entry("of a key that is there", plain(func(*rgwcls.DirEntry) {}), "k", true),
-		Entry("of a key that is not there", plain(func(en *rgwcls.DirEntry) { en.Exists = false }), "k", false),
-		Entry("with a pending op", plain(func(en *rgwcls.DirEntry) { en.PendingMap = []rgwcls.PendingEntry{{}} }), "k", false),
-		Entry("of a version", plain(func(en *rgwcls.DirEntry) { en.Flags = rgwcls.FlagVer }), "k", false),
-		Entry("of a version marker", plain(func(en *rgwcls.DirEntry) { en.Flags = rgwcls.FlagVerMarker }), "k", false),
-		Entry("stored behind the version marker", plain(func(*rgwcls.DirEntry) {}), rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, false), false),
-	)
-})
-
-// landLateUpdate lands on the index shard oid the update a radosgw's listing sent
-// while en was its key's plain entry: a dir_suggest_changes with no compare, whose
-// entry goes over the version marker the key has by now.
-func landLateUpdate(ctx context.Context, c *fakerados.Cluster, oid string, en rgwcls.DirEntry, rel denc.Release) {
-	GinkgoHelper()
-	p, err := c.Pool(ctx, rookIndexPool, "")
-	Expect(err).NotTo(HaveOccurred())
-	w := radosclient.NewWriteOp()
-	rgwcls.SuggestChanges(w, []rgwcls.Suggestion{{Op: rgwcls.SuggestUpdate, Entry: en}}, rel)
-	_, err = p.Write(ctx, oid, w, radosclient.OpFlagNone)
-	Expect(err).NotTo(HaveOccurred())
-	got, ok := c.Entry(rookIndexPool, "", oid, en.Key.Name)
-	Expect(ok).To(BeTrue())
-	Expect(got.Flags&rgwcls.FlagVerMarker).To(BeZero(), "the late update is over the marker")
-	Expect(got.Exists).To(BeTrue())
-}
-
-// logData has the zone log its data changes, which a store opened after this
-// follows.
-func logData(c *fakerados.Cluster) {
-	GinkgoHelper()
-	editRoot(c, meta.PeriodOID("period-ceph-objectstore", 1), meta.DecodePeriod, func(p *meta.Period) {
-		zg := p.PeriodMap.ZoneGroups["zg-ceph-objectstore"]
-		z := zg.Zones[putZoneID]
-		z.LogData = true
-		zg.Zones[putZoneID] = z
-		p.PeriodMap.ZoneGroups["zg-ceph-objectstore"] = zg
-	})
-}
-
-// A listing repairs a key's plain index entry in the background, so its
-// suggestion can land once the key has been deleted, where the class writes it
-// over, or removes with it, the version marker the delete left there
-// (docs/ceph-upstream-bugs.md, "radosgw's listing repair of a key's plain entry
-// lands after a delete and overwrites the version marker").
-var _ = Describe("a listing's repair of a plain entry", func() {
-	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
-		Describe(fmt.Sprintf("at %v", rel), func() {
-			var (
-				f    *removalFixture
-				gw   *driver.Store // the gateway whose ops c sees
-				c    *aroundCluster
-				rec  *op.BucketRecord
-				oid  string
-				null meta.ObjKey
-			)
-			BeforeEach(func(ctx SpecContext) {
-				null = meta.ObjKey{Name: "k", Instance: meta.NullInstance}
-				f = newRemovalFixture(ctx, rel)
-				rec = f.create(ctx, meta.BucketVersioned|meta.BucketVersionsSuspended)
-				oid = indexShardOID(rec, "k")
-				c = &aroundCluster{Cluster: f.c}
-				var err error
-				gw, err = driver.Open(ctx, c, conf(nil), driver.Options{Release: &rel})
-				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(gw.Close)
-			})
-			put := func(ctx context.Context, st *driver.Store, name, body string) {
-				GinkgoHelper()
-				_, err := st.PutObject(ctx, rec, meta.ObjKey{Name: name}, strings.NewReader(body), op.PutParams{Attrs: attrsWithACL(aliceOwner), Size: int64(len(body))})
-				Expect(err).NotTo(HaveOccurred())
-				settle(st)
-			}
-			remove := func(ctx context.Context, st *driver.Store, key meta.ObjKey, p op.DeleteParams) *op.DeleteObjectResult {
-				GinkgoHelper()
-				res, err := st.DeleteObject(ctx, rec, key, p)
-				Expect(err).NotTo(HaveOccurred())
-				settle(st)
-				return res
-			}
-			// shard is the omap and the stats of k's index shard.
-			shard := func() (map[string][]byte, map[uint8]rgwcls.CategoryStats) {
-				stats := map[uint8]rgwcls.CategoryStats{}
-				for category, s := range f.c.Header(rookIndexPool, "", oid).Stats {
-					if s != (rgwcls.CategoryStats{}) {
-						stats[category] = s
-					}
-				}
-				return maps.Clone(f.c.Object(rookIndexPool, "", oid).Omap), stats
-			}
-			unchanged := func(omap map[string][]byte, stats map[uint8]rgwcls.CategoryStats) {
-				GinkgoHelper()
-				nowOmap, nowStats := shard()
-				Expect(slices.Sorted(maps.Keys(nowOmap))).To(Equal(slices.Sorted(maps.Keys(omap))), "the index keys")
-				Expect(nowOmap).To(Equal(omap))
-				Expect(nowStats).To(Equal(stats))
-			}
-			calls := func(method string) func(*radosclient.WriteOp) bool {
-				return func(w *radosclient.WriteOp) bool { return callsMethod(w.Steps(), method) }
-			}
-			// before runs do once, ahead of the first write of gw's that match
-			// takes.
-			before := func(match func(*radosclient.WriteOp) bool, do func()) {
-				c.set(onFirstMatching(match, func(send sendFunc) (uint64, error) {
-					defer GinkgoRecover()
-					do()
-					return send()
-				}))
-			}
-			// heldSuggestion lists b through gw and holds the suggestion that
-			// sends until let is called, which returns its answer once gw is done
-			// with it.
-			heldSuggestion := func(ctx context.Context) (let func() error) {
-				GinkgoHelper()
-				arrived, release, answer := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-				hc := &aroundCluster{Cluster: f.c}
-				hc.set(onFirstMatching(calls("dir_suggest_changes"), func(send sendFunc) (uint64, error) {
-					close(arrived)
-					<-release
-					ver, err := send()
-					answer <- err
-					return ver, err
-				}))
-				st, err := driver.Open(ctx, hc, conf(nil), driver.Options{Release: &rel})
-				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(st.Close)
-				_, err = st.ListObjects(ctx, rec, op.ListObjectsParams{ListVersions: true, MaxKeys: 10})
-				Expect(err).NotTo(HaveOccurred())
-				Eventually(ctx, arrived).WithTimeout(5*time.Second).Should(BeClosed(), "the listing's suggestion")
-				return func() error {
-					GinkgoHelper()
-					close(release)
-					var err error
-					Eventually(ctx, answer).WithTimeout(5 * time.Second).Should(Receive(&err))
-					Eventually(func() bool { return driver.SuggestionsDoneForTest(st) }).WithTimeout(5*time.Second).WithPolling(time.Millisecond).Should(BeTrue(), "the listing's suggestions end")
-					return err
-				}
-			}
-
-			for what, at := range map[string]func(*radosclient.WriteOp) bool{
-				"an update suggested once the key's first PUT had written its head": calls("bucket_complete_op"),
-				"a removal suggested before the key's first PUT wrote its head":     writesData,
-			} {
-				// suggested is k written with a suggestion of its entry held.
-				suggested := func(ctx context.Context) (let func() error) {
-					GinkgoHelper()
-					before(at, func() { let = heldSuggestion(ctx) })
-					put(ctx, gw, "k", "new")
-					Expect(let).NotTo(BeNil(), "a listing met the PUT")
-					return let
-				}
-				It("changes nothing when "+what+" lands after a DELETE without a version", func(ctx SpecContext) {
-					let := suggested(ctx)
-					remove(ctx, gw, meta.ObjKey{Name: "k"}, op.DeleteParams{})
-					omap, stats := shard()
-					Expect(omap).To(HaveKey("k"), "the version marker")
-					err := let()
-					unchanged(omap, stats)
-					Expect(err).To(MatchError(radosclient.ErrCanceled))
-				})
-				It("changes nothing when "+what+" lands after a DELETE of the null version", func(ctx SpecContext) {
-					let := suggested(ctx)
-					remove(ctx, gw, null, op.DeleteParams{})
-					err := let()
-					Expect(f.listed(ctx)).To(BeEmpty())
-					omap, stats := shard()
-					Expect(omap).To(BeEmpty())
-					Expect(stats).To(BeEmpty())
-					Expect(err).To(MatchError(radosclient.ErrCanceled))
-				})
-				It("changes nothing when "+what+" lands between the unlink of the null version and the clear of its OLH", func(ctx SpecContext) {
-					let := suggested(ctx)
-					cleared := false
-					before(calls("bucket_clear_olh"), func() {
-						cleared = true
-						omap, stats := shard()
-						err := let()
-						unchanged(omap, stats)
-						Expect(err).To(MatchError(radosclient.ErrCanceled))
-					})
-					remove(ctx, gw, null, op.DeleteParams{})
-					Expect(cleared).To(BeTrue())
-					Expect(f.listed(ctx)).To(BeEmpty())
-				})
-			}
-			It("sends nothing for an entry a DELETE took between the listing's reply and its head check", func(ctx SpecContext) {
-				var listed atomic.Bool
-				before(calls("bucket_complete_op"), func() {
-					hc := &aroundCluster{Cluster: f.c}
-					st, err := driver.Open(ctx, hc, conf(nil), driver.Options{Release: &rel})
-					Expect(err).NotTo(HaveOccurred())
-					DeferCleanup(st.Close)
-					var once atomic.Bool
-					hc.setBeforeRead(func(r *radosclient.ReadOp) {
-						if callsMethod(r.Steps(), "bucket_list") {
-							listed.Store(true)
-						} else if listed.Load() && once.CompareAndSwap(false, true) {
-							defer GinkgoRecover()
-							remove(ctx, f.other, meta.ObjKey{Name: "k"}, op.DeleteParams{})
-						}
-					})
-					_, err = st.ListObjects(ctx, rec, op.ListObjectsParams{ListVersions: true, MaxKeys: 10})
-					Expect(err).NotTo(HaveOccurred())
-					Expect(once.Load()).To(BeTrue())
-					Eventually(func() bool { return driver.SuggestionsDoneForTest(st) }).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(BeTrue())
-					Expect(f.c.Suggestions(rookIndexPool, "", oid)).To(BeEmpty())
-				})
-				put(ctx, gw, "k", "new")
-				Expect(listed.Load()).To(BeTrue())
-			})
-			It("reads the entry it compares before the head", func(ctx SpecContext) {
-				var reads []string
-				before(calls("bucket_complete_op"), func() {
-					hc := &aroundCluster{Cluster: f.c}
-					st, err := driver.Open(ctx, hc, conf(nil), driver.Options{Release: &rel})
-					Expect(err).NotTo(HaveOccurred())
-					DeferCleanup(st.Close)
-					hc.setBeforeRead(func(r *radosclient.ReadOp) {
-						for _, step := range r.Steps() {
-							switch step := step.(type) {
-							case *radosclient.OmapGetValsByKeysStep:
-								reads = append(reads, "entry "+strings.Join(step.Keys, ","))
-							case *radosclient.GetXattrsStep:
-								reads = append(reads, "head")
-							}
-						}
-					})
-					_, err = st.ListObjects(ctx, rec, op.ListObjectsParams{ListVersions: true, MaxKeys: 10})
-					Expect(err).NotTo(HaveOccurred())
-					Eventually(func() bool { return driver.SuggestionsDoneForTest(st) }).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(BeTrue())
-				})
-				put(ctx, gw, "k", "new")
-				Expect(reads).To(Equal([]string{"entry k", "head"}))
-			})
-
-			// abandon leaves name with the pending op of a gateway that died after
-			// it prepared a PUT and, with head, had written its head.
-			abandon := func(ctx context.Context, name string, head bool) {
-				GinkgoHelper()
-				at := writesData
-				if head {
-					at = calls("bucket_complete_op")
-				}
-				hc := &aroundCluster{Cluster: f.c}
-				dead := false
-				hc.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					if dead = dead || at(w); dead {
-						return 0, radosclient.ErrClosed
-					}
-					return send()
-				})
-				st, err := driver.Open(ctx, hc, conf(nil), driver.Options{Release: &rel})
-				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(st.Close)
-				_, err = st.PutObject(ctx, rec, meta.ObjKey{Name: name}, strings.NewReader("dead"), op.PutParams{Attrs: attrsWithACL(aliceOwner), Size: 4})
-				Expect(err == nil).To(Equal(head), "the PUT's answer: %v", err)
-				settle(st)
-				en, ok := f.c.Entry(rookIndexPool, "", oid, name)
-				Expect(ok).To(BeTrue())
-				Expect(en.PendingMap).NotTo(BeEmpty())
-			}
-			// sameShard is n names on k's shard, k first.
-			sameShard := func(n int) []string {
-				names := []string{"k"}
-				for i := 0; len(names) < n; i++ {
-					if name := fmt.Sprintf("n%03d", i); indexShardOID(rec, name) == oid {
-						names = append(names, name)
-					}
-				}
-				return names
-			}
-			later := func() {
-				f.c.SetClock(func() time.Time { return time.Now().Add(3 * time.Minute) })
-			}
-			for what, head := range map[string]bool{"once its head was written": true, "before its head was written": false} {
-				It("repairs an entry a gateway that died left pending "+what+", once the tag timeout is over", func(ctx SpecContext) {
-					abandon(ctx, "k", head)
-					later()
-					_, err := gw.ListObjects(ctx, rec, op.ListObjectsParams{ListVersions: true, MaxKeys: 10})
-					Expect(err).NotTo(HaveOccurred())
-					Eventually(func(g Gomega) {
-						en, ok := f.c.Entry(rookIndexPool, "", oid, "k")
-						g.Expect(ok).To(Equal(head))
-						g.Expect(en.Exists).To(Equal(head))
-						g.Expect(en.PendingMap).To(BeEmpty())
-					}).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(Succeed())
-					_, stats := shard()
-					want := map[uint8]rgwcls.CategoryStats{}
-					if head {
-						want[rgwcls.CategoryMain] = rgwcls.CategoryStats{NumEntries: 1, TotalSize: 4, TotalSizeRounded: 4096, ActualSize: 4}
-					}
-					Expect(stats).To(Equal(want))
-				})
-			}
-			It("repairs a shard's other entries when one changed, and sends that one no more", func(ctx SpecContext) {
-				names := sameShard(3)
-				for _, name := range names {
-					abandon(ctx, name, true)
-				}
-				later()
-				let := heldSuggestion(ctx)
-				remove(ctx, f.other, meta.ObjKey{Name: names[1]}, op.DeleteParams{})
-				Expect(let()).To(MatchError(radosclient.ErrCanceled))
-				for i, name := range names {
-					en, ok := f.c.Entry(rookIndexPool, "", oid, name)
-					Expect(ok).To(BeTrue(), name)
-					Expect(en.PendingMap).To(BeEmpty(), name)
-					Expect(en.Exists).To(Equal(i != 1), name)
-					wantFlag := uint16(0)
-					if i == 1 {
-						wantFlag = rgwcls.FlagVerMarker
-					}
-					Expect(en.Flags&rgwcls.FlagVerMarker).To(BeEquivalentTo(wantFlag), name)
-				}
-				var sent []string
-				for _, s := range f.c.Suggestions(rookIndexPool, "", oid) {
-					sent = append(sent, s.Entry.Key.Name)
-				}
-				Expect(sent).To(ConsistOf(names[0], names[1], names[2], names[0], names[2]), "both writes' suggestions")
-			})
-			It("sends a refused write once more alone", func(ctx SpecContext) {
-				names := sameShard(3)
-				for _, name := range names {
-					abandon(ctx, name, true)
-				}
-				later()
-				sends := 0
-				c.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					if callsMethod(w.Steps(), "dir_suggest_changes") {
-						if sends < len(names) {
-							remove(ctx, f.other, meta.ObjKey{Name: names[sends]}, op.DeleteParams{})
-						}
-						sends++
-					}
-					return send()
-				})
-				_, err := gw.ListObjects(ctx, rec, op.ListObjectsParams{ListVersions: true, MaxKeys: 10})
-				Expect(err).NotTo(HaveOccurred())
-				Eventually(func() bool { return driver.SuggestionsDoneForTest(gw) }).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(BeTrue())
-				Expect(sends).To(Equal(2))
-			})
-
-			// Only a radosgw's write naming a versionId gives a key of such a bucket
-			// versions, and with them a version marker.
-			Describe("on a bucket never versioned", func() {
-				BeforeEach(func(ctx SpecContext) {
-					rec.Info.Flags = 0
-					Expect(f.s.PutBucketInfo(ctx, rec)).To(Succeed())
-					rec = f.record(ctx, f.s)
-				})
-				version := func(ctx context.Context, name, instance string) {
-					GinkgoHelper()
-					_, err := f.other.PutObject(ctx, rec, meta.ObjKey{Name: name, Instance: instance}, strings.NewReader("version"), op.PutParams{Attrs: attrsWithACL(aliceOwner), Size: 7})
-					Expect(err).NotTo(HaveOccurred())
-					settle(f.other)
-				}
-				for what, at := range map[string]func(*radosclient.WriteOp) bool{
-					"an update suggested once the key's first PUT had written its head": calls("bucket_complete_op"),
-					"a removal suggested before the key's first PUT wrote its head":     writesData,
-				} {
-					for _, tc := range []struct {
-						after string
-						write []string // the instances written in order, "" being a DELETE without a version
-						left  []string
-					}{
-						{"a write of a version", []string{"v1"}, []string{"", "v1"}},
-						{"a write of a version and a DELETE without one", []string{"v1", ""}, []string{"v1"}},
-						{"a write of the version null and a DELETE without one", []string{meta.NullInstance, ""}, nil},
-						{"a DELETE without a version and a write of one", []string{"", "v1"}, []string{"v1"}},
-					} {
-						It("changes nothing when "+what+" lands after "+tc.after, func(ctx SpecContext) {
-							var let func() error
-							before(at, func() { let = heldSuggestion(ctx) })
-							put(ctx, gw, "k", "new")
-							Expect(let).NotTo(BeNil(), "a listing met the PUT")
-							for _, instance := range tc.write {
-								if instance != "" {
-									version(ctx, "k", instance)
-									continue
-								}
-								remove(ctx, gw, meta.ObjKey{Name: "k"}, op.DeleteParams{})
-							}
-							omap, stats := shard()
-							err := let()
-							unchanged(omap, stats)
-							if _, versions := omap[rgwcls.OLHDataKey("k")]; versions {
-								Expect(err).To(MatchError(radosclient.ErrCanceled))
-							}
-							listed := func() (instances []string) {
-								for _, key := range f.listed(ctx) {
-									instances = append(instances, key.Instance)
-								}
-								slices.Sort(instances)
-								return instances
-							}
-							Expect(listed()).To(Equal(tc.left))
-							put(ctx, gw, "k", "newer")
-							remove(ctx, gw, meta.ObjKey{Name: "k"}, op.DeleteParams{})
-							Expect(listed()).To(Equal(slices.DeleteFunc(slices.Clone(tc.left), func(in string) bool { return in == "" })))
-						})
-					}
-				}
-				It("changes nothing when it lands before a DELETE without a version unlinks the null version's marker", func(ctx SpecContext) {
-					var let func() error
-					before(calls("bucket_complete_op"), func() { let = heldSuggestion(ctx) })
-					put(ctx, gw, "k", "new")
-					version(ctx, "k", "v1")
-					landed := false
-					before(calls("bucket_unlink_instance"), func() {
-						landed = true
-						omap, stats := shard()
-						err := let()
-						unchanged(omap, stats)
-						Expect(err).To(MatchError(radosclient.ErrCanceled))
-					})
-					remove(ctx, gw, meta.ObjKey{Name: "k"}, op.DeleteParams{})
-					Expect(landed).To(BeTrue())
-					Expect(f.listed(ctx)).To(Equal([]meta.ObjKey{{Name: "k", Instance: "v1"}}))
-				})
-				It("changes nothing when its listing read the bucket before versioning was set on it", func(ctx SpecContext) {
-					var let func() error
-					before(calls("bucket_complete_op"), func() { let = heldSuggestion(ctx) })
-					put(ctx, gw, "k", "new")
-					f.setFlags(ctx, meta.BucketVersioned|meta.BucketVersionsSuspended)
-					rec = f.record(ctx, f.s)
-					remove(ctx, gw, meta.ObjKey{Name: "k"}, op.DeleteParams{})
-					omap, stats := shard()
-					Expect(omap).To(HaveKey("k"), "the version marker")
-					err := let()
-					unchanged(omap, stats)
-					Expect(err).To(MatchError(radosclient.ErrCanceled))
-				})
-				It("repairs a shard's other entries when a key got a version, and sends that one no more", func(ctx SpecContext) {
-					names := sameShard(3)
-					for _, name := range names {
-						abandon(ctx, name, true)
-					}
-					later()
-					let := heldSuggestion(ctx)
-					version(ctx, names[1], "v1")
-					Expect(let()).To(MatchError(radosclient.ErrCanceled))
-					for i, name := range names {
-						en, ok := f.c.Entry(rookIndexPool, "", oid, name)
-						Expect(ok).To(BeTrue(), name)
-						Expect(en.Exists).To(Equal(i != 1), name)
-						Expect(en.PendingMap).To(BeEmpty(), name)
-						if i == 1 {
-							Expect(en.Flags).To(Equal(rgwcls.FlagVerMarker), name)
-						}
-					}
-					var sent []string
-					for _, s := range f.c.Suggestions(rookIndexPool, "", oid) {
-						sent = append(sent, s.Entry.Key.Name)
-					}
-					Expect(sent).To(ConsistOf(names[0], names[1], names[2], names[0], names[2]), "both writes' suggestions")
-				})
-			})
-
-			It("costs a listing with nothing to repair, one of a bucket never versioned, and a delete of a key with its head no op", func(ctx SpecContext) {
-				var reads, writes atomic.Int64
-				cost := func(do func()) string {
-					reads.Store(0)
-					writes.Store(0)
-					do()
-					Eventually(func() bool { return driver.SuggestionsDoneForTest(gw) }).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(BeTrue())
-					settle(gw)
-					return fmt.Sprintf("%d reads, %d writes", reads.Load(), writes.Load())
-				}
-				c.setBeforeRead(func(*radosclient.ReadOp) { reads.Add(1) })
-				c.set(func(_ *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					writes.Add(1)
-					return send()
-				})
-				list := func(rec *op.BucketRecord, unordered ...bool) func() {
-					return func() {
-						for _, unordered := range unordered {
-							res, err := gw.ListObjects(ctx, rec, op.ListObjectsParams{ListVersions: true, MaxKeys: 10, AllowUnordered: unordered})
-							Expect(err).NotTo(HaveOccurred())
-							Expect(res.Entries).To(HaveLen(1))
-						}
-					}
-				}
-				put(ctx, gw, "k", "new")
-				Expect(cost(list(rec, false, true))).To(Equal("22 reads, 0 writes"), "a listing with nothing to repair")
-				Expect(cost(func() { remove(ctx, gw, null, op.DeleteParams{}) })).To(Equal("7 reads, 8 writes"), "a DELETE of the null version")
-				put(ctx, gw, "k", "new")
-				Expect(cost(func() { remove(ctx, gw, meta.ObjKey{Name: "k"}, op.DeleteParams{}) })).To(Equal("6 reads, 7 writes"), "a DELETE without a version")
-				remove(ctx, gw, null, op.DeleteParams{})
-				abandon(ctx, "k", true)
-				later()
-				never := *rec
-				never.Info.Flags = 0
-				Expect(cost(list(&never, false))).To(Equal("12 reads, 1 writes"), "a listing that repairs an entry of a bucket never versioned")
-				Expect(f.c.Suggestions(rookIndexPool, "", oid)).NotTo(BeEmpty())
-			})
-
-			written := func(ctx context.Context) rgwcls.DirEntry {
-				GinkgoHelper()
-				put(ctx, gw, "k", "new")
-				en, ok := f.c.Entry(rookIndexPool, "", oid, "k")
-				Expect(ok).To(BeTrue())
-				return en
-			}
-			// overMarker leaves k listed with no data by a late update over the
-			// marker of a DELETE without a version, and beforeClear by one over
-			// the marker a DELETE of the null version is about to clear.
-			overMarker := func(ctx context.Context) {
-				GinkgoHelper()
-				en := written(ctx)
-				remove(ctx, gw, meta.ObjKey{Name: "k"}, op.DeleteParams{})
-				landLateUpdate(ctx, f.c, oid, en, rel)
-			}
-			beforeClear := func(ctx context.Context) {
-				GinkgoHelper()
-				en := written(ctx)
-				before(calls("bucket_clear_olh"), func() { landLateUpdate(ctx, f.c, oid, en, rel) })
-				remove(ctx, gw, null, op.DeleteParams{})
-			}
-			for where, dataless := range map[string]func(ctx context.Context){
-				"over the marker of a DELETE without a version":                   overMarker,
-				"over the marker a DELETE of the null version was about to clear": beforeClear,
-			} {
-				It("leaves nothing of a key a late update of radosgw's listed "+where+" after one DELETE of its null version", func(ctx SpecContext) {
-					dataless(ctx)
-					Expect(f.listed(ctx)).To(ContainElement(meta.ObjKey{Name: "k"}))
-					Expect(remove(ctx, f.s, null, op.DeleteParams{}).VersionID).To(Equal(meta.NullInstance))
-					Expect(f.listed(ctx)).To(BeEmpty())
-					omap, stats := shard()
-					Expect(omap).To(BeEmpty())
-					Expect(stats).To(BeEmpty())
-					Expect(f.data(rec)).To(BeEmpty())
-				})
-				It("removes the bucket of a key a late update of radosgw's listed "+where+" in one purge", func(ctx SpecContext) {
-					dataless(ctx)
-					Expect(f.removeBucket(ctx, false)).To(Succeed())
-					f.gone(ctx, rec)
-				})
-				It("removes the bucket of a key a late update of radosgw's listed "+where+" in one bypass-gc purge", func(ctx SpecContext) {
-					dataless(ctx)
-					Expect(f.removeBucket(ctx, true)).To(Succeed())
-					f.gone(ctx, rec)
-				})
-			}
-			It("takes a late update of radosgw's with the OLH entry that waits for its clear", func(ctx SpecContext) {
-				en := written(ctx)
-				held := false
-				before(calls("bucket_clear_olh"), func() {
-					held = true
-					landLateUpdate(ctx, f.c, oid, en, rel)
-					remove(ctx, f.other, null, op.DeleteParams{})
-					omap, stats := shard()
-					Expect(omap).To(BeEmpty(), "no marker, and no OLH entry it would stand for")
-					Expect(stats).To(BeEmpty())
-				})
-				remove(ctx, gw, null, op.DeleteParams{})
-				Expect(held).To(BeTrue())
-				omap, stats := shard()
-				Expect(omap).To(BeEmpty())
-				Expect(stats).To(BeEmpty())
-			})
-			for how, dies := range map[string]bool{"goes on": false, "never comes": true} {
-				It("lists a PUT that a DELETE of the null version overtook over a late update, when the clear of the key's OLH "+how, func(ctx SpecContext) {
-					en := written(ctx)
-					raced := false
-					c.set(onFirstMatching(calls("bucket_clear_olh"), func(send sendFunc) (uint64, error) {
-						defer GinkgoRecover()
-						landLateUpdate(ctx, f.c, oid, en, rel)
-						hc := &aroundCluster{Cluster: f.c}
-						st, err := driver.Open(ctx, hc, conf(nil), driver.Options{Release: &rel})
-						Expect(err).NotTo(HaveOccurred())
-						DeferCleanup(st.Close)
-						hc.set(onFirstMatching(calls("bucket_prepare_op"), func(prepare sendFunc) (uint64, error) {
-							raced = true
-							remove(ctx, f.other, null, op.DeleteParams{})
-							return prepare()
-						}))
-						put(ctx, st, "k", "newer")
-						if dies {
-							return 0, radosclient.ErrCanceled
-						}
-						return send()
-					}))
-					remove(ctx, gw, null, op.DeleteParams{})
-					Expect(raced).To(BeTrue(), "the DELETE ran after the PUT read the key and before its prepare")
-					Expect(f.listed(ctx)).To(Equal([]meta.ObjKey{{Name: "k"}}))
-					st, err := f.s.StatObject(ctx, rec, null)
-					Expect(err).NotTo(HaveOccurred())
-					Expect(st.Exists).To(BeTrue())
-					_, stats := shard()
-					Expect(stats[rgwcls.CategoryMain].NumEntries).To(BeEquivalentTo(1))
-				})
-			}
-			It("leaves the OLH entry that waits for its clear when the null version's data entry turns up behind it", func(ctx SpecContext) {
-				beforeClear(ctx)
-				en, ok := f.c.Entry(rookIndexPool, "", oid, "k")
-				Expect(ok).To(BeTrue())
-				olh := rgwcls.OLHEntry{Key: rgwcls.ObjKey{Name: "k"}, PendingRemoval: true, Epoch: 3, Tag: "tag"}
-				data := rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, false)
-				set := func(key string, val []byte) {
-					GinkgoHelper()
-					p, err := f.c.Pool(ctx, rookIndexPool, "")
-					Expect(err).NotTo(HaveOccurred())
-					w := radosclient.NewWriteOp()
-					w.OmapSet(map[string][]byte{key: val})
-					_, err = p.Write(ctx, oid, w, radosclient.OpFlagNone)
-					Expect(err).NotTo(HaveOccurred())
-				}
-				set(rgwcls.OLHDataKey("k"), encodeAt(olh, rel))
-				removals := 0
-				c.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-					if !callsMethod(w.Steps(), "dir_suggest_changes") {
-						return send()
-					}
-					defer GinkgoRecover()
-					if removals++; removals == 1 {
-						set(data, encodeAt(en, rel))
-						omap, stats := shard()
-						ver, err := send()
-						unchanged(omap, stats)
-						Expect(err).To(MatchError(radosclient.ErrCanceled))
-						return ver, err
-					}
-					ver, err := send()
-					Expect(err).NotTo(HaveOccurred())
-					Expect(f.c.Object(rookIndexPool, "", oid).Omap).To(HaveKey(rgwcls.OLHDataKey("k")))
-					marker, ok := f.c.Entry(rookIndexPool, "", oid, "k")
-					Expect(ok).To(BeTrue())
-					Expect(marker.Flags).To(Equal(rgwcls.FlagVerMarker), "the data entry is reached through the marker alone")
-					return ver, err
-				})
-				remove(ctx, gw, null, op.DeleteParams{})
-				Expect(removals).To(Equal(2))
-			})
-			It("reads the key again when its OLH entry changes before the version marker goes back", func(ctx SpecContext) {
-				overMarker(ctx)
-				raced := false
-				c.set(onFirstMatching(calls("dir_suggest_changes"), func(send sendFunc) (uint64, error) {
-					defer GinkgoRecover()
-					raced = true
-					olh, ok := f.c.OLHEntry(rookIndexPool, "", oid, "k")
-					Expect(ok).To(BeTrue())
-					olh.Epoch++
-					p, err := f.c.Pool(ctx, rookIndexPool, "")
-					Expect(err).NotTo(HaveOccurred())
-					w := radosclient.NewWriteOp()
-					w.OmapSet(map[string][]byte{rgwcls.OLHDataKey("k"): encodeAt(olh, rel)})
-					_, err = p.Write(ctx, oid, w, radosclient.OpFlagNone)
-					Expect(err).NotTo(HaveOccurred())
-					omap, stats := shard()
-					ver, err := send()
-					unchanged(omap, stats)
-					Expect(err).To(MatchError(radosclient.ErrCanceled))
-					return ver, err
-				}))
-				remove(ctx, gw, null, op.DeleteParams{})
-				Expect(raced).To(BeTrue())
-				omap, stats := shard()
-				Expect(omap).To(BeEmpty())
-				Expect(stats).To(BeEmpty())
-			})
-			if rel == denc.Tentacle {
-				for where, dataless := range map[string]func(ctx context.Context) error{
-					"beside an OLH entry with a version": func(ctx context.Context) error { overMarker(ctx); return nil },
-					"beside an OLH entry that waits for its clear": func(ctx context.Context) error {
-						en := written(ctx)
-						refused := failWith(syscall.ECANCELED)
-						c.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-							if calls("bucket_clear_olh")(o) {
-								return refused(send)
-							}
-							return send()
-						})
-						_, err := gw.DeleteObject(ctx, rec, null, op.DeleteParams{})
-						Expect(err).To(MatchError(op.ErrUnknown), "each clear it sent was refused")
-						c.set(nil)
-						landLateUpdate(ctx, f.c, oid, en, rel)
-						return nil
-					},
-				} {
-					It("changes nothing on a shard whose reshard logs its writes, "+where, SpecTimeout(time.Minute), func(ctx SpecContext) {
-						Expect(dataless(ctx)).To(Succeed())
-						Expect(f.c.Object(rookIndexPool, "", oid).Omap).To(HaveKey(rgwcls.OLHDataKey("k")))
-						omap, stats := shard()
-						setReshardStatus(ctx, f.c, oid, rgwcls.ReshardInLogRecord)
-						_, err := f.s.DeleteObject(ctx, rec, null, op.DeleteParams{})
-						Expect(err).To(MatchError(op.ErrSlowDown))
-						unchanged(omap, stats)
-						setReshardStatus(ctx, f.c, oid, rgwcls.ReshardNone)
-						remove(ctx, f.s, null, op.DeleteParams{})
-						omap, stats = shard()
-						Expect(omap).To(BeEmpty())
-						Expect(stats).To(BeEmpty())
-					})
-				}
-			}
-			It("logs the removal of a late update in a zone that logs data", func(ctx SpecContext) {
-				overMarker(ctx)
-				logData(f.c)
-				st, err := driver.Open(ctx, f.c, conf(nil), driver.Options{Release: &rel})
-				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(st.Close)
-				Expect(st.Zone().LogData).To(BeTrue())
-				remove(ctx, st, null, op.DeleteParams{})
-				sent := f.c.Suggestions(rookIndexPool, "", oid)
-				Expect(sent).NotTo(BeEmpty())
-				Expect(sent[len(sent)-1]).To(And(HaveField("Op", rgwcls.SuggestRemove), HaveField("Log", true)))
-			})
-			It("removes the data of a null version whose head has no ETag", func(ctx SpecContext) {
-				put(ctx, gw, "k", "new")
-				p, err := f.c.Pool(ctx, testDataPool, "")
-				Expect(err).NotTo(HaveOccurred())
-				w := radosclient.NewWriteOp()
-				w.RmXattr(meta.AttrETag)
-				_, err = p.Write(ctx, f.data(rec)[0], w, radosclient.OpFlagNone)
-				Expect(err).NotTo(HaveOccurred())
-				sent := len(f.c.Suggestions(rookIndexPool, "", oid))
-				remove(ctx, gw, null, op.DeleteParams{})
-				Expect(f.c.Suggestions(rookIndexPool, "", oid)).To(HaveLen(sent), "its entry is not one without data")
-				Expect(f.data(rec)).To(BeEmpty())
-				omap, stats := shard()
-				Expect(omap).To(BeEmpty())
-				Expect(stats).To(BeEmpty())
-			})
-			It("answers a DELETE of the null version whose condition only the entry without data met 412, with the entry gone", func(ctx SpecContext) {
-				overMarker(ctx)
-				_, err := f.s.DeleteObject(ctx, rec, null, op.DeleteParams{IfMatch: `"` + md5hex("new") + `"`})
-				Expect(err).To(MatchError(op.ErrPreconditionFailed))
-				Expect(f.listed(ctx)).To(HaveLen(1), "the null delete marker is what is left")
-				_, stats := shard()
-				Expect(stats).To(BeEmpty())
-			})
-			It("puts no version marker back once the OLH it stood for is cleared", func(ctx SpecContext) {
-				en := written(ctx)
-				raced := false
-				c.set(onFirstMatching(calls("bucket_clear_olh"), func(send sendFunc) (ver uint64, err error) {
-					defer GinkgoRecover()
-					landLateUpdate(ctx, f.c, oid, en, rel)
-					hc := &aroundCluster{Cluster: f.c}
-					st, oerr := driver.Open(ctx, hc, conf(nil), driver.Options{Release: &rel})
-					Expect(oerr).NotTo(HaveOccurred())
-					DeferCleanup(st.Close)
-					hc.set(onFirstMatching(calls("dir_suggest_changes"), func(remove sendFunc) (uint64, error) {
-						raced = true
-						ver, err = send()
-						return remove()
-					}))
-					remove(ctx, st, null, op.DeleteParams{})
-					return ver, err
-				}))
-				remove(ctx, gw, null, op.DeleteParams{})
-				Expect(raced).To(BeTrue(), "the clear met the removal")
-				omap, stats := shard()
-				Expect(omap).To(BeEmpty())
-				Expect(stats).To(BeEmpty())
-			})
-			It("keeps a PUT that lands before the version marker would go back", func(ctx SpecContext) {
-				en := written(ctx)
-				raced := false
-				before(calls("bucket_clear_olh"), func() {
-					landLateUpdate(ctx, f.c, oid, en, rel)
-					hc := &aroundCluster{Cluster: f.c}
-					st, err := driver.Open(ctx, hc, conf(nil), driver.Options{Release: &rel})
-					Expect(err).NotTo(HaveOccurred())
-					DeferCleanup(st.Close)
-					hc.set(onFirstMatching(calls("dir_suggest_changes"), func(send sendFunc) (uint64, error) {
-						defer GinkgoRecover()
-						raced = true
-						put(ctx, f.other, "k", "newer")
-						omap, stats := shard()
-						ver, err := send()
-						unchanged(omap, stats)
-						Expect(err).To(MatchError(radosclient.ErrCanceled))
-						return ver, err
-					}))
-					remove(ctx, st, null, op.DeleteParams{})
-				})
-				remove(ctx, gw, null, op.DeleteParams{})
-				Expect(raced).To(BeTrue(), "the PUT met the removal")
-			})
-			It("takes a late update of radosgw's for a caller that read no null version", func(ctx SpecContext) {
-				overMarker(ctx)
-				st, err := f.s.StatObject(ctx, rec, null)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(st.Exists).To(BeFalse())
-				remove(ctx, f.s, null, op.DeleteParams{Expect: st})
-				omap, stats := shard()
-				Expect(omap).To(BeEmpty())
-				Expect(stats).To(BeEmpty())
-			})
-			It("takes a late update of radosgw's and the null delete marker below it, and keeps the key's named version", func(ctx SpecContext) {
-				en := written(ctx)
-				remove(ctx, gw, meta.ObjKey{Name: "k"}, op.DeleteParams{})
-				on := *rec
-				on.Info.Flags &^= meta.BucketVersionsSuspended
-				v1 := meta.ObjKey{Name: "k", Instance: meta.NewInstance()}
-				_, err := gw.PutObject(ctx, &on, v1, strings.NewReader("v1"), op.PutParams{Attrs: attrsWithACL(aliceOwner), Size: 2})
-				Expect(err).NotTo(HaveOccurred())
-				settle(gw)
-				_, was := shard()
-				landLateUpdate(ctx, f.c, oid, en, rel)
-				Expect(remove(ctx, f.s, null, op.DeleteParams{}).DeleteMarker).To(BeTrue(), "the null version is the delete marker")
-				Expect(f.listed(ctx)).To(Equal([]meta.ObjKey{v1}))
-				_, stats := shard()
-				Expect(stats).To(Equal(was))
-				marker, ok := f.c.Entry(rookIndexPool, "", oid, "k")
-				Expect(ok).To(BeTrue())
-				Expect(marker.Flags).To(Equal(rgwcls.FlagVerMarker))
-				Expect(marker.Exists).To(BeFalse())
-				put(ctx, gw, "k", "after")
-				Expect(f.listed(ctx)).To(Equal([]meta.ObjKey{{Name: "k"}, v1}), "the key takes a null write as before")
-			})
-			It("takes a late update of radosgw's whose ETag a DELETE of the null version names", func(ctx SpecContext) {
-				beforeClear(ctx)
-				_, err := f.s.DeleteObject(ctx, rec, null, op.DeleteParams{IfMatch: `"` + md5hex("other") + `"`})
-				Expect(err).To(MatchError(op.ErrPreconditionFailed))
-				Expect(f.listed(ctx)).NotTo(BeEmpty())
-				remove(ctx, f.s, null, op.DeleteParams{IfMatch: `"` + md5hex("new") + `"`})
-				omap, stats := shard()
-				Expect(omap).To(BeEmpty())
-				Expect(stats).To(BeEmpty())
-			})
-			It("keeps a PUT under way on a key listed without data from being taken for one", func(ctx SpecContext) {
-				beforeClear(ctx)
-				sent := len(f.c.Suggestions(rookIndexPool, "", oid))
-				met := false
-				before(writesData, func() {
-					met = true
-					_, err := f.other.DeleteObject(ctx, rec, null, op.DeleteParams{})
-					Expect(err).NotTo(HaveOccurred())
-				})
-				put(ctx, gw, "k", "newer")
-				Expect(met).To(BeTrue())
-				Expect(f.c.Suggestions(rookIndexPool, "", oid)).To(HaveLen(sent), "no removal of the entry the PUT prepared")
-			})
-			It("starts a DELETE of the null version again when the entry it found without data changed", func(ctx SpecContext) {
-				beforeClear(ctx)
-				raced := false
-				before(calls("dir_suggest_changes"), func() {
-					raced = true
-					put(ctx, f.other, "k", "newer")
-				})
-				remove(ctx, gw, null, op.DeleteParams{})
-				Expect(raced).To(BeTrue(), "the DELETE took the entry")
-				Expect(f.listed(ctx)).To(BeEmpty())
-				Expect(f.data(rec)).To(BeEmpty())
-				omap, stats := shard()
-				Expect(omap).To(BeEmpty())
-				Expect(stats).To(BeEmpty())
-			})
-		})
-	}
 })
 
 // indexKeyObjectName is the object name an index shard key belongs to, the
@@ -1569,7 +655,7 @@ func indexKeyObjectName(k string) string {
 
 // lastListOp decodes the bucket_list request of the last read op run on the
 // index shard oid.
-func lastListOp(c *fakerados.Cluster, oid string) rgwcls.ListOp {
+func lastListOp(c *site, oid string) rgwcls.ListOp {
 	GinkgoHelper()
 	steps := c.LastRead(rookIndexPool, "", oid).Steps()
 	Expect(steps).To(HaveLen(1))

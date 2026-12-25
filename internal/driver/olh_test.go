@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -24,101 +26,11 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/objectlock"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
-
-// faultCluster is a fakerados cluster whose pools fail the write ops that
-// call a cls method a spec names, or run one and then answer an error, as
-// an op lands whose reply never reaches its caller.
-type faultCluster struct {
-	*fakerados.Cluster
-	mu     sync.Mutex
-	faults map[string]*methodFault
-}
-
-// methodFault is how the write ops calling one method fail: the calls left,
-// -1 for every one, and errno. With land set the op runs first; with cancel
-// set too, cancel then ends its caller's context, whose error the call
-// answers in errno's place.
-type methodFault struct {
-	left   int
-	errno  syscall.Errno
-	land   bool
-	cancel context.CancelFunc
-}
-
-// fail makes the next n write ops calling method, every one for -1, fail
-// with errno, running nothing.
-func (c *faultCluster) fail(method string, n int, errno syscall.Errno) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.faults[method] = &methodFault{left: n, errno: errno}
-}
-
-// landThenCancel makes the next write op calling method run and then end
-// its caller's context through cancel, answering that context's error.
-func (c *faultCluster) landThenCancel(method string, cancel context.CancelFunc) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.faults[method] = &methodFault{left: 1, land: true, cancel: cancel}
-}
-
-// landThenFail makes the next write op calling method run and then answer
-// errno, as an op that lands and times out does.
-func (c *faultCluster) landThenFail(method string, errno syscall.Errno) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.faults[method] = &methodFault{left: 1, land: true, errno: errno}
-}
-
-// take spends the fault of the first method op calls that has one left.
-func (c *faultCluster) take(op *radosclient.WriteOp) *methodFault {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, st := range op.Steps() {
-		x, ok := st.(*radosclient.ExecStep)
-		if !ok {
-			continue
-		}
-		if f := c.faults[x.Method]; f != nil && f.left != 0 {
-			if f.left > 0 {
-				f.left--
-			}
-			return f
-		}
-	}
-	return nil
-}
-
-func (c *faultCluster) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
-	p, err := c.Cluster.Pool(ctx, pool, namespace)
-	if err != nil {
-		return nil, err
-	}
-	return &faultPool{Pool: p, c: c}, nil
-}
-
-type faultPool struct {
-	radosclient.Pool
-	c *faultCluster
-}
-
-func (p *faultPool) Write(ctx context.Context, oid string, op *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
-	f := p.c.take(op)
-	switch {
-	case f == nil:
-		return p.Pool.Write(ctx, oid, op, flags)
-	case f.land:
-		if _, err := p.Pool.Write(ctx, oid, op, flags); err != nil {
-			return 0, err
-		}
-		if f.cancel != nil {
-			f.cancel()
-			return 0, ctx.Err()
-		}
-	}
-	return 0, &radosclient.Error{Errno: int32(f.errno), Op: "write " + oid}
-}
 
 // splitTail and errSplitRefusal are the unfinished tail and the refusal the
 // splitOLHTail specs join.
@@ -160,59 +72,43 @@ func goRaceEntries() []TableEntry {
 	var out []TableEntry
 	for _, r := range []denc.Release{denc.Squid, denc.Tentacle} {
 		for _, p := range points {
-			out = append(out, Entry(fmt.Sprintf("%s, on %s", p.name, r), r, p.p, p.current))
+			out = append(out, Entry(fmt.Sprintf("%s, on %s", p.name, r), cephtest.On(r), r, p.p, p.current))
 		}
 	}
 	return out
 }
 
-// rgwRaceEntries are the gaps between the radosgw-shaped writer's steps, the
-// gap before step i at index i, each with the version the class links last
-// when rgw-go's whole write runs there, on both releases.
+// rgwRaceEntries are the gaps between the steps of radosgw's write, each named
+// by the step after it, "" for its read of the head, with the version the class
+// links last when rgw-go's whole write runs there, on both releases.
 func rgwRaceEntries() []TableEntry {
-	names := []string{
-		"before its prepare", "after its prepare", "after its head write", "after its completion",
-		"between its head read and its init", "after its init", "after its link",
-		"between its log read and its apply", "after its apply", "after its trim",
+	gaps := []struct {
+		name    string
+		before  kStep
+		current string
+	}{
+		{"before its head read", "", "rgw"},
+		{"between its head read and its prepare", kStepPrepare, "rgw"},
+		{"after its prepare", kStepHead, "rgw"},
+		{"after its head write", kStepComplete, "rgw"},
+		{"after its completion", kStepInit, "rgw"},
+		{"after its init", kStepLink, "rgw"},
+		{"after its link", kStepReadLog, "go"},
+		{"between its log read and its apply", kStepApply, "go"},
+		{"after its apply", kStepTrim, "go"},
+		{"after its trim", kStepAnswer, "go"},
 	}
-	const afterLink = 6
 	var out []TableEntry
 	for _, r := range []denc.Release{denc.Squid, denc.Tentacle} {
-		for i, name := range names {
-			current := "rgw"
-			if i >= afterLink {
-				current = "go"
-			}
-			out = append(out, Entry(fmt.Sprintf("%s, on %s", name, r), r, i, current))
+		for _, g := range gaps {
+			out = append(out, Entry(fmt.Sprintf("%s, on %s", g.name, r), cephtest.On(r), r, g.before, g.current))
 		}
 	}
 	return out
-}
-
-// beforeReplayHeadOp arms fn to run once, before the first later write op on
-// the OLH head oid that meets the head holding n pending attrs: once n
-// modifications have inited and none has been applied, the replay's head op
-// of the writer that inited last.
-func beforeReplayHeadOp(c cluster, oid string, n int, fn func()) {
-	beforeWriteOn(c, testDataPool, "", oid, func(o *stored) {
-		if o == nil {
-			return
-		}
-		held := 0
-		for name := range o.Xattrs {
-			if strings.HasPrefix(name, meta.AttrOLHPendingPrefix) {
-				held++
-			}
-		}
-		if held == n {
-			beforeWriteOn(c, testDataPool, "", oid, nil)
-			fn()
-		}
-	})
 }
 
 // olhVerGuard is the olh.ver an apply's head op w compares, its second step.
-func olhVerGuard(w fakerados.RecordedWrite) string {
+func olhVerGuard(w cephstate.Sent) string {
 	GinkgoHelper()
 	steps := w.Steps()
 	Expect(len(steps)).To(BeNumerically(">", 1))
@@ -222,10 +118,9 @@ func olhVerGuard(w fakerados.RecordedWrite) string {
 	return string(x.Value)
 }
 
-var _ = Describe("the versioned link and unlink", func() {
+var _ = Describe("the versioned link and unlink", cephtest.CheckCluster, func() {
 	var (
-		c     *fakerados.Cluster
-		fc    *faultCluster
+		c     *site
 		s     *driver.Store
 		rec   *op.BucketRecord
 		clock atomic.Int64
@@ -236,23 +131,31 @@ var _ = Describe("the versioned link and unlink", func() {
 	open := func(ctx context.Context, r denc.Release) {
 		GinkgoHelper()
 		var err error
-		s, err = driver.Open(ctx, fc, conf(nil), driver.Options{Release: &r})
+		s, err = openOn(ctx, c, nil, driver.Options{Release: &r})
 		Expect(err).NotTo(HaveOccurred())
 		driver.SetClock(s, now)
 		s.SetReshardWaitForTest(0)
 	}
 	BeforeEach(func(ctx SpecContext) {
 		clock.Store(time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC).UnixNano())
-		c = newPutCluster()
-		c.SetClock(now)
-		fc = &faultCluster{Cluster: c, faults: map[string]*methodFault{}}
-		open(ctx, denc.Squid)
+		c = newPutSite(ctx)
+		open(ctx, cephlink.Release())
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
 		shard = indexShardOID(rec, "k")
 	})
 	AfterEach(func() { settle(s) })
+
+	// radosgw starts one on the site, which holds the bucket for versioned
+	// whatever a spec does to rec afterwards, and rgw-go's clock at the real
+	// time.
+	radosgw := func(ctx context.Context) *kRadosgw {
+		GinkgoHelper()
+		clock.Store(time.Now().UnixNano())
+		rec.Info.Flags |= meta.BucketVersioned
+		return startKRadosgw(ctx, c, rec)
+	}
 
 	// write is rgw-go's versioned write of version instance up to its link,
 	// as its versioned PutObject sends it: the prepare, the instance head and
@@ -282,9 +185,22 @@ var _ = Describe("the versioned link and unlink", func() {
 	}
 	update := func(ctx context.Context) error { return s.UpdateOLHForTest(ctx, rec, readHead(ctx)) }
 
-	olhHead := func() *fakerados.Object { return c.Object(testDataPool, "", olhHeadOID(version(""))) }
-	versionHead := func(instance string) *fakerados.Object {
+	olhHead := func() *cephstate.Object { return c.Object(testDataPool, "", olhHeadOID(version(""))) }
+	versionHead := func(instance string) *cephstate.Object {
 		return c.Object(testDataPool, "", instanceHeadOID(version(instance)))
+	}
+	// setAttr is another gateway's change of an xattr of the object oid.
+	setAttr := func(oid, name string, value []byte) {
+		GinkgoHelper()
+		c.Edit(testDataPool, "", oid, func(o *cephstate.Object) { o.Xattrs[name] = value })
+	}
+	// olhHeadIs stores the OLH head with data and attrs, tag and an empty
+	// olh.ver among them.
+	olhHeadIs := func(tag string, data []byte, attrs map[string][]byte) {
+		GinkgoHelper()
+		x := map[string][]byte{meta.AttrOLHIDTag: []byte(tag), meta.AttrOLHVer: {}}
+		maps.Copy(x, attrs)
+		c.Store(testDataPool, "", olhHeadOID(version("")), &cephstate.Object{Data: data, Xattrs: x})
 	}
 	pending := func() []string {
 		var out []string
@@ -372,7 +288,8 @@ var _ = Describe("the versioned link and unlink", func() {
 		next := resharded(rec)
 		seedShards(c, next)
 		nextOID := indexShardOID(next, "k")
-		maps.Copy(c.Object(rookIndexPool, "", nextOID).Omap, c.Object(rookIndexPool, "", shard).Omap)
+		entries := c.Object(rookIndexPool, "", shard).Omap
+		c.Edit(rookIndexPool, "", nextOID, func(o *cephstate.Object) { o.Omap = entries })
 		seedRecordInstance(c, next)
 		c.Remove(rookIndexPool, "", shard)
 		return nextOID
@@ -388,7 +305,7 @@ var _ = Describe("the versioned link and unlink", func() {
 			}
 			seen := 0
 			if p.before {
-				c.BeforeWrite(pool, "", oid, func(*fakerados.Object) {
+				c.BeforeWrite(pool, "", oid, func(*cephstate.Object) {
 					if seen++; seen == p.n {
 						c.BeforeWrite(pool, "", oid, nil)
 						fn()
@@ -410,40 +327,41 @@ var _ = Describe("the versioned link and unlink", func() {
 		DescribeTable("radosgw's whole write at a boundary of rgw-go's leaves both versions, the one linked last current",
 			func(ctx SpecContext, r denc.Release, p racePoint, current string) {
 				open(ctx, r)
-				rw := newRGWWriter(c, s, rec, r, "rgw")
-				at(p, func() { rw.Run(ctx) })
+				theirs := radosgw(ctx)
+				versions := map[string]string{"go": "go"}
+				at(p, func() { versions["rgw"] = theirs.mustPut(ctx) })
 				goWrite(ctx)
-				settled(shard, current, "go", "rgw")
+				settled(shard, versions[current], "go", versions["rgw"])
 				linkedLast(shard)
 			},
 			goRaceEntries(),
 		)
 
 		DescribeTable("rgw-go's whole write at a boundary of radosgw's leaves both versions, the one linked last current",
-			func(ctx SpecContext, r denc.Release, gap int, current string) {
+			func(ctx SpecContext, r denc.Release, gap kStep, current string) {
 				open(ctx, r)
-				rw := newRGWWriter(c, s, rec, r, "rgw")
-				for i, step := range rw.Steps() {
-					if i == gap {
-						goWrite(ctx)
-					}
-					step(ctx)
-				}
-				if gap == len(rw.Steps()) {
+				theirs := radosgw(ctx)
+				versions := map[string]string{"go": "go"}
+				if gap == "" {
 					goWrite(ctx)
+					versions["rgw"] = theirs.mustPut(ctx)
+				} else {
+					w := theirs.begin(ctx, theirs.aPut(""), gap)
+					goWrite(ctx)
+					versions["rgw"] = w.mustEnd(ctx)
 				}
-				settled(shard, current, "go", "rgw")
+				settled(shard, versions[current], "go", versions["rgw"])
 				linkedLast(shard)
 			},
 			rgwRaceEntries(),
 		)
 
 		It("an apply that loses its olh.ver guard retries from a fresh read and lands", func(ctx SpecContext) {
-			rw := newRGWWriter(c, s, rec, denc.Squid, "rgw")
-			at(racePoint{object: raceOLHHead, n: 1}, func() { rw.Run(ctx) })
+			theirs, rgw := radosgw(ctx), ""
+			at(racePoint{object: raceOLHHead, n: 1}, func() { rgw = theirs.mustPut(ctx) })
 			goWrite(ctx)
 
-			settled(shard, "go", "go", "rgw")
+			settled(shard, "go", "go", rgw)
 			Expect(olhVer()).To(Equal("3"), "rgw-go's link took epoch 3 after radosgw's 2")
 			var guards []string
 			for _, w := range c.WritesTo(testDataPool, "", olhHeadOID(version(""))) {
@@ -524,7 +442,7 @@ var _ = Describe("the versioned link and unlink", func() {
 					// After the marker's init, which compared the tag, the null
 					// version's head is written again.
 					c.AfterWrite(testDataPool, "", olhHeadOID(version("")), nil)
-					olhHead().Xattrs[meta.AttrIDTag] = []byte("rewritten")
+					setAttr(olhHeadOID(version("")), meta.AttrIDTag, []byte("rewritten"))
 				})
 				err := s.SetOLHForTest(ctx, rec, version(""), marker(tag))
 				Expect(err).To(MatchError(driver.ErrRemovalRefused))
@@ -536,8 +454,8 @@ var _ = Describe("the versioned link and unlink", func() {
 		})
 
 		It("tries again from a fresh read after another writer's exclusive create beat its init", func(ctx SpecContext) {
-			rw := newRGWWriter(c, s, rec, denc.Squid, "rgw")
-			c.BeforeWrite(testDataPool, "", olhHeadOID(version("")), func(*fakerados.Object) {
+			rw := newRGWWriter(c, s, rec, cephlink.Release(), "rgw")
+			c.BeforeWrite(testDataPool, "", olhHeadOID(version("")), func(*cephstate.Object) {
 				c.BeforeWrite(testDataPool, "", olhHeadOID(version("")), nil)
 				rw.ReadHead(ctx)
 				Expect(rw.Init(ctx)).To(BeTrue())
@@ -559,7 +477,7 @@ var _ = Describe("the versioned link and unlink", func() {
 		It("repairs a head whose OLH tag the index no longer has, then links", func(ctx SpecContext) {
 			put(ctx, "v1")
 			tag := slices.Clone(olhHead().Xattrs[meta.AttrOLHIDTag])
-			olhHead().Xattrs[meta.AttrOLHIDTag] = []byte("stalestalestalestalestalestale00")
+			setAttr(olhHeadOID(version("")), meta.AttrOLHIDTag, []byte("stalestalestalestalestalestale00"))
 			Expect(s.SetOLHForTest(ctx, rec, write(ctx, "v2"), driver.OLHLink{})).To(Succeed())
 			Expect(olhHead().Xattrs[meta.AttrOLHIDTag]).To(Equal(tag), "repair_olh rewrote the head's tag from the index's OLH entry")
 			settled(shard, "v2", "v1", "v2")
@@ -569,7 +487,7 @@ var _ = Describe("the versioned link and unlink", func() {
 			put(ctx, "v1")
 			v := write(ctx, "v2")
 			n := 0
-			c.BeforeWrite(testDataPool, "", olhHeadOID(version("")), func(o *fakerados.Object) {
+			c.BeforeWrite(testDataPool, "", olhHeadOID(version("")), func(o *cephstate.Object) {
 				n++
 				o.Xattrs[meta.AttrOLHIDTag] = fmt.Appendf(nil, "racer%027d", n)
 			})
@@ -588,7 +506,7 @@ var _ = Describe("the versioned link and unlink", func() {
 		It("cancels, runs a best-effort update and removes its version after a link the class refused", func(ctx SpecContext) {
 			put(ctx, "v1")
 			v := write(ctx, "v2")
-			fc.fail("bucket_link_olh", 1, syscall.EIO)
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.EIO)
 			c.ResetCounters()
 			err := s.SetOLHForTest(ctx, rec, v, driver.OLHLink{})
 			var re *radosclient.Error
@@ -605,7 +523,7 @@ var _ = Describe("the versioned link and unlink", func() {
 		It("removes nothing and keeps its pending attr after a link that timed out, which expires when it never landed", func(ctx SpecContext) {
 			put(ctx, "v1")
 			v := write(ctx, "v2")
-			fc.fail("bucket_link_olh", 1, syscall.ETIMEDOUT)
+			c.On(cephtap.Calls("bucket_link_olh")).Refuse(cephtap.ETIMEDOUT)
 			Expect(s.SetOLHForTest(ctx, rec, v, driver.OLHLink{})).To(MatchError(radosclient.ErrTimedOut))
 			settle(s)
 			Expect(versionHead("v2")).NotTo(BeNil(), "the version's head stays")
@@ -628,7 +546,7 @@ var _ = Describe("the versioned link and unlink", func() {
 		It("applies, in its best-effort update, a link that landed and timed out", func(ctx SpecContext) {
 			put(ctx, "v1")
 			v := write(ctx, "v2")
-			fc.landThenFail("bucket_link_olh", syscall.ETIMEDOUT)
+			c.On(cephtap.Calls("bucket_link_olh")).LoseReply()
 			Expect(s.SetOLHForTest(ctx, rec, v, driver.OLHLink{})).To(MatchError(radosclient.ErrTimedOut))
 			settled(shard, "v2", "v1", "v2")
 		})
@@ -636,7 +554,7 @@ var _ = Describe("the versioned link and unlink", func() {
 		It("keeps its pending attr after a link that landed and timed out, so the next follow applies it", func(ctx SpecContext) {
 			put(ctx, "v1")
 			v := write(ctx, "v2")
-			fc.landThenFail("bucket_link_olh", syscall.ETIMEDOUT)
+			c.On(cephtap.Calls("bucket_link_olh")).LoseReply()
 			Expect(s.SetOLHForTest(ctx, rec, v, driver.OLHLink{SkipUpdate: true})).To(MatchError(radosclient.ErrTimedOut))
 			settle(s)
 			Expect(listed(shard)).To(Equal([]string{"v2", "v1"}), "the link landed")
@@ -651,7 +569,7 @@ var _ = Describe("the versioned link and unlink", func() {
 			put(ctx, "v1")
 			v := write(ctx, "v2")
 			wctx, cancel := context.WithCancel(ctx)
-			fc.landThenCancel("bucket_link_olh", cancel)
+			c.On(cephtap.Calls("bucket_link_olh")).After(func(context.Context, cephtap.Op) { cancel() }).LoseReply()
 			Expect(s.SetOLHForTest(wctx, rec, v, driver.OLHLink{})).To(MatchError(context.Canceled))
 			settle(s)
 			Expect(versionHead("v2")).NotTo(BeNil(), "a removal would leave the landed link listing a version with no head")
@@ -683,7 +601,7 @@ var _ = Describe("the versioned link and unlink", func() {
 		It("keeps the index's OLH entry after a failed head removal, and the next replay finishes the clear", func(ctx SpecContext) {
 			for _, writer := range []bool{false, true} {
 				put(ctx, "v1")
-				fc.fail("obj_check_attrs_prefix", 1, syscall.EIO)
+				c.On(cephtap.Calls("obj_check_attrs_prefix")).Refuse(cephtap.EIO)
 				Expect(unlink(ctx, "v1", driver.OLHUnlink{})).To(Succeed())
 				Expect(olhHead()).NotTo(BeNil(), "the head stays")
 				_, ok := c.OLHEntry(rookIndexPool, "", shard, "k")
@@ -703,9 +621,9 @@ var _ = Describe("the versioned link and unlink", func() {
 
 		It("lands the links after radosgw cleared an OLH despite a failed head removal, above the olh.ver it left", func(ctx SpecContext) {
 			put(ctx, "v1")
-			fc.fail("obj_check_attrs_prefix", 1, syscall.EIO)
+			c.On(cephtap.Calls("obj_check_attrs_prefix")).Refuse(cephtap.EIO)
 			Expect(unlink(ctx, "v1", driver.OLHUnlink{})).To(Succeed())
-			rgw := newRGWWriter(c, s, rec, denc.Tentacle, "v1")
+			rgw := newRGWWriter(c, s, rec, cephlink.Release(), "v1")
 			rgw.ReadHead(ctx)
 			Expect(rgw.ClearIndex(ctx)).To(Succeed())
 			Expect(olhHead()).NotTo(BeNil(), "the head stays")
@@ -734,7 +652,7 @@ var _ = Describe("the versioned link and unlink", func() {
 		It("retries, from a fresh read, an init that finds gone the head its read found, and links", func(ctx SpecContext) {
 			put(ctx, "v1")
 			v := write(ctx, "v2")
-			c.BeforeWrite(testDataPool, "", olhHeadOID(version("")), func(*fakerados.Object) {
+			c.BeforeWrite(testDataPool, "", olhHeadOID(version("")), func(*cephstate.Object) {
 				c.BeforeWrite(testDataPool, "", olhHeadOID(version("")), nil)
 				Expect(unlink(ctx, "v1", driver.OLHUnlink{})).To(Succeed())
 				Expect(olhHead()).To(BeNil(), "unlinking the key's last version cleared its OLH")
@@ -778,11 +696,12 @@ var _ = Describe("the versioned link and unlink", func() {
 				Expect(olhEntry(shard).PendingLog).To(BeEmpty(), "cls_rgw.cc:1751-1760 at v19.2.7 logs nothing")
 			})
 
-			It("leaves the radosgw-shaped writer's pending attr, with no log entry, as radosgw does", func(ctx SpecContext) {
-				rw := newRGWWriter(c, s, rec, denc.Squid, "v0")
-				rw.epoch = 2
-				rw.Run(ctx)
-				Expect(pending()).To(ConsistOf(meta.AttrOLHPendingPrefix+rw.opTag), "apply_olh_log returns at once on an empty log")
+			It("leaves radosgw's pending attr, with no log entry", func(ctx SpecContext) {
+				theirs := radosgw(ctx)
+				Expect(pending()).To(BeEmpty())
+				v0 := theirs.putAtEpoch(ctx, 2)
+				Expect(listed(shard)).To(ConsistOf("v2", v0, "v1"))
+				Expect(pending()).To(HaveLen(1), "apply_olh_log returns at once on an empty log")
 				Expect(olhEntry(shard).PendingLog).To(BeEmpty())
 				Expect(target()).To(Equal("v2"))
 			})
@@ -792,7 +711,7 @@ var _ = Describe("the versioned link and unlink", func() {
 			put(ctx, "v1")
 			v := write(ctx, "v2")
 			writes := 0
-			c.BeforeWrite(testDataPool, "", olhHeadOID(version("")), func(o *fakerados.Object) {
+			c.BeforeWrite(testDataPool, "", olhHeadOID(version("")), func(o *cephstate.Object) {
 				// The first write is the init; every later one an apply, which
 				// another writer's apply of the same epoch beats.
 				if writes++; writes > 1 {
@@ -833,7 +752,7 @@ var _ = Describe("the versioned link and unlink", func() {
 
 		It("expires, on the next follow, a pending attr past rgw_olh_pending_timeout_sec", func(ctx SpecContext) {
 			put(ctx, "v1")
-			rw := newRGWWriter(c, s, rec, denc.Squid, "dead")
+			rw := newRGWWriter(c, s, rec, cephlink.Release(), "dead")
 			rw.ReadHead(ctx)
 			Expect(rw.Init(ctx)).To(BeTrue(), "a writer that dies after its init")
 			clock.Add(int64(time.Hour + time.Second))
@@ -856,12 +775,10 @@ var _ = Describe("the versioned link and unlink", func() {
 				}}
 			}
 			last := uint64(n + 1)
-			c.Object(rookIndexPool, "", shard).Omap[rgwcls.OLHDataKey("k")] = encode(rgwcls.OLHEntry{
+			c.PutEntry(rookIndexPool, "", shard, rgwcls.OLHDataKey("k"), rgwcls.OLHEntry{
 				Key: rgwcls.ObjKey{Name: "k", Instance: fmt.Sprintf("v%06d", last)}, Epoch: last, PendingLog: log, Tag: tag, Exists: true,
 			})
-			c.Put(testDataPool, "", olhHeadOID(version("")), nil)
-			olhHead().Xattrs[meta.AttrOLHIDTag] = []byte(tag)
-			olhHead().Xattrs[meta.AttrOLHVer] = []byte{}
+			olhHeadIs(tag, nil, nil)
 			h := readHead(ctx)
 			c.ResetCounters()
 
@@ -889,12 +806,10 @@ var _ = Describe("the versioned link and unlink", func() {
 			for epoch := uint64(3); epoch <= 1002; epoch++ {
 				log[epoch] = []rgwcls.OLHLogEntry{{Epoch: epoch, Op: rgwcls.OLHOpLinkOLH, OpTag: fmt.Sprintf("op%06d", epoch), Key: rgwcls.ObjKey{Name: "k", Instance: fmt.Sprintf("v%06d", epoch)}}}
 			}
-			c.Object(rookIndexPool, "", shard).Omap[rgwcls.OLHDataKey("k")] = encode(rgwcls.OLHEntry{
+			c.PutEntry(rookIndexPool, "", shard, rgwcls.OLHDataKey("k"), rgwcls.OLHEntry{
 				Key: rgwcls.ObjKey{Name: "k", Instance: "v001002"}, Epoch: 1002, PendingLog: log, Tag: tag, Exists: true,
 			})
-			c.Put(testDataPool, "", olhHeadOID(version("")), nil)
-			olhHead().Xattrs[meta.AttrOLHIDTag] = []byte(tag)
-			olhHead().Xattrs[meta.AttrOLHVer] = []byte{}
+			olhHeadIs(tag, nil, nil)
 
 			refused, err := s.ReplayOLHForTest(ctx, rec, readHead(ctx), "own-op", []byte("another-tag"))
 			Expect(err).NotTo(HaveOccurred())
@@ -914,13 +829,10 @@ var _ = Describe("the versioned link and unlink", func() {
 				log[1001] = []rgwcls.OLHLogEntry{{Epoch: 1001, Op: rgwcls.OLHOpRemoveInstance, OpTag: "op001001", Key: rgwcls.ObjKey{Name: "k"}}}
 				laterLink.Epoch, laterLink.OpTag = 1002, "op001002"
 				log[1002] = []rgwcls.OLHLogEntry{laterLink}
-				c.Object(rookIndexPool, "", shard).Omap[rgwcls.OLHDataKey("k")] = encode(rgwcls.OLHEntry{
+				c.PutEntry(rookIndexPool, "", shard, rgwcls.OLHDataKey("k"), rgwcls.OLHEntry{
 					Key: laterLink.Key, Epoch: 1002, PendingLog: log, Tag: tag, Exists: true, DeleteMarker: laterLink.DeleteMarker,
 				})
-				c.Put(testDataPool, "", olhHeadOID(version("")), []byte("null-data"))
-				olhHead().Xattrs[meta.AttrOLHIDTag] = []byte(tag)
-				olhHead().Xattrs[meta.AttrOLHVer] = []byte{}
-				olhHead().Xattrs[meta.AttrETag] = []byte("etag-null")
+				olhHeadIs(tag, []byte("null-data"), map[string][]byte{meta.AttrETag: []byte("etag-null")})
 
 				Expect(s.UpdateOLHForTest(ctx, rec, readHead(ctx))).To(Succeed())
 				Expect(olhVer()).To(Equal("1002"), "both pages applied")
@@ -948,12 +860,10 @@ var _ = Describe("the versioned link and unlink", func() {
 				log[1001] = []rgwcls.OLHLogEntry{{Epoch: 1001, Op: rgwcls.OLHOpRemoveInstance, OpTag: "op001001", Key: rgwcls.ObjKey{Name: "k", Instance: "v1"}}}
 				laterLink.Epoch, laterLink.OpTag = 1002, "op001002"
 				log[1002] = []rgwcls.OLHLogEntry{laterLink}
-				c.Object(rookIndexPool, "", shard).Omap[rgwcls.OLHDataKey("k")] = encode(rgwcls.OLHEntry{
+				c.PutEntry(rookIndexPool, "", shard, rgwcls.OLHDataKey("k"), rgwcls.OLHEntry{
 					Key: laterLink.Key, Epoch: 1002, PendingLog: log, Tag: tag, Exists: true, DeleteMarker: laterLink.DeleteMarker,
 				})
-				c.Put(testDataPool, "", olhHeadOID(version("")), nil)
-				olhHead().Xattrs[meta.AttrOLHIDTag] = []byte(tag)
-				olhHead().Xattrs[meta.AttrOLHVer] = []byte{}
+				olhHeadIs(tag, nil, nil)
 
 				Expect(s.UpdateOLHForTest(ctx, rec, readHead(ctx))).To(Succeed())
 				Expect(olhVer()).To(Equal("1002"), "both pages applied")
@@ -989,16 +899,13 @@ var _ = Describe("the versioned link and unlink", func() {
 			}
 			log[2] = []rgwcls.OLHLogEntry{{Epoch: 2, Op: rgwcls.OLHOpRemoveInstance, OpTag: "op000002", Key: rgwcls.ObjKey{Name: "k", Instance: "gone"}}}
 			log[1002] = []rgwcls.OLHLogEntry{{Epoch: 1002, Op: rgwcls.OLHOpRemoveInstance, OpTag: "op001002", Key: rgwcls.ObjKey{Name: "k"}}}
-			c.Object(rookIndexPool, "", shard).Omap[rgwcls.OLHDataKey("k")] = encode(rgwcls.OLHEntry{
+			c.PutEntry(rookIndexPool, "", shard, rgwcls.OLHDataKey("k"), rgwcls.OLHEntry{
 				Key: rgwcls.ObjKey{Name: "k", Instance: "v002005"}, Epoch: 2005, PendingLog: log, Tag: tag, Exists: true,
 			})
-			c.Put(testDataPool, "", olhHeadOID(version("")), []byte("null-data"))
-			olhHead().Xattrs[meta.AttrOLHIDTag] = []byte(tag)
-			olhHead().Xattrs[meta.AttrOLHVer] = []byte{}
-			olhHead().Xattrs[meta.AttrETag] = []byte("etag-null")
+			olhHeadIs(tag, []byte("null-data"), map[string][]byte{meta.AttrETag: []byte("etag-null")})
 			// The first page's removal names no stored version, so the first
 			// write to the shard is that page's trim.
-			c.BeforeWrite(rookIndexPool, "", shard, func(o *fakerados.Object) {
+			c.BeforeWrite(rookIndexPool, "", shard, func(o *cephstate.Object) {
 				c.BeforeWrite(rookIndexPool, "", shard, nil)
 				e, ok := c.OLHEntry(rookIndexPool, "", shard, "k")
 				Expect(ok).To(BeTrue())
@@ -1105,7 +1012,7 @@ var _ = Describe("the versioned link and unlink", func() {
 				// first write to the shard, after it has read the version's
 				// index entries.
 				beforePrepare := func(fn func()) {
-					c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+					c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
 						c.BeforeWrite(rookIndexPool, "", shard, nil)
 						fn()
 					})
@@ -1136,12 +1043,12 @@ var _ = Describe("the versioned link and unlink", func() {
 						settled(shard, "v1", want...)
 						readable(ctx, want...)
 					},
-					Entry("before its head read, another version current, on squid", denc.Squid, beforeHeadRead, false),
-					Entry("before its head read, another version current, on tentacle", denc.Tentacle, beforeHeadRead, false),
-					Entry("before its prepare, another version current, on squid", denc.Squid, beforePrepare, false),
-					Entry("before its prepare, another version current, on tentacle", denc.Tentacle, beforePrepare, false),
-					Entry("before its head read, the unlink leaving no version, on squid", denc.Squid, beforeHeadRead, true),
-					Entry("before its prepare, the unlink leaving no version, on tentacle", denc.Tentacle, beforePrepare, true),
+					Entry("before its head read, another version current, on squid", cephtest.On(denc.Squid), denc.Squid, beforeHeadRead, false),
+					Entry("before its head read, another version current, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, beforeHeadRead, false),
+					Entry("before its prepare, another version current, on squid", cephtest.On(denc.Squid), denc.Squid, beforePrepare, false),
+					Entry("before its prepare, another version current, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, beforePrepare, false),
+					Entry("before its head read, the unlink leaving no version, on squid", cephtest.On(denc.Squid), denc.Squid, beforeHeadRead, true),
+					Entry("before its prepare, the unlink leaving no version, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, beforePrepare, true),
 				)
 
 				It("removes the version when what changed its instance entry before the prepare lists nothing", func(ctx SpecContext) {
@@ -1192,7 +1099,7 @@ var _ = Describe("the versioned link and unlink", func() {
 		It("runs a trim that failed once again, without a second head op", func(ctx SpecContext) {
 			put(ctx, "v1")
 			Expect(s.SetOLHForTest(ctx, rec, write(ctx, "v2"), driver.OLHLink{SkipUpdate: true})).To(Succeed())
-			fc.fail("bucket_trim_olh_log", 1, syscall.EIO)
+			c.On(cephtap.Calls("bucket_trim_olh_log")).Refuse(cephtap.EIO)
 			c.ResetCounters()
 			Expect(update(ctx)).To(Succeed())
 			Expect(c.Writes(testDataPool, "", olhHeadOID(version("")))).To(Equal(1), "one head op")
@@ -1202,7 +1109,7 @@ var _ = Describe("the versioned link and unlink", func() {
 		It("runs an index clear that failed once again, without a second head op", func(ctx SpecContext) {
 			put(ctx, "v1")
 			Expect(unlink(ctx, "v1", driver.OLHUnlink{SkipUpdate: true})).To(Succeed())
-			fc.fail("bucket_clear_olh", 1, syscall.EIO)
+			c.On(cephtap.Calls("bucket_clear_olh")).Refuse(cephtap.EIO)
 			h := readHead(ctx)
 			c.ResetCounters()
 			Expect(s.UpdateOLHForTest(ctx, rec, h)).To(Succeed())
@@ -1283,7 +1190,7 @@ var _ = Describe("the versioned link and unlink", func() {
 			v := write(ctx, "v2")
 			setReshardStatus(ctx, c, shard, rgwcls.ReshardInProgress)
 			refused := 0
-			c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+			c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
 				// The link's guard sends ten, then the removal's prepare comes.
 				if refused++; refused == 11 {
 					c.BeforeWrite(rookIndexPool, "", shard, nil)
@@ -1332,7 +1239,14 @@ var _ = Describe("the versioned link and unlink", func() {
 		})
 
 		It("tries an unlink the index refused with ECANCELED again from a fresh read, without a repair", func(ctx SpecContext) {
-			fc.fail("bucket_unlink_instance", 1, syscall.ECANCELED)
+			olh := olhEntry(shard)
+			c.On(cephtap.Calls("bucket_unlink_instance")).
+				Before(func(context.Context, cephtap.Op) {
+					c.RemoveEntry(rookIndexPool, "", shard, rgwcls.OLHDataKey("k")) // another writer's clear
+				}).
+				After(func(context.Context, cephtap.Op) {
+					c.PutEntry(rookIndexPool, "", shard, rgwcls.OLHDataKey("k"), olh) // and its next link
+				}).Send()
 			c.ResetCounters()
 			Expect(unlink(ctx, "v1", driver.OLHUnlink{})).To(Succeed())
 			Expect(c.Reads(testDataPool, "", olhHeadOID(version("")))).To(Equal(2), "one head read an attempt")
@@ -1364,7 +1278,7 @@ var _ = Describe("the versioned link and unlink", func() {
 		})
 
 		It("keeps its pending attr after an unlink that landed and timed out, so the next follow applies it", func(ctx SpecContext) {
-			fc.landThenFail("bucket_unlink_instance", syscall.ETIMEDOUT)
+			c.On(cephtap.Calls("bucket_unlink_instance")).LoseReply()
 			Expect(unlink(ctx, "v2", driver.OLHUnlink{SkipUpdate: true})).To(MatchError(radosclient.ErrTimedOut))
 			settle(s)
 			Expect(listed(shard)).To(Equal([]string{"v1"}), "the unlink landed")
@@ -1452,7 +1366,7 @@ var _ = Describe("the versioned link and unlink", func() {
 				settle(s)
 				c.AfterWrite(rookIndexPool, "", shard, func() {
 					c.AfterWrite(rookIndexPool, "", shard, nil)
-					olhHead().Xattrs[meta.AttrIDTag] = []byte("idtag-rewritten")
+					setAttr(olhHeadOID(version("")), meta.AttrIDTag, []byte("idtag-rewritten"))
 				})
 				err := unlink(ctx, "", driver.OLHUnlink{NullVersion: true, ExpectTag: tag})
 				Expect(err).To(MatchError(driver.ErrRemovalRefused))
@@ -1467,18 +1381,60 @@ var _ = Describe("the versioned link and unlink", func() {
 				Expect(olhEntry(shard).PendingLog).To(BeEmpty(), "trimmed")
 			})
 
-			It("trims the log when another writer's init refuses the clear, and that writer's replay leaves the version", func(ctx SpecContext) {
+			It("runs a trim that failed once again and answers the refusal alone", func(ctx SpecContext) {
+				c.On(cephtap.Calls("bucket_trim_olh_log")).Refuse(cephtap.EIO)
+				err := unlink(ctx, "v1", driver.OLHUnlink{ExpectTag: []byte("another-tag")})
+				Expect(err).To(MatchError(driver.ErrRemovalRefused))
+				_, unfinished := driver.UnfinishedOLHTail(err)
+				Expect(unfinished).To(BeFalse())
+				Expect(olhEntry(shard).PendingLog).To(BeEmpty())
+			})
+
+			It("answers the trim's error with the refusal when the trim keeps failing, the entry kept in the log", func(ctx SpecContext) {
+				trims := c.On(cephtap.Calls("bucket_trim_olh_log")).Every().Refuse(cephtap.EIO)
+				c.ResetCounters()
+				err := unlink(ctx, "v1", driver.OLHUnlink{ExpectTag: []byte("another-tag")})
+				Expect(err).To(MatchError(driver.ErrRemovalRefused))
+				tail, unfinished := driver.UnfinishedOLHTail(err)
+				Expect(unfinished).To(BeTrue(), "not final")
+				Expect(tail.Clear).To(BeFalse(), "the trim is left")
+				Expect(olhEntry(shard).PendingLog).NotTo(BeEmpty())
+				Expect(versionHead("v1")).NotTo(BeNil())
+
+				trims.Disarm()
+				Expect(update(ctx)).To(Succeed())
+				settle(s)
+				Expect(versionHead("v1")).To(BeNil(), "a later replay reads the log from its start and removes the version, guarded on the write tag it reads, as radosgw's does")
+				settled(shard, "v2", "v2")
+			})
+
+			// lastLeft leaves v1 the key's only version, on a radosgw's site.
+			lastLeft := func(ctx context.Context) *kRadosgw {
+				GinkgoHelper()
 				Expect(unlink(ctx, "v2", driver.OLHUnlink{})).To(Succeed())
-				rw := newRGWWriter(c, s, rec, denc.Squid, "rgw")
-				rw.Prepare(ctx)
-				rw.HeadWrite(ctx)
-				rw.Complete(ctx)
+				settle(s)
+				return radosgw(ctx)
+			}
+			// current checks that version instance is current on the OLH head
+			// and in the listing, with no pending attr and the log trimmed.
+			current := func(instance string) {
+				GinkgoHelper()
+				Expect(target()).To(Equal(instance), "olh.info")
+				first := c.ListEntries(rookIndexPool, "", shard, "k")[0]
+				Expect(first.Key.Instance).To(Equal(instance), "the current version lists first")
+				Expect(first.Flags & rgwcls.FlagCurrent).To(Equal(rgwcls.FlagCurrent))
+				Expect(pending()).To(BeEmpty(), "no pending attr")
+				Expect(olhEntry(shard).PendingLog).To(BeEmpty(), "the log is trimmed")
+			}
+
+			It("trims the log when another writer's init refuses the clear, and that writer's replay leaves the version", func(ctx SpecContext) {
+				theirs := lastLeft(ctx)
+				w := theirs.begin(ctx, theirs.aPut(""), kStepInit)
 				applies := 0
 				c.AfterWrite(testDataPool, "", olhHeadOID(version("")), func() {
 					if applies++; applies == 2 { // the init, then the apply
 						c.AfterWrite(testDataPool, "", olhHeadOID(version("")), nil)
-						rw.ReadHead(ctx)
-						rw.InitRetrying(ctx)
+						w.on(ctx, kStepLink)
 					}
 				})
 				err := unlink(ctx, "v1", driver.OLHUnlink{ExpectTag: []byte("another-tag")})
@@ -1486,29 +1442,22 @@ var _ = Describe("the versioned link and unlink", func() {
 				_, unfinished := driver.UnfinishedOLHTail(err)
 				Expect(unfinished).To(BeFalse(), "final: the trim took the refused entry out of the log")
 				Expect(olhEntry(shard).PendingLog).To(BeEmpty())
-				rw.Link(ctx)
-				rw.ReadLog(ctx)
-				rw.Apply(ctx)
-				rw.Trim(ctx)
+				rgw := w.mustEnd(ctx)
 				Expect(versionHead("v1")).NotTo(BeNil(), "radosgw's replay, reading from 0, never met the refused removal")
-				Expect(target()).To(Equal("rgw"))
+				current(rgw)
 			})
 
 			It("answers, without running it again, a refusal that another writer's re-tag of the OLH entry left unsettled", func(ctx SpecContext) {
-				Expect(unlink(ctx, "v2", driver.OLHUnlink{})).To(Succeed())
-				rw := newRGWWriter(c, s, rec, denc.Squid, "rgw")
-				rw.Prepare(ctx)
-				rw.HeadWrite(ctx)
-				rw.Complete(ctx)
+				theirs := lastLeft(ctx)
+				was := olhEntry(shard).Tag
+				var w *kBegun
 				headWrites := 0
 				c.AfterWrite(testDataPool, "", olhHeadOID(version("")), func() {
 					// The unlink's init, its apply, then the clear's removal
 					// of the head, after which the other writer finds no head.
 					if headWrites++; headWrites == 3 {
 						c.AfterWrite(testDataPool, "", olhHeadOID(version("")), nil)
-						rw.ReadHead(ctx)
-						rw.InitRetrying(ctx)
-						rw.Link(ctx)
+						w = theirs.begin(ctx, theirs.aPut(""), kStepReadLog)
 					}
 				})
 				c.ResetCounters()
@@ -1525,34 +1474,8 @@ var _ = Describe("the versioned link and unlink", func() {
 				}
 				Expect(trims).To(Equal(1), "no retry restores the old tag")
 				Expect(versionHead("v1")).NotTo(BeNil())
-				Expect(olhEntry(shard).Tag).To(Equal(string(rw.head.Attrs[meta.AttrOLHIDTag])))
-			})
-
-			It("runs a trim that failed once again and answers the refusal alone", func(ctx SpecContext) {
-				fc.fail("bucket_trim_olh_log", 1, syscall.EIO)
-				err := unlink(ctx, "v1", driver.OLHUnlink{ExpectTag: []byte("another-tag")})
-				Expect(err).To(MatchError(driver.ErrRemovalRefused))
-				_, unfinished := driver.UnfinishedOLHTail(err)
-				Expect(unfinished).To(BeFalse())
-				Expect(olhEntry(shard).PendingLog).To(BeEmpty())
-			})
-
-			It("answers the trim's error with the refusal when the trim keeps failing, the entry kept in the log", func(ctx SpecContext) {
-				fc.fail("bucket_trim_olh_log", -1, syscall.EIO)
-				c.ResetCounters()
-				err := unlink(ctx, "v1", driver.OLHUnlink{ExpectTag: []byte("another-tag")})
-				Expect(err).To(MatchError(driver.ErrRemovalRefused))
-				tail, unfinished := driver.UnfinishedOLHTail(err)
-				Expect(unfinished).To(BeTrue(), "not final")
-				Expect(tail.Clear).To(BeFalse(), "the trim is left")
-				Expect(olhEntry(shard).PendingLog).NotTo(BeEmpty())
-				Expect(versionHead("v1")).NotTo(BeNil())
-
-				fc.fail("bucket_trim_olh_log", 0, 0)
-				Expect(update(ctx)).To(Succeed())
-				settle(s)
-				Expect(versionHead("v1")).To(BeNil(), "a later replay reads the log from its start and removes the version, guarded on the write tag it reads, as radosgw's does")
-				settled(shard, "v2", "v2")
+				Expect(olhEntry(shard).Tag).To(And(Equal(string(olhHead().Xattrs[meta.AttrOLHIDTag])), Not(Equal(was))), "radosgw's")
+				current(w.mustEnd(ctx))
 			})
 		})
 	})
@@ -1598,7 +1521,7 @@ var _ = Describe("the versioned link and unlink", func() {
 
 		It("refuses a head rewritten as the removal lands, canceling its prepare", func(ctx SpecContext) {
 			write(ctx, "v1")
-			c.BeforeWrite(testDataPool, "", instanceHeadOID(version("v1")), func(o *fakerados.Object) {
+			c.BeforeWrite(testDataPool, "", instanceHeadOID(version("v1")), func(o *cephstate.Object) {
 				o.Xattrs[meta.AttrIDTag] = []byte("rewritten")
 			})
 			err := s.NewOLHIndexForTest(rec, version("v1")).RemoveInstance(ctx, version("v1"), []byte(versionWriteTag(version("v1"))))
@@ -1630,7 +1553,7 @@ var _ = Describe("the versioned link and unlink", func() {
 			DescribeTable("keeps, writing nothing, a version no delete may remove, the governance bypass included",
 				func(ctx SpecContext, name string, value func() []byte) {
 					write(ctx, "v1")
-					versionHead("v1").Xattrs[name] = value()
+					setAttr(instanceHeadOID(version("v1")), name, value())
 					c.ResetCounters()
 					Expect(removeKeeping(ctx)).To(MatchError(driver.ErrRemovalLocked))
 					Expect(c.Writes(rookIndexPool, "", shard)).To(BeZero(), "nothing written to the index")
@@ -1643,7 +1566,7 @@ var _ = Describe("the versioned link and unlink", func() {
 			DescribeTable("removes a version a delete may remove",
 				func(ctx SpecContext, name string, value func() []byte) {
 					write(ctx, "v1")
-					versionHead("v1").Xattrs[name] = value()
+					setAttr(instanceHeadOID(version("v1")), name, value())
 					Expect(removeKeeping(ctx)).To(Succeed())
 					Expect(versionHead("v1")).To(BeNil())
 				},
@@ -1657,14 +1580,14 @@ var _ = Describe("the versioned link and unlink", func() {
 			It("keeps a held version though the replaying request's bucket record shows no object lock", func(ctx SpecContext) {
 				rec.Info.Flags &^= meta.BucketObjLockEnabled
 				write(ctx, "v1")
-				versionHead("v1").Xattrs[meta.AttrObjectLegalHold] = hold("ON")()
+				setAttr(instanceHeadOID(version("v1")), meta.AttrObjectLegalHold, hold("ON")())
 				Expect(removeKeeping(ctx)).To(MatchError(driver.ErrRemovalLocked))
 				Expect(versionHead("v1")).NotTo(BeNil())
 			})
 			It("guards the removal of a head without a write tag on its absence, so a lock written as the removal lands keeps it", func(ctx SpecContext) {
 				write(ctx, "v1")
-				delete(versionHead("v1").Xattrs, meta.AttrIDTag)
-				c.BeforeWrite(testDataPool, "", instanceHeadOID(version("v1")), func(o *fakerados.Object) {
+				c.Edit(testDataPool, "", instanceHeadOID(version("v1")), func(o *cephstate.Object) { delete(o.Xattrs, meta.AttrIDTag) })
+				c.BeforeWrite(testDataPool, "", instanceHeadOID(version("v1")), func(o *cephstate.Object) {
 					o.Xattrs[meta.AttrIDTag] = []byte("tag-of-the-hold")
 					o.Xattrs[meta.AttrObjectLegalHold] = hold("ON")()
 				})
@@ -1707,7 +1630,7 @@ var _ = Describe("the versioned link and unlink", func() {
 					}
 					Expect(d.Err()).NotTo(HaveOccurred())
 				}
-				Expect(methods).To(Equal(map[string]uint16{"bucket_prepare_op": flags, "bucket_complete_op": flags}),
+				Expect(methods).To(Equal(map[string]uint16{"bucket_prepare_op": prepareFlags(flags), "bucket_complete_op": flags}),
 					"delete_obj's flags, rgw_rados.cc:8534-8536 and :6064-6069 at v19.2.7")
 			},
 			Entry("a named version", "v2", rgwcls.BILogFlagVersionedOp),

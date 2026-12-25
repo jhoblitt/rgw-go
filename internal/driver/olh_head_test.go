@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -20,16 +22,19 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // The OLH head fixture: the PUT fixture's bucket, its key k, whose head is
 // putBucketID_k in the data pool, an OLH tag and the head's mtime.
 const olhTag = "olhtagolhtagolhtagolhtagolhtag00"
 
-var _ = Describe("the OLH head operations", func() {
+var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		s     *driver.Store
 		rec   *op.BucketRecord
 		now   time.Time
@@ -37,28 +42,34 @@ var _ = Describe("the OLH head operations", func() {
 	)
 	const oid = putBucketID + "_k"
 	open := func(ctx context.Context, kv map[string]string) {
-		s = openPutStore(ctx, c, denc.Squid, kv, now)
+		s = openPutStore(ctx, c, cephlink.Release(), kv, now)
 		driver.SetClock(s, func() time.Time { return now })
 	}
 	BeforeEach(func(ctx SpecContext) {
 		mtime = time.Date(2026, 10, 1, 9, 0, 0, 500, time.UTC)
 		now = time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC)
-		c = newPutCluster()
-		osd := now.Add(time.Minute)
-		c.SetClock(func() time.Time { return osd })
+		c = newPutSite(ctx)
 		open(ctx, nil)
 		rec = testBucket(putBucketID, 11)
 	})
 
-	head := func() *fakerados.Object { return c.Object(testDataPool, "", oid) }
-	writes := func() []fakerados.RecordedWrite { return c.WritesTo(testDataPool, "", oid) }
+	head := func() *cephstate.Object {
+		o := c.Object(testDataPool, "", oid)
+		if o != nil {
+			o.Mtime = o.Mtime.UTC()
+		}
+		return o
+	}
+	writes := func() []cephstate.Sent { return c.WritesTo(testDataPool, "", oid) }
 	nWrites := func() int { return c.Writes(testDataPool, "", oid) }
 	// seed stores the head with attrs and data at mtime.
 	seed := func(attrs map[string][]byte, data []byte) {
-		c.Put(testDataPool, "", oid, data)
-		o := head()
-		maps.Copy(o.Xattrs, attrs)
-		o.Mtime = mtime
+		c.Store(testDataPool, "", oid, &cephstate.Object{Data: data, Xattrs: attrs, Mtime: mtime})
+	}
+	// setAttr is another gateway's change of the head's xattr name.
+	setAttr := func(name string, value []byte) {
+		GinkgoHelper()
+		c.Edit(testDataPool, "", oid, func(o *cephstate.Object) { o.Xattrs[name] = value })
 	}
 	// state is the head as get_obj_state reads it without following the OLH:
 	// its user.rgw. attrs, size and mtime.
@@ -108,13 +119,15 @@ var _ = Describe("the OLH head operations", func() {
 	// and a later mtime, the OLH tag kept.
 	nullWrite := func() time.Time {
 		later := mtime.Add(time.Hour)
-		head().Xattrs[meta.AttrIDTag] = []byte("nullnullnullnullnullnullnullnull")
-		head().Mtime = later
+		c.Edit(testDataPool, "", oid, func(o *cephstate.Object) {
+			o.Xattrs[meta.AttrIDTag] = []byte("nullnullnullnullnullnullnullnull")
+			o.Mtime = later
+		})
 		return later
 	}
 	// keepsMtime checks that w sent the zero mtime, which the OSD takes for
 	// keeping the object's own.
-	keepsMtime := func(w fakerados.RecordedWrite) {
+	keepsMtime := func(w cephstate.Sent) {
 		GinkgoHelper()
 		got, ok := w.Mtime()
 		Expect(ok).To(BeTrue(), "the write sends an mtime")
@@ -191,7 +204,7 @@ var _ = Describe("the OLH head operations", func() {
 		It("is ECANCELED and writes nothing when the OLH tag changed since the head was read", func(ctx SpecContext) {
 			olhHead("5", info("v1", false), nil)
 			st := state()
-			head().Xattrs[meta.AttrOLHIDTag] = []byte("another")
+			setAttr(meta.AttrOLHIDTag, []byte("another"))
 			_, _, err := s.OLHInitModificationForTest(ctx, st, nil)
 			Expect(err).To(MatchError(radosclient.ErrCanceled))
 			Expect(head().Xattrs).NotTo(HaveKey(HavePrefix(meta.AttrOLHPendingPrefix)))
@@ -240,7 +253,7 @@ var _ = Describe("the OLH head operations", func() {
 		It("is ECANCELED when a plain object gained an OLH tag since it was read", func(ctx SpecContext) {
 			seed(map[string][]byte{meta.AttrIDTag: []byte("_plain\x00")}, []byte("hello"))
 			st := state()
-			head().Xattrs[meta.AttrOLHIDTag] = []byte(olhTag)
+			setAttr(meta.AttrOLHIDTag, []byte(olhTag))
 			_, _, err := s.OLHInitModificationForTest(ctx, st, nil)
 			Expect(err).To(MatchError(radosclient.ErrCanceled))
 			Expect(head().Xattrs).NotTo(HaveKey(meta.AttrOLHInfo))
@@ -276,7 +289,7 @@ var _ = Describe("the OLH head operations", func() {
 			It("is ECANCELED when olh.info changed since the condition read it", func(ctx SpecContext) {
 				olhHead("5", info("v1", false), nil)
 				st := state()
-				head().Xattrs[meta.AttrOLHInfo] = info("v2", false)
+				setAttr(meta.AttrOLHInfo, info("v2", false))
 				_, _, err := s.OLHInitModificationForTest(ctx, st, &driver.OLHCondGuard{Info: info("v1", false), NoPending: true})
 				Expect(err).To(MatchError(radosclient.ErrCanceled))
 				Expect(head().Xattrs).NotTo(HaveKey(HavePrefix(meta.AttrOLHPendingPrefix)))
@@ -300,7 +313,7 @@ var _ = Describe("the OLH head operations", func() {
 				Expect(head().Xattrs).To(HaveKey(meta.AttrOLHPendingPrefix + opTag))
 
 				st = state()
-				head().Xattrs[meta.AttrOLHInfo] = info("v2", false)
+				setAttr(meta.AttrOLHInfo, info("v2", false))
 				_, _, err = s.OLHInitModificationForTest(ctx, st, &driver.OLHCondGuard{Info: info("v1", false)})
 				Expect(err).To(MatchError(radosclient.ErrCanceled), "the olh.info half still holds")
 			})
@@ -309,12 +322,12 @@ var _ = Describe("the OLH head operations", func() {
 				olhHead("5", info("v1", false), nil)
 				st := state()
 				g := &driver.OLHCondGuard{Info: info("v1", false), NoPending: true, Ver: []byte("5"), CheckVer: true}
-				head().Xattrs[meta.AttrOLHVer] = []byte("6")
+				setAttr(meta.AttrOLHVer, []byte("6"))
 				_, _, err := s.OLHInitModificationForTest(ctx, st, g)
 				Expect(err).To(MatchError(radosclient.ErrCanceled))
 				Expect(writes()[0].Steps()[3]).To(Equal(&radosclient.CmpXattrStep{Name: meta.AttrOLHVer, Op: radosclient.CmpEQ, Value: []byte("5")}))
 
-				head().Xattrs[meta.AttrOLHVer] = []byte("5")
+				setAttr(meta.AttrOLHVer, []byte("5"))
 				_, _, err = s.OLHInitModificationForTest(ctx, state(), g)
 				Expect(err).NotTo(HaveOccurred(), "the olh.ver it read")
 			})
@@ -410,7 +423,7 @@ var _ = Describe("the OLH head operations", func() {
 		It("removes nothing when the OLH tag changed", func(ctx SpecContext) {
 			olhHead("", nil, map[string][]byte{mine: pendingAt(now)})
 			st := state()
-			head().Xattrs[meta.AttrOLHIDTag] = []byte("another")
+			setAttr(meta.AttrOLHIDTag, []byte("another"))
 			s.OLHCancelModificationForTest(ctx, st, opTag)
 			Expect(writes()).To(HaveLen(1), "no removal after the refused one")
 			Expect(head().Xattrs).To(HaveKey(mine))
@@ -498,7 +511,7 @@ var _ = Describe("the OLH head operations", func() {
 				Expect(s.RemoveOLHPendingEntriesForTest(ctx, st, names)).To(Succeed())
 				Expect(nWrites()).To(Equal(1), "the second batch is not sent")
 			},
-			Entry("a changed tag", func() { head().Xattrs[meta.AttrOLHIDTag] = []byte("another") }),
+			Entry("a changed tag", func() { setAttr(meta.AttrOLHIDTag, []byte("another")) }),
 			Entry("a removed head", func() { c.Remove(testDataPool, "", oid) }),
 		)
 
@@ -528,7 +541,7 @@ var _ = Describe("the OLH head operations", func() {
 
 		It("is EINVAL without olh.ver", func(ctx SpecContext) {
 			olhHead("3", info("v1", false), nil)
-			delete(head().Xattrs, meta.AttrOLHVer)
+			c.Edit(testDataPool, "", oid, func(o *cephstate.Object) { delete(o.Xattrs, meta.AttrOLHVer) })
 			_, dm, err := s.FollowOLHForTest(ctx, state(), noUpdate)
 			Expect(err).To(MatchError(radosclient.ErrInvalid))
 			Expect(dm).To(BeFalse())
@@ -576,7 +589,7 @@ var _ = Describe("the OLH head operations", func() {
 			target, _, err := s.FollowOLHForTest(ctx, st, func(_ context.Context, h *op.ObjectState) error {
 				updated = h
 				Expect(nWrites()).To(Equal(1), "the expired attr is removed before the update")
-				head().Xattrs[meta.AttrOLHInfo] = info("v2", false)
+				setAttr(meta.AttrOLHInfo, info("v2", false))
 				return nil
 			})
 			Expect(err).NotTo(HaveOccurred())
@@ -620,8 +633,6 @@ var _ = Describe("the OLH head operations", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(updates).To(Equal(1), "not yet expired")
 			now = now.Add(50 * time.Minute)
-			later := now.Add(time.Minute)
-			c.SetClock(func() time.Time { return later })
 			_, _, err = s.FollowOLHForTest(ctx, state(), update)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(updates).To(Equal(1), "expired an hour after it was stamped")
@@ -658,7 +669,7 @@ var _ = Describe("the OLH head operations", func() {
 		}
 		// headOp is the apply's head op: the last write before the trim or
 		// the clear.
-		headOp := func() fakerados.RecordedWrite {
+		headOp := func() cephstate.Sent {
 			GinkgoHelper()
 			ws := writes()
 			Expect(ws).NotTo(BeEmpty())
@@ -718,8 +729,8 @@ var _ = Describe("the OLH head operations", func() {
 		It("is ECANCELED and writes nothing when a newer apply moved olh.ver since the head was read", func(ctx SpecContext) {
 			olhHead("2", info("v1", false), withPending(tagP, tagQ))
 			st := state()
-			head().Xattrs[meta.AttrOLHVer] = []byte("4")
-			head().Xattrs[meta.AttrOLHInfo] = info("v3", false)
+			setAttr(meta.AttrOLHVer, []byte("4"))
+			setAttr(meta.AttrOLHInfo, info("v3", false))
 			before := maps.Clone(head().Xattrs)
 			_, err := s.ApplyOLHLogForTest(ctx, idx, st, map[uint64][]rgwcls.OLHLogEntry{3: {link("v2", tagP)}}, tagP, nil)
 			Expect(err).To(MatchError(radosclient.ErrCanceled))
@@ -730,7 +741,7 @@ var _ = Describe("the OLH head operations", func() {
 		It("is ECANCELED when the OLH tag changed", func(ctx SpecContext) {
 			olhHead("2", info("v1", false), nil)
 			st := state()
-			head().Xattrs[meta.AttrOLHIDTag] = []byte("another")
+			setAttr(meta.AttrOLHIDTag, []byte("another"))
 			_, err := s.ApplyOLHLogForTest(ctx, idx, st, map[uint64][]rgwcls.OLHLogEntry{3: {link("v2", tagP)}}, "", nil)
 			Expect(err).To(MatchError(radosclient.ErrCanceled))
 			Expect(head().Xattrs).To(HaveKeyWithValue(meta.AttrOLHVer, []byte("2")))
@@ -752,7 +763,10 @@ var _ = Describe("the OLH head operations", func() {
 		It("returns a data pool that does not open as its own ENOENT, not as a removed head", func(ctx SpecContext) {
 			olhHead("2", info("v1", false), withPending(tagP))
 			st := state()
-			c.FailPool(testDataPool)
+			c.EditZone("zone-ceph-objectstore", func(p *meta.ZoneParams) {
+				p.PlacementPools["default-placement"].StorageClasses[meta.StorageClassStandard] = meta.ZoneStorageClass{DataPool: &cephsite.NoPool}
+			})
+			open(ctx, nil)
 			_, err := s.ApplyOLHLogForTest(ctx, idx, st, map[uint64][]rgwcls.OLHLogEntry{3: {link("v2", tagP)}}, tagP, nil)
 			Expect(err).To(MatchError(radosclient.ErrNotFound))
 			Expect(err).NotTo(MatchError(radosclient.ErrCanceled))
@@ -1052,7 +1066,7 @@ var _ = Describe("the OLH head operations", func() {
 		Describe("an unlink that leaves no version while the OLH head holds null data", func() {
 			nullHead := func() {
 				olhHead("2", info("", true), map[string][]byte{meta.AttrETag: []byte("etag\x00")})
-				head().Data = []byte("null-body")
+				c.Edit(testDataPool, "", oid, func(o *cephstate.Object) { o.Data = []byte("null-body") })
 			}
 
 			DescribeTable("keeps the head, trimming in place of the clear, while the index holds the data's record",
@@ -1245,7 +1259,7 @@ var _ = Describe("the OLH head operations", func() {
 			It("reports a head op that fails instead, leaving the entry for the retry, and names the version it refused", func(ctx SpecContext) {
 				olhHead("2", info("v1", false), withPending(tagP))
 				st := state()
-				head().Xattrs[meta.AttrOLHVer] = []byte("4")
+				setAttr(meta.AttrOLHVer, []byte("4"))
 				idx.RemoveErr = map[string]error{"v1": refusal("v1")}
 				_, refused, err := s.ApplyOLHLogRefusedForTest(ctx, idx, st, map[uint64][]rgwcls.OLHLogEntry{3: {removal("v1", tagP)}}, tagP, own())
 				Expect(err).To(MatchError(radosclient.ErrCanceled))
@@ -1281,7 +1295,7 @@ var _ = Describe("the OLH head operations", func() {
 					idx.RemoveErr = map[string]error{"v1": refusal("v1")}
 					idx.During = func(method string) {
 						if method == "removeInstance" {
-							head().Xattrs[meta.AttrOLHPendingPrefix+tagQ] = pendingAt(now)
+							setAttr(meta.AttrOLHPendingPrefix+tagQ, pendingAt(now))
 						}
 					}
 				})
@@ -1321,7 +1335,7 @@ var _ = Describe("the OLH head operations", func() {
 					if !ownHeadRemovalLands {
 						idx.During = func(method string) {
 							if method == "removeInstance" {
-								head().Xattrs[meta.AttrOLHPendingPrefix+tagQ] = pendingAt(now)
+								setAttr(meta.AttrOLHPendingPrefix+tagQ, pendingAt(now))
 							}
 						}
 					}
@@ -1374,7 +1388,7 @@ var _ = Describe("the OLH head operations", func() {
 			another := func() {
 				idx.During = func(method string) {
 					if method == "removeInstance" {
-						head().Xattrs[meta.AttrOLHPendingPrefix+tagQ] = pendingAt(now)
+						setAttr(meta.AttrOLHPendingPrefix+tagQ, pendingAt(now))
 					}
 				}
 			}
@@ -1459,7 +1473,7 @@ var _ = Describe("the OLH head operations", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(ver).To(BeNil())
 			created := head().Mtime
-			Expect(created).To(Equal(now.Add(time.Minute)), "the create took the OSD's clock")
+			Expect(created).To(BeTemporally("~", time.Now(), time.Minute), "the create took the OSD's clock")
 			Expect(st.Attrs).NotTo(HaveKey(meta.AttrOLHVer), "the state holds no olh.ver, where the head stores an empty one")
 
 			last, err := s.ApplyOLHLogForTest(ctx, idx, st, map[uint64][]rgwcls.OLHLogEntry{2: {link("v1", opTag)}}, opTag, nil)
@@ -1574,9 +1588,9 @@ var _ = Describe("the OLH head operations", func() {
 				Expect(head()).NotTo(BeNil())
 				Expect(idx.Calls).To(BeEmpty())
 			},
-			Entry("a pending attr remains", func() { head().Xattrs[meta.AttrOLHPendingPrefix+"x"] = pendingAt(now) }),
-			Entry("olh.ver moved", func() { head().Xattrs[meta.AttrOLHVer] = []byte("11") }),
-			Entry("the OLH tag changed", func() { head().Xattrs[meta.AttrOLHIDTag] = []byte("another") }),
+			Entry("a pending attr remains", func() { setAttr(meta.AttrOLHPendingPrefix+"x", pendingAt(now)) }),
+			Entry("olh.ver moved", func() { setAttr(meta.AttrOLHVer, []byte("11")) }),
+			Entry("the OLH tag changed", func() { setAttr(meta.AttrOLHIDTag, []byte("another")) }),
 		)
 
 		It("clears the index of a head already gone", func(ctx SpecContext) {
@@ -1669,7 +1683,7 @@ var _ = Describe("the OLH head operations", func() {
 		It("is ECANCELED when the head's tag changed since it was read", func(ctx SpecContext) {
 			olhHead("5", info("v1", false), nil)
 			st := state()
-			head().Xattrs[meta.AttrOLHIDTag] = []byte("another")
+			setAttr(meta.AttrOLHIDTag, []byte("another"))
 			idx.OLH = rgwcls.OLHEntry{Tag: "indextag"}
 			Expect(s.RepairOLHForTest(ctx, idx, st)).To(MatchError(radosclient.ErrCanceled))
 			Expect(head().Xattrs).To(HaveKeyWithValue(meta.AttrOLHIDTag, []byte("another")))

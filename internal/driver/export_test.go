@@ -138,6 +138,9 @@ func NewStoreForTest(cluster radosclient.Cluster, zone ZoneForTest, cfg ReadConf
 // head's multipart parts walks.
 func (s *Store) SetSweepLimitForTest(n int) { s.sweepLimit = n }
 
+// RetryAfterForTest is retryAfter.
+var RetryAfterForTest = retryAfter
+
 // SetHeadStaterForTest makes h what s's listings check pending index entries
 // against.
 func SetHeadStaterForTest(s *Store, h HeadStater) { s.heads = h }

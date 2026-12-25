@@ -1,10 +1,11 @@
+//go:build integration
+
 package driver_test
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -21,97 +22,15 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// holdCluster is a fakerados cluster whose pools can hold the next write ops
-// calling a cls method until the spec releases them, so that writers going
-// through it stop just before that call while others go on.
-type holdCluster struct {
-	*fakerados.Cluster
-	mu      sync.Mutex
-	method  string
-	left    int
-	arrived chan struct{}
-	release chan struct{}
-}
-
-// hold makes the next n write ops calling method wait until release is
-// closed, and closes arrived once all n wait.
-func (h *holdCluster) hold(method string, n int) (arrived <-chan struct{}, release chan<- struct{}) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.method, h.left, h.arrived, h.release = method, n, make(chan struct{}), make(chan struct{})
-	return h.arrived, h.release
-}
-
-// take spends one of the holds on op when op calls the held method; last
-// reports the hold that was left.
-func (h *holdCluster) take(op *radosclient.WriteOp) (arrived, release chan struct{}, last bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.left == 0 {
-		return nil, nil, false
-	}
-	for _, st := range op.Steps() {
-		if x, ok := st.(*radosclient.ExecStep); ok && x.Method == h.method {
-			h.left--
-			return h.arrived, h.release, h.left == 0
-		}
-	}
-	return nil, nil, false
-}
-
-func (h *holdCluster) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
-	p, err := h.Cluster.Pool(ctx, pool, namespace)
-	if err != nil {
-		return nil, err
-	}
-	return &holdPool{Pool: p, h: h}, nil
-}
-
-type holdPool struct {
-	radosclient.Pool
-	h *holdCluster
-}
-
-func (p *holdPool) Write(ctx context.Context, oid string, op *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
-	if arrived, release, last := p.h.take(op); arrived != nil {
-		if last {
-			close(arrived)
-		}
-		<-release
-	}
-	return p.Pool.Write(ctx, oid, op, flags)
-}
-
-// condFunc is a link's condition as the specs write it.
-type condFunc = func(context.Context, *op.ObjectState) (driver.OLHPass, error)
-
-// ifMatch is If-Match on etag: it holds on a current version with that ETag,
-// and rests on that version.
-func ifMatch(etag string) condFunc {
-	return func(_ context.Context, cur *op.ObjectState) (driver.OLHPass, error) {
-		if !cur.Exists || cur.ETag != etag {
-			return driver.OLHPass{}, op.ErrPreconditionFailed
-		}
-		return driver.OLHPass{Current: true}, nil
-	}
-}
-
-// ifNoneMatchAny is If-None-Match: *, which holds when no version is current
-// and rests on none.
-func ifNoneMatchAny(_ context.Context, cur *op.ObjectState) (driver.OLHPass, error) {
-	if cur.Exists {
-		return driver.OLHPass{}, op.ErrPreconditionFailed
-	}
-	return driver.OLHPass{}, nil
-}
-
-var _ = Describe("a conditional link", func() {
+var _ = Describe("a conditional link", cephtest.CheckCluster, func() {
 	var (
-		c      *fakerados.Cluster
-		hc     *holdCluster
+		c      *site
 		s      *driver.Store
 		rec    *op.BucketRecord
 		clock  atomic.Int64
@@ -132,7 +51,7 @@ var _ = Describe("a conditional link", func() {
 	open := func(ctx context.Context, r denc.Release) {
 		GinkgoHelper()
 		var err error
-		s, err = driver.Open(ctx, hc, conf(nil), driver.Options{Release: &r})
+		s, err = openOn(ctx, c, nil, driver.Options{Release: &r})
 		Expect(err).NotTo(HaveOccurred())
 		driver.SetClock(s, now)
 		s.SetReshardWaitForTest(0)
@@ -146,10 +65,8 @@ var _ = Describe("a conditional link", func() {
 	BeforeEach(func(ctx SpecContext) {
 		clock.Store(time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC).UnixNano())
 		backoffs = nil
-		c = newPutCluster()
-		c.SetClock(now)
-		hc = &holdCluster{Cluster: c}
-		open(ctx, denc.Squid)
+		c = newPutSite(ctx)
+		open(ctx, cephlink.Release())
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
@@ -157,6 +74,16 @@ var _ = Describe("a conditional link", func() {
 		olhOID = olhHeadOID(version(""))
 	})
 	AfterEach(func() { settle(s) })
+
+	// radosgw starts one on the site, which holds the bucket for versioned
+	// whatever a spec does to rec afterwards, and rgw-go's clock at the real
+	// time.
+	radosgw := func(ctx context.Context) *kRadosgw {
+		GinkgoHelper()
+		clock.Store(time.Now().UnixNano())
+		rec.Info.Flags |= meta.BucketVersioned
+		return startKRadosgw(ctx, c, rec)
+	}
 
 	// write is rgw-go's versioned write of version instance up to its link:
 	// the prepare, the instance head and the awaited ADD completion.
@@ -166,7 +93,7 @@ var _ = Describe("a conditional link", func() {
 		x := s.NewIndexOpForTest(rec, v, "go-tag-"+instance)
 		x.SetBILogFlagsForTest(rgwcls.BILogFlagVersionedOp)
 		Expect(x.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
-		ver := writeInstanceHead(ctx, c, v)
+		ver := writeInstanceHead(ctx, c, v, now())
 		Expect(x.CompleteSync(ctx, rgwcls.EntryVer{Pool: c.PoolID(testDataPool), Epoch: ver}, versionMeta(v))).To(Succeed())
 		return v
 	}
@@ -192,8 +119,8 @@ var _ = Describe("a conditional link", func() {
 		})
 	}
 
-	olhHead := func() *fakerados.Object { return c.Object(testDataPool, "", olhOID) }
-	versionHead := func(instance string) *fakerados.Object {
+	olhHead := func() *cephstate.Object { return c.Object(testDataPool, "", olhOID) }
+	versionHead := func(instance string) *cephstate.Object {
 		return c.Object(testDataPool, "", instanceHeadOID(version(instance)))
 	}
 	pending := func() []string {
@@ -297,43 +224,37 @@ var _ = Describe("a conditional link", func() {
 
 	Describe("a radosgw writer inits between a conditional write's init and its link", func() {
 		DescribeTable("answers by which of the two links first",
-			func(ctx SpecContext, r denc.Release, rgwFirst bool) {
+			func(ctx SpecContext, r denc.Release) {
 				open(ctx, r)
-				rw := newRGWWriter(c, s, rec, r, "rgw")
-				rw.Prepare(ctx)
-				rw.HeadWrite(ctx)
-				rw.Complete(ctx)
+				theirs, rgw := radosgw(ctx), ""
 				v := write(ctx, "go")
-				replay := func() {
-					rw.Link(ctx)
-					rw.ReadLog(ctx)
-					rw.Apply(ctx)
-					rw.Trim(ctx)
-				}
-				after(testDataPool, olhOID, 1, func() {
-					rw.ReadHead(ctx)
-					rw.InitRetrying(ctx)
-					if rgwFirst {
-						replay()
-						return
-					}
-					after(rookIndexPool, shard, 1, replay)
-				})
-				err := s.SetOLHForTest(ctx, rec, v, driver.OLHLink{Cond: ifNoneMatchAny})
-				if rgwFirst {
-					conditionFailed(err)
-					gone("go")
-					Expect(listed()).To(Equal([]string{"rgw"}))
-				} else {
-					Expect(err).NotTo(HaveOccurred())
-					Expect(listed()).To(Equal([]string{"rgw", "go"}))
-				}
-				current("rgw")
+				after(testDataPool, olhOID, 1, func() { rgw = theirs.mustPut(ctx) })
+				conditionFailed(s.SetOLHForTest(ctx, rec, v, driver.OLHLink{Cond: ifNoneMatchAny}))
+				gone("go")
+				Expect(listed()).To(Equal([]string{rgw}))
+				current(rgw)
 			},
-			Entry("it links first, on squid: the conditional write answers 412 and its instance is gone", denc.Squid, true),
-			Entry("it links first, on tentacle", denc.Tentacle, true),
-			Entry("it links second, on squid: the conditional write succeeds and the radosgw-shaped version is current", denc.Squid, false),
-			Entry("it links second, on tentacle", denc.Tentacle, false),
+			Entry("it links first, on squid: the conditional write answers 412 and its instance is gone", cephtest.On(denc.Squid), denc.Squid),
+			Entry("it links first, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
+		)
+
+		DescribeTable("answers by which of the two links first",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				theirs, rgw := radosgw(ctx), ""
+				w := theirs.begin(ctx, theirs.aPut(""), kStepInit)
+				v := write(ctx, "go")
+				after(testDataPool, olhOID, 1, func() {
+					w.on(ctx, kStepLink)
+					after(rookIndexPool, shard, 1, func() { rgw = w.mustEnd(ctx) })
+				})
+				Expect(s.SetOLHForTest(ctx, rec, v, driver.OLHLink{Cond: ifNoneMatchAny})).To(Succeed())
+				Expect(rgw).NotTo(BeEmpty())
+				Expect(listed()).To(Equal([]string{rgw, "go"}))
+				current(rgw)
+			},
+			Entry("it links second, on squid: the conditional write succeeds and radosgw's version is current", cephtest.On(denc.Squid), denc.Squid),
+			Entry("it links second, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 	})
 
@@ -348,8 +269,8 @@ var _ = Describe("a conditional link", func() {
 				Expect(listed()).To(Equal([]string{"u"}))
 				current("u")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		DescribeTable("succeeds when the other links second",
@@ -359,11 +280,11 @@ var _ = Describe("a conditional link", func() {
 				done := make(chan error, 1)
 				after(testDataPool, olhOID, 1, func() {
 					u := write(ctx, "u")
-					arrived, release := hc.hold("bucket_link_olh", 1)
+					links := c.On(cephtap.Calls("bucket_link_olh")).Hold()
 					go func() { done <- s.SetOLHForTest(ctx, rec, u, driver.OLHLink{}) }()
-					Eventually(arrived).WithTimeout(5*time.Second).Should(BeClosed(), "the other writer inits and reaches its link")
+					held := links.Next(ctx) // the other writer inits and reaches its link
 					after(rookIndexPool, shard, 1, func() {
-						close(release)
+						held.Send()
 						Eventually(done).WithTimeout(5*time.Second).Should(Receive(BeNil()), "the other writer, whose init came before the conditional link")
 					})
 				})
@@ -371,8 +292,8 @@ var _ = Describe("a conditional link", func() {
 				Expect(listed()).To(Equal([]string{"u", "go"}))
 				current("u")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 	})
 
@@ -454,8 +375,8 @@ var _ = Describe("a conditional link", func() {
 			Expect(listed()).To(BeEmpty())
 			Expect(olhHead()).To(BeNil(), "the OLH is cleared with the key's last version")
 		},
-		Entry("on squid", denc.Squid),
-		Entry("on tentacle", denc.Tentacle),
+		Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+		Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 	)
 
 	Describe("two If-None-Match: * rgw-go writers of a fresh key", func() {
@@ -495,7 +416,7 @@ var _ = Describe("a conditional link", func() {
 			BeforeEach(func(ctx SpecContext) {
 				// A writer that died after its init leaves a pending attr no
 				// writer removes.
-				dead := newRGWWriter(c, s, rec, denc.Squid, "dead")
+				dead := newRGWWriter(c, s, rec, cephlink.Release(), "dead")
 				dead.ReadHead(ctx)
 				Expect(dead.Init(ctx)).To(BeTrue())
 				stale = meta.AttrOLHPendingPrefix + dead.opTag
@@ -526,14 +447,19 @@ var _ = Describe("a conditional link", func() {
 				for i, n := range names {
 					keys[i] = write(ctx, n)
 				}
-				arrived, release := hc.hold("bucket_link_olh", len(names))
+				links := c.On(cephtap.Calls("bucket_link_olh")).Times(len(names)).Hold()
 				errs := make([]error, len(names))
 				var wg sync.WaitGroup
 				for i := range names {
 					wg.Go(func() { errs[i] = s.SetOLHForTest(ctx, rec, keys[i], driver.OLHLink{Cond: ifNoneMatchAny}) })
 				}
-				Eventually(arrived).WithTimeout(5*time.Second).Should(BeClosed(), "every writer inits and reaches its link")
-				close(release)
+				held := make([]*cephtap.Held, len(names))
+				for i := range held {
+					held[i] = links.Next(ctx) // every writer inits and reaches its link
+				}
+				for _, h := range held {
+					h.Send()
+				}
 				wg.Wait()
 				var committed []string
 				for i, err := range errs {
@@ -550,16 +476,18 @@ var _ = Describe("a conditional link", func() {
 		})
 	})
 
+	// A radosgw links a version it transitions at the version's own epoch.
 	Describe("radosgw's noncurrent transition leaves a pending attr", func() {
 		var stale string
 		BeforeEach(func(ctx SpecContext) {
+			theirs := radosgw(ctx)
 			put(ctx, "v1")
 			put(ctx, "v2")
-			rw := newRGWWriter(c, s, rec, denc.Squid, "v0")
-			rw.epoch = 2
-			rw.Run(ctx)
-			stale = meta.AttrOLHPendingPrefix + rw.opTag
-			Expect(pending()).To(ConsistOf(stale), "radosgw's link at an old epoch logs nothing, so no replay removes its attr")
+			Expect(pending()).To(BeEmpty())
+			theirs.putAtEpoch(ctx, 2)
+			left := pending()
+			Expect(left).To(HaveLen(1), "radosgw's link at an old epoch logs nothing, so no replay removes its attr")
+			stale = left[0]
 		})
 
 		It("lets a correct conditional write succeed once the wait's bound passes", func(ctx SpecContext) {
@@ -594,22 +522,12 @@ var _ = Describe("a conditional link", func() {
 		})
 
 		It("is voided by a radosgw writer that links between its init and its link", func(ctx SpecContext) {
-			rw := newRGWWriter(c, s, rec, denc.Squid, "rgw")
-			rw.Prepare(ctx)
-			rw.HeadWrite(ctx)
-			rw.Complete(ctx)
-			after(testDataPool, olhOID, 1, func() {
-				rw.ReadHead(ctx)
-				rw.InitRetrying(ctx)
-				rw.Link(ctx)
-				rw.ReadLog(ctx)
-				rw.Apply(ctx)
-				rw.Trim(ctx)
-			})
+			theirs, rgw := radosgw(ctx), ""
+			after(testDataPool, olhOID, 1, func() { rgw = theirs.mustPut(ctx) })
 			conditionFailed(link(ctx, "c", ifMatch("etag-")))
 			gone("c")
-			Expect(listed()).To(Equal([]string{"rgw", ""}))
-			current("rgw")
+			Expect(listed()).To(Equal([]string{rgw, ""}))
+			current(rgw)
 		})
 	})
 
@@ -656,7 +574,7 @@ var _ = Describe("a conditional link", func() {
 			})
 
 			It("is evaluated on the head read again when another reader's replay refused the follow's", func(ctx SpecContext) {
-				c.BeforeWrite(testDataPool, "", olhOID, func(*fakerados.Object) {
+				c.BeforeWrite(testDataPool, "", olhOID, func(*cephstate.Object) {
 					// The follow's apply is the first write to the OLH head;
 					// another reader applies the same log first.
 					c.BeforeWrite(testDataPool, "", olhOID, nil)
@@ -674,7 +592,7 @@ var _ = Describe("a conditional link", func() {
 		It("is evaluated on no head when another reader's replay clears the OLH before the follow's head op", func(ctx SpecContext) {
 			Expect(s.UnlinkObjInstanceForTest(ctx, rec, version("v1"), driver.OLHUnlink{SkipUpdate: true})).To(Succeed(),
 				"a stopped writer's unlink of the key's last version, logged and never replayed")
-			c.BeforeWrite(testDataPool, "", olhOID, func(*fakerados.Object) {
+			c.BeforeWrite(testDataPool, "", olhOID, func(*cephstate.Object) {
 				// The follow's apply is the first write to the OLH head;
 				// another reader applies the same log first and clears the
 				// OLH.
@@ -700,20 +618,20 @@ var _ = Describe("a conditional link", func() {
 			v := write(ctx, "c")
 			wctx, cancel := context.WithCancel(ctx)
 			defer cancel()
-			c.BeforeWrite(testDataPool, "", olhOID, func(o *fakerados.Object) {
+			c.BeforeWrite(testDataPool, "", olhOID, func(o *cephstate.Object) {
 				// The first attempt's init is refused, another writer having
 				// moved the OLH tag, and the client goes before the next
 				// attempt reads the head.
 				c.BeforeWrite(testDataPool, "", olhOID, nil)
 				o.Xattrs[meta.AttrOLHIDTag] = []byte("racerracerracerracerracerracer00")
-				cancel()
 			})
+			c.On(cephtap.Writes, c.At(testDataPool, "", olhOID)).After(func(context.Context, cephtap.Op) { cancel() }).Send()
 			Expect(s.SetOLHForTest(wctx, rec, v, driver.OLHLink{})).To(MatchError(context.Canceled))
 			gone("c")
 		})
 
 		It("removes its version when the context ends during the wait", func(ctx SpecContext) {
-			dead := newRGWWriter(c, s, rec, denc.Squid, "dead")
+			dead := newRGWWriter(c, s, rec, cephlink.Release(), "dead")
 			dead.ReadHead(ctx)
 			Expect(dead.Init(ctx)).To(BeTrue())
 			v := write(ctx, "c")
@@ -729,7 +647,7 @@ var _ = Describe("a conditional link", func() {
 		})
 
 		It("expires a pending attr past rgw_olh_pending_timeout_sec and links without waiting", func(ctx SpecContext) {
-			dead := newRGWWriter(c, s, rec, denc.Squid, "dead")
+			dead := newRGWWriter(c, s, rec, cephlink.Release(), "dead")
 			dead.ReadHead(ctx)
 			Expect(dead.Init(ctx)).To(BeTrue())
 			clock.Add(int64(time.Hour + time.Second))
@@ -745,7 +663,7 @@ var _ = Describe("a conditional link", func() {
 				seen = append(seen, cur.Key.Instance)
 				return driver.OLHPass{Current: true}, nil
 			}
-			c.BeforeWrite(testDataPool, "", olhOID, func(*fakerados.Object) {
+			c.BeforeWrite(testDataPool, "", olhOID, func(*cephstate.Object) {
 				c.BeforeWrite(testDataPool, "", olhOID, nil)
 				put(ctx, "v2")
 			})
@@ -756,8 +674,8 @@ var _ = Describe("a conditional link", func() {
 		})
 
 		It("refuses at its init a pending attr that came after its read, and drops that check past the bound", func(ctx SpecContext) {
-			dead := newRGWWriter(c, s, rec, denc.Squid, "dead")
-			c.BeforeWrite(testDataPool, "", olhOID, func(*fakerados.Object) {
+			dead := newRGWWriter(c, s, rec, cephlink.Release(), "dead")
+			c.BeforeWrite(testDataPool, "", olhOID, func(*cephstate.Object) {
 				c.BeforeWrite(testDataPool, "", olhOID, nil)
 				dead.ReadHead(ctx)
 				Expect(dead.Init(ctx)).To(BeTrue(), "a writer that inits between the read and the init, and dies")
@@ -784,7 +702,7 @@ var _ = Describe("a conditional link", func() {
 		Describe("a pending attr of a writer that died after its init", func() {
 			var dead *rgwWriter
 			BeforeEach(func(ctx SpecContext) {
-				dead = newRGWWriter(c, s, rec, denc.Squid, "dead")
+				dead = newRGWWriter(c, s, rec, cephlink.Release(), "dead")
 				dead.ReadHead(ctx)
 				Expect(dead.Init(ctx)).To(BeTrue())
 			})
@@ -828,7 +746,7 @@ var _ = Describe("a conditional link", func() {
 
 			It("still refuses at the init another writer's attr that came after the follow expired this one", func(ctx SpecContext) {
 				clock.Add(int64(time.Hour + time.Second))
-				live := newRGWWriter(c, s, rec, denc.Squid, "live")
+				live := newRGWWriter(c, s, rec, cephlink.Release(), "live")
 				after(testDataPool, olhOID, 1, func() {
 					// The follow's removal of the expired attr is the first
 					// write to the OLH head; a live writer inits right after it.
@@ -947,39 +865,35 @@ var _ = Describe("a conditional link", func() {
 			current("x")
 		})
 
-		It("lands the void unlink's replay when a radosgw-shaped writer's replay runs between its log read and its head op", func(ctx SpecContext) {
+		It("lands the void unlink's replay when a radosgw writer's replay runs between its log read and its head op", func(ctx SpecContext) {
+			theirs, rgw := radosgw(ctx), ""
 			put(ctx, "v1")
-			rw := newRGWWriter(c, s, rec, denc.Squid, "rgw")
-			rw.Prepare(ctx)
-			rw.HeadWrite(ctx)
-			rw.Complete(ctx)
+			w := theirs.begin(ctx, theirs.aPut(""), kStepInit)
 			v := write(ctx, "c")
 			after(testDataPool, olhOID, 1, func() {
-				// radosgw's writer links between the conditional link's init
-				// and its link, and reads its log; its apply waits.
-				rw.ReadHead(ctx)
-				rw.InitRetrying(ctx)
-				rw.Link(ctx)
-				rw.ReadLog(ctx)
+				// radosgw links between the conditional link's init and its
+				// link, and reads its log; its apply waits.
+				w.on(ctx, kStepApply)
 				after(rookIndexPool, shard, 1, func() {
 					// After the conditional link, the next write to the OLH head
 					// is the void unlink's init, and the one after it its
 					// replay's head op, which radosgw's apply and trim precede.
 					writes := 0
-					c.BeforeWrite(testDataPool, "", olhOID, func(*fakerados.Object) {
+					c.BeforeWrite(testDataPool, "", olhOID, func(*cephstate.Object) {
 						if writes++; writes == 2 {
 							c.BeforeWrite(testDataPool, "", olhOID, nil)
-							rw.Apply(ctx)
-							rw.Trim(ctx)
+							before := string(olhHead().Xattrs[meta.AttrOLHVer])
+							rgw = w.mustEnd(ctx)
+							Expect(string(olhHead().Xattrs[meta.AttrOLHVer])).NotTo(Equal(before), "radosgw's apply landed first")
 						}
 					})
 				})
 			})
 			conditionFailed(s.SetOLHForTest(ctx, rec, v, driver.OLHLink{Cond: ifMatch("etag-v1")}))
-			Expect(rw.applied).To(BeTrue(), "radosgw's apply landed first")
 			gone("c")
-			Expect(listed()).To(Equal([]string{"rgw", "v1"}))
-			current("rgw")
+			Expect(rgw).NotTo(BeEmpty())
+			Expect(listed()).To(Equal([]string{rgw, "v1"}))
+			current(rgw)
 		})
 
 		Describe("the unlink of a void link", func() {
@@ -1023,7 +937,7 @@ var _ = Describe("a conditional link", func() {
 
 			It("answers an internal error, not 412, when its init finds the head gone and nothing is unlinked", func(ctx SpecContext) {
 				betweenThen(ctx, func() {
-					c.BeforeWrite(testDataPool, "", olhOID, func(*fakerados.Object) {
+					c.BeforeWrite(testDataPool, "", olhOID, func(*cephstate.Object) {
 						c.BeforeWrite(testDataPool, "", olhOID, nil)
 						c.Remove(testDataPool, "", olhOID)
 					})
@@ -1048,7 +962,8 @@ var _ = Describe("a conditional link", func() {
 					next := resharded(rec)
 					seedShards(c, next)
 					shard = indexShardOID(next, "k")
-					maps.Copy(c.Object(rookIndexPool, "", shard).Omap, c.Object(rookIndexPool, "", old).Omap)
+					entries := c.Object(rookIndexPool, "", old).Omap
+					c.Edit(rookIndexPool, "", shard, func(o *cephstate.Object) { o.Omap = entries })
 					seedRecordInstance(c, next)
 					c.Remove(rookIndexPool, "", old)
 				})
@@ -1086,7 +1001,7 @@ var _ = Describe("a conditional link", func() {
 		}
 		// idTagCompare is the index of init's compare of user.rgw.idtag with
 		// tag among w's steps, -1 when it has none.
-		idTagCompare := func(w fakerados.RecordedWrite, tag []byte) int {
+		idTagCompare := func(w cephstate.Sent, tag []byte) int {
 			return slices.IndexFunc(w.Steps(), func(st radosclient.Step) bool {
 				x, ok := st.(*radosclient.CmpXattrStep)
 				return ok && x.Name == meta.AttrIDTag && string(x.Value) == string(tag)
@@ -1105,7 +1020,9 @@ var _ = Describe("a conditional link", func() {
 			})
 
 			It("still refuses the removal when the head is written again after the init", func(ctx SpecContext) {
-				after(testDataPool, olhOID, 1, func() { olhHead().Xattrs[meta.AttrIDTag] = []byte("rewritten") })
+				after(testDataPool, olhOID, 1, func() {
+					c.Edit(testDataPool, "", olhOID, func(o *cephstate.Object) { o.Xattrs[meta.AttrIDTag] = []byte("rewritten") })
+				})
 				err := s.SetOLHForTest(ctx, rec, version(""), marker([]byte(versionWriteTag(version("")))))
 				Expect(err).To(MatchError(driver.ErrRemovalRefused))
 				Expect(olhHead().Data).To(Equal([]byte("data-")), "the null data stays")
@@ -1124,7 +1041,7 @@ var _ = Describe("a conditional link", func() {
 		It("compares it in the init ahead of every set, and refuses on the retry after a write that landed before the init", func(ctx SpecContext) {
 			tag := null(ctx)
 			c.ResetCounters()
-			c.BeforeWrite(testDataPool, "", olhOID, func(o *fakerados.Object) {
+			c.BeforeWrite(testDataPool, "", olhOID, func(o *cephstate.Object) {
 				c.BeforeWrite(testDataPool, "", olhOID, nil)
 				o.Xattrs[meta.AttrIDTag] = []byte("rewritten")
 			})
@@ -1153,8 +1070,8 @@ var _ = Describe("a conditional link", func() {
 			})
 
 			It("refuses an empty one on the retry when another writer created the head first", func(ctx SpecContext) {
-				rw := newRGWWriter(c, s, rec, denc.Squid, "rgw")
-				c.BeforeWrite(testDataPool, "", olhOID, func(*fakerados.Object) {
+				rw := newRGWWriter(c, s, rec, cephlink.Release(), "rgw")
+				c.BeforeWrite(testDataPool, "", olhOID, func(*cephstate.Object) {
 					c.BeforeWrite(testDataPool, "", olhOID, nil)
 					rw.ReadHead(ctx)
 					Expect(rw.Init(ctx)).To(BeTrue())

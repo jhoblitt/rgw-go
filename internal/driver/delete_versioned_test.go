@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -19,12 +21,15 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-var _ = Describe("DeleteObject on a versioned bucket", func() {
+var _ = Describe("DeleteObject on a versioned bucket", cephtest.CheckCluster, func() {
 	var (
-		c      *fakerados.Cluster
+		c      *site
 		s      *driver.Store
 		rec    *op.BucketRecord
 		clock  atomic.Int64
@@ -37,7 +42,7 @@ var _ = Describe("DeleteObject on a versioned bucket", func() {
 	open := func(ctx context.Context, r denc.Release) {
 		GinkgoHelper()
 		var err error
-		s, err = driver.Open(ctx, c, conf(nil), driver.Options{Release: &r})
+		s, err = openOn(ctx, c, nil, driver.Options{Release: &r})
 		Expect(err).NotTo(HaveOccurred())
 		driver.SetClock(s, now)
 		s.SetReshardWaitForTest(0)
@@ -45,9 +50,8 @@ var _ = Describe("DeleteObject on a versioned bucket", func() {
 	}
 	BeforeEach(func(ctx SpecContext) {
 		clock.Store(time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC).UnixNano())
-		c = newPutCluster()
-		c.SetClock(now)
-		open(ctx, denc.Squid)
+		c = newPutSite(ctx)
+		open(ctx, cephlink.Release())
 		rec = testBucket(putBucketID, 11)
 		rec.Info.Flags |= meta.BucketVersioned
 		seedShards(c, rec)
@@ -69,7 +73,7 @@ var _ = Describe("DeleteObject on a versioned bucket", func() {
 		x := s.NewIndexOpForTest(rec, v, "go-tag-"+instance)
 		x.SetBILogFlagsForTest(rgwcls.BILogFlagVersionedOp)
 		Expect(x.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
-		ver := writeInstanceHead(ctx, c, v)
+		ver := writeInstanceHead(ctx, c, v, now())
 		Expect(x.CompleteSync(ctx, rgwcls.EntryVer{Pool: c.PoolID(testDataPool), Epoch: ver}, versionMeta(v))).To(Succeed())
 		return v
 	}
@@ -105,8 +109,8 @@ var _ = Describe("DeleteObject on a versioned bucket", func() {
 		})
 	}
 
-	olhHead := func() *fakerados.Object { return c.Object(testDataPool, "", olhOID) }
-	versionHead := func(instance string) *fakerados.Object {
+	olhHead := func() *cephstate.Object { return c.Object(testDataPool, "", olhOID) }
+	versionHead := func(instance string) *cephstate.Object {
 		return c.Object(testDataPool, "", instanceHeadOID(version(instance)))
 	}
 	pending := func() []string {
@@ -264,8 +268,8 @@ var _ = Describe("DeleteObject on a versioned bucket", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect([]any{st.Exists, st.DeleteMarker}).To(Equal([]any{false, true}))
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		It("writes a delete marker for a key with no version, as radosgw does", func(ctx SpecContext) {
@@ -292,8 +296,8 @@ var _ = Describe("DeleteObject on a versioned bucket", func() {
 				Expect(olhHead().Data).To(BeEmpty(), "the null version's data, removed from the OLH head")
 				current("")
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		DescribeTable("writes a delete marker on a delete marker",
@@ -307,8 +311,8 @@ var _ = Describe("DeleteObject on a versioned bucket", func() {
 				Expect(markers()).To(Equal([]string{second.VersionID, first.VersionID}))
 				current(second.VersionID)
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		Describe("x-amz-delete-if-unmodified-since", func() {
@@ -356,24 +360,18 @@ var _ = Describe("DeleteObject on a versioned bucket", func() {
 		})
 
 		It("keeps the data of a null write that links after the null delete marker, dropping the marker's removal of the null version", func(ctx SpecContext) {
+			clock.Store(time.Now().UnixNano())
 			converted(ctx)
 			suspend()
-			rw := newRGWWriter(c, s, rec, denc.Squid, "")
+			theirs := startKRadosgw(ctx, c, rec)
+			var w *kBegun
 			after(testDataPool, olhOID, 1, func() {
-				rw.Prepare(ctx)
-				rw.HeadWrite(ctx)
-				rw.Complete(ctx)
-				after(rookIndexPool, shard, 1, func() {
-					rw.ReadHead(ctx)
-					rw.InitRetrying(ctx)
-					rw.Link(ctx)
-				})
+				w = theirs.begin(ctx, theirs.aPut(""), kStepInit)
+				after(rookIndexPool, shard, 1, func() { w.on(ctx, kStepReadLog) })
 			})
 			Expect(mustDel(ctx, "", op.DeleteParams{})).To(Equal(&op.DeleteObjectResult{VersionID: "null", DeleteMarker: true}))
-			rw.ReadLog(ctx)
-			rw.Apply(ctx)
-			rw.Trim(ctx)
-			Expect(olhHead().Data).To(Equal([]byte("data-")), "the null write's data, which radosgw's replay removes")
+			w.mustEnd(ctx)
+			Expect(string(olhHead().Data)).To(Equal(radosgwBody), "the null write's data, which radosgw's replay removes")
 			Expect(markers()).To(BeEmpty(), "the null write's link took the marker's entries")
 			_, ok := instanceEntry("", false)
 			Expect(ok).To(BeTrue(), "the null write's instance entry")
@@ -416,10 +414,11 @@ var _ = Describe("DeleteObject on a versioned bucket", func() {
 		It("removes a version's head whole though it carries OLH attrs, as radosgw's copy of a null version leaves them", func(ctx SpecContext) {
 			put(ctx, "v1")
 			put(ctx, "v2")
-			h := versionHead("v1")
-			for _, n := range []string{meta.AttrOLHIDTag, meta.AttrOLHInfo, meta.AttrOLHVer} {
-				h.Xattrs[n] = []byte("copied")
-			}
+			c.Edit(testDataPool, "", instanceHeadOID(version("v1")), func(h *cephstate.Object) {
+				for _, n := range []string{meta.AttrOLHIDTag, meta.AttrOLHInfo, meta.AttrOLHVer} {
+					h.Xattrs[n] = []byte("copied")
+				}
+			})
 			Expect(mustDel(ctx, "v1", op.DeleteParams{})).To(Equal(&op.DeleteObjectResult{VersionID: "v1"}))
 			gone("v1")
 			st, err := s.StatObject(ctx, rec, version("v1"))
@@ -635,6 +634,63 @@ var _ = Describe("DeleteObject on a versioned bucket", func() {
 				Expect(listed()).To(Equal([]string{"v1"}))
 			})
 
+			// Each delete's removal is refused, an attr-only write of the data having
+			// landed once its unlink took the list entry, and each is to list the data
+			// again. The second is of a write that replaced the data just before the
+			// first one's link, and dies before a link of its own. That write's data
+			// is then unlisted under a record of the second delete's, and the first
+			// has nothing of its own left to list.
+			It("ends the relist of a refused removal once another null write took the entry, though its data is unlisted too", func(ctx SpecContext) {
+				suspend()
+				attrs := attrsWithACL(initiator)
+				nullPut := func(body string) {
+					GinkgoHelper()
+					Expect(s.PutObject(ctx, rec, version(""), strings.NewReader(body), op.PutParams{Attrs: attrs, Size: int64(len(body)), Tag: "tag-" + body})).Error().NotTo(HaveOccurred())
+					settle(s)
+				}
+				put(ctx, "v1")
+				nullPut("old")
+				head := func() *op.ObjectState {
+					GinkgoHelper()
+					st, err := s.ReadOLHHeadForTest(ctx, rec, version(""))
+					Expect(err).NotTo(HaveOccurred())
+					return st
+				}
+				attrWrite := func(context.Context, cephtap.Op) {
+					Expect(s.SetObjectAttrs(ctx, head(), attrs, nil)).To(Succeed())
+					settle(s)
+				}
+				links, unlinks := cephtap.Calls("bucket_link_olh"), cephtap.Calls("bucket_unlink_instance")
+				dies := c.gateway(ctx, nil)
+				driver.SetClock(dies.Store.Store, now)
+
+				c.On(unlinks).After(attrWrite).Send()
+				var newer uint64
+				relist := c.On(links).Before(func(context.Context, cephtap.Op) {
+					nullPut("new")
+					dies.Tap.On(unlinks).After(attrWrite).Send()
+					died := dies.Tap.On(links).Refuse(cephtap.EIO)
+					_, err := dies.Store.DeleteObject(ctx, rec, version("null"), op.DeleteParams{Expect: head()})
+					Expect(err).To(MatchError(op.ErrConcurrentModification))
+					settle(dies.Store.Store)
+					Expect(died.Hits()).To(Equal(1))
+					Expect(listed()).To(Equal([]string{"v1"}), "the newer data unlisted")
+					en, ok := instanceEntry("", false)
+					Expect(ok).To(BeTrue())
+					newer = en.VersionedEpoch
+				}).Send()
+
+				_, err := del(ctx, "null", op.DeleteParams{Expect: head()})
+				Expect(err).To(MatchError(op.ErrConcurrentModification))
+				settle(s)
+				Expect(relist.Hits()).To(Equal(1))
+				Expect(olhHead().Data).To(Equal([]byte("new")))
+				Expect(listed()).To(Equal([]string{"v1"}), "left to the record of the delete that died")
+				en, ok := instanceEntry("", false)
+				Expect(ok).To(BeTrue())
+				Expect(en.VersionedEpoch).To(Equal(newer))
+			})
+
 			It("passes If-Match, size and last-modified as the listing shows the null version", func(ctx SpecContext) {
 				i := slices.IndexFunc(list(), func(en rgwcls.DirEntry) bool { return en.Key.Instance == "" })
 				Expect(i).To(BeNumerically(">=", 0), "the null version's list entry")
@@ -664,8 +720,7 @@ var _ = Describe("DeleteObject on a versioned bucket", func() {
 		// write, and their index entries with versionMeta's earlier mtime,
 		// so a last-modified condition tells which the delete compared.
 		DescribeTable("of a delete marker are checked against the current version, as check_preconditions checks them",
-			func(ctx SpecContext, r denc.Release, p func() op.DeleteParams, want error) {
-				open(ctx, r)
+			func(ctx SpecContext, p func() op.DeleteParams, want error) {
 				put(ctx, "v1")
 				res, err := del(ctx, "", p())
 				settle(s)
@@ -678,20 +733,20 @@ var _ = Describe("DeleteObject on a versioned bucket", func() {
 				Expect(err).NotTo(HaveOccurred())
 				current(res.VersionID)
 			},
-			Entry("If-Match naming the current version's ETag, on squid", denc.Squid, func() op.DeleteParams { return op.DeleteParams{IfMatch: `"etag-v1"`} }, nil),
-			Entry("If-Match naming the current version's ETag, on tentacle", denc.Tentacle, func() op.DeleteParams { return op.DeleteParams{IfMatch: `"etag-v1"`} }, nil),
-			Entry("If-Match that starts with the ETag, which the prefix compare passes", denc.Squid, func() op.DeleteParams { return op.DeleteParams{IfMatch: "etag-v1x"} }, nil),
-			Entry("If-Match naming another ETag, on squid", denc.Squid, func() op.DeleteParams { return op.DeleteParams{IfMatch: `"etag-v0"`} }, op.ErrPreconditionFailed),
-			Entry("If-Match naming another ETag, on tentacle", denc.Tentacle, func() op.DeleteParams { return op.DeleteParams{IfMatch: `"etag-v0"`} }, op.ErrPreconditionFailed),
-			Entry("If-Match: *", denc.Squid, func() op.DeleteParams { return op.DeleteParams{IfMatch: "*"} }, nil),
-			Entry("x-amz-if-match-size of the current version", denc.Tentacle, func() op.DeleteParams {
+			Entry("If-Match naming the current version's ETag, on squid", cephtest.On(denc.Squid), func() op.DeleteParams { return op.DeleteParams{IfMatch: `"etag-v1"`} }, nil),
+			Entry("If-Match naming the current version's ETag, on tentacle", cephtest.On(denc.Tentacle), func() op.DeleteParams { return op.DeleteParams{IfMatch: `"etag-v1"`} }, nil),
+			Entry("If-Match that starts with the ETag, which the prefix compare passes", func() op.DeleteParams { return op.DeleteParams{IfMatch: "etag-v1x"} }, nil),
+			Entry("If-Match naming another ETag, on squid", cephtest.On(denc.Squid), func() op.DeleteParams { return op.DeleteParams{IfMatch: `"etag-v0"`} }, op.ErrPreconditionFailed),
+			Entry("If-Match naming another ETag, on tentacle", cephtest.On(denc.Tentacle), func() op.DeleteParams { return op.DeleteParams{IfMatch: `"etag-v0"`} }, op.ErrPreconditionFailed),
+			Entry("If-Match: *", func() op.DeleteParams { return op.DeleteParams{IfMatch: "*"} }, nil),
+			Entry("x-amz-if-match-size of the current version", func() op.DeleteParams {
 				return op.DeleteParams{IfMatchSize: new(uint64(len("data-v1")))}
 			}, nil),
-			Entry("x-amz-if-match-size of another", denc.Tentacle, func() op.DeleteParams { return op.DeleteParams{IfMatchSize: new(uint64(1))} }, op.ErrPreconditionFailed),
-			Entry("x-amz-if-match-last-modified-time of the current version's head", denc.Squid, func() op.DeleteParams {
+			Entry("x-amz-if-match-size of another", func() op.DeleteParams { return op.DeleteParams{IfMatchSize: new(uint64(1))} }, op.ErrPreconditionFailed),
+			Entry("x-amz-if-match-last-modified-time of the current version's head", func() op.DeleteParams {
 				return op.DeleteParams{IfMatchLastModified: now().Add(500 * time.Millisecond)}
 			}, nil),
-			Entry("x-amz-if-match-last-modified-time of its index entry, which is not the head's", denc.Squid, func() op.DeleteParams {
+			Entry("x-amz-if-match-last-modified-time of its index entry, which is not the head's", func() op.DeleteParams {
 				return op.DeleteParams{IfMatchLastModified: versionMeta(version("v1")).Mtime}
 			}, op.ErrPreconditionFailed),
 		)
@@ -765,8 +820,7 @@ var _ = Describe("DeleteObject on a versioned bucket", func() {
 		})
 
 		DescribeTable("of a version are checked against its index entry, as delete_obj checks them there",
-			func(ctx SpecContext, r denc.Release, p func() op.DeleteParams, want error) {
-				open(ctx, r)
+			func(ctx SpecContext, p func() op.DeleteParams, want error) {
 				put(ctx, "v1")
 				put(ctx, "v2")
 				c.ResetCounters()
@@ -782,23 +836,23 @@ var _ = Describe("DeleteObject on a versioned bucket", func() {
 				Expect(res).To(Equal(&op.DeleteObjectResult{VersionID: "v1"}))
 				gone("v1")
 			},
-			Entry("If-Match naming its ETag, on squid", denc.Squid, func() op.DeleteParams { return op.DeleteParams{IfMatch: `"etag-v1"`} }, nil),
-			Entry("If-Match naming its ETag, on tentacle", denc.Tentacle, func() op.DeleteParams { return op.DeleteParams{IfMatch: `"etag-v1"`} }, nil),
-			Entry("If-Match naming the current version's ETag", denc.Squid, func() op.DeleteParams { return op.DeleteParams{IfMatch: `"etag-v2"`} }, op.ErrPreconditionFailed),
-			Entry("If-Match that starts with its ETag, which the whole compare refuses", denc.Tentacle, func() op.DeleteParams { return op.DeleteParams{IfMatch: "etag-v1x"} }, op.ErrPreconditionFailed),
-			Entry("If-Match: *", denc.Squid, func() op.DeleteParams { return op.DeleteParams{IfMatch: "*"} }, nil),
-			Entry("If-Match present and empty", denc.Squid, func() op.DeleteParams { return op.DeleteParams{IfMatch: "\x00"} }, op.ErrPreconditionFailed),
-			Entry("x-amz-if-match-size of its entry", denc.Tentacle, func() op.DeleteParams {
+			Entry("If-Match naming its ETag, on squid", cephtest.On(denc.Squid), func() op.DeleteParams { return op.DeleteParams{IfMatch: `"etag-v1"`} }, nil),
+			Entry("If-Match naming its ETag, on tentacle", cephtest.On(denc.Tentacle), func() op.DeleteParams { return op.DeleteParams{IfMatch: `"etag-v1"`} }, nil),
+			Entry("If-Match naming the current version's ETag", func() op.DeleteParams { return op.DeleteParams{IfMatch: `"etag-v2"`} }, op.ErrPreconditionFailed),
+			Entry("If-Match that starts with its ETag, which the whole compare refuses", func() op.DeleteParams { return op.DeleteParams{IfMatch: "etag-v1x"} }, op.ErrPreconditionFailed),
+			Entry("If-Match: *", func() op.DeleteParams { return op.DeleteParams{IfMatch: "*"} }, nil),
+			Entry("If-Match present and empty", func() op.DeleteParams { return op.DeleteParams{IfMatch: "\x00"} }, op.ErrPreconditionFailed),
+			Entry("x-amz-if-match-size of its entry", func() op.DeleteParams {
 				return op.DeleteParams{IfMatchSize: new(versionMeta(version("v1")).Size)}
 			}, nil),
-			Entry("x-amz-if-match-size of another", denc.Squid, func() op.DeleteParams { return op.DeleteParams{IfMatchSize: new(uint64(1))} }, op.ErrPreconditionFailed),
-			Entry("x-amz-if-match-last-modified-time of its entry, in whole seconds", denc.Squid, func() op.DeleteParams {
+			Entry("x-amz-if-match-size of another", func() op.DeleteParams { return op.DeleteParams{IfMatchSize: new(uint64(1))} }, op.ErrPreconditionFailed),
+			Entry("x-amz-if-match-last-modified-time of its entry, in whole seconds", func() op.DeleteParams {
 				return op.DeleteParams{IfMatchLastModified: versionMeta(version("v1")).Mtime.Add(999 * time.Millisecond)}
 			}, nil),
-			Entry("x-amz-if-match-last-modified-time of its head, which is not the entry's", denc.Tentacle, func() op.DeleteParams {
+			Entry("x-amz-if-match-last-modified-time of its head, which is not the entry's", func() op.DeleteParams {
 				return op.DeleteParams{IfMatchLastModified: now()}
 			}, op.ErrPreconditionFailed),
-			Entry("x-amz-delete-if-unmodified-since, which radosgw does not read there", denc.Squid, func() op.DeleteParams {
+			Entry("x-amz-delete-if-unmodified-since, which radosgw does not read there", func() op.DeleteParams {
 				return op.DeleteParams{UnmodifiedSince: time.Unix(0, 0)}
 			}, nil),
 		)
@@ -812,63 +866,62 @@ var _ = Describe("DeleteObject on a versioned bucket", func() {
 	})
 
 	Describe("a conditional delete marker", func() {
-		// rgwLink is a radosgw-shaped PutObject of version rgw, its index
-		// entry completed, whose head read, init, link and replay run once
-		// the delete's init has landed.
-		rgwLink := func(ctx context.Context, r denc.Release) {
+		var theirs *kRadosgw
+		var rgw string // the version radosgw makes
+		// startRGW starts a radosgw, which holds the bucket for versioned
+		// whatever a spec does to rec afterwards, and rgw-go's clock at the real
+		// time.
+		startRGW := func(ctx context.Context) {
 			GinkgoHelper()
-			rw := newRGWWriter(c, s, rec, r, "rgw")
-			rw.Prepare(ctx)
-			rw.HeadWrite(ctx)
-			rw.Complete(ctx)
-			after(testDataPool, olhOID, 1, func() {
-				rw.ReadHead(ctx)
-				rw.InitRetrying(ctx)
-				rw.Link(ctx)
-				rw.ReadLog(ctx)
-				rw.Apply(ctx)
-				rw.Trim(ctx)
-			})
+			clock.Store(time.Now().UnixNano())
+			theirs, rgw = startKRadosgw(ctx, c, rec), ""
+		}
+		// rgwLinks has radosgw put a version once the delete's init has landed.
+		rgwLinks := func(ctx context.Context) {
+			after(testDataPool, olhOID, 1, func() { rgw = theirs.mustPut(ctx) })
 		}
 
 		DescribeTable("answers 412 and leaves no marker on an enabled bucket when a radosgw writer links between its init and its link",
 			func(ctx SpecContext, r denc.Release) {
 				open(ctx, r)
+				startRGW(ctx)
 				put(ctx, "v1")
-				rgwLink(ctx, r)
+				rgwLinks(ctx)
 				_, err := del(ctx, "", op.DeleteParams{IfMatch: `"etag-v1"`})
 				conditionFailed(err)
 				settle(s)
 				Expect(markers()).To(BeEmpty())
 				Expect(instanceMarkers()).To(BeEmpty(), "the void marker's unlink removed its instance entry")
-				Expect(listed()).To(Equal([]string{"rgw", "v1"}))
-				current("rgw")
+				Expect(listed()).To(Equal([]string{rgw, "v1"}))
+				current(rgw)
 			},
-			Entry("on squid", denc.Squid),
-			Entry("on tentacle", denc.Tentacle),
+			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
 		It("answers 412 and leaves no marker on an enabled bucket when a radosgw writer links between its init and its link, with an expected version alone", func(ctx SpecContext) {
+			startRGW(ctx)
 			put(ctx, "v1")
 			expect, err := s.ReadOLHHeadForTest(ctx, rec, version("v1"))
 			Expect(err).NotTo(HaveOccurred())
-			rgwLink(ctx, denc.Squid)
+			rgwLinks(ctx)
 			_, err = del(ctx, "", op.DeleteParams{Expect: expect})
 			conditionFailed(err)
 			settle(s)
 			Expect(markers()).To(BeEmpty())
-			Expect(listed()).To(Equal([]string{"rgw", "v1"}))
-			current("rgw")
+			Expect(listed()).To(Equal([]string{rgw, "v1"}))
+			current(rgw)
 		})
 
 		It("on a suspended bucket is not checked after its link, so the null marker lands over a radosgw writer that linked in between", func(ctx SpecContext) {
+			startRGW(ctx)
 			put(ctx, "v1")
 			suspend()
-			rgwLink(ctx, denc.Squid)
+			rgwLinks(ctx)
 			res := mustDel(ctx, "", op.DeleteParams{IfMatch: `"etag-v1"`})
 			Expect(res).To(Equal(&op.DeleteObjectResult{VersionID: "null", DeleteMarker: true}),
 				"its init's guard holds against rgw-go's conditional writers alone")
-			Expect(listed()).To(Equal([]string{"", "rgw", "v1"}))
+			Expect(listed()).To(Equal([]string{"", rgw, "v1"}))
 			current("")
 		})
 

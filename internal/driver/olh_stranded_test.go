@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -23,7 +25,10 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // A versioned write that creates a key's OLH head, whose version a delete
@@ -31,11 +36,10 @@ import (
 // marked for removal, with no OLH head. An unversioned write of the key on a
 // suspended bucket then prepares and completes its index entry through the
 // marker, where no listing reads it.
-var _ = Describe("an unversioned write of a key whose OLH a delete left pending removal", func() {
+var _ = Describe("an unversioned write of a key whose OLH a delete left pending removal", cephtest.CheckCluster, func() {
 	const olhTag = "strandedstrandedstrandedstranded0"
 	var (
-		c      *fakerados.Cluster
-		ac     *aroundCluster
+		c      *site
 		s      *driver.Store
 		rec    *op.BucketRecord
 		rel    denc.Release
@@ -47,17 +51,15 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 	now := func() time.Time { return time.Unix(0, clock.Load()).UTC() }
 	version := func(instance string) meta.ObjKey { return meta.ObjKey{Name: "k", Instance: instance} }
 	plainKey := func() rgwcls.ObjKey { return rgwcls.ObjKey{Name: "k"} }
-	// fresh is the fixture at release r: an empty cluster and a bucket whose
-	// versioning is suspended.
-	fresh := func(ctx context.Context, r denc.Release) {
+	// fresh is the fixture: a site of its own and a bucket whose versioning is
+	// suspended.
+	fresh := func(ctx context.Context) {
 		GinkgoHelper()
-		rel = r
+		rel = cephlink.Release()
 		clock.Store(time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC).UnixNano())
-		c = newPutCluster()
-		c.SetClock(now)
-		ac = &aroundCluster{Cluster: c}
+		c = newPutSite(ctx)
 		var err error
-		s, err = driver.Open(ctx, ac, conf(nil), driver.Options{Release: &r})
+		s, err = openOn(ctx, c, nil, driver.Options{Release: &rel})
 		Expect(err).NotTo(HaveOccurred())
 		driver.SetClock(s, now)
 		s.SetReshardWaitForTest(0)
@@ -72,7 +74,6 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 	}
 	AfterEach(func() {
 		if s != nil {
-			ac.set(nil)
 			settle(s)
 		}
 	})
@@ -118,30 +119,19 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 	// countClears counts the clears the cluster answers from now on.
 	countClears := func() *clearCount {
 		n := &clearCount{}
-		ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-			if !callsMethod(o.Steps(), "bucket_clear_olh") {
-				return send()
-			}
-			v, err := send()
-			if err != nil {
+		c.After(func(_ context.Context, o cephtap.Op) {
+			if o.Err != nil {
 				n.refused++
 			} else {
 				n.landed++
 			}
-			return v, err
-		})
+		}, cephtap.Calls("bucket_clear_olh"))
 		return n
 	}
 	// failShardRead fails the n-th read of the key's index shard from now on
 	// with EIO.
 	failShardRead := func(n int) {
-		reads := 0
-		c.BeforeRead(rookIndexPool, "", shard, func() {
-			reads++
-			if reads == n {
-				c.FailNextRead(rookIndexPool, "", shard, syscall.EIO)
-			}
-		})
+		c.On(cephtap.Reads, c.At(rookIndexPool, "", shard)).Skip(n - 1).Refuse(cephtap.EIO)
 	}
 	// indexReads is the reads of every shard of the bucket's index.
 	indexReads := func() int {
@@ -195,15 +185,31 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 		return false
 	}
 
+	putPlain := func(en rgwcls.DirEntry) {
+		GinkgoHelper()
+		c.PutEntry(rookIndexPool, "", shard, "k", en)
+	}
+	putMarker := func() {
+		GinkgoHelper()
+		putPlain(rgwcls.DirEntry{Key: plainKey(), Flags: rgwcls.FlagVerMarker, Ver: rgwcls.NewEntryVer()})
+	}
+	putOLH := func(e rgwcls.OLHEntry) {
+		GinkgoHelper()
+		c.PutEntry(rookIndexPool, "", shard, rgwcls.OLHDataKey("k"), e)
+	}
+	// damage leaves the entry under key one byte, which does not decode.
+	damage := func(key string) {
+		GinkgoHelper()
+		c.Edit(rookIndexPool, "", shard, func(o *cephstate.Object) { o.Omap[key] = []byte{1} })
+	}
+
 	// seedStranded is the stranded state with its index entries written whole: the
 	// version marker, and an OLH entry marked for removal that holds no
 	// version, under tag olhTag, its log holding log's entries.
 	seedStranded := func(log map[uint64][]rgwcls.OLHLogEntry) {
 		GinkgoHelper()
-		omap()["k"] = encode(rgwcls.DirEntry{Key: plainKey(), Flags: rgwcls.FlagVerMarker, Ver: rgwcls.NewEntryVer()})
-		omap()[rgwcls.OLHDataKey("k")] = encode(rgwcls.OLHEntry{
-			Key: plainKey(), Epoch: 2, PendingLog: log, Tag: olhTag, PendingRemoval: true,
-		})
+		putMarker()
+		putOLH(rgwcls.OLHEntry{Key: plainKey(), Epoch: 2, PendingLog: log, Tag: olhTag, PendingRemoval: true})
 	}
 
 	// strandedByRGWGo is the state rgw-go's own writer and delete leave: a
@@ -281,8 +287,8 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 	}
 
 	DescribeTable("lists the key after the write, which clears what the delete left",
-		func(ctx SpecContext, r denc.Release, strand func(context.Context), ifNoneMatch string) {
-			fresh(ctx, r)
+		func(ctx SpecContext, strand func(context.Context), ifNoneMatch string) {
+			fresh(ctx)
 			strand(ctx)
 			expectStranded()
 
@@ -295,36 +301,35 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 			Expect(ok).To(BeFalse(), "the OLH entry is cleared with the marker")
 			expectListedAsNewKey(ctx, "two")
 		},
-		Entry("rgw-go's state, Squid", denc.Squid, strandedByRGWGo, ""),
-		Entry("rgw-go's state, Tentacle", denc.Tentacle, strandedByRGWGo, ""),
-		Entry("radosgw's state, Squid", denc.Squid, strandedByRadosgw, ""),
-		Entry("radosgw's state, Tentacle", denc.Tentacle, strandedByRadosgw, ""),
-		Entry("a write that holds If-None-Match: *, rgw-go's state", denc.Squid, strandedByRGWGo, "*"),
-		Entry("a write that holds If-None-Match: *, radosgw's state", denc.Tentacle, strandedByRadosgw, "*"),
+		Entry("rgw-go's state, Squid", cephtest.On(denc.Squid), strandedByRGWGo, ""),
+		Entry("rgw-go's state, Tentacle", cephtest.On(denc.Tentacle), strandedByRGWGo, ""),
+		Entry("radosgw's state, Squid", cephtest.On(denc.Squid), strandedByRadosgw, ""),
+		Entry("radosgw's state, Tentacle", cephtest.On(denc.Tentacle), strandedByRadosgw, ""),
+		Entry("a write that holds If-None-Match: *, rgw-go's state", strandedByRGWGo, "*"),
+		Entry("a write that holds If-None-Match: *, radosgw's state", strandedByRadosgw, "*"),
 	)
 
 	It("clears before it prepares the write's index entry, which the class would write behind the marker", func(ctx SpecContext) {
-		fresh(ctx, denc.Squid)
+		fresh(ctx)
 		strandedByRGWGo(ctx)
 		var sent []string
-		ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
+		c.Before(func(_ context.Context, o cephtap.Op) {
 			switch {
 			case callsMethod(o.Steps(), "bucket_clear_olh"):
 				sent = append(sent, "clear")
 			case callsMethod(o.Steps(), "bucket_prepare_op"):
 				sent = append(sent, "prepare")
-			case writesData(o):
+			case writesDataSteps(o.Steps()):
 				sent = append(sent, "head")
 			}
-			return send()
-		})
+		}, cephtap.Writes)
 		_, err := put(ctx, "", "two", op.PutParams{Tag: "tag-null"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(sent).To(Equal([]string{"clear", "prepare", "head"}))
 	})
 
 	It("lists a CompleteMultipartUpload's object the same way", func(ctx SpecContext) {
-		fresh(ctx, denc.Squid)
+		fresh(ctx)
 		strandedByRGWGo(ctx)
 		up, err := s.CreateUpload(ctx, rec, version(""), op.UploadParams{Owner: initiator, OwnerName: "Alice", Placement: meta.PlacementRule{Name: "default-placement"}, Attrs: attrsWithACL(initiator)})
 		Expect(err).NotTo(HaveOccurred())
@@ -343,7 +348,7 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 	})
 
 	It("lists a CopyObject's destination the same way", func(ctx SpecContext) {
-		fresh(ctx, denc.Squid)
+		fresh(ctx)
 		_, err := s.PutObject(ctx, rec, meta.ObjKey{Name: "src"}, strings.NewReader("copied"), op.PutParams{Attrs: attrs, Size: 6, Tag: "tag-src"})
 		Expect(err).NotTo(HaveOccurred())
 		settle(s)
@@ -362,7 +367,7 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 	// The clear moves an entry behind the marker to the plain key, where the
 	// write takes it over as any write does the entry of the one before.
 	It("lists the key over an entry behind the marker whose head is gone", func(ctx SpecContext) {
-		fresh(ctx, denc.Squid)
+		fresh(ctx)
 		strandedByRGWGo(ctx)
 		w := newRGWWriter(c, s, rec, rel, "")
 		w.Prepare(ctx)
@@ -375,40 +380,42 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 	})
 
 	DescribeTable("lists the key beside a write that prepared its entry behind the marker",
-		func(ctx SpecContext, r denc.Release, beforeClear bool) {
-			fresh(ctx, r)
+		func(ctx SpecContext, beforeClear bool) {
+			fresh(ctx)
 			strandedByRGWGo(ctx)
-			w := newRGWWriter(c, s, rec, rel, "")
+			theirs := startKRadosgw(ctx, c, rec)
+			var w *kBegun
+			prepares := func() { w = theirs.begin(ctx, theirs.aPut(""), kStepCreate) }
 			if beforeClear {
-				c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+				c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
 					c.BeforeWrite(rookIndexPool, "", shard, nil)
-					w.Prepare(ctx)
+					prepares()
 				})
 			} else {
-				w.Prepare(ctx)
+				prepares()
 			}
 			Expect(putTwo(ctx, op.PutParams{})).To(Succeed())
 			settle(s)
 			plain, ok := c.Entry(rookIndexPool, "", shard, "k")
 			Expect(ok).To(BeTrue())
 			Expect([]any{plain.Flags, plain.Exists, len(plain.PendingMap)}).To(Equal([]any{uint16(0), true, 1}), "the other write's op is still pending, on the plain entry")
-			w.HeadWrite(ctx)
-			w.Complete(ctx)
+			w.mustEnd(ctx)
 			Expect(slices.Sorted(maps.Keys(omap()))).To(Equal([]string{"k"}))
 			Expect(listed(ctx, false)).To(Equal([]string{"k"}))
+			Expect(body(ctx)).To(Equal(radosgwBody))
 		},
-		Entry("before the reads, on Squid", denc.Squid, false),
-		Entry("before the reads, on Tentacle", denc.Tentacle, false),
-		Entry("between the reads and the clear, on Squid", denc.Squid, true),
-		Entry("between the reads and the clear, on Tentacle", denc.Tentacle, true),
+		Entry("before the reads, on Squid", cephtest.On(denc.Squid), false),
+		Entry("before the reads, on Tentacle", cephtest.On(denc.Tentacle), false),
+		Entry("between the reads and the clear, on Squid", cephtest.On(denc.Squid), true),
+		Entry("between the reads and the clear, on Tentacle", cephtest.On(denc.Tentacle), true),
 	)
 
 	// What a write meets besides the stranded state is left as it is: no
 	// bucket_clear_olh is sent.
 	Describe("leaves the key as radosgw's write would", func() {
 		DescribeTable("when the index is not in the stranded state",
-			func(ctx SpecContext, seed func(), r denc.Release) {
-				fresh(ctx, r)
+			func(ctx SpecContext, seed func()) {
+				fresh(ctx)
 				seed()
 				entry, had := olhEntry()
 				_, err := put(ctx, "", "two", op.PutParams{Tag: "tag-null"})
@@ -422,42 +429,42 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 				}
 			},
 			Entry("a version marker with no OLH entry", func() {
-				omap()["k"] = encode(rgwcls.DirEntry{Key: plainKey(), Flags: rgwcls.FlagVerMarker, Ver: rgwcls.NewEntryVer()})
-			}, denc.Squid),
+				putMarker()
+			}),
 			Entry("an OLH entry that holds a version", func() {
-				omap()["k"] = encode(rgwcls.DirEntry{Key: plainKey(), Flags: rgwcls.FlagVerMarker, Ver: rgwcls.NewEntryVer()})
-				omap()[rgwcls.OLHDataKey("k")] = encode(rgwcls.OLHEntry{
+				putMarker()
+				putOLH(rgwcls.OLHEntry{
 					Key: rgwcls.ObjKey{Name: "k", Instance: "v1"}, Epoch: 2, Tag: olhTag, Exists: true,
 				})
-			}, denc.Squid),
+			}),
 			Entry("an OLH entry that holds a version, whatever else it records", func() {
-				omap()["k"] = encode(rgwcls.DirEntry{Key: plainKey(), Flags: rgwcls.FlagVerMarker, Ver: rgwcls.NewEntryVer()})
-				omap()[rgwcls.OLHDataKey("k")] = encode(rgwcls.OLHEntry{
+				putMarker()
+				putOLH(rgwcls.OLHEntry{
 					Key: rgwcls.ObjKey{Name: "k", Instance: "v1"}, Epoch: 2, Tag: olhTag, Exists: true, PendingRemoval: true,
 				})
-			}, denc.Squid),
+			}),
 			Entry("an OLH entry that holds no version and is not marked for removal", func() {
-				omap()["k"] = encode(rgwcls.DirEntry{Key: plainKey(), Flags: rgwcls.FlagVerMarker, Ver: rgwcls.NewEntryVer()})
-				omap()[rgwcls.OLHDataKey("k")] = encode(rgwcls.OLHEntry{Key: plainKey(), Epoch: 2, Tag: olhTag})
-			}, denc.Squid),
+				putMarker()
+				putOLH(rgwcls.OLHEntry{Key: plainKey(), Epoch: 2, Tag: olhTag})
+			}),
 			Entry("an OLH entry marked for removal behind a plain entry that is no version marker", func() {
-				omap()["k"] = encode(rgwcls.DirEntry{Key: plainKey(), Ver: rgwcls.NewEntryVer()})
-				omap()[rgwcls.OLHDataKey("k")] = encode(rgwcls.OLHEntry{Key: plainKey(), Epoch: 2, Tag: olhTag, PendingRemoval: true})
-			}, denc.Squid),
+				putPlain(rgwcls.DirEntry{Key: plainKey(), Ver: rgwcls.NewEntryVer()})
+				putOLH(rgwcls.OLHEntry{Key: plainKey(), Epoch: 2, Tag: olhTag, PendingRemoval: true})
+			}),
 		)
 
 		// The same state with a writer that is still at it, the key's head
 		// stored, or with a version no replay has removed, is not one a
 		// clear may drop.
 		DescribeTable("when the stranded OLH is not the whole of what the key holds behind its marker",
-			func(ctx SpecContext, damage func(ctx context.Context, w *rgwWriter), r denc.Release) {
-				fresh(ctx, r)
+			func(ctx SpecContext, more func(ctx context.Context, w *rgwWriter)) {
+				fresh(ctx)
 				strandedByRGWGo(ctx)
 				expectStranded()
 				// A radosgw unversioned write of the key, as it lands behind the
 				// marker: its prepare, its head and its completion.
 				w := newRGWWriter(c, s, rec, rel, "")
-				damage(ctx, w)
+				more(ctx, w)
 				entry, _ := olhEntry()
 				_, err := put(ctx, "", "two", op.PutParams{Tag: "tag-null"})
 				Expect(err).NotTo(HaveOccurred())
@@ -471,20 +478,20 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 				w.Prepare(ctx)
 				w.HeadWrite(ctx)
 				w.Complete(ctx)
-			}, denc.Squid),
+			}),
 			Entry("a plain head alone, its entry gone", func(ctx context.Context, w *rgwWriter) {
 				w.HeadWrite(ctx)
-			}, denc.Tentacle),
+			}),
 			Entry("an index entry of the version the log names for removal, which no replay removed", func(ctx context.Context, _ *rgwWriter) {
 				x := newRGWWriter(c, s, rec, rel, "X")
 				x.Prepare(ctx)
 				x.HeadWrite(ctx)
 				x.Complete(ctx)
-			}, denc.Squid),
+			}),
 		)
 
 		It("keeps a head that stands, an OLH head a writer has made included, and links the write over it", func(ctx SpecContext) {
-			fresh(ctx, denc.Squid)
+			fresh(ctx)
 			strandedByRGWGo(ctx)
 			w := newRGWWriter(c, s, rec, rel, "Y")
 			w.ReadHead(ctx)
@@ -502,7 +509,7 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 		// Only the versions a log names for removal are looked up, each a
 		// read; the log itself comes with the entry, whatever its length.
 		It("clears an entry whose log is long but names no removal", func(ctx SpecContext) {
-			fresh(ctx, denc.Squid)
+			fresh(ctx)
 			log := map[uint64][]rgwcls.OLHLogEntry{}
 			for i := range 4*1000 + 1 {
 				epoch := uint64(i + 2)
@@ -520,7 +527,7 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 		})
 
 		It("looks up no more than a bounded number of the versions the log names", func(ctx SpecContext) {
-			fresh(ctx, denc.Squid)
+			fresh(ctx)
 			removals := func(n int) map[uint64][]rgwcls.OLHLogEntry {
 				log := map[uint64][]rgwcls.OLHLogEntry{}
 				for i := range n {
@@ -538,7 +545,7 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 			settle(s)
 			Expect(clears()).To(BeZero(), "a log of more than 16 versions is left")
 
-			fresh(ctx, denc.Squid)
+			fresh(ctx)
 			seedStranded(removals(16))
 			_, err = put(ctx, "", "two", op.PutParams{Tag: "tag-null"})
 			Expect(err).NotTo(HaveOccurred())
@@ -550,7 +557,7 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 
 	DescribeTable("writes a key that was never stranded as before, sending no clear",
 		func(ctx SpecContext, setup func(context.Context), want []string) {
-			fresh(ctx, denc.Squid)
+			fresh(ctx)
 			setup(ctx)
 			_, err := put(ctx, "", "two", op.PutParams{Tag: "tag-null"})
 			Expect(err).NotTo(HaveOccurred())
@@ -574,37 +581,41 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 		}, []string{"k/null", "k/v1"}),
 	)
 
+	// changeOLH changes the OLH entry and leaves the key stranded.
+	changeOLH := func() {
+		GinkgoHelper()
+		e, ok := olhEntry()
+		Expect(ok).To(BeTrue())
+		e.Epoch++
+		putOLH(e)
+	}
+
 	// The class refuses the clear with ECANCELED when the entry it compares
 	// has changed, or a writer has taken it over; each attempt reads the key
 	// again, as set_olh's loop does.
 	It("reads the key again when the class refuses the clear with ECANCELED, and lists it", func(ctx SpecContext) {
-		fresh(ctx, denc.Squid)
+		fresh(ctx)
 		strandedByRGWGo(ctx)
-		ac.set(onFirst("bucket_clear_olh", failWith(syscall.ECANCELED)))
+		n := countClears()
+		c.On(cephtap.Calls("bucket_clear_olh")).Before(func(context.Context, cephtap.Op) { changeOLH() }).Send()
 		_, err := put(ctx, "", "two", op.PutParams{Tag: "tag-null"})
 		Expect(err).NotTo(HaveOccurred())
 		settle(s)
-		Expect(clears()).To(Equal(1), "the second attempt's clear is the one sent")
+		Expect(*n).To(Equal(clearCount{landed: 1, refused: 1}), "the second attempt's clear is the one that lands")
 		expectListedAsNewKey(ctx, "two")
 	})
 
 	It("fails the write, with nothing written, when every attempt's clear is refused", func(ctx SpecContext) {
-		fresh(ctx, denc.Squid)
+		fresh(ctx)
 		strandedByRGWGo(ctx)
 		before := c.Writes(rookIndexPool, "", shard)
-		attempts := 0
-		ac.set(func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-			if callsMethod(o.Steps(), "bucket_clear_olh") {
-				attempts++
-				return 0, &radosclient.Error{Errno: int32(syscall.ECANCELED), Op: "write"}
-			}
-			return send()
-		})
+		n := countClears()
+		c.Before(func(context.Context, cephtap.Op) { changeOLH() }, cephtap.Calls("bucket_clear_olh"))
 		_, err := put(ctx, "", "two", op.PutParams{Tag: "tag-null"})
 		Expect(err).To(MatchError(op.ErrUnknown))
 		Expect(err).To(MatchError(ContainSubstring("attempts lost to another writer")))
-		Expect(attempts).To(Equal(driver.OLHAttempts), "one compared clear an attempt, as set_olh's loop makes")
-		Expect(c.Writes(rookIndexPool, "", shard)).To(Equal(before), "no index write landed")
+		Expect(*n).To(Equal(clearCount{refused: driver.OLHAttempts}), "one compared clear an attempt, as set_olh's loop makes")
+		Expect(c.Writes(rookIndexPool, "", shard)).To(Equal(before+driver.OLHAttempts), "no index write landed")
 		Expect(c.Object(testDataPool, "", olhOID)).To(BeNil(), "no head was written")
 		expectStranded()
 	})
@@ -613,10 +624,10 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 	// op, so the clear is refused and the next attempt reads it.
 	Describe("when the key changes between its reads and its clear", func() {
 		DescribeTable("keeps the removal a delete of another version logs under the entry's tag", func(ctx SpecContext, behind bool) {
-			fresh(ctx, denc.Squid)
+			fresh(ctx)
 			strandedByRGWGo(ctx)
 			y := newRGWWriter(c, s, rec, rel, "Y")
-			c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+			c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
 				c.BeforeWrite(rookIndexPool, "", shard, nil)
 				// A second version in flight, whose delete's unlink logs its removal
 				// without changing the entry's tag.
@@ -627,7 +638,7 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 				Expect(ok).To(BeTrue())
 				e.Epoch = 3
 				e.PendingLog[3] = []rgwcls.OLHLogEntry{{Epoch: 3, Op: rgwcls.OLHOpRemoveInstance, OpTag: "delete-of-y", Key: rgwcls.ObjKey{Name: "k", Instance: "Y"}}}
-				omap()[rgwcls.OLHDataKey("k")] = encode(e)
+				putOLH(e)
 				if behind {
 					newRGWWriter(c, s, rec, rel, "").Prepare(ctx)
 				}
@@ -652,18 +663,16 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 		// null version takes the key over under the new head's tag, as the
 		// other writer's link then does for a key with one version.
 		DescribeTable("links the null version under the head another writer's init made after the head read",
-			func(ctx SpecContext, r denc.Release) {
-				fresh(ctx, r)
+			func(ctx SpecContext) {
+				fresh(ctx)
+				clock.Store(time.Now().UnixNano())
 				strandedByRGWGo(ctx)
-				z := newRGWWriter(c, s, rec, rel, "Z")
-				z.Prepare(ctx)
-				z.HeadWrite(ctx)
-				z.Complete(ctx)
+				theirs := startKRadosgw(ctx, c, rec)
+				z := theirs.begin(ctx, theirs.aPut("Z"), kStepInit)
 				n := countClears()
-				c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+				c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
 					c.BeforeWrite(rookIndexPool, "", shard, nil)
-					z.ReadHead(ctx)
-					z.InitRetrying(ctx)
+					z.on(ctx, kStepLink)
 					Expect(c.Object(testDataPool, "", olhOID)).NotTo(BeNil(), "Z's head stands when the clear is sent")
 				})
 				_, err := put(ctx, "", "two", op.PutParams{Tag: "tag-null"})
@@ -675,20 +684,17 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 				zHead := c.Object(testDataPool, "", olhOID)
 				Expect([]any{e.Exists, e.PendingRemoval, e.Key, e.Tag}).To(Equal(
 					[]any{true, false, plainKey(), string(zHead.Xattrs[meta.AttrOLHIDTag])}), "linked under Z's head tag")
-				z.Link(ctx)
-				z.ReadLog(ctx)
-				z.Apply(ctx)
-				z.Trim(ctx)
+				z.mustEnd(ctx)
 				settle(s)
 				e, ok = olhEntry()
 				Expect(ok).To(BeTrue())
 				Expect([]any{e.Exists, e.PendingRemoval, e.Key.Instance}).To(Equal([]any{true, false, "Z"}), "Z is current")
 				Expect(listed(ctx, true)).To(ConsistOf("k/Z", "k/null"))
-				Expect(body(ctx)).To(Equal("data-Z"))
+				Expect(body(ctx)).To(Equal(radosgwBody))
 				Expect(bodyOf(ctx, version(meta.NullInstance))).To(Equal("two"))
 			},
-			Entry("Squid", denc.Squid),
-			Entry("Tentacle", denc.Tentacle),
+			Entry("Squid", cephtest.On(denc.Squid)),
+			Entry("Tentacle", cephtest.On(denc.Tentacle)),
 		)
 
 		// A null delete marker is a link, which takes a pending-removal entry
@@ -697,12 +703,12 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 		// longer stranded and sends none, and the write becomes a null link
 		// over the marker's OLH head.
 		DescribeTable("sends no clear when an unversioned delete links its null marker after the reads",
-			func(ctx SpecContext, r denc.Release) {
-				fresh(ctx, r)
+			func(ctx SpecContext) {
+				fresh(ctx)
 				strandedByRGWGo(ctx)
 				n := countClears()
 				var delErr error
-				c.BeforeWrite(rookIndexPool, "", shard, func(*fakerados.Object) {
+				c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
 					c.BeforeWrite(rookIndexPool, "", shard, nil)
 					_, delErr = s.DeleteObject(ctx, rec, version(""), op.DeleteParams{})
 					settle(s)
@@ -720,17 +726,17 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 				Expect(listed(ctx, true)).To(Equal([]string{"k/null"}))
 				Expect(body(ctx)).To(Equal("two"))
 			},
-			Entry("Squid", denc.Squid),
-			Entry("Tentacle", denc.Tentacle),
+			Entry("Squid", cephtest.On(denc.Squid)),
+			Entry("Tentacle", cephtest.On(denc.Tentacle)),
 		)
 	})
 
 	// An entry that does not decode is a state radosgw's writes ignore, and
 	// failing every write to the key would not mend it.
 	It("goes on as radosgw's write does when the OLH entry does not decode", func(ctx SpecContext) {
-		fresh(ctx, denc.Squid)
-		omap()["k"] = encode(rgwcls.DirEntry{Key: plainKey(), Flags: rgwcls.FlagVerMarker, Ver: rgwcls.NewEntryVer()})
-		omap()[rgwcls.OLHDataKey("k")] = []byte{1}
+		fresh(ctx)
+		putMarker()
+		damage(rgwcls.OLHDataKey("k"))
 		_, err := put(ctx, "", "two", op.PutParams{Tag: "tag-null"})
 		Expect(err).NotTo(HaveOccurred())
 		settle(s)
@@ -738,27 +744,14 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 		Expect(omap()[rgwcls.OLHDataKey("k")]).To(Equal([]byte{1}), "the entry is left as it was")
 	})
 
-	// cutReplies makes the class answer every bi_get of typ with a reply cut
-	// short, which does not decode.
-	cutReplies := func(typ rgwcls.BIIndexType) {
-		inner := fakerados.RGWClass()
-		c.RegisterClassMethods("rgw", func(call *fakerados.ClassCall) ([]byte, int32) {
-			out, rval := inner(call)
-			if call.Method == "bi_get" && rval == 0 && rgwcls.DecodeBIGetOp(denc.NewDecoder(call.In)).Type == typ {
-				return out[:1], 0
-			}
-			return out, rval
-		}, fakerados.RGWMethods, fakerados.RGWWriteMethods)
-	}
-
-	// Each place the check decodes what a read answers: the reply to the read
-	// of the OLH entry, the reply to the read of the plain entry, and the
-	// entry of a version the log names. The entry of the OLH itself is the
-	// spec above. Each failure is a stored entry's, so the key is not stranded
-	// and the write goes on with nothing cleared and nothing changed.
-	DescribeTable("goes on as radosgw's write does when a reply or an entry the check reads does not decode",
+	// The other entries the check decodes. Each failure is a stored entry's, so
+	// the key is not stranded and the write goes on with nothing cleared and
+	// nothing changed. The plain entry is whole again once the check has read
+	// it, as the class refuses the prepare, and so the write, over one that
+	// does not decode.
+	DescribeTable("goes on as radosgw's write does when an entry the check reads does not decode",
 		func(ctx SpecContext, arm func()) {
-			fresh(ctx, denc.Squid)
+			fresh(ctx)
 			strandedByRGWGo(ctx)
 			expectStranded()
 			arm()
@@ -770,10 +763,16 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 			Expect(omap()["k"]).To(Equal(marker), "the version marker is left")
 			Expect(omap()[rgwcls.OLHDataKey("k")]).To(Equal(olh), "the OLH entry is left")
 		},
-		Entry("the reply to the read of the OLH entry", func() { cutReplies(rgwcls.BIIndexOLH) }),
-		Entry("the reply to the read of the plain entry", func() { cutReplies(rgwcls.BIIndexInstance) }),
+		Entry("the plain entry", func() {
+			whole := omap()["k"]
+			c.On(cephtap.Reads, c.At(rookIndexPool, "", shard)).
+				Before(func(context.Context, cephtap.Op) { damage("k") }).
+				After(func(context.Context, cephtap.Op) {
+					c.Edit(rookIndexPool, "", shard, func(o *cephstate.Object) { o.Omap["k"] = whole })
+				}).Send()
+		}),
 		Entry("the entry of a version the log names", func() {
-			omap()[rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "X"}, false)] = []byte{1}
+			damage(rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "X"}, false))
 		}),
 	)
 
@@ -781,7 +780,7 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 	// write's next op is a prepare on the same shard or a head write.
 	DescribeTable("fails the write, with nothing written, when a read of the check fails, and lists on a retry",
 		func(ctx SpecContext, arm func()) {
-			fresh(ctx, denc.Squid)
+			fresh(ctx)
 			strandedByRGWGo(ctx)
 			before := c.Writes(rookIndexPool, "", shard)
 			arm()
@@ -802,20 +801,20 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 		// entry of X.
 		Entry("the plain entry", func() { failShardRead(1) }),
 		Entry("the OLH entry", func() { failShardRead(2) }),
-		Entry("the key's head", func() { c.FailNextRead(testDataPool, "", olhOID, syscall.EIO) }),
+		Entry("the key's head", func() { c.On(cephtap.Reads, c.At(testDataPool, "", olhOID)).Refuse(cephtap.EIO) }),
 		Entry("the entry of a version the log names", func() { failShardRead(3) }),
 	)
 
 	It("fails the write, with nothing prepared or written, when the clear fails, and clears again on a retry", func(ctx SpecContext) {
-		fresh(ctx, denc.Squid)
+		fresh(ctx)
 		strandedByRGWGo(ctx)
 		before := c.Writes(rookIndexPool, "", shard)
-		ac.set(onFirst("bucket_clear_olh", failWith(syscall.EIO)))
+		c.On(cephtap.Calls("bucket_clear_olh")).Refuse(cephtap.EIO)
 		_, err := put(ctx, "", "two", op.PutParams{Tag: "tag-null"})
 		var re *radosclient.Error
 		Expect(errors.As(err, &re)).To(BeTrue(), "the clear's own failure is the write's: %v", err)
 		Expect(re.Errno).To(Equal(int32(syscall.EIO)))
-		Expect(c.Writes(rookIndexPool, "", shard)).To(Equal(before), "no index write landed")
+		Expect(c.Writes(rookIndexPool, "", shard)).To(Equal(before+1), "no index write but the clear that failed")
 		Expect(c.Object(testDataPool, "", olhOID)).To(BeNil(), "no head was written")
 		expectStranded()
 
@@ -828,7 +827,7 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 	// A write that links takes the entry over, as the class's link of a
 	// version over an entry marked for removal does.
 	It("sends no clear for a write of an enabled bucket, whose link takes the entry over", func(ctx SpecContext) {
-		fresh(ctx, denc.Squid)
+		fresh(ctx)
 		strandedByRGWGo(ctx)
 		rec.Info.Flags = meta.BucketVersioned
 		_, err := put(ctx, "", "two", op.PutParams{Tag: "tag-null"})
@@ -842,7 +841,7 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 	})
 
 	It("sends no clear for a write of a suspended bucket at an epoch, a versioned op whose link takes the entry over", func(ctx SpecContext) {
-		fresh(ctx, denc.Squid)
+		fresh(ctx)
 		strandedByRGWGo(ctx)
 		_, err := s.PutObjectAtEpochForTest(ctx, rec, version(""), strings.NewReader("two"), op.PutParams{Attrs: attrs, Size: 3, Tag: "tag-null"}, 5)
 		Expect(err).NotTo(HaveOccurred())
@@ -863,7 +862,7 @@ var _ = Describe("an unversioned write of a key whose OLH a delete left pending 
 		func(ctx SpecContext, prep func(context.Context), run func(context.Context) error, extra int) {
 			reads := func(flags uint32) (shardReads, instanceReads int) {
 				GinkgoHelper()
-				fresh(ctx, denc.Squid)
+				fresh(ctx)
 				rec.Info.Flags = flags
 				prep(ctx)
 				c.ResetCounters()

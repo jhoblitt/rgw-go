@@ -4,6 +4,7 @@ package driver_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -155,4 +156,28 @@ func (c *site) editRoot(oid string, edit func(b []byte) []byte) {
 		*p = meta.DecodeZoneParams(d)
 		Expect(d.Err()).NotTo(HaveOccurred())
 	})
+}
+
+// share is one part of a sweep that takes too long for one spec on a real
+// cluster: every of-th of its steps, from first on.
+type share struct{ first, of int }
+
+// shares are the n parts of a sweep.
+func shares(n int) []share {
+	all := make([]share, n)
+	for i := range all {
+		all[i] = share{first: i, of: n}
+	}
+	return all
+}
+
+func (s share) String() string { return fmt.Sprintf("part %d of %d", s.first+1, s.of) }
+
+// cases reports of each case of a sweep, asked in order, whether it is in s.
+func (s share) cases() func() bool {
+	n := -1
+	return func() bool {
+		n++
+		return n%s.of == s.first
+	}
 }
