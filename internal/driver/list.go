@@ -666,10 +666,12 @@ func (s *Store) bucketList(ctx context.Context, pool radosclient.Pool, oid strin
 		ver, rerr := pool.Read(ctx, oid, rop, radosclient.OpFlagNone)
 		ret, retry, err := r.Reply()
 		switch {
-		case retry && (ret.Marker == rgwcls.ObjKey{} || retryAfter(ret.Marker) == l.StartObj):
-			return rgwcls.ListRet{}, 0, fmt.Errorf("%w: index shard %s answered advance-and-retry with no marker past %q", op.ErrUnknown, oid, l.StartObj.Name)
 		case retry:
-			l.StartObj = retryAfter(ret.Marker)
+			next, stuck := retryAfter(oid, l.StartObj, ret.Marker)
+			if stuck != nil {
+				return rgwcls.ListRet{}, 0, stuck
+			}
+			l.StartObj = next
 			continue
 		case rerr != nil && err != nil && errors.Is(rerr, radosclient.ErrTooBig):
 			return rgwcls.ListRet{}, 0, fmt.Errorf("listing index shard %s: %w: %w", oid, op.FromRADOS(rerr, op.ScopeObject), err)
@@ -682,21 +684,26 @@ func (s *Store) bucketList(ctx context.Context, pool radosclient.Pool, oid strin
 	}
 }
 
-// retryAfter is the key a shard that answered advance-and-retry is listed
-// again after: the reply's marker m, but for one past a name's versions, the
-// name and 0x01
+// retryAfter is the key the shard oid, listed from start, is listed again
+// after when it answers advance-and-retry with marker: the marker, but for
+// one past a name's versions, the name and 0x01
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L617-L618 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L667-L668 at v20.2.4),
 // the name and pastVersions, before an object named like that marker, which
 // a read after it leaves out (docs/ceph-upstream-bugs.md, "cls_rgw's listing
 // can skip an object whose name is another versioned name and 0x01"). An
 // object's own key named so lists it again only to skip it again, since the
-// class answered so having listed nothing.
-func retryAfter(m rgwcls.ObjKey) rgwcls.ObjKey {
-	if name, ok := strings.CutSuffix(m.Name, "\x01"); ok && name != "" && m.Instance == "" {
-		return rgwcls.ObjKey{Name: name + pastVersions}
+// class answered so having listed nothing. A marker that names no key past
+// start is an UnknownError.
+func retryAfter(oid string, start, marker rgwcls.ObjKey) (rgwcls.ObjKey, error) {
+	next := marker
+	if name, ok := strings.CutSuffix(marker.Name, "\x01"); ok && name != "" && marker.Instance == "" {
+		next = rgwcls.ObjKey{Name: name + pastVersions}
 	}
-	return m
+	if marker == (rgwcls.ObjKey{}) || next == start {
+		return rgwcls.ObjKey{}, fmt.Errorf("%w: index shard %s answered advance-and-retry with no marker past %q", op.ErrUnknown, oid, start.Name)
+	}
+	return next, nil
 }
 
 // checkDiskState is check_disk_state
