@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -24,9 +25,12 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/tags"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
+	"github.com/jhoblitt/rgw-go/internal/testutil/rgwpause"
+	"github.com/jhoblitt/rgw-go/internal/testutil/signtest"
 )
 
 // ownWorld is a gateway on a site of the spec's own, alice's bucket plain,
@@ -80,10 +84,14 @@ func (e ownErrReader) Read([]byte) (int, error) {
 	return 0, e.err
 }
 
+// ownSecret is the secret of each user's access key, whose id is the user's.
+const ownSecret = "secret"
+
 func ownUser(store *cephsite.Store, id string) op.Identity {
 	GinkgoHelper()
 	info := meta.NewUserInfo()
 	info.UserID, info.DisplayName = meta.UserID{ID: id}, strings.ToUpper(id)
+	info.AccessKeys = map[string]meta.AccessKey{id: {ID: id, Secret: ownSecret, Active: true}}
 	rec := store.AddUser(info)
 	return op.Identity{User: &rec.Info, Owner: meta.UserOwner(rec.Info.UserID), OpMask: op.OpTypeAll}
 }
@@ -554,5 +562,94 @@ var _ = Describe("a bucket's object ownership, set through its route", cephtest.
 		Expect(other.do(w.bob, http.MethodPut, "/plain/new", "x", "X-Amz-Acl", "private")).To(Equal(ownNoACLs))
 		Expect(w.do(w.alice, http.MethodDelete, ownControls, "")).To(Equal(ownGone))
 		Eventually(read).WithTimeout(10 * time.Second).WithPolling(10 * time.Millisecond).Should(Equal(ownOK))
+	})
+})
+
+var _ = Describe("object ownership beside a radosgw on the same site", cephtest.CheckCluster, func() {
+	var (
+		w   *ownWorld
+		url string
+	)
+	BeforeEach(func(ctx SpecContext) {
+		w = newOwnWorld(ctx)
+		url = rgwpause.Start(ctx, w.store).URL
+	})
+
+	// radosgw is the radosgw's answer to a request of alice's, and its body.
+	radosgw := func(ctx context.Context, method, target, body string, hdr ...string) (ownAnswer, string) {
+		GinkgoHelper()
+		req, err := http.NewRequestWithContext(ctx, method, url+target, strings.NewReader(body))
+		Expect(err).NotTo(HaveOccurred())
+		const unsigned = "UNSIGNED-PAYLOAD"
+		req.Header.Set("X-Amz-Content-Sha256", unsigned)
+		for i := 0; i < len(hdr); i += 2 {
+			req.Header.Set(hdr[i], hdr[i+1])
+		}
+		Expect(signtest.Sign(ctx, req, aws.Credentials{AccessKeyID: "alice", SecretAccessKey: ownSecret}, unsigned, "us-east-1")).To(Succeed())
+		resp, err := http.DefaultClient.Do(req)
+		Expect(err).NotTo(HaveOccurred())
+		defer resp.Body.Close() //nolint:errcheck // read to its end below
+		rec := httptest.NewRecorder()
+		rec.WriteHeader(resp.StatusCode)
+		_, err = io.Copy(rec, resp.Body)
+		Expect(err).NotTo(HaveOccurred())
+		GinkgoWriter.Printf("radosgw: %s %s %v: %d %s\n", method, target, hdr, rec.Code, rec.Body.String())
+		return ownAnswerOf(rec), rec.Body.String()
+	}
+
+	// answers is the answer alone.
+	answers := func(ctx context.Context, method, target, body string, hdr ...string) ownAnswer {
+		GinkgoHelper()
+		answer, _ := radosgw(ctx, method, target, body, hdr...)
+		return answer
+	}
+
+	It("keeps a setting through radosgw's PutBucketAcl and PutBucketTagging, and answers it", func(ctx SpecContext) {
+		Expect(answers(ctx, http.MethodGet, "/plain?acl", "")).To(Equal(ownOK), "radosgw has the bucket in its cache")
+		for _, c := range []struct {
+			own    acl.Ownership
+			canned string
+		}{{acl.BucketOwnerEnforced, "public-read"}, {acl.BucketOwnerPreferred, "authenticated-read"}, {acl.ObjectWriter, "public-read"}} {
+			own := c.own
+			Expect(w.do(w.alice, http.MethodPut, ownControls, ownDoc(own.String()))).To(Equal(ownOK))
+			before := w.bucket(ctx, "plain").Attrs
+
+			Expect(answers(ctx, http.MethodPut, "/plain?acl", "", "X-Amz-Acl", c.canned)).To(Equal(ownOK))
+			Expect(w.setting(ctx)).To(Equal(ownStored(own)), "after PutBucketAcl")
+			Expect(answers(ctx, http.MethodPut, "/plain?tagging", "<Tagging><TagSet><Tag><Key>own</Key><Value>"+own.String()+
+				"</Value></Tag></TagSet></Tagging>")).To(Equal(ownOK))
+			after := w.bucket(ctx, "plain").Attrs
+			Expect(after).To(HaveKeyWithValue(acl.AttrOwnershipControls, ownStored(own)), "after PutBucketTagging")
+			for _, attr := range []string{meta.AttrACL, tags.Attr} {
+				Expect(after[attr]).NotTo(Equal(before[attr]), "radosgw wrote %s", attr)
+			}
+
+			// A gateway that has read nothing before answers from what is stored.
+			store, err := w.store.Site.Open(ctx, nil, driver.Options{})
+			Expect(err).NotTo(HaveOccurred())
+			rec := (&ownWorld{store: store, h: ownGateway(store)}).send(w.alice, http.MethodGet, ownControls, "")
+			Expect(rec.Code).To(Equal(http.StatusOK))
+			Expect(rec.Body.String()).To(HaveSuffix(ownDoc(own.String())))
+		}
+	})
+
+	// docs/ceph-upstream-bugs.md, "radosgw serves bucket configuration requests
+	// it has no op for as ListObjects, CreateBucket and DeleteBucket, deleting
+	// an empty bucket".
+	It("keeps an empty bucket whose controls are removed, which radosgw deletes", func(ctx SpecContext) {
+		Expect(w.do(w.alice, http.MethodPut, ownControls, ownDoc("ObjectWriter"))).To(Equal(ownOK))
+		Expect(w.do(w.alice, http.MethodDelete, ownControls, "")).To(Equal(ownGone))
+		Expect(w.bucket(ctx, "plain")).NotTo(BeNil(), "after rgw-go's DELETE")
+
+		answer, body := radosgw(ctx, http.MethodGet, ownControls, "")
+		Expect(answer).To(Equal(ownOK))
+		Expect(body).To(ContainSubstring("<ListBucketResult"))
+		Expect(answers(ctx, http.MethodPut, ownControls, ownDoc("ObjectWriter"))).To(Equal(ownAnswer{http.StatusBadRequest, "InvalidArgument"}))
+		Expect(w.setting(ctx)).To(BeNil())
+		Expect(answers(ctx, http.MethodPut, "/free?ownershipControls", "")).To(Equal(ownOK))
+		Expect(w.bucket(ctx, "free")).NotTo(BeNil(), "after radosgw's PUT with no body")
+
+		Expect(answers(ctx, http.MethodDelete, ownControls, "")).To(Equal(ownGone))
+		Expect(w.bucket(ctx, "plain")).To(BeNil(), "after radosgw's DELETE")
 	})
 })

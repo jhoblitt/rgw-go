@@ -337,8 +337,9 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
   4. **The Rook suite:** `rook.yml`, on demand, green on each release at the gate's commit, with
      `bucket/lifecycle` back in it (C12 drops it from the patch).
   5. **The cross-gateway cases:** `make integration` with the `phase2` label on each release (V15b,
-     C13 in the `both` mode, BC-8, BC-16, BC-22, BC-27b, BC-28f, BC-34, WP-15, WP-24); and phase 0's
-     and phase 1's gates, `make gate`, `make read-gate` and `make admin-gate` (TD-12).
+     C13 in the `both` mode, BC-8, BC-16, BC-22, BC-27b, BC-34, WP-15, WP-24); `make check-cluster`
+     on each release, which has BC-28f's; and phase 0's and phase 1's gates, `make gate`,
+     `make read-gate` and `make admin-gate` (TD-12).
   6. **Zero open findings:** the controller's ledger lists none, and every finding a review raised
      is fixed in its PR or is a merged numbered task (PP-12).
   7. **The benchmark run:** T-4's profiles and phase 1's, against both gateways on each release,

@@ -1704,8 +1704,12 @@ first release line to carry it (b3733296c8e), cited at that tag.
 ### Task BC-28f: Ownership recording
 
 - **Layer:** integration. **Files:** the s3-tests marker list (`object_ownership` removed),
-  both ledgers, the known-differences files; new `test/integration/phase2_ownership_test.go`.
+  both ledgers, the known-differences files; `internal/s3/ownership_integration_test.go`.
   **Cluster:** yes.
+- **As built (2026-12-24):** behaviour 1 landed with BC-28d. The specs of 2 and 3 run a radosgw
+  beside rgw-go on one site of a shared cluster (`internal/testutil/rgwpause`), so they are
+  `make check-cluster` specs beside BC-28d's, not a `test/integration` file on a populated
+  cluster.
 - **Behaviour:**
   1. Remove `object_ownership` from the excluded markers (B6) and record both ledgers. The
      eight tests (`test_s3.py:21557-21662` at the pin) are predicted to fail on radosgw at both
@@ -1714,7 +1718,7 @@ first release line to carry it (b3733296c8e), cited at that tag.
   2. Gate case 7: rgw-go's attr survives a radosgw PutBucketAcl and PutBucketTagging and is
      read back by rgw-go.
   3. Reproduce defect 11 on both floors (DELETE `?ownershipControls` on an empty bucket).
-- **Specs:** the gate case above, labelled `integration, rgw-go, phase2, ownership`.
+- **Specs:** gate case 7 and defect 11, labelled `cephtest.CheckCluster`.
 - **Depends on:** BC-28a, BC-28b, BC-28c, BC-28d and BC-28e. **PR:** one, landed by the
   controller. **Brief:** about 60 lines.
 
