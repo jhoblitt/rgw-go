@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -5,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -14,29 +17,21 @@ import (
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
-	"github.com/jhoblitt/rgw-go/internal/driver/driverfakes"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// keys is the names of the listed entries, in listing order.
-func keys(entries []op.ObjectEntry) []string {
-	names := make([]string, 0, len(entries))
-	for _, e := range entries {
-		names = append(names, e.Key.Name)
-	}
-	return names
-}
-
-var _ = Describe("ListObjects", func() {
+var _ = Describe("ListObjects", cephtest.CheckCluster, func() {
 	const bucketID = "zone-ceph-objectstore.4157.1"
 	var (
-		c      *fakerados.Cluster
-		s      *driver.Store
-		rec    *op.BucketRecord
-		stater *driverfakes.FakeHeadStater
+		c     *site
+		s     *driver.Store
+		rec   *op.BucketRecord
+		heads *cephtap.Log // the reads of the data pool
 	)
 	// shardOID is the index shard that holds the object name.
 	shardOID := func(name string) string {
@@ -48,24 +43,39 @@ var _ = Describe("ListObjects", func() {
 		Expect(ok).To(BeTrue(), e.Key.Name)
 		seedIndexEntry(c, rookIndexPool, shardOID(k.Name), e)
 	}
-	poolID := func(ctx context.Context, name string) int64 {
-		p, err := c.Pool(ctx, name, "")
-		Expect(err).NotTo(HaveOccurred())
-		return p.ID()
+	// head stores the head of the object name, of size bytes.
+	head := func(name string, size int, attrs map[string][]byte) {
+		GinkgoHelper()
+		c.Store(testDataPool, "", bucketID+"_"+name, &cephstate.Object{Data: make([]byte, size), Mtime: indexMtime, Xattrs: attrs})
+	}
+	// suggestions decodes every dir_suggest_changes sent to the shard oid.
+	suggestions := func(oid string) (out []rgwcls.Suggestion) {
+		for _, w := range c.WritesTo(rookIndexPool, "", oid) {
+			for _, st := range w.Steps() {
+				x, ok := st.(*radosclient.ExecStep)
+				if !ok || x.Method != "dir_suggest_changes" {
+					continue
+				}
+				for d := denc.NewDecoder(x.In); d.Remaining() > 0 && d.Err() == nil; {
+					how := d.U8()
+					out = append(out, rgwcls.Suggestion{Op: how &^ rgwcls.SuggestLog, Log: how&rgwcls.SuggestLog != 0, Entry: rgwcls.DecodeDirEntry(d)})
+				}
+			}
+		}
+		return out
 	}
 	pending := func(e rgwcls.DirEntry, tag string) rgwcls.DirEntry {
 		e.PendingMap = []rgwcls.PendingEntry{{Tag: tag, Info: rgwcls.PendingInfo{State: rgwcls.PendingModify, Timestamp: indexMtime, Op: uint8(rgwcls.OpAdd)}}}
 		return e
 	}
 	BeforeEach(func(ctx SpecContext) {
-		c = newIndexCluster()
+		c = newIndexSite(ctx)
 		var err error
-		s, err = driver.Open(ctx, c, conf(nil), driver.Options{})
+		s, err = openOn(ctx, c, nil, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
 		rec = testBucket(bucketID, 2)
 		seedShards(c, rec)
-		stater = &driverfakes.FakeHeadStater{}
-		driver.SetHeadStaterForTest(s, stater)
+		heads = c.Record(cephtap.Reads, cephtap.In(c.Place(testDataPool, "")))
 	})
 
 	It("lists in key order across shards with common prefixes and a bounded page", func(ctx SpecContext) {
@@ -214,21 +224,14 @@ var _ = Describe("ListObjects", func() {
 		indexed := entry("stale", 1)
 		indexed.Tag = "tx0"
 		seedEntry(pending(indexed, "tx1"))
-		stater.StatObjectStub = func(_ context.Context, _ *op.BucketRecord, k meta.ObjKey) (*op.ObjectState, error) {
-			if k.Name == "gone" {
-				return &op.ObjectState{Key: k, Exists: false}, nil
-			}
-			return &op.ObjectState{
-				Key: k, Exists: true, Size: 77, Mtime: indexMtime, Epoch: 9, ETag: "fresh", WriteTag: "tx2",
-				Compression: &meta.CompressionInfo{OrigSize: 100},
-				Attrs: map[string][]byte{
-					meta.AttrETag:         []byte("fresh\x00"),
-					meta.AttrACL:          encode(acl.Policy{Owner: acl.Owner{ID: "bob", DisplayName: "Bob"}}),
-					meta.AttrContentType:  []byte("text/plain\x00"),
-					meta.AttrStorageClass: []byte("COLD"),
-				},
-			}, nil
-		}
+		head("stale", 77, map[string][]byte{
+			meta.AttrIDTag:        []byte("tx2\x00"),
+			meta.AttrCompression:  encode(meta.CompressionInfo{OrigSize: 100}),
+			meta.AttrETag:         []byte("fresh\x00"),
+			meta.AttrACL:          encode(acl.Policy{Owner: acl.Owner{ID: "bob", DisplayName: "Bob"}}),
+			meta.AttrContentType:  []byte("text/plain\x00"),
+			meta.AttrStorageClass: []byte("COLD"),
+		})
 		res, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(keys(res.Entries)).To(Equal([]string{"stale"}), "rgw_rados.cc:10361-10377 drops the missing head")
@@ -240,17 +243,17 @@ var _ = Describe("ListObjects", func() {
 		Expect(res.Entries[0].Owner).To(Equal(meta.UserOwner(meta.UserID{ID: "bob"})), "the owner comes from the head's ACL, :10401-10407")
 
 		gone := shardOID("gone")
-		Eventually(func() []rgwcls.Suggestion { return c.Suggestions(rookIndexPool, "", gone) }).
-			WithTimeout(time.Second).WithPolling(time.Millisecond).Should(ContainElement(And(
+		Eventually(func() []rgwcls.Suggestion { return suggestions(gone) }).
+			WithTimeout(soon).WithPolling(time.Millisecond).Should(ContainElement(And(
 			HaveField("Op", rgwcls.SuggestRemove),
 			HaveField("Log", false),
 			HaveField("Entry.Key.Name", "gone"),
 			HaveField("Entry.PendingMap", BeEmpty()),
-			HaveField("Entry.Ver", rgwcls.EntryVer{Pool: poolID(ctx, rookIndexPool)}),
+			HaveField("Entry.Ver", rgwcls.EntryVer{Pool: c.PoolID(rookIndexPool)}),
 		)), "log_data is false in a single zone; the removal carries the index pool and epoch 0, :10373")
 		stale := shardOID("stale")
-		Eventually(func() []rgwcls.Suggestion { return c.Suggestions(rookIndexPool, "", stale) }).
-			WithTimeout(time.Second).WithPolling(time.Millisecond).Should(ContainElement(And(
+		Eventually(func() []rgwcls.Suggestion { return suggestions(stale) }).
+			WithTimeout(soon).WithPolling(time.Millisecond).Should(ContainElement(And(
 			HaveField("Op", rgwcls.SuggestUpdate),
 			HaveField("Entry.Key.Name", "stale"),
 			HaveField("Entry.Exists", true),
@@ -259,7 +262,7 @@ var _ = Describe("ListObjects", func() {
 				Category: rgwcls.CategoryMain, Size: 77, AccountedSize: 100, Mtime: indexMtime, ETag: "fresh",
 				Owner: "bob", OwnerDisplayName: "Bob", ContentType: "text/plain", StorageClass: "COLD",
 			}),
-			HaveField("Entry.Ver", rgwcls.EntryVer{Pool: poolID(ctx, "ceph-objectstore.rgw.buckets.data"), Epoch: 9}),
+			HaveField("Entry.Ver", rgwcls.EntryVer{Pool: c.PoolID(testDataPool), Epoch: c.Object(testDataPool, "", bucketID+"_stale").Version}),
 		)), "the head's state wins, :10440-10467")
 	})
 	It("lists a delete marker without a head check and skips it unless versions are listed", func(ctx SpecContext) {
@@ -273,22 +276,13 @@ var _ = Describe("ListObjects", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(keys(res.Entries)).To(Equal([]string{"dm"}))
 		Expect(res.Entries[0].DeleteMarker).To(BeTrue())
-		Expect(stater.StatObjectCallCount()).To(BeZero())
-	})
-	It("keeps an entry and sends nothing when the object store is not implemented yet", func(ctx SpecContext) {
-		seedEntry(pending(entry("p", 1), "t"))
-		stater.StatObjectReturns(nil, op.ErrNotImplemented)
-		res, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10})
-		Expect(err).NotTo(HaveOccurred())
-		Expect(keys(res.Entries)).To(Equal([]string{"p"}))
-		Consistently(func() int { return c.Writes(rookIndexPool, "", shardOID("p")) }).
-			WithTimeout(50 * time.Millisecond).WithPolling(5 * time.Millisecond).Should(BeZero())
+		Expect(heads.Ops()).To(BeEmpty())
 	})
 	It("fails the listing when a head check fails", func(ctx SpecContext) {
 		seedEntry(pending(entry("p", 1), "t"))
-		stater.StatObjectReturns(nil, op.ErrInternalError)
+		c.FailNextRead(testDataPool, "", bucketID+"_p", syscall.EIO)
 		_, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10})
-		Expect(err).To(MatchError(op.ErrInternalError), "rgw_rados.cc:9836-9841")
+		Expect(err).To(MatchError(op.ErrUnknown), "rgw_rados.cc:9836-9841")
 	})
 	It("leaves a pending multipart upload entry alone", func(ctx SpecContext) {
 		mp := pending(entry("x", 1), "t")
@@ -297,19 +291,16 @@ var _ = Describe("ListObjects", func() {
 		res, err := s.ListObjects(ctx, rec, op.ListObjectsParams{NS: "multipart", MaxKeys: 10})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(keys(res.Entries)).To(Equal([]string{"up.2~x.meta"}))
-		Expect(stater.StatObjectCallCount()).To(BeZero(), "radosgw stats it in the data-extra pool, rgw_rados.cc:10341-10344 (docs/differences.md)")
+		Expect(heads.Ops()).To(BeEmpty(), "radosgw stats it in the data-extra pool, rgw_rados.cc:10341-10344 (docs/differences.md)")
 	})
 	DescribeTable("sends suggestions unguarded on Squid and guarded on Tentacle",
-		func(ctx SpecContext, release denc.Release, methods []string) {
-			st, err := driver.Open(ctx, c, conf(nil), driver.Options{Release: &release})
-			Expect(err).NotTo(HaveOccurred())
-			driver.SetHeadStaterForTest(st, stater)
+		func(ctx SpecContext, methods []string) {
 			seedEntry(pending(entry("gone", 1), "tx1"))
-			stater.StatObjectReturns(&op.ObjectState{Exists: false}, nil)
-			_, err = st.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10})
+			c.ResetCounters()
+			_, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10})
 			Expect(err).NotTo(HaveOccurred())
 			oid := shardOID("gone")
-			Eventually(func() int { return c.Writes(rookIndexPool, "", oid) }).WithTimeout(time.Second).WithPolling(time.Millisecond).Should(Equal(1))
+			Eventually(func() int { return c.Writes(rookIndexPool, "", oid) }).WithTimeout(soon).WithPolling(time.Millisecond).Should(Equal(1))
 			var got []string
 			for _, step := range c.LastWrite(rookIndexPool, "", oid).Steps() {
 				switch v := step.(type) {
@@ -327,8 +318,8 @@ var _ = Describe("ListObjects", func() {
 			}
 			Expect(got).To(Equal(methods))
 		},
-		Entry("Squid, v19.2.6 rgw_rados.cc:9899-9912", denc.Squid, []string{"no OLH entry", "dir_suggest_changes"}),
-		Entry("Tentacle, v20.2.4 rgw_rados.cc:10819-10832", denc.Tentacle, []string{"assert_exists", "guard_bucket_resharding", "no OLH entry", "dir_suggest_changes"}),
+		Entry("Squid, v19.2.6 rgw_rados.cc:9899-9912", cephtest.On(denc.Squid), []string{"no OLH entry", "dir_suggest_changes"}),
+		Entry("Tentacle, v20.2.4 rgw_rados.cc:10819-10832", cephtest.On(denc.Tentacle), []string{"assert_exists", "guard_bucket_resharding", "no OLH entry", "dir_suggest_changes"}),
 	)
 	It("lists unordered by shard without common prefixes", func(ctx SpecContext) {
 		for _, n := range []string{"a", "b", "c", "d"} {
@@ -363,26 +354,24 @@ var _ = Describe("ListObjects", func() {
 	})
 	It("checks a pending plain object named like a multipart meta object in the data pool", func(ctx SpecContext) {
 		seedEntry(pending(entry("a.b.meta", 1), "t"))
-		stater.StatObjectReturns(&op.ObjectState{Exists: true, Size: 5, Mtime: indexMtime}, nil)
+		head("a.b.meta", 5, nil)
 		res, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(keys(res.Entries)).To(Equal([]string{"a.b.meta"}))
-		Expect(stater.StatObjectCallCount()).To(Equal(1))
-		_, _, key := stater.StatObjectArgsForCall(0)
-		Expect(key).To(Equal(meta.ObjKey{Name: "a.b.meta"}),
+		Expect(c.Reads(testDataPool, "", bucketID+"_a.b.meta")).To(Equal(1),
 			"radosgw's MultipartMetaFilter sends it to the data-extra pool, rgw_rados.cc:10341-10344 (docs/differences.md)")
 		Expect(res.Entries[0].Size).To(BeEquivalentTo(5))
 	})
 	It("drops the suggestions rather than wait when every slot is busy", func(ctx SpecContext) {
 		release := driver.HoldSuggestSlotsForTest(s)
 		seedEntry(pending(entry("gone", 1), "tx1"))
-		stater.StatObjectReturns(&op.ObjectState{Exists: false}, nil)
-		lctx, cancel := context.WithTimeout(ctx, time.Second)
+		c.ResetCounters()
+		lctx, cancel := context.WithTimeout(ctx, 2*soon)
 		defer cancel()
 		start := time.Now()
 		res, err := s.ListObjects(lctx, rec, op.ListObjectsParams{MaxKeys: 10})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(time.Since(start)).To(BeNumerically("<", 500*time.Millisecond), "the listing does not wait for a slot")
+		Expect(time.Since(start)).To(BeNumerically("<", soon), "the listing does not wait for a slot")
 		Expect(res.Entries).To(BeEmpty())
 		release()
 		Consistently(func() int { return c.Writes(rookIndexPool, "", shardOID("gone")) }).
@@ -420,9 +409,8 @@ var _ = Describe("ListObjects", func() {
 		}
 		BeforeEach(func(ctx SpecContext) {
 			var err error
-			small, err = driver.Open(ctx, c, conf(map[string]string{"rgw_list_bucket_min_readahead": "1"}), driver.Options{})
+			small, err = openOn(ctx, c, map[string]string{"rgw_list_bucket_min_readahead": "1"}, driver.Options{})
 			Expect(err).NotTo(HaveOccurred())
-			driver.SetHeadStaterForTest(small, stater)
 		})
 		It("stops a round when a truncated shard runs out and returns the half page it has", func(ctx SpecContext) {
 			as := namesOn("a", 0, 12)
@@ -451,13 +439,12 @@ var _ = Describe("ListObjects", func() {
 			for _, n := range bs {
 				seedEntry(entry(n, 1))
 			}
-			stater.StatObjectReturns(&op.ObjectState{Exists: false}, nil)
 			res, err := small.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 4})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(keys(res.Entries)).To(Equal(bs))
 			Expect(res.Truncated).To(BeFalse())
 			Expect([]int{reads(0), reads(1)}).To(Equal([]int{2, 2}), "each round asks each shard for 5 and drops five gone heads, :1862-1896, :9675-9687")
-			Expect(stater.StatObjectCallCount()).To(Equal(10))
+			Expect(heads.Ops()).To(HaveLen(10))
 		})
 		It("skips a run of namespaced names with another round", func(ctx SpecContext) {
 			for i := range 10 {

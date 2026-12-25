@@ -1,9 +1,10 @@
+//go:build integration
+
 package driver_test
 
 import (
 	"context"
 	"net/http/httptest"
-	"strconv"
 	"syscall"
 	"time"
 
@@ -16,30 +17,28 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/s3"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // The access key, email and Swift key indexes name their objects by the
 // credential or the email itself, so neither the store's errors nor any log
 // line their failures reach may name those objects by id.
-var _ = Describe("Credential index objects", func() {
+var _ = Describe("Credential index objects", cephtest.CheckCluster, func() {
 	const rookControlPool = "ceph-objectstore.rgw.control"
 	var (
-		c    *fakerados.Cluster
+		c    *site
 		s    *driver.Store
 		logs *syncBuffer
 	)
 	BeforeEach(func(ctx SpecContext) {
 		logs = &syncBuffer{}
 		DeferCleanup(driver.CaptureLog(logs))
-		c = driver.NewCluster()
-		c.SetRequiredOSDRelease("squid")
-		c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
+		c = newSite(ctx)
 		seedRookZone(c, "ceph-objectstore", true)
 		var err error
-		s, err = driver.Open(ctx, c, conf(map[string]string{"rgw_zone": "ceph-objectstore"}), driver.Options{})
+		s, err = openOn(ctx, c, map[string]string{"rgw_zone": "ceph-objectstore"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(s.Close)
 	})
 	user := func(id, email string) meta.UserInfo {
 		u := meta.NewUserInfo()
@@ -74,7 +73,7 @@ var _ = Describe("Credential index objects", func() {
 		func(ctx SpecContext, run func(ctx context.Context) error, kind string, matches error, secrets ...string) {
 			err := run(ctx)
 			Expect(err).To(MatchError(matches), "the error still matches its cause")
-			Expect(err.Error()).To(ContainSubstring("ceph-objectstore.rgw.meta:users."))
+			Expect(err.Error()).To(ContainSubstring("ceph-objectstore.rgw.meta/users."))
 			Expect(err.Error()).To(ContainSubstring("(" + kind + ")"))
 			expectHidden(ctx, err, secrets...)
 		},
@@ -151,7 +150,7 @@ var _ = Describe("Credential index objects", func() {
 		go func() { done <- s.Run(runCtx) }()
 		DeferCleanup(func() {
 			cancel()
-			Eventually(done).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(Receive())
+			Eventually(done).WithTimeout(soon).WithPolling(5 * time.Millisecond).Should(Receive())
 		})
 		var err error
 		Eventually(func(g Gomega) {
@@ -161,7 +160,7 @@ var _ = Describe("Credential index objects", func() {
 			_, err = s.GetUserByAccessKey(ctx, "AKNEGATIVE")
 			g.Expect(err).To(MatchError(op.ErrNoSuchUser))
 			g.Expect(c.Reads(rookMetaPool, "users.keys", "AKNEGATIVE")).To(Equal(n), "the second lookup is served from the cache")
-		}).WithTimeout(time.Second).WithPolling(5 * time.Millisecond).Should(Succeed())
+		}).WithTimeout(soon).WithPolling(5 * time.Millisecond).Should(Succeed())
 		Expect(err.Error()).To(ContainSubstring("(" + radosclient.KindUserKeyIndex + ")"))
 		expectHidden(ctx, err, "AKNEGATIVE")
 	})
@@ -178,9 +177,7 @@ var _ = Describe("Credential index objects", func() {
 	})
 
 	It("logs a credential index object's timed-out cache notify by its kind", func(ctx SpecContext) {
-		for i := range 8 {
-			c.FailNotify(rookControlPool, "", "notify."+strconv.Itoa(i), 100, radosclient.ErrTimedOut)
-		}
+		refuseNotifies(c, rookControlPool, cephtap.ETIMEDOUT)
 		u := user("judy", "")
 		u.AccessKeys = map[string]meta.AccessKey{"AKRETRIED": {ID: "AKRETRIED", Secret: "s", Active: true}}
 		Expect(put(ctx, u, true)).To(Succeed(), "a failed notify does not fail the change")
@@ -190,9 +187,7 @@ var _ = Describe("Credential index objects", func() {
 	})
 
 	It("logs a credential index object's failed cache notify by its kind", func(ctx SpecContext) {
-		for i := range 8 {
-			c.FailNotify(rookControlPool, "", "notify."+strconv.Itoa(i), 100, &radosclient.Error{Errno: int32(syscall.EIO)})
-		}
+		refuseNotifies(c, rookControlPool, cephtap.EIO)
 		u := user("frank", "")
 		u.AccessKeys = map[string]meta.AccessKey{"AKHIDDEN3": {ID: "AKHIDDEN3", Secret: "s", Active: true}}
 		Expect(put(ctx, u, true)).To(Succeed(), "a failed notify does not fail the change")
@@ -203,6 +198,6 @@ var _ = Describe("Credential index objects", func() {
 	It("still names every other object by its id", func(ctx SpecContext) {
 		c.FailNextRead(rookMetaPool, "users.uid", "grace", syscall.EIO)
 		_, err := s.GetUser(ctx, meta.UserID{ID: "grace"})
-		Expect(err).To(MatchError(ContainSubstring("ceph-objectstore.rgw.meta:users.uid/grace")))
+		Expect(err).To(MatchError(ContainSubstring(c.Place(rookMetaPool, "users.uid").String() + "/grace")))
 	})
 })
