@@ -1,0 +1,1 @@
+{"v":2,"task":"S44","kind":"added","actor":"phase2-controller","reason":"The sweep of Ceph's merged fixes, plan pull request 944. S43 and S44 hold no criteria until the owner answers.","title":"on Squid a policy may not allow everyone but those it names","tags":[{"key":"unit","value":"S"}],"parent":"26953a279210ba6c29a587d9109f648ee9499586"}
