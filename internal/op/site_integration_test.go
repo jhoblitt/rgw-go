@@ -77,11 +77,14 @@ func newZonedSite(ctx context.Context, edit func(classes map[string]meta.ZoneSto
 // newCompressedSite is newWriteSite with a zone that compresses what it stores.
 func newCompressedSite(ctx context.Context) *writeFixture {
 	GinkgoHelper()
-	return newZonedSite(ctx, func(classes map[string]meta.ZoneStorageClass) {
-		class := classes[meta.StorageClassStandard]
-		class.CompressionType = new("zlib")
-		classes[meta.StorageClassStandard] = class
-	})
+	return newZonedSite(ctx, compressed)
+}
+
+// compressed has a zone compress what it stores in STANDARD.
+func compressed(classes map[string]meta.ZoneStorageClass) {
+	class := classes[meta.StorageClassStandard]
+	class.CompressionType = new("zlib")
+	classes[meta.StorageClassStandard] = class
 }
 
 // newColdSite is newWriteSite with a zone that has a storage class COLD too.

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -14,6 +15,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	authzpkg "github.com/jhoblitt/rgw-go/internal/authz"
 	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -28,7 +30,22 @@ import (
 // newObjectReadSite is an objectReadFixture on a site of the spec's own.
 func newObjectReadSite(ctx context.Context) *objectReadFixture {
 	GinkgoHelper()
-	store := cephsite.New(ctx, cephsite.Config{Now: smallMtime})
+	return newObjectReadSiteOf(ctx, cephsite.Config{}, nil)
+}
+
+// newObjectReadSiteOf is newObjectReadSite with cfg's zone and zonegroup, and
+// with what edit, unless it is nil, makes of the zone's default placement.
+func newObjectReadSiteOf(ctx context.Context, cfg cephsite.Config, edit func(classes map[string]meta.ZoneStorageClass)) *objectReadFixture {
+	GinkgoHelper()
+	cfg.Now, cfg.Options = smallMtime, map[string]string{
+		"rgw_multipart_min_part_size": "1", "rgw_obj_stripe_size": strconv.Itoa(partStripe),
+	}
+	site := cephsite.Stage(ctx, cfg)
+	if edit != nil {
+		site.EditZone("", func(p *meta.ZoneParams) { edit(p.PlacementPools["default-placement"].StorageClasses) })
+	}
+	store, err := site.Open(ctx, nil, driver.Options{})
+	Expect(err).NotTo(HaveOccurred())
 	f := &objectReadFixture{store: store}
 	f.env = &op.Env{
 		Zone: store, Users: store, Buckets: store, Objects: store, Usage: store,
@@ -36,14 +53,17 @@ func newObjectReadSite(ctx context.Context) *objectReadFixture {
 	}
 	a := store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", OpMask: op.OpTypeAll})
 	f.alice = op.Identity{User: &a.Info, Owner: meta.UserOwner(a.Info.UserID), OpMask: op.OpTypeAll}
-	aliceACL := map[string][]byte{meta.AttrACL: encodedPolicy(acl.DefaultPolicy(f.alice.Owner, "Alice"))}
-	var err error
 	f.rec, err = store.CreateBucket(ctx, op.CreateBucketParams{
-		Name: "plain", Owner: f.alice.Owner, Placement: meta.PlacementRule{Name: "default-placement"}, Attrs: aliceACL,
+		Name: "plain", Owner: f.alice.Owner, Placement: meta.PlacementRule{Name: "default-placement"}, Attrs: f.aliceACL(),
 	})
 	Expect(err).NotTo(HaveOccurred())
-	store.AddObject(f.rec, meta.ObjKey{Name: "small"}, string(payload(1024)), op.PutParams{Attrs: aliceACL})
+	store.AddObject(f.rec, meta.ObjKey{Name: "small"}, string(payload(1024)), op.PutParams{Attrs: f.aliceACL()})
 	return f
+}
+
+// aliceACL is the attr of alice's default ACL.
+func (f *objectReadFixture) aliceACL() map[string][]byte {
+	return map[string][]byte{meta.AttrACL: encodedPolicy(acl.DefaultPolicy(f.alice.Owner, "Alice"))}
 }
 
 // setAttrs sets and removes attrs on key's head.
