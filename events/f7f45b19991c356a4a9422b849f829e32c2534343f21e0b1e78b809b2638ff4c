@@ -1,0 +1,1 @@
+{"v":3,"task":"F50","kind":"removed","actor":"phase2-controller","reason":"The owner agreed on 2026-12-26: done already by commit 61e70cc8285, the listener is off by default.","parent":"cac650563e1ab73b9d8a544da2201edbc7fc503c"}
