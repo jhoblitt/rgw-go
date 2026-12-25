@@ -24,25 +24,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
 )
 
-// versionIDs is the listed entries as name@instance, "null" for an empty
-// instance, in listing order.
-func versionIDs(entries []op.ObjectEntry) []string {
-	out := make([]string, 0, len(entries))
-	for _, e := range entries {
-		out = append(out, e.Key.Name+"@"+orNull(e.Key.Instance))
-	}
-	return out
-}
-
-// orNull is instance, or "null" for the null version's empty one, as S3
-// names it.
-func orNull(instance string) string {
-	if instance == "" {
-		return "null"
-	}
-	return instance
-}
-
 var _ = Describe("ListObjects with versions", func() {
 	const (
 		bucketID = "zone-ceph-objectstore.4158.1"

@@ -189,28 +189,6 @@ func rgwRaceEntries() []TableEntry {
 	return out
 }
 
-// beforeReplayHeadOp arms fn to run once, before the first later write op on
-// the OLH head oid that meets the head holding n pending attrs: once n
-// modifications have inited and none has been applied, the replay's head op
-// of the writer that inited last.
-func beforeReplayHeadOp(c cluster, oid string, n int, fn func()) {
-	beforeWriteOn(c, testDataPool, "", oid, func(o *stored) {
-		if o == nil {
-			return
-		}
-		held := 0
-		for name := range o.Xattrs {
-			if strings.HasPrefix(name, meta.AttrOLHPendingPrefix) {
-				held++
-			}
-		}
-		if held == n {
-			beforeWriteOn(c, testDataPool, "", oid, nil)
-			fn()
-		}
-	})
-}
-
 // olhVerGuard is the olh.ver an apply's head op w compares, its second step.
 func olhVerGuard(w fakerados.RecordedWrite) string {
 	GinkgoHelper()

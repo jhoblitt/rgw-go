@@ -85,29 +85,6 @@ func (p *holdPool) Write(ctx context.Context, oid string, op *radosclient.WriteO
 	return p.Pool.Write(ctx, oid, op, flags)
 }
 
-// condFunc is a link's condition as the specs write it.
-type condFunc = func(context.Context, *op.ObjectState) (driver.OLHPass, error)
-
-// ifMatch is If-Match on etag: it holds on a current version with that ETag,
-// and rests on that version.
-func ifMatch(etag string) condFunc {
-	return func(_ context.Context, cur *op.ObjectState) (driver.OLHPass, error) {
-		if !cur.Exists || cur.ETag != etag {
-			return driver.OLHPass{}, op.ErrPreconditionFailed
-		}
-		return driver.OLHPass{Current: true}, nil
-	}
-}
-
-// ifNoneMatchAny is If-None-Match: *, which holds when no version is current
-// and rests on none.
-func ifNoneMatchAny(_ context.Context, cur *op.ObjectState) (driver.OLHPass, error) {
-	if cur.Exists {
-		return driver.OLHPass{}, op.ErrPreconditionFailed
-	}
-	return driver.OLHPass{}, nil
-}
-
 var _ = Describe("a conditional link", func() {
 	var (
 		c      *fakerados.Cluster

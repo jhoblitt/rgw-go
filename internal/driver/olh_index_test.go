@@ -18,13 +18,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
 )
 
-// encodeAt renders a class request as release r encodes it.
-func encodeAt(v encoder, r denc.Release) []byte {
-	e := denc.NewEncoder()
-	v.Encode(e, r)
-	return e.Bytes()
-}
-
 // readsCluster is a fakerados cluster whose pools record the steps of each
 // read op they run, by object name.
 type readsCluster struct {

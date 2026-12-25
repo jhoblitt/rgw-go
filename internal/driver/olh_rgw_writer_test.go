@@ -91,10 +91,14 @@ func (w *rgwWriter) Prepare(ctx context.Context) {
 	Expect(w.shardWrite(ctx, func(op *radosclient.WriteOp) { rgwcls.BucketPrepareOp(op, p, w.rel) })).To(Succeed())
 }
 
-// HeadWrite writes the instance head.
+// HeadWrite writes the instance head, at the writer's time when it has one.
 func (w *rgwWriter) HeadWrite(ctx context.Context) {
 	GinkgoHelper()
-	w.headVer = writeInstanceHead(ctx, w.c, w.key)
+	var mtime []time.Time
+	if !w.mtime.IsZero() {
+		mtime = append(mtime, w.mtime)
+	}
+	w.headVer = writeInstanceHead(ctx, w.c, w.key, mtime...)
 }
 
 // Complete is UpdateIndex::complete of the ADD.
@@ -278,7 +282,10 @@ func (w *rgwWriter) Unlink(ctx context.Context) {
 // head, then the index's DEL, prepared and completed.
 func (w *rgwWriter) RemoveHeads(context.Context) {
 	for _, k := range w.removals() {
-		w.c.Remove(testDataPool, "", instanceHeadOID(meta.ObjKey{Name: k.Name, Instance: k.Instance}))
+		oid := instanceHeadOID(meta.ObjKey{Name: k.Name, Instance: k.Instance})
+		if storedOn(w.c, testDataPool, "", oid) != nil { // another writer's replay may have removed it
+			w.c.Remove(testDataPool, "", oid)
+		}
 	}
 }
 
@@ -405,8 +412,9 @@ func versionMeta(key meta.ObjKey) rgwcls.DirEntryMeta {
 }
 
 // writeInstanceHead writes key's version head, holding "data-<instance>",
-// its write tag and its ETag, and returns the version the write left.
-func writeInstanceHead(ctx context.Context, c cluster, key meta.ObjKey) uint64 {
+// its write tag and its ETag, and returns the version the write left. Its
+// mtime is the one given, or the OSD's.
+func writeInstanceHead(ctx context.Context, c cluster, key meta.ObjKey, mtime ...time.Time) uint64 {
 	GinkgoHelper()
 	p, err := c.Pool(ctx, testDataPool, "")
 	Expect(err).NotTo(HaveOccurred())
@@ -414,6 +422,9 @@ func writeInstanceHead(ctx context.Context, c cluster, key meta.ObjKey) uint64 {
 	op.WriteFull([]byte("data-" + key.Instance))
 	op.SetXattr(meta.AttrIDTag, []byte(versionWriteTag(key)))
 	op.SetXattr(meta.AttrETag, []byte("etag-"+key.Instance))
+	if len(mtime) > 0 {
+		op.SetMtime(mtime[0])
+	}
 	ver, err := p.Write(ctx, instanceHeadOID(key), op, radosclient.OpFlagNone)
 	Expect(err).NotTo(HaveOccurred())
 	return ver
