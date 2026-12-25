@@ -4167,6 +4167,388 @@ admin purge has removed these heads since 6183983141e (`finishPurge` and `remove
 - **Depends on:** nothing left: V42, F53 and F54 are merged. **Not beside:** V37 and F77, which change the same
   removal. **PR:** one. **Brief:** about 25 lines.
 
+### Task F84: a tagging body or a copy source that says nothing is refused, not stored as empty
+
+Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12). Two
+pull requests, one per fix.
+
+- **Layer:** tags, s3 and op. **Cluster:** yes, both releases.
+- **Files:** `ParseXML` (`internal/tags/xml.go`) and its callers (`internal/s3/objectattrs.go`,
+  `internal/s3/bucketsubres.go`, `internal/op/postobject.go`); `uploadPart` (`internal/s3/multipart.go`);
+  their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: a request's body and headers. Adversarial review applies (PP-14).
+- **What the fixes do.** Both are on main alone, merged on 2026-12-23 and 2026-12-24.
+  - A tagging document must have the root `Tagging`: PutObjectTagging and PutBucketTagging answer 400
+    MalformedXML
+    ([rgw_rest_s3.cc:1026-1033](https://github.com/ceph/ceph/blob/2eb25b53f82b1e2b3d0840ff48cfc9a88fcec0fa/src/rgw/rgw_rest_s3.cc#L1026-L1033),
+    [rgw_rest_s3.cc:1118-1125](https://github.com/ceph/ceph/blob/2eb25b53f82b1e2b3d0840ff48cfc9a88fcec0fa/src/rgw/rgw_rest_s3.cc#L1118-L1125)),
+    and a POST object 400 InvalidArgument
+    ([rgw_rest_s3.cc:3518-3525](https://github.com/ceph/ceph/blob/2eb25b53f82b1e2b3d0840ff48cfc9a88fcec0fa/src/rgw/rgw_rest_s3.cc#L3518-L3525)).
+  - A part whose request has an `x-amz-copy-source` header is a copy, whatever the header's value, and one
+    that names no source is 400 InvalidArgument
+    ([rgw_op.cc:4531-4543](https://github.com/ceph/ceph/blob/ae5b0216e4d5bb62b87b2e76333f75fe9ec8774d/src/rgw/rgw_op.cc#L4531-L4543)).
+- **Why:**
+  - A document under another root, such as a misspelt `Taging` or a bare `TagSet`, is answered 200, and
+    every tag of the object or bucket is gone. Policies and lifecycle rules that read tags then decide
+    otherwise.
+  - An UploadPart with an empty copy source is answered 200 and stores the request's body, mostly nothing,
+    as the part. The completed object lacks that data.
+- **Decision:** both fixes, on both releases. Reason: the owner's rule (design spec §8): where Ceph has
+  merged a fix, rgw-go does all of it on both releases, also where it then refuses a request that they
+  serve.
+- **What a client meets.** The three tagging forms and the empty copy source are 400, where radosgw 19 and
+  20 answer 200 or 204 and lose data. An empty tag set under the right root still clears the tags.
+- **Behaviour:**
+  1. A root other than `Tagging`, a prefixed `s3:Tagging` among them, is refused before anything is written.
+     The tags stored before stay.
+  2. A POST object with such a field stores no object.
+  3. An `x-amz-copy-source` that is there and does not parse is refused on UploadPart, in the place where
+     one with a value is refused today, and no part is stored. A request without the header is an UploadPart
+     as before.
+  4. The reader of stored tags is untouched.
+- **Seams:** none new.
+- **Specs,** for the parser, without a store: the roots above, an empty set, a `Tagging` without `TagSet`.
+  On a cluster of each release: each request refused with the tags, the object and the upload's parts as
+  they were; an empty copy source with a body, without one and with a range header.
+
+  Deliberate breaks: the root checked for objects alone; the POST's refusal after its object is stored; the
+  header's value read in place of its presence.
+- **s3-tests (PP-19):** Ceph's own, unmodified: `test_put_obj_tagging_misspelled_root`,
+  `test_put_bucket_tagging_misspelled_root` and `test_post_object_tags_misspelled_root`. Added: a part with
+  an empty copy source is refused, and the same part without the header taken. `fails_on_rgw` on both
+  releases. The pin moves in the same task.
+- **Exclusions and registry:** `docs/differences.md` gains an entry for each, with what a client meets. The
+  registry's "radosgw reads a tagging body whose root is not Tagging as an empty tag set": its rgw-go line.
+  It gains an entry for the copy source, with [#83150](https://tracker.ceph.com/issues/83150) and
+  [ceph/ceph#73868](https://github.com/ceph/ceph/pull/73868).
+- **Depends on:** nothing. **Not beside:** S24, which changes the tagging op. **PR:** two. **Brief:** about
+  25 lines.
+
+### Task F85: on Squid a listing's repair of the index stops at a reshard
+
+Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12).
+
+- **Layer:** driver. **Cluster:** yes, Squid for the change.
+- **Files:** `sendSuggestions` (`internal/driver/list.go`), its specs; `docs/differences.md`;
+  `docs/exclusions.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** no: a client's listing sets it off, and none of its bytes choose what is written.
+- **What the fix does,** in v20.2.0 and later: the op that suggests changes to an index shard first asserts
+  that the shard exists and that its bucket is not being resharded
+  ([rgw_rados.cc:9757-9768](https://github.com/ceph/ceph/blob/461be1cd3d504af07dbd059e1a32255843ea572f/src/rgw/driver/rados/rgw_rados.cc#L9757-L9768),
+  [rgw_rados.cc:9995-10003](https://github.com/ceph/ceph/blob/461be1cd3d504af07dbd059e1a32255843ea572f/src/rgw/driver/rados/rgw_rados.cc#L9995-L10003)).
+  The squid branch has it since 2026-11-05; v19.2.8 does not.
+- **Why:** a listing on Squid that meets a pending entry repairs it on the shard it read, also while a
+  reshard copies that shard. The change then misses the new shard, which keeps an entry of a deleted object
+  or lacks one of a stored object.
+- **Decision:** the fix, on both releases, so the gate on Tentacle goes. Reason: the owner's rule (design
+  spec §8).
+- **Behaviour:**
+  1. Every suggestion is one op that carries both guards, on both releases.
+  2. A refused suggestion is dropped: the listing's answer is what it was, and the next listing suggests
+     again.
+  3. A radosgw 19 beside rgw-go still sends its own unguarded. rgw-go cannot mend that.
+- **Seams:** none new.
+- **Specs,** on a cluster of Squid: a listing that meets a pending entry on a shard marked as resharding
+  leaves the shard as it was and answers the client; after the reshard the entry is repaired by a listing; a
+  shard that is gone; no reshard, where the entry is repaired as today. The same on Tentacle, unchanged.
+
+  Deliberate breaks: either guard left out; the refusal answered to the client.
+- **s3-tests (PP-19):** none: no S3 request reshards a bucket.
+- **Exclusions and registry:** the passage of `docs/exclusions.md` that gives the guard to Tentacle alone
+  goes. The registry's "Squid does not guard listing-time index suggestions against resharding": its rgw-go
+  line.
+- **Depends on:** nothing. **Not beside:** V56 and V57, which change what a listing repairs. **PR:**
+  one. **Brief:** about 12 lines.
+
+### Task F86: creating a bucket that exists says so when the request asks for another bucket
+
+Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12).
+
+- **Layer:** op, s3 and driver. **Cluster:** yes, both releases.
+- **Files:** `CreateBucket.Execute` and `checkExisting` (`internal/op/bucketops.go`), `CreateBucket` and
+  `existingBucket` (`internal/driver/bucketops.go`), `parseCreateBucketConfiguration`
+  (`internal/s3/bucket.go`), their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the request path, and a protection the client is told it has. Adversarial
+  review applies.
+- **What the fixes do:**
+  - CreateBucket on the requester's own bucket is 409 when the request asks for another index type or shard
+    count, or differs from the bucket in object lock, beside the checks of zone group, placement and ACL
+    that both floors make. One that passes them all is answered at once, and nothing is created
+    ([rgw_op.cc:3801-3836](https://github.com/ceph/ceph/blob/e61bfe0d30a0c2ad687f0cdfc96f12e043decfae/src/rgw/rgw_op.cc#L3801-L3836)).
+    In v21.0.0 and later.
+  - `LocationConstraint` is optional in a CreateBucketConfiguration
+    ([rgw_rest_s3.cc:2552-2564](https://github.com/ceph/ceph/blob/184da0a83bcd2051469101769c89ced78d834326/src/rgw/rgw_rest_s3.cc#L2552-L2564)).
+    In v20.2.0 and later.
+- **Why:** a client that creates its bucket with object lock, and had it already without, is answered 200
+  and takes its data to be locked. On Squid a CreateBucketConfiguration without the element is 400.
+- **Decision:** both fixes, on both releases. Reason: the owner's rule (design spec §8).
+- **What a client meets.** A repeated CreateBucket that differs in object lock, with the header or without
+  it on a bucket that locks, is 409 BucketAlreadyExists, "Cannot modify existing bucket's object lock". A
+  tool that creates its bucket on every start and leaves the header out must send it, or not create.
+- **Behaviour:**
+  1. The checks run in the fix's order: zone group, placement, index type and shard count, object lock, ACL.
+     The first that fails names itself in the message.
+  2. The index type and shard count are compared only when the request gives them, with the bucket's present
+     ones.
+  3. A request that differs in nothing is answered as today. It creates no index and no instance first. A
+     bucket that its owner's list lacks is still put back on it, as today: a creation that died halfway is
+     finished so.
+  4. A bucket created by another request meanwhile is compared too.
+  5. On Squid a CreateBucketConfiguration without the element creates the bucket in the default zone group.
+     One with another root is 400 with Tentacle's message.
+- **Seams:** the comparison is one function, for the bucket read before and for the one a race brings.
+- **Specs,** on a cluster of each release: each difference alone, and two at once; object lock asked for and
+  not, on a bucket with and without it; the same request again, with the pool's objects counted before and
+  after; two creations at once that differ in object lock; the entry missing from the owner's list. For the
+  document, without a store: the element absent, empty and given, and another root.
+
+  Deliberate breaks: object lock compared one way only; the compare left out of the race; an index made
+  before the answer.
+- **s3-tests (PP-19):** a bucket created again with object lock added and with it left out is refused;
+  created again alike it is taken; a configuration without the element is taken. `fails_on_rgw` where the
+  release's radosgw fails them. The pin moves in the same task.
+- **Exclusions and registry:** `docs/differences.md` gains an entry with what a client meets. The registry
+  gains an entry for each, with [ceph/ceph#65415](https://github.com/ceph/ceph/pull/65415) and
+  [ceph/ceph#61269](https://github.com/ceph/ceph/pull/61269).
+- **Depends on:** nothing. **Not beside:** F47, F68, F70 and F72, which change the same functions.
+  **PR:** one. **Brief:** about 25 lines.
+
+### Task F87: signed requests that Amazon S3 takes are taken, and the presigned switch refuses presigned URLs alone
+
+Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12). Two
+pull requests: uploads without a length, then the other two.
+
+- **Layer:** auth, s3 and op. **Cluster:** yes, both releases.
+- **Files:** `completer` (`internal/auth/payload.go`), `internal/auth/chunked.go`, `Authenticate`
+  (`internal/auth/verifier.go`), `payloadTable` (`internal/s3/dispatch.go`), the DeleteObject handler, their
+  specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: authentication, and the reader of an untrusted body. Adversarial review
+  applies (PP-14).
+- **What the fixes do:**
+  - An aws-chunked upload need not send `x-amz-decoded-content-length`
+    ([rgw_auth_s3.cc:1478-1492](https://github.com/ceph/ceph/blob/0624dbbc3bd10f816262d5e096fa7b147231b2fb/src/rgw/rgw_auth_s3.cc#L1478-L1492)).
+    In v21.0.0 and later. Read further, this serves an upload that has `Transfer-Encoding: chunked`: one
+    with a Content-Length and no decoded length still fails, with 400 RequestTimeout, since the bytes
+    decoded are fewer than that length
+    ([rgw_op.cc:5296-5299](https://github.com/ceph/ceph/blob/95c0b26c378635df3fa308071382a73335e4fd2c/src/rgw/rgw_op.cc#L5296-L5299)).
+  - A DeleteObject signed over its payload may be sent with `Transfer-Encoding: chunked`. Its body is not
+    read, so the signed hash must be the empty body's
+    ([rgw_rest_s3.cc:3744-3746](https://github.com/ceph/ceph/blob/b9a03d195290763bf5754c15a7cfd2bf7cb52cdf/src/rgw/rgw_rest_s3.cc#L3744-L3746)).
+    In v21.0.0 and later.
+  - `rgw_s3_auth_disable_signature_url` refuses a request whose signature is in the query, or whose query
+    holds `x-amz-algorithm`, and no other
+    ([rgw_rest_s3.cc:6659-6665](https://github.com/ceph/ceph/blob/e5628856b9babe004dff7892bf60f6915fee0174/src/rgw/rgw_rest_s3.cc#L6659-L6665)).
+    On main alone, since 2026-11-26.
+- **Why:** aws-sdk-go-v2 sends a body it cannot seek in the first form, and rgw-go answers 400. The second
+  is 501. An operator who turns presigned URLs off turns every signed request off.
+- **Decision:** all three, on both releases. Reason: the owner's rule (design spec §8).
+- **Behaviour:**
+  1. An aws-chunked body with `Transfer-Encoding: chunked` and no decoded length is as long as its chunks.
+     It must end with its last chunk, of length zero, and the trailers its form asks for. A body that ends
+     before is refused and stores nothing: the last chunk alone tells a whole upload from a cut one.
+  2. A request that sends the decoded length is held to it as today. One with a Content-Length and no
+     decoded length stays 400 InvalidArgument, before the body is read.
+  3. `rgw_max_put_size` and the quota hold on the bytes as they arrive, for PutObject and UploadPart, since
+     no length is known at the start.
+  4. The chunks' signatures and the trailers are checked as today.
+  5. A DeleteObject so sent is served when its hash is the empty body's and otherwise refused with
+     XAmzContentSHA256Mismatch before anything is deleted. The body is not read.
+  6. With the option on, a header-signed request is served, unless its query holds `x-amz-algorithm`; the
+     name is read as the choice of the route reads it. SigV2's query form is refused too. The admin API
+     follows the same rule.
+- **Seams:** the reader's length is known or not known; no number stands for the second.
+- **Specs,** for the reader, without a store: signed and unsigned chunks, with and without a trailer; a body
+  cut at every boundary; bytes after the last chunk; a length past the size limit; memory bounded. On a
+  cluster of each release: an upload and a part from aws-sdk-go-v2 with a body it cannot seek; one cut
+  halfway, with nothing left behind; a full quota; the delete with the empty hash and with another; the
+  option on, with each route of both signature versions.
+
+  Deliberate breaks: a cut body stored; the size limit left to the header; the delete done before its hash
+  is judged; the option read for the route alone.
+- **s3-tests (PP-19):** an upload without the decoded length taken, and one cut short refused; the delete in
+  both forms. `fails_on_rgw` on both releases. The option has no s3-test, since the suite's radosgw runs
+  without it. The pin moves in the same task.
+- **Exclusions and registry:** `docs/differences.md`: the passage on the decoded length; the entry that says
+  the option refuses every signed request goes. The registry's "rgw_s3_auth_disable_signature_url denies
+  header-signed requests too": its rgw-go line; new entries for the other two, with
+  [ceph/ceph#63326](https://github.com/ceph/ceph/pull/63326) and
+  [ceph/ceph#64569](https://github.com/ceph/ceph/pull/64569).
+- **Depends on:** nothing. **Not beside:** WP-41, which changes what the verifier does with trailers.
+  **PR:** two. **Brief:** about 30 lines.
+
+### Task F88: the admin API reads an argument once and answers for accounts as radosgw's fixes do
+
+Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12). Two
+pull requests: the arguments, then the accounts.
+
+- **Layer:** admin and op. **Cluster:** yes, both releases.
+- **Files:** `Args.String` (`internal/admin/request.go`), `listedMarker` (`internal/admin/bucket.go`),
+  `accountCaps` (`internal/admin/dispatch.go`), `accountCapType`, `CreateAccount.Execute` and
+  `ModifyAccount.Execute` (`internal/op/adminaccount.go`), their specs; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: which user, bucket or key an admin request acts on, and who may. Adversarial
+  review applies (PP-14).
+- **What the fixes do:**
+  - The value of an argument is not url-decoded a second time
+    ([rgw_rest.cc:824-841](https://github.com/ceph/ceph/blob/428f1842ccf777a0e2b68b234f9dc4c20cd87eae/src/rgw/rgw_rest.cc#L824-L841)).
+    On main alone, since 2026-12-09.
+  - GET and DELETE of an account ask for the cap `accounts`
+    ([rgw_rest_account.cc:173-175](https://github.com/ceph/ceph/blob/187573e9e7d4e151b7f99779450e29eaa004a0bb/src/rgw/rgw_rest_account.cc#L173-L175),
+    [rgw_rest_account.cc:195-197](https://github.com/ceph/ceph/blob/187573e9e7d4e151b7f99779450e29eaa004a0bb/src/rgw/rgw_rest_account.cc#L195-L197)).
+    In v20.2.2 and later.
+  - Renaming an account to a name or email that another has is 409 AccountAlreadyExists
+    ([rgw_rest_account.cc:166-171](https://github.com/ceph/ceph/blob/04e1b584f6a43f9af7312ba0e1d627cfaa2ac68c/src/rgw/rgw_rest_account.cc#L166-L171)),
+    and an account whose tenant holds anything but letters, digits and `_` is not created
+    ([rgw_account.cc:125-130](https://github.com/ceph/ceph/blob/9598ff3fc1ef708b96811d39ae8c00a52c361049/src/rgw/rgw_account.cc#L125-L130)).
+    On main, and the first of the two on the tentacle branch.
+- **Why:** `uid=a%2Bb` names the user `a b`, so an operator who removes or reads a user whose name holds `+`
+  or `%` reaches another user or none. On Squid no cap that can be granted lets a user read or delete an
+  account. An account with such a tenant can hold no user, and its tenant cannot be changed.
+- **Decision:** all four, on both releases. Reason: the owner's rule (design spec §8).
+- **What a client meets.** A client that encodes its arguments twice to get round the defect now names
+  another user: it must encode once. On Squid a user with `accounts` caps may read and delete accounts.
+  Nobody loses a cap, since no command grants the misspelt one.
+- **Behaviour:**
+  1. Every argument means what one decoding gives, in the ops and in the signature alike. A name with `+`,
+     `%`, a space and bytes that are not UTF-8 can be given. What F63 refuses stays refused where one
+     decoding shows it.
+  2. The marker that a bucket listing answers for a name that is not UTF-8 comes back as that name. It is
+     answered in a form that no bucket's name has, and only that form is decoded.
+  3. The three account answers above, with radosgw's codes and messages, before anything is written.
+- **Seams:** none new.
+- **Specs,** for the arguments, without a store: each kind of value, encoded once and twice. On a cluster of
+  each release: users `a+b`, `a b` and `a%2Bb` side by side, each read, changed and removed by its own name;
+  a listing paged across a name that is not UTF-8; the caps `accounts=read`, `accounts=write` and none; an
+  account renamed to a taken name and to a taken email; tenants with `-` and `.`.
+
+  Deliberate breaks: one op left on the second decoding; the marker answered as plain text; the account
+  written before its tenant is judged.
+- **s3-tests (PP-19):** none: the admin API has none. The admin suite's ledgers (`test/admin/baseline`)
+  change where an answer does: Squid's account reads and deletes go from skipped to passed.
+- **Exclusions and registry:** `docs/differences.md` gains an entry for the arguments and one for the
+  accounts; "An admin JSON document is always UTF-8" changes its passage on the marker. The registry's
+  "RESTArgs::get_string url-decodes an admin argument a second time", "Squid's account admin API checks a
+  cap type that does not exist for get and delete" and "radosgw's account modify answers BucketAlreadyExists
+  for a taken name or email": their rgw-go lines; an entry for the tenant, with
+  [ceph/ceph#74088](https://github.com/ceph/ceph/pull/74088).
+- **Depends on:** nothing. **Not beside:** F67, which changes the account ops, and F75. **PR:** two.
+  **Brief:** about 25 lines.
+
+### Task F89: small S3 answers that Ceph has mended
+
+Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12). Two
+pull requests: the refusals and the ACL, then the answers of Squid.
+
+- **Layer:** op, s3 and cors. **Cluster:** yes, both releases.
+- **Files:** `aclOwnerChanged` (`internal/op/bucketsubres.go`), `ContentMD5` (`internal/op/contentmd5.go`),
+  `match` (`internal/cors/match.go`), `parseDelete` (`internal/s3/deleteobjects.go`) and `checkRequest`
+  (`internal/op/deleteobjects.go`), `ListObjects.Execute` (`internal/op/listobjects.go`), `statBucket` and
+  `getBucketLocation` (`internal/s3/bucket.go`), `internal/op/encryption.go`, `internal/op/crypt.go`, the
+  LastModified of listings, ListParts and CopyObject (`internal/s3`); their specs; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes for the first pull request, which changes who may set an ACL.
+- **What the fixes do, on both floors:**
+  1. A user who was moved into an account may put an ACL that names the account on what names the user as
+     owner, and the reverse: the owner may change when the requester owns under both names
+     ([rgw_op.cc:6694-6703](https://github.com/ceph/ceph/blob/55b9bc87d000b95acb870a18d3e74ca6df021ff7/src/rgw/rgw_op.cc#L6694-L6703)).
+     In v21.0.1 and later.
+  2. A Content-MD5 that is not the canonical base64 of 16 bytes is 400 InvalidDigest, for PutObject and POST
+     object
+     ([rgw_op.cc:4868-4887](https://github.com/ceph/ceph/blob/29484a4f954f9cc6bee15f878f88743b94f6e62c/src/rgw/rgw_op.cc#L4868-L4887)).
+     On main alone.
+  3. A CORS rule that names all six methods allows a request by any method's name
+     ([rgw_cors.cc:248-251](https://github.com/ceph/ceph/blob/b5624b63f2245058acee9045386bb9f81e06fae2/src/rgw/rgw_cors.cc#L248-L251)).
+     In v20.2.5 and v21.1.1 and later, and on
+     the squid branch since 2026-10-20.
+- **What the fixes do, on Squid, where Tentacle has them:**
+  4. DeleteObjects with no `Object`, and one that does not parse or has another root, is 400 MalformedXML
+     ([rgw_op.cc:7309-7326](https://github.com/ceph/ceph/blob/e4164273cf3bf91b5d431938736739cd132678fb/src/rgw/rgw_op.cc#L7309-L7326)).
+  5. ListObjects of a bucket without an index is 405
+     ([rgw_op.cc:3199-3204](https://github.com/ceph/ceph/blob/fa4c5cebd2b611c20b0fc9da122b138900cb571b/src/rgw/rgw_op.cc#L3199-L3204)).
+  6. HEAD bucket sends a quota's headers only when that quota is enabled
+     ([rgw_rest_s3.cc:2403-2411](https://github.com/ceph/ceph/blob/263a10615c34d925b19b5ff9760df606ce38877e/src/rgw/rgw_rest_s3.cc#L2403-L2411)).
+  7. GetBucketLocation sends a Content-Type
+     ([rgw_rest_s3.cc:2131](https://github.com/ceph/ceph/blob/bc7d75a44636732a3e9ae6f995052ce61f0ea9c3/src/rgw/rgw_rest_s3.cc#L2131)).
+  8. SSE-S3 needs no TLS; SSE-KMS and SSE-C do
+     ([rgw_crypt.cc:1150-1157](https://github.com/ceph/ceph/blob/8315b7d4b782127a844693a53801d2115af204f6/src/rgw/rgw_crypt.cc#L1150-L1157)).
+  9. LastModified is cut to whole seconds in listings, ListParts and CopyObject
+     ([rgw_rest.cc:506-509](https://github.com/ceph/ceph/blob/a37ebbd5547a15821435873443c5b7692981058f/src/rgw/rgw_rest.cc#L506-L509)).
+- **Decision:** all nine, on both releases. Reason: the owner's rule (design spec §8).
+- **What a client meets.** A Content-MD5 with text after its padding, or with `-` and `_`, is 400. An empty
+  Delete document is 400 on Squid. The rest serves more, or changes a header or a digit.
+- **Behaviour:** as listed. For 1, whoever owns under one name alone is refused as today, "Cannot modify ACL
+  Owner", for a bucket's ACL and an object's. For 2, the header is read so on every op that holds a body to
+  it, so that one header has one meaning. For 9, what is stored and what conditions compare keep their full
+  time.
+- **Seams:** none new. Each release switch goes with its branch.
+- **Specs,** without a store: the digests, the CORS methods, the Delete documents. On a cluster of each
+  release: a user's bucket and object, the user moved into an account, and an ACL put by that user, by
+  another of the account and by a stranger; the headers and times of 5 to 9.
+
+  Deliberate breaks: the owner's change allowed to whoever owns one of the names; a digest cut at its
+  padding; one of the Squid branches kept.
+- **s3-tests (PP-19):** Ceph's own, unmodified: `test_object_create_bad_md5_trailing_data`,
+  `test_object_create_bad_md5_noncanonical_bits` and `test_object_create_bad_md5_urlsafe_alphabet`. Added:
+  an empty Delete document refused and one with a key taken. `fails_on_rgw` on the releases whose radosgw
+  fails them. The pin moves in the same task.
+- **Exclusions and registry:** `docs/differences.md` gains one entry for Squid's six and one each for 1, 2
+  and 3; passages that give each release its own answer go. The registry gains the entries it lacks.
+- **Depends on:** nothing. **Not beside:** S28, which parses an ACL's owner, and F86, which changes
+  `internal/s3/bucket.go`. **PR:** two. **Brief:** about 25 lines.
+
+### Task F90: a tag on an object moved to a cloud does not let lifecycle overwrite it
+
+Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12).
+
+- **Layer:** driver and op. **Cluster:** yes, both releases.
+- **Files:** `attrsEntry` and `restoreCategory` (`internal/driver/attrs.go`), `transition`
+  (`internal/driver/lc_transition.go`), `UploadPart.checkCloudTier` (`internal/op/uploadpart.go`), their
+  specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the request path. Adversarial review applies (PP-14).
+- **What the fixes do.** All three are on main since 2026-12-23 or 2026-12-24, with their backports open.
+  - A change of an object's attrs keeps its index entry in the category of cloud-tiered objects when its
+    manifest says that its data is in a cloud
+    ([rgw_rados.cc:8253-8259](https://github.com/ceph/ceph/blob/c9e83d0445b04c3ddf9f271c273f108499b99455/src/rgw/driver/rados/rgw_rados.cc#L8253-L8259)).
+    The restore's state is read from the stored attrs when the change does not set it
+    ([rgw_rados.cc:8260-8304](https://github.com/ceph/ceph/blob/c9e83d0445b04c3ddf9f271c273f108499b99455/src/rgw/driver/rados/rgw_rados.cc#L8260-L8304)).
+  - A transition reads the head again and leaves an object whose data is in a cloud, or that was restored
+    for a time
+    ([rgw_lc.cc:1600-1616](https://github.com/ceph/ceph/blob/eb60062d1dba8f92e67c7a13d1d1037073603530/src/rgw/rgw_lc.cc#L1600-L1616)).
+  - UploadPartCopy, with a range and without, refuses only a source without data, and takes one restored for
+    a time
+    ([rgw_op.cc:5050-5078](https://github.com/ceph/ceph/blob/67386b38d9720a41263b737443f1db1cecf5fe7d/src/rgw/rgw_op.cc#L5050-L5078)).
+- **Why:** rgw-go moves nothing to a cloud (`docs/exclusions.md`), but a radosgw on the zone does, and
+  leaves an empty head that names the object there. PutObjectTagging, an ACL or a retention through rgw-go
+  lists that head as an ordinary object. A lifecycle rule that moves the bucket's objects between storage
+  classes then rewrites it as an empty object, and nothing names the data in the cloud any more. rgw-go
+  leaves a bucket alone while a rule of it names a cloud class, so it does this once that rule is gone.
+- **Decision:** all three, on both releases. Reason: the owner's rule (design spec §8), and lost data.
+- **Behaviour:**
+  1. Every op that changes an object's attrs keeps the entry's category, by the manifest first and then by
+     the restore's state, from the change or from what is stored. A temporary restore keeps the cloud's
+     storage class in its entry.
+  2. Lifecycle's transition decides by the head it has read, not by the entry alone. An entry that rgw-go
+     wrote before thus does no harm, and the next change of the attrs mends it.
+  3. A CopyObject and an UploadPartCopy take the same sources, on both releases.
+  4. Squid knows no restore and one kind of cloud tier. The manifest is judged there by the kinds that
+     Tentacle knows.
+- **Seams:** one predicate for "the data is in a cloud", for the three places and for GET.
+- **Specs,** on a cluster of each release, with heads and entries stored as a radosgw leaves them: tags, an
+  ACL and a retention put on an object in the cloud, on a failed, a running and a temporary restore and on a
+  permanent one, and the entry read; a pass with a rule that moves everything, over a sound entry and over
+  one that names an ordinary object; a part copied from each, with a range and without.
+
+  Deliberate breaks: the category read from the change alone; the transition that trusts the entry; a
+  restored source refused.
+- **s3-tests (PP-19):** none: the suite's cluster has no cloud tier.
+- **Exclusions and registry:** `docs/exclusions.md`, "Cloud transition and restore", names the entry's
+  category under what is still required. `docs/differences.md`: "UploadPartCopy refuses a cloud-tiered
+  source with a range too" changes. The registry gains entries with
+  [#83177](https://tracker.ceph.com/issues/83177), [#84403](https://tracker.ceph.com/issues/84403) and
+  [#83193](https://tracker.ceph.com/issues/83193).
+- **Depends on:** nothing. **Not beside:** WP-61, C28 and V26, which change the same files' functions.
+  **PR:** one. **Brief:** about 20 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |

@@ -1800,6 +1800,113 @@ C20 merged (PP-12). It loses the read of an acknowledged write, so it goes befor
   (`replayAndCheck`, `internal/driver/olh.go`). Not beside C26, V72, V73 or V74.
   **PR:** one. **Brief:** about 35 lines.
 
+### Task C28: lifecycle leaves a key alone whose index entries contradict each other
+
+Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12).
+
+- **Layer:** lifecycle and driver. **Cluster:** yes, both releases.
+- **Files:** `Lister.Page` (`internal/lifecycle/decide.go`), the walk of a versions listing (`rule`,
+  `lcStates`, `lcVersionPager`, `internal/driver/lc_bucket.go`), their specs; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** no request reaches it. It decides removals, so it gets adversarial review.
+- **What the fix does,** [ceph/ceph#68481](https://github.com/ceph/ceph/pull/68481), on main since
+  2026-12-17. A key's versions are listed newest first, and the first must be the current one. The lister
+  skips every version of a key whose first entry is not current, and the rest of a key at its second current
+  entry, and warns
+  ([rgw_lc.cc:1955-2003](https://github.com/ceph/ceph/blob/95c0b26c378635df3fa308071382a73335e4fd2c/src/rgw/rgw_lc.cc#L1955-L2003),
+  [rgw_lc.cc:2017-2063](https://github.com/ceph/ceph/blob/95c0b26c378635df3fa308071382a73335e4fd2c/src/rgw/rgw_lc.cc#L2017-L2063)).
+  The versions queued before the second current entry are dropped, and so are those of a key whose listing
+  stopped halfway. A key is acted on every 1000 versions, so a contradiction found after that comes too late
+  for the ones before
+  ([rgw_lc.cc:2431-2506](https://github.com/ceph/ceph/blob/95c0b26c378635df3fa308071382a73335e4fd2c/src/rgw/rgw_lc.cc#L2431-L2506)).
+- **Why:** a version listed above the current one may be a client's newest write. Lifecycle takes it for
+  noncurrent and removes it for good. [#75991](https://tracker.ceph.com/issues/75991) is about data lost so.
+  rgw-go's `stillNoncurrent` keeps the first such version, not the second.
+- **Decision:** the fix, on both releases. Reason: the owner's rule (design spec §8). A version kept too
+  long costs space, and one removed too early is gone.
+- **What an operator meets.** The versions of such a key are neither expired nor moved until its index is
+  mended. The log names the first ten keys of a rule's pass and gives the count at its end.
+- **Behaviour:**
+  1. On a bucket that was ever versioned, no action of any rule runs on a key whose first listed entry is
+     not current, or that has a second current entry: expiration, noncurrent expiration, delete markers and
+     transitions.
+  2. A key is judged once its last version is listed, across pages, or at 1000 versions, whichever comes
+     first. A pass that stops halfway through a key, for its time, an error or a lost claim, does nothing to
+     the part it holds.
+  3. The first entry is the listing's own, before the walk takes out entries it has seen already. A key
+     whose current entry is taken out so is no contradiction.
+  4. Memory stays bounded by a page and those 1000 versions. A bucket without contradictions costs no
+     operation more.
+  5. The checks made before each removal (`orderHolds`) stay. The abort of old uploads is untouched.
+- **Seams:** the lister hands out a key's versions together, where it hands out single entries today.
+- **Specs,** for the lister, without a store: Ceph's own cases of `src/test/rgw/test_rgw_lc.cc` carried
+  over, among them a key across a page's end, a second current entry on the next page, a listing that ends
+  early, and a bucket never versioned. On a cluster of each release: index entries written so that one key
+  reads noncurrent, noncurrent, current and another current, current, beside a sound key, under each rule.
+  The two keep every version, and the sound one is expired.
+
+  Deliberate breaks: a key judged at its page's end; the versions before the second current entry acted on;
+  the first entry read after some are taken out; the part of a cut listing acted on.
+- **s3-tests (PP-19):** none: no S3 request makes such entries.
+- **Exclusions and registry:** `docs/differences.md`, "Lifecycle removes an object only as it was listed",
+  gains the rule. The registry gains an entry for the defect, with #75991 and its fix.
+- **Depends on:** C26, which changes which version of a key is listed as current. **Not
+  beside:** C21, C23, C27 and C29, which change the same walk or worker. **PR:** one. **Brief:** about 30
+  lines.
+
+### Task C29: the background workers get past what a dead worker or a removed pool left
+
+Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12). Two
+pull requests: the gc pass first, since the space it leaves grows without bound.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `freeEntries` (`internal/driver/gc.go`); `expiredSession`, `nextStart`, `alreadyRunToday` and
+  the shard's `lock` (`internal/driver/lc_worker.go`); their specs; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** no.
+- **What the fixes do:**
+  - The gc skips a chain object whose pool does not exist, and the entry goes
+    ([rgw_gc.cc:588-602](https://github.com/ceph/ceph/blob/73535b105de850f2b9b728e1c54fda113b37fafb/src/rgw/driver/rados/rgw_gc.cc#L588-L602)).
+    In v21.1.1 and later.
+  - Outside debug mode a bucket's claim has lapsed when it was made before the present pass began, where the
+    floors wait two days
+    ([rgw_lc.cc:2108-2120](https://github.com/ceph/ceph/blob/541d13a6305bac9255348eeeef61d0c5096bf5bf/src/rgw/rgw_lc.cc#L2108-L2120)).
+  - A worker tries a busy shard 50 times, at least for `rgw_lc_lock_max_time`, where the floors try five
+    times in about a second
+    ([rgw_lc.cc:2384-2392](https://github.com/ceph/ceph/blob/937ac626afd3bf443edf96aa177854e8eb291af5/src/rgw/rgw_lc.cc#L2384-L2392)).
+  - Under `rgw_lc_debug_interval` all workers count the same intervals, from the epoch
+    ([rgw_lc.cc:2253-2258](https://github.com/ceph/ceph/blob/e2b43be0f9f4aa2e2e1a14c73353cbee2cecf6ff/src/rgw/rgw_lc.cc#L2253-L2258),
+    [rgw_lc.cc:2645-2652](https://github.com/ceph/ceph/blob/e2b43be0f9f4aa2e2e1a14c73353cbee2cecf6ff/src/rgw/rgw_lc.cc#L2645-L2652)).
+    The last three are in v21.0.0 and later.
+- **Why:** once a data pool is removed, a converted gc shard with an entry of it never gets past that entry,
+  and everything behind it stays stored. A bucket whose lifecycle worker died is not expired for two days,
+  and one whose shard was busy for a second is skipped in that pass.
+- **Decision:** all four, on both releases. Reason: the owner's rule (design spec §8).
+- **Behaviour:**
+  1. An object whose pool does not exist, or that names none, is skipped with an error in the log, and the
+     entry goes when the rest of its chain is done. Any other failure to open a pool still stops a converted
+     shard.
+  2. A claim older than this worker's pass is taken over. The rgw-go worker that made it, if it lives, finds
+     at its next page that the claim is no longer its own and stops, as today. A radosgw does not look, so
+     both may work on the bucket until it is done; rgw-go checks each removal on its own.
+  3. The shard is tried for as long as the fix tries it, before a claim and for the result. A worker told to
+     stop gives up at once, or within the bound that shutdown sets today.
+  4. The debug intervals are counted from the epoch, for the next start and for whether a bucket ran
+     already.
+- **Seams:** the claim's test takes the start of the worker's pass.
+- **Specs,** for the clock's functions, without a store. On a cluster of each release: a removed pool, with
+  an entry before and one behind it on a converted shard; a claim left by a stopped worker, taken in the
+  next pass; a shard held for some seconds; a stop during the wait.
+
+  Deliberate breaks: every pool error skipped; the entry kept after its pool is gone; a claim of this very
+  pass taken over; a stop that waits out the tries.
+- **s3-tests (PP-19):** none: no request reaches either worker.
+- **Exclusions and registry:** `docs/differences.md`, the entry on the lifecycle worker's shard protocol,
+  gains the claim's age and the longer wait. The registry's "radosgw's gc stalls a converted shard behind an
+  entry it cannot free" and the entry that describes 541d13a6305: their rgw-go lines.
+- **Depends on:** nothing. **Not beside:** C24, which changes the same lock and the gc pass, and C28.
+  **PR:** two. **Brief:** about 25 lines.
+
 ## Order
 
 The owner asked for lifecycle early, so C6, C9 and C10a sit in the earliest waves their
