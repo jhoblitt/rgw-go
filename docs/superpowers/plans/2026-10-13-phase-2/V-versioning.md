@@ -4998,18 +4998,18 @@ by step on both releases, on the emulator, and with real requests on a Squid and
 - **Depends on:** the change to V44's 50 writers' spec that forces the schedule (branch `stale-entry-spec`); not V47.
   **PR:** one. **Brief:** about 25 lines.
 
-### Task V55: a PUT or a DELETE without a version that meets an index entry without data keeps the key's version marker
+### Task V55: a PUT or a DELETE without a version keeps the key's version marker, and puts a lost one back
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/headwrite.go`, `internal/driver/put_versioned.go` (`linkNull`), the null delete marker's
-  link, `internal/driver/delete_versioned.go` (`dropDataless`), their specs; `docs/differences.md`,
-  `docs/ceph-upstream-bugs.md`.
+  link, `internal/driver/delete_versioned.go` (`dropDataless`), lifecycle's Expiration of a current version, their specs;
+  `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
 - **Why:** V53 takes such an entry only on a DELETE of `null` and a purge. On a suspended bucket, a PUT or a DELETE
   without a version that meets it while the key has an OLH entry links over it: the class turns the plain entry into
   the null version's own and writes no marker. The older null delete marker stays listed, a second entry marked
   latest. A later DELETE of `null` answers NoSuchKey (204 to a client) with the PUT's data listed and served, and a
-  purge answers BucketNotEmpty. C22's behaviour 2 mends the DELETE that follows, not the lost marker or the older
+  purge answers BucketNotEmpty. C22 mends the DELETE that follows, not the lost marker or the older
   delete marker's entries. On a bucket never versioned, a PUT without a version over a key that a radosgw write naming a
   `versionId` gave versions does the same to an older null version. V53's DELETE takes both off the listing, and the
   older one's count stays in the bucket's stats.
@@ -5018,6 +5018,22 @@ by step on both releases, on the emulator, and with real requests on a Squid and
   without a version then answers 200 and leaves no marker, and a DELETE of `null` answers 204 with that PUT's data
   still listed and served. A null PUT under way answers 503 with its data stored. On an enabled bucket a DELETE without
   a version leaves the late entry listed as the latest.
+
+  **The marker is gone.** A DELETE of `null` that took a late entry leaves the key with an OLH entry and no plain entry.
+  A radosgw's DELETE does that too, so V56 does not end the state. T-12's work on V76 ran it on 2026-12-25, on v19.2.7
+  and v20.2.4 alike, with one radosgw alone, on a key of a suspended bucket with a version v1 and a null version:
+  1. A DELETE of `null` is held between its index prepare and its completion. A PUT without a version links over it, and
+     the null version's list entry takes the DELETE's pending op.
+  2. A listing writes that entry over the version marker. The null version is listed twice and counted once more.
+  3. A DELETE of `null` answers 204 and removes both. No plain entry is left.
+  4. A later PUT without a version, through either gateway, answers 200 and writes no marker.
+  5. A DELETE of the key answers 204 and links a null delete marker. The PUT's data stays listed beside it and is served
+     by its version id, and a DELETE of `null` answers 204 and removes neither. rgw-go's next DELETE of the key links a
+     second null delete marker.
+
+  rgw-go's lifecycle does no better: Expiration links the delete marker and leaves the data, and
+  NoncurrentVersionExpiration removes v1 and never the null version. Once the bucket is enabled again, each PUT of the
+  key answers 404 NoSuchKey through either gateway, since the link finds no null version to demote.
 - **To settle first:** where the entry is seen at no cost to an ordinary write. A compare in the link's own op, that
   the plain entry is the version marker, sees every state above and costs no read. A read of the plain entry only when
   the head is an OLH head without null data misses the state a PUT of a version leaves.
@@ -5028,16 +5044,29 @@ by step on both releases, on the emulator, and with real requests on a Squid and
      delete marker is listed, and the stats are what they are without the late update.
   2. A write under way is never taken for one. A lost compare starts the write's index step again.
   3. A shard whose v20 reshard is in its log state is refused as V53 refuses it.
-  4. The op counts of a PUT and a DELETE that meet no such entry are unchanged, or the one read is recorded.
-- **Specs:** on both releases, over the marker of a DELETE without a version, alone and with a version v1 under it:
+  4. A PUT and a DELETE without a version, lifecycle's Expiration, and a link that the class refuses as above, that find
+     no plain entry where an OLH entry stands put the marker back before they link, only if there is still no plain
+     entry. The null version that was behind it is then replaced or demoted as any other, with its data and its count,
+     and a DELETE of `null` works again.
+  5. The op counts of a PUT and a DELETE that meet neither state are unchanged, or the one read is recorded.
+- **Specs:** on a cluster of each release, over the marker of a DELETE without a version, alone and with a version v1 under it:
   late update, then PUT; then DELETE; each followed by DELETE of `null` and by a purge, which removes the bucket. The
   entry changed between the read and the removal. The "held" case, a late update between a delete's unlink and its
-  clear: PUT, then DELETE of `null`, which today answers success and leaves the PUT's version. Breaks: no removal; no
-  marker put back; no compare.
+  clear: PUT, then DELETE of `null`, which today answers success and leaves the PUT's version. The marker gone, by the
+  five steps above with a radosgw's DELETE and with rgw-go's: then PUT, DELETE of the key, Expiration and a PUT once
+  the bucket is enabled again, each followed by DELETE of `null` and by a purge; and a write under way that prepares the
+  plain entry between the look and the marker. Breaks: no removal; no marker put back, in either state; no compare.
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** `docs/differences.md`; the registry entry "radosgw's listing repair of a key's plain
-  entry lands after a delete and overwrites the version marker".
-- **Depends on:** V53, and V56, whose rule it uses. Before C22, which then keeps only the states radosgw leaves.
+  entry lands after a delete and overwrites the version marker", and "radosgw's listing repair of a null version's list
+  entry overwrites or removes the key's version marker".
+- **A bucket in the state already:** nothing mends it today, run on both releases. radosgw-admin's `bucket check --fix`,
+  with and without `--check-objects`, `bucket check olh --fix` and `bucket check unlinked --fix` change nothing, and
+  `object reindex`, run on v20.2.4 alone, lists the null version once more. radosgw's DeleteBucket answers
+  BucketNotEmpty once every listed version was deleted with 204. `bucket rm --purge-objects` removes the bucket and
+  leaves the null version's head in the data pool. Behaviour 4 mends a key at its next write, DELETE or Expiration
+  through rgw-go, and C22 at its next DELETE of `null`, a purge's too. No task sweeps a bucket for such keys.
+- **Depends on:** V53, and V56, whose rule it uses. Before C22, which keeps the DELETE of `null` that finds no entry.
   **PR:** one. **Brief:** about 35 lines.
 
 ### Task V56: a DELETE of the null version removes the version behind a late listing repair
@@ -5925,7 +5954,7 @@ overlap, and nothing removes the object later.
   both releases" the known gap goes and the bound's SlowDown comes; "DeleteObjects checks s3:BypassGovernanceRetention
   for each key, on the key's ARN" still gives 204 past the third round. The registry has v19.2.6's form under
   "radosgw's DeleteObject removes the head without checking its write tag".
-- **C22's first behaviour is here:** `errKeptStored`, in the list above, is tried again and past the rounds is SlowDown.
+- **Taken over from C22:** `errKeptStored`, in the list above, is tried again and past the rounds is SlowDown.
 - **Depends on:** nothing open: V44, whose test it uses, and T-12's tools are on main. Not beside V28's delete side. V62 changes `deleteUnderOLH`, and V49,
   V53 and V68 other parts of the null version's removal: either order, the later rebases. **PR:** one. **Brief:** about
   25 lines.
@@ -6304,7 +6333,7 @@ recordings land one at a time through the controller.
 | after F53 | V53 | F53 merged, whose purge meets the race and whose spec table takes the case back |
 | after the 50 writers' spec | V54 | branch `stale-entry-spec` merged, whose forced schedule V54 turns round for one gateway |
 | after C21 | V58 | V42 and V45 merged. C21 builds the removal of a dead list entry that V58 calls where a link meets one |
-| after V53 | V56, then V55, before C22; V57 | V53 merged, whose removal of an entry without data V55 and V56 use, and V49, whose clear V57 changes; V55 uses V56's rule for which entry goes, and both change `internal/driver/delete_versioned.go`. V56, V57 and V58 all change `internal/driver/olh.go`, so they run one after the other |
+| after V53, and behind V71, V68 and V51 | V56, then V55, then C22: a DELETE of `null` is answered 204 and removes nothing; V57 | V53 merged, whose removal of an entry without data V55 and V56 use, and V49, whose clear V57 changes; V55 uses V56's rule for which entry goes, and both change `internal/driver/delete_versioned.go`. V56, V57 and V58 all change `internal/driver/olh.go`, so they run one after the other |
 | after WP-45 | V59 and V61, one after the other; not beside V26 or V63 | WP-45 merged. Both start from one list entry, copied while an op is pending on it. C21 first is cheaper |
 | after V54 | V26, then V60, then V64 | V54 merged, whose cancel V26 changes. The orders that V60 and V64 give both need a cancel that lowers an entry, which V26 ends, so each begins by running its own again |
 | after C20 and V53 | V61, not beside V59 | C20 and V53 merged: it extends C20's rule for the null version's list entry, and V53 changes the listing's repair |

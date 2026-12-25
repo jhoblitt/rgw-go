@@ -1546,38 +1546,39 @@ Found by C18's second review on 2026-12-22 (F1), on the emulator, and numbered b
 Found by C18's reviews on 2026-12-22 (P4, R5), on the emulator, and numbered before C18 merged
 (PP-12).
 
-- **Layer:** driver and op. **Cluster:** no.
-- **Files:** `internal/driver/olh.go` (`errKeptStored`), `internal/driver/delete_versioned.go`
-  (`removeVersionOnce`), `internal/op/deleteobject.go`, `internal/op/deleteobjects.go` and their
+- **Layer:** driver and op. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/delete_versioned.go` (`removeVersionOnce`), `internal/op/deleteobject.go`, `internal/op/deleteobjects.go` and their
   specs; `docs/differences.md`.
 - **Security boundary:** the answer of a client's delete. Adversarial review applies (PP-14).
 - **Why:**
-  - `errKeptStored` wraps ErrConcurrentModification, which `DeleteObject.Execute`
-    (`internal/op/deleteobject.go`) takes for a lost race and answers 204, though the driver has
-    just read the version still stored. DeleteObjects reports it as the key's error.
   - `DELETE versionId=null` of a null version whose version marker the clear took finds no entry
     (`getInstanceEntryBI`), so it answers NoSuchKey, which both ops answer as success, and the
-    version stays stored. V55 keeps the marker where a PUT or a DELETE without a version meets a late listing repair, so
-    what is left to this task is the marker radosgw's own writers lose there, and the one the clear takes.
+    version stays stored. V55 keeps the marker where a PUT or a DELETE without a version meets a late listing repair, and
+    puts back a lost one, so what is left to this task is the DELETE that comes before such a PUT or DELETE.
+  - T-12's work on V76 ran that DELETE on 2026-12-25, on v19.2.7 and v20.2.4 alike, through a radosgw and through rgw-go.
+    It takes no clear: a listing's repair lands over the marker, and the next DELETE of `null`, a radosgw's too, takes
+    the entry with it (V55, "The marker is gone"). After one more PUT the key reads as that PUT, and every
+    `DELETE versionId=null` answers 204 and removes nothing. DeleteObjects does the same by reading only: it takes the
+    driver's NoSuchKey for success.
+- **In V71, not here:** a DELETE that the driver refused because the version is still stored (`errKeptStored`), which
+  DeleteObject answers 204.
 - **Behaviour:**
-  1. `errKeptStored` gets an answer of its own, one S3 clients retry, in DeleteObject and
-     DeleteObjects. Every other ErrConcurrentModification answers as now.
-  2. For `versionId=null` that finds no entry, the delete looks for the null version's instance
+  1. For `versionId=null` that finds no entry, the delete looks for the null version's instance
      entry behind the marker. If it is there, the delete removes the version or answers the
      retryable error, never 204. The look costs nothing to a delete that finds its version.
+  2. DeleteObjects reports that error as the key's. A null version that is not there is still 204.
 - **To settle first:**
-  1. Which answer: a 5xx SDKs retry, or 409.
+  1. Which answer where it cannot be removed: SlowDown, as V71 gives past its rounds, unless a retry cannot help.
   2. How the null version is removed: the class finds it only behind the version marker, which it
      writes only with a link, so this takes a raw omap write behind the reshard guard, with C21's
      question about Tentacle's reshard log.
-  3. Whether `deleteUnderLock`, which tries again after a lost race, still sees one.
-- **Specs:** on both releases: C18's spec "answers a delete ConcurrentModification where it left the
-  version stored, one listed beside another", through both ops; the lost null version, deleted for
-  good or answered with the error; an absent null version still 204; an ordinary lost race still 204.
-- **s3-tests (PP-19):** none: no client can cause the state.
+- **Specs:** on a cluster of each release: the lost null version, deleted for
+  good or answered with the error, through DeleteObject and DeleteObjects, its marker taken by the clear and by a
+  radosgw's DELETE after a listing's repair; an absent null version still 204; an ordinary lost race still 204.
+- **s3-tests (PP-19):** none: the state needs steps held apart.
 - **Exclusions and registry:** `docs/differences.md`, as radosgw answers 204 to both.
-- **Depends on:** C18, and V42, V43 and V55, which change these paths. **PR:** one, or one for each
-  behaviour. **Brief:** about 35 lines.
+- **Depends on:** V55. C18, V42 and V43 are merged. V71 goes before, and changes the same ops. **PR:** one.
+  **Brief:** about 25 lines.
 
 ### Task C23: lifecycle acts on a version linked before its index completion that C16 skips
 
@@ -1820,7 +1821,7 @@ dependencies allow; none of them waits on versioning.
 | sweep | C19 | C17; it merges apart from C18, which may change the same replay |
 | sweep | C20 | C18 |
 | sweep | C21 | C18 |
-| sweep | C22 | C18, V42 and V43; it takes C21's answer on Tentacle's reshard log |
+| after V55 | C22 | V55, and V71 before it; it takes C21's answer on Tentacle's reshard log |
 | sweep | C16 | C17, which changes the same file; C10b and C11 are on main. It merges apart from V27 and V28, which change it too |
 | sweep | C23 | C16, V43 and V44 |
 | sweep | C24 | nothing open |
