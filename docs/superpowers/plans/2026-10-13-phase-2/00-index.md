@@ -35,11 +35,11 @@ The set's files:
 | File | Unit | Tasks |
 |---|---|---|
 | `00-index.md` | this index, and the shared tasks S1 to S36, S38, S39 and S40 | 39 |
-| `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V76 |
+| `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V77 |
 | `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
 | `C-lifecycle.md` | lifecycle configuration and the worker | C1-C27 |
 | `B-bucket-config.md` | CORS, website, encryption configuration, ownership controls, public access block, policy status, POST object | BC-2 to BC-35 |
-| `WP-write-path.md` | checksums, compression and placement on writes, `?layout`, admin otp | WP-1 to WP-21, WP-24 to WP-50, WP-52 to WP-59 |
+| `WP-write-path.md` | checksums, compression and placement on writes, `?layout`, admin otp | WP-1 to WP-21, WP-24 to WP-50, WP-52 to WP-60 |
 | `T-gate-tooling.md` | the s3-tests selection in Go, the include list, the harness, the removal of the in-memory stand-ins, the phase 2 gate | T-tasks, with WP-22 and WP-23 |
 | `F-floor-19.2.7.md` | the floor bump to Squid v19.2.7: phase 1 maintenance that lands before phase 2, and F21 to F38, phase 1 maintenance numbered from the sweeps of 2026-11-21 and 2026-11-28 and the fuzz runs of 2026-11-28 and 2026-11-29 | F1-F38 |
 | `CL-citation-links.md` | Ceph citations as clickable links, in the docs and in Go comments | CL1-CL6 |
@@ -2251,6 +2251,7 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
    - WP-59, numbered on 2026-12-24 from WP-57's review, waits for WP-54 and WP-57. On a versioned bucket a radosgw and an rgw-go can each answer 200 for one upload, and one version then loses its data, so it goes right after WP-54, before other new work.
    - WP-56, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for nothing. T-12's moved spec of the upload's owners fails until it lands.
    - WP-58, numbered on 2026-12-24 from BC-32's review, waits for nothing. Until it lands a system user's PutObject, POST object or part into a bucket whose quota is full is refused.
+   - WP-60, numbered on 2026-12-25 from the review of T-12's schedules, waits for WP-59, not beside WP-47 or WP-50. Until it lands an upload whose meta object outlived its completion can be ended by neither a retry nor an abort through rgw-go, once a tag write or a first versioned PUT moved the head's tag. rgw-go loses nothing by it, so it goes ahead of nothing but V77.
    - C25, C26 and C27, numbered on 2026-12-23 from C20's review, wait for C20, and C27 for V49 too. C25 and C27 each lose the read of an acknowledged write, so they go before other new work, one after the other, since both change the same code. C26 follows C25, whose link it changes too.
    - V62, numbered on 2026-12-23 from V53's review, waits for V49 and V53. V37 waits for V62.
    - V63, numbered on 2026-12-23 from V49, waits for V49, V53 and T-12's tools. Its two states each hide acknowledged writes, and V62 makes the first ordinary, so it goes before V62 or beside it.
@@ -2262,6 +2263,7 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
    - V73 and V74, numbered on 2026-12-24 from C25 and its review, wait for C25 and C26 and run one after the other, V74 first, not beside C27. Each loses the read of an acknowledged write, and V73 an update under `If-Match`, on a key a radosgw's failed clear left behind its OLH head.
    - V75, numbered on 2026-12-25 from C25's third review, waits for C25, not beside V72, V73, V74 or C27. A key whose OLH head is gone while its entry stands refuses every PUT of either gateway, and radosgws alone can bring that, so it goes before V74.
    - V76, numbered on 2026-12-25 from T-12's schedules, waits for T-12's step 2, not beside V60, V68 or V70. Until it lands a null PUT answered 503 can stay stored and in no listing for good, and rgw-go then refuses to delete the bucket. No acknowledged write is lost, so it goes ahead of nothing.
+   - V77, numbered on 2026-12-25 from T-12's schedules, waits for WP-60 and T-12's step 2, not beside V60, V68, V70 or V76. Until it lands a null CompleteMultipartUpload answered 503 can stay readable and in no listing until its client, or another write or delete of the key, ends that. No acknowledged data is lost, so it goes ahead of nothing.
    - S40, numbered on 2026-12-24 from S32, waits for S32, whose limit does not count a parse.
    - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix.
 3. **The hot-file rule** (PP-5, settled after the whole-plan review). Where two tasks only add a field, a helper or one call line to a shared file, no order is fixed: whichever lands first, the later rebases. A fixed order stays only where two tasks change the same function body: WP-6, V11 and BC-26 on the write-path op files, and V7b and WP-9 on `mp_complete.go`.
