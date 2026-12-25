@@ -1585,29 +1585,37 @@ product's own `frontend.Server`, and numbered here (PP-12).
 Found by the frontend sweep of 2026-11-28 (F2, F3, and its list of differences that
 `docs/differences.md` does not record), reproduced on both releases, and numbered here (PP-12).
 
-- **Layer:** docs and specs; no behaviour changes. **Cluster:** no.
-- **Files:** `docs/differences.md`; a gateway spec served through `frontend.Server`
-  (`internal/cli`), and the write ops' specs for the stored attr (`internal/s3`).
+- **Layer:** docs and specs; no behaviour changes. **Cluster:** for the stored attr's specs.
+- **Files:** `docs/differences.md`; `docs/ceph-upstream-bugs.md`;
+  `internal/frontend/nethttp_test.go` for what net/http answers and takes; and
+  `internal/s3/pragma_integration_test.go`, cluster specs of the stored attr, served through
+  `frontend.Server` beside a radosgw.
+- **As run (2026-12-24):** each request was sent to a radosgw v19.2.7 and v20.2.4 over TCP, and
+  the text below is corrected by what they answered. The Go citations are go1.27.5's, which CI
+  builds with.
 - **Security boundary:** none: nothing on the request path changes, so the standard review
   applies.
 - **Why:**
   - The sweep's F2. net/http's request reader adds `Cache-Control: no-cache` to the header map
     of a request that carries `Pragma: no-cache` and no Cache-Control
-    ([request.go:1177](https://github.com/golang/go/blob/go1.27.3/src/net/http/request.go#L1177), [response.go:218-224](https://github.com/golang/go/blob/go1.27.3/src/net/http/response.go#L218-L224)). rgw-go builds a write's generic attrs from that map
-    (`requestEnv`, `internal/s3/requestattrs.go:135-143`; `requestAttrs`, `:264-271`; the
-    table's row, `:60`), so the header becomes the object's `user.rgw.cache_control`, and every
-    later GET and HEAD sends it. PutObject was run. CopyObject, CreateMultipartUpload and
-    UploadPart build their attrs the same way (`internal/s3/copyobject.go:128`,
-    `internal/s3/multipart.go:130`, `:315`) and were not run.
+    ([request.go:1180](https://github.com/golang/go/blob/go1.27.5/src/net/http/request.go#L1180), [response.go:218-224](https://github.com/golang/go/blob/go1.27.5/src/net/http/response.go#L218-L224)). rgw-go builds a write's generic attrs from that map
+    (`requestEnv`, `internal/s3/requestattrs.go:137-145`; `requestAttrs`, `:272-279`; the
+    table's row, `:62`), so the header becomes the object's `user.rgw.cache_control`, and every
+    later GET and HEAD sends it. PutObject, CopyObject that replaces the metadata,
+    CreateMultipartUpload, UploadPart and UploadPartCopy build their attrs so
+    (`internal/s3/putobject.go:127`, `internal/s3/copyobject.go:140`,
+    `internal/s3/multipart.go:83`, `:387`), and each was run; a part's attr reaches no answer. No
+    other op stores it: a POST object's metadata is its form's (`internal/op/postobject.go`,
+    `readAttrs`), whichever way BC-33 routes it.
   - radosgw stores the headers the request itself carries
     ([rgw_rest.cc:123-131](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L123-L131), [rgw_rest.cc:123-131](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L123-L131);
     [rgw_rest.cc:2263-2270](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L2263-L2270), [rgw_rest.cc:2280-2287](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L2280-L2287)),
     so it stores no Cache-Control for that request.
   - The sweep's F3. net/http answers a request line whose version is not 1.x with 505
-    ([server.go:1062-1064](https://github.com/golang/go/blob/go1.27.3/src/net/http/server.go#L1062-L1064), [server.go:1129-1143](https://github.com/golang/go/blob/go1.27.3/src/net/http/server.go#L1129-L1143)), and a
+    ([server.go:1058-1060](https://github.com/golang/go/blob/go1.27.5/src/net/http/server.go#L1058-L1060), [server.go:1125-1138](https://github.com/golang/go/blob/go1.27.5/src/net/http/server.go#L1125-L1138)), and a
     `Transfer-Encoding: chunked` sent as two fields with 501
-    ([transfer.go:639-661](https://github.com/golang/go/blob/go1.27.3/src/net/http/transfer.go#L639-L661), [server.go:2098-2108](https://github.com/golang/go/blob/go1.27.3/src/net/http/server.go#L2098-L2108)): before any
-    handler, so with no request id and in no metric. radosgw answers 400 to both, by reading:
+    ([transfer.go:639-664](https://github.com/golang/go/blob/go1.27.5/src/net/http/transfer.go#L639-L664), [server.go:2102-2111](https://github.com/golang/go/blob/go1.27.5/src/net/http/server.go#L2102-L2111)): before any
+    handler, so with no request id and in no metric. radosgw answers 400 to both, as run:
     beast refuses a version other than 1.0 and 1.1 ([basic_parser.ipp:321-325](https://github.com/boostorg/beast/blob/boost-1.82.0/include/boost/beast/http/impl/basic_parser.ipp#L321-L325), [basic_parser.ipp:253-257](https://github.com/boostorg/beast/blob/boost-1.87.0/include/boost/beast/http/impl/basic_parser.ipp#L253-L257))
     and a second chunked Transfer-Encoding ([basic_parser.ipp:863-868](https://github.com/boostorg/beast/blob/boost-1.82.0/include/boost/beast/http/impl/basic_parser.ipp#L863-L868), [basic_parser.ipp:769-774](https://github.com/boostorg/beast/blob/boost-1.87.0/include/boost/beast/http/impl/basic_parser.ipp#L769-L774)), and
     radosgw answers what beast cannot parse with an empty 400
@@ -1616,19 +1624,23 @@ Found by the frontend sweep of 2026-11-28 (F2, F3, and its list of differences t
   - The sweep lists three more that it does not class as defects, and that
     `docs/differences.md` does not record either:
     - a Transfer-Encoding other than one `chunked`, such as `gzip`, `identity` or
-      `gzip, chunked`, is 501, where beast reports no error for it ([basic_parser.ipp:877-890](https://github.com/boostorg/beast/blob/boost-1.82.0/include/boost/beast/http/impl/basic_parser.ipp#L877-L890),
-      [basic_parser.ipp:783-796](https://github.com/boostorg/beast/blob/boost-1.87.0/include/boost/beast/http/impl/basic_parser.ipp#L783-L796));
-    - a version 1.x other than 1.0 and 1.1 is served ([server.go:1129-1132](https://github.com/golang/go/blob/go1.27.3/src/net/http/server.go#L1129-L1132)),
-      where beast refuses it;
-    - bare LF line endings and a folded header line are served, which the sweep did not compare
-      with beast.
+      `gzip, chunked`, is 501, where beast reports no error for it and radosgw serves the request ([basic_parser.ipp:877-890](https://github.com/boostorg/beast/blob/boost-1.82.0/include/boost/beast/http/impl/basic_parser.ipp#L877-L890),
+      [basic_parser.ipp:783-796](https://github.com/boostorg/beast/blob/boost-1.87.0/include/boost/beast/http/impl/basic_parser.ipp#L783-L796)); unless
+      `chunked` stands once, and last, it takes the body for the next request, a defect the registry
+      now records;
+    - a version 1.x other than 1.0 and 1.1 is served ([server.go:1125-1128](https://github.com/golang/go/blob/go1.27.5/src/net/http/server.go#L1125-L1128)),
+      where beast refuses it, as it does the `PRI * HTTP/2.0` that net/http hands to the router;
+    - bare LF line endings are served, where radosgw answers 400, or waits for the rest of the
+      header when only the blank line ends so. A folded header line is served by both alike, but
+      for what `docs/differences.md` records already ("A header value sent on more than one
+      line"), so it is no difference.
 - **Decision:** each is recorded and pinned by a spec, and none is changed. Reasons:
   - net/http writes the 505 and the 501 itself, with no hook before them;
   - the Pragma rewrite leaves no trace. The header map of a request that sent
     `Pragma: no-cache` alone is the map of one that sent both headers, so a handler that
     dropped the Cache-Control would drop it from a client that sent it;
   - undoing any of them takes a reader in front of net/http, which `docs/differences.md`,
-    "Expectations other than 100-continue", declines for the 417 (`docs/differences.md:3524-3528`),
+    "Expectations other than 100-continue", declines for the 417,
     for a reason that holds for these too;
   - a spec makes a Go release that changes one of these answers fail, where today it would
     pass unseen.
@@ -1637,22 +1649,23 @@ Found by the frontend sweep of 2026-11-28 (F2, F3, and its list of differences t
      `chunked`": what is stored, by which ops, and what radosgw stores;
   2. the 505 and the 501 in "Header limit and malformed requests", beside the 431;
   3. the 501 for another transfer coding, and the other 1.x versions that are served;
-  4. bare LF line endings and folded header lines, once the task has read what beast does with
-     each at Boost 1.82.0 and 1.87.0. One that beast serves too is no difference and is not
-     recorded.
+  4. bare LF line endings.
 - **Seams:** none.
-- **Specs:** the gateway ones on both releases:
+- **Specs:** those of the stored attr on both releases, against both gateways:
   - PutObject with `Pragma: no-cache` alone: the HEAD carries `Cache-Control: no-cache`, the
     difference, pinned; with both headers; with Pragma and another Cache-Control; with neither;
   - CopyObject under `x-amz-metadata-directive: REPLACE`, and CreateMultipartUpload through to
-    the completed object: the same, so that what was read is run;
-  - a request line naming `HTTP/2.0`, `HTTP/3.0` and `HTTP/0.9`: 505; `HTTP/1.2`: served;
+    the completed object: the same, so that what was read is run; and a part's own attr;
+  - a request line naming `HTTP/2.0`, `HTTP/3.0` and `HTTP/0.9`: 505; `HTTP/1.2` and
+    `PRI * HTTP/2.0`: served;
   - `Transfer-Encoding: chunked` as two fields, and `gzip`, `identity` and `gzip, chunked`: 501;
-  - bare LF line endings and a folded header line: served.
+  - bare LF line endings: served. A folded line has its specs
+    (`internal/frontend/headerend_test.go`).
 - **s3-tests (PP-19):** none: nothing is fixed, and a test of any of these would assert a
   difference from radosgw.
-- **Exclusions and registry:** `docs/differences.md`, as Behaviour lists. No registry entry:
-  radosgw is not at fault.
+- **Exclusions and registry:** `docs/differences.md`, as Behaviour lists. One registry
+  entry, "radosgw reads the body of a request as the next request unless its
+  Transfer-Encoding holds chunked once, and last"; the rest is no fault of radosgw's.
 - **Depends on:** nothing. **PR:** one. **Brief:** about 20 lines.
 
 ### Task F33: s3, op and authz, a value radosgw compares in ASCII folds ASCII letters alone
@@ -3850,6 +3863,202 @@ answers 501 NotImplemented, and radosgw has no such error: it answers 200 with a
   answer as its own, and its line on the dashboard's replication tab is checked again. Announce it to rgw-rs.
 - **Depends on:** nothing. **PR:** one. **Brief:** about 15 lines.
 
+### Task F81: frontend, a connection ends with a chunked body that ends in a trailer or an error
+
+Found on 2026-12-24 by F32's runs of malformed chunked bodies, and run on Go 1.27.3 and 1.27.5
+alike. It goes ahead of other new work. F32's review ran a prototype of the rule in the frontend and
+found the timeout of 0 and the drain below.
+
+- **Layer:** frontend. **Cluster:** for the specs through the S3 handler.
+- **Files:** the handler's wrapper and its body (`internal/frontend/deadline.go`), the connection's
+  wrapper (`internal/frontend/framing.go`), the server's hooks (`internal/frontend/server.go`), their
+  specs; one cluster spec in `internal/s3`; `docs/differences.md`.
+- **Security boundary:** the frontend, and where a request ends on its connection. Adversarial
+  review (PP-14).
+- **Why,** mechanism only:
+  - When net/http refuses the trailer of a chunked body, rgw-go keeps the connection and serves what
+    stands behind the refused line as the next request. Run: a GET behind a trailer line without a
+    colon, and one that is itself a trailer section too long for net/http, each reached a handler and
+    was answered. A proxy that takes those bytes for a trailer never saw that request.
+  - It happens when the handler reads the body to its error. net/http then marks the body closed
+    without its end ([transfer.go:866-879](https://github.com/golang/go/blob/go1.27.5/src/net/http/transfer.go#L866-L879)).
+    In the plain case `writeHeader` sees that and ends the connection
+    ([server.go:1456-1464](https://github.com/golang/go/blob/go1.27.5/src/net/http/server.go#L1456-L1464)).
+    `EnableFullDuplex` (`internal/frontend/deadline.go:47`) skips that block, and the close that
+    follows returns early on a closed body
+    ([transfer.go:1003-1011](https://github.com/golang/go/blob/go1.27.5/src/net/http/transfer.go#L1003-L1011)),
+    so nothing ends the connection. A plain net/http server closes it.
+  - Go knows it: [golang/go#81143](https://github.com/golang/go/issues/81143), which it classes as
+    hardening, fixed on its master by [CL 822644](https://go.dev/cl/822644) on 2026-08-28. Go 1.27.5
+    does not have the fix, by the runs.
+  - net/http, plain or not, takes for valid a trailer line, or the end of the trailer, with a bare LF,
+    and a name with a space in it. The bytes behind are then an ordinary next request to it, and may
+    be part of the trailer to a stricter reader.
+- **Decision:** the connection ends after a request whose chunked body ended in an error, or in
+  anything but the CRLF of an empty trailer section. Reason: what two readers may place differently is
+  where the request ends, and a closed connection carries no next request, which is F31's reason too.
+  It needs no parsing of ours. Rejected:
+  - judging the trailer's lines, which is a second parser whose reading could differ from net/http's;
+  - leaving full duplex off, which brings back what it is there for (below);
+  - waiting for Go's fix, which covers the refused trailer and the bare LF and not the name.
+- **What shows it.** Run as a prototype outside the product, over a handler that reads all, part and
+  none of the body:
+  - `Trailer` of net/http's own request is not nil once its body has ended in anything but that CRLF.
+    It must be compared with nil and not by its length: a bare LF alone gives an empty map.
+  - The wrapper serves a copy of the request, whose `Trailer` stays nil, so it is the original that
+    is read.
+  - A refused trailer leaves `Trailer` nil. The body's read then returned an error that is not
+    `io.EOF`, which the wrapper sees.
+  - A body the handler left unread is read by net/http after the handler has returned, so `Trailer` is
+    known only once net/http is done with the request. The prototype judged it when the connection
+    became idle (`http.StateIdle`). An error in that read ends the connection today.
+  - It is judged where a read of the body returns, and once more when the request is done, and never
+    where the answer is written: a handler may read in one goroutine and write in another.
+  - A request that announces a trailer in its header and sends none has a `Trailer` as well, and its
+    connection ends needlessly. Accepted.
+- **Behaviour:**
+  1. After such a request no byte behind its body reaches a handler or is answered, net/http's own
+     `400 Bad Request` included, whatever the answer was and whether or not it was already written.
+     Closing the connection is not enough: net/http may hold the next request in its buffer, and runs
+     its handler on a closed connection.
+  2. The rule holds whatever the timeouts are. With `request_timeout_ms=0`, which the frontend accepts,
+     the wrapper returns before it wraps the body (`internal/frontend/deadline.go:48`), and in the
+     review's prototype hidden requests still ran. So the body is wrapped always, and the timeout
+     decides only whether a deadline is armed.
+  3. The answer itself is delivered whole, as F31's is, and a drain does not change that.
+  4. When the body's end is known before the answer's header is written, the answer carries
+     `Connection: close`. Otherwise the connection ends without it.
+  5. A chunked body that ends in the CRLF of an empty trailer section keeps its connection, a request
+     pipelined behind it included. So does every other request that keeps it today.
+- **Seam: the close and a drain.** F31's close waits for the client to take the answer, and rests on
+  no connection that ended being idle (`framing.close`, its comment). One judged at `http.StateIdle`
+  is: net/http stores the state before it runs the hook
+  ([server.go:1889-1908](https://github.com/golang/go/blob/go1.27.5/src/net/http/server.go#L1889-L1908)).
+  `Shutdown` closes idle connections under the server's lock, and a second Close cuts the first one's
+  wait. The review's prototype lost the end of an answer so: 3.2 of 6.3 MB arrived behind a valid
+  trailer, where behind F31's two framings all of it did.
+  - What must hold: only the connection's own goroutine waits, never one that holds the server's lock,
+    and no Close of `Shutdown`'s cuts that wait. `Close`, when the drain expires, still does.
+  - A way out, seen and not run: a connection counts as being judged from its handler's return, before
+    it can be idle. A Close from elsewhere is then noted and left to the connection's goroutine, which
+    judges, waits and closes. `Serve` returns only when those goroutines have, so the wait stays inside
+    F31's bounds. The task checks that a drain that ends early does not stop the wait
+    (`linger.stopped`).
+- **The other listeners.** The admin API is served by this frontend, so the rule covers it. The metrics
+  listener (`internal/cli/serve.go`) is a plain net/http server without full duplex: it ends the
+  connection after a refused trailer, and serves what stands behind one that net/http takes, a bare LF
+  or a name with a space among them. It serves metrics and pprof, and no S3 or admin request, so the
+  rule leaves it out, and `docs/differences.md` says so.
+- **What full duplex buys, and what goes with it:**
+  - It has the answer sent before net/http reads what the handler left of the body, as beast does.
+    Without it that read comes first, and a client that sends slowly holds its answer back.
+  - The block it skips does two things more. It refuses to drain more than 256 KiB, which
+    `finishRequest` still does: with 300 KB unread the connection ends in both. And it puts
+    `Connection: close` in that answer, which rgw-go's lacks. The task adds it where the handler has
+    returned before the header is written, or records the difference.
+  - `Expect: 100-continue` with the body unread, and HTTP/1.0 with and without keep-alive, were run and
+    end or keep the connection as plain net/http does. An HTTP/1.0 request with a Transfer-Encoding
+    ends it here and not in plain net/http: that is F31's rule.
+- **Cost:** a client that sends HTTP trailers opens a connection for each such request. The SDKs'
+  checksum trailers are not HTTP trailers: they stand in the aws-chunked body, before the end of the
+  HTTP body
+  ([httpchecksum.py:225](https://github.com/boto/botocore/blob/1.40.0/botocore/httpchecksum.py#L225);
+  aws-sdk-go-v2 writes them in its body's reader too). By reading: the task runs botocore's upload with
+  a checksum trailer and `Transfer-Encoding: chunked`, and sees its connection kept.
+- **When Go's fix arrives** the rule stays, for the name and for a trailer that Go takes and another
+  reader does not. A Go bump reruns the specs; nothing is removed for it.
+- **Specs,** over raw TCP. The hidden request's path is one that nothing else asks for.
+  - On the frontend with a handler that reads all, part and none of the body, on a plain and a TLS
+    listener: behind a line without a colon, a trailer section over 4 KiB that is itself the request, a
+    bare LF for the whole trailer, a bare LF in a trailer line, a name with a space, a valid trailer and
+    a chunk error, the hidden request's handler never runs, and after the answer come no bytes but the
+    end of the connection.
+  - All of those with a request timeout of 0 too.
+  - A drain that begins while the client has read half of an answer of several MiB behind a valid
+    trailer: the whole answer arrives, on a plain and a TLS listener, and `Serve` returns.
+  - Through the S3 handler, on a cluster, on both releases: a PutObject, which streams its body, and a
+    PutBucketPolicy, which buffers it, each with a hidden DELETE of an object that is there afterwards.
+  - Kept: a well-formed chunked upload, two on one connection, one pipelined behind another, and an
+    aws-chunked upload with a checksum trailer.
+  - Deliberate breaks: the refused trailer not judged; `Trailer` judged by its length; the copy's
+    `Trailer` judged; `Trailer` judged only when the handler returns; the connection closed without
+    the next handler being stopped; the body not wrapped at a timeout of 0; `Shutdown`'s Close cutting
+    the wait; `Connection: close` alone, set after the answer was written.
+- **s3-tests (PP-19):** none: its client cannot send a malformed trailer.
+- **Registry:** `docs/differences.md`: the connection ends after an HTTP trailer, where radosgw keeps
+  it after a valid one if the task's run shows that. `docs/exclusions.md`: nothing. Announce it to
+  rgw-rs.
+- **Depends on:** nothing. **PR:** one.
+
+### Task F82: op, a client's malformed chunked body is a 4xx
+
+Found on 2026-12-24 by the same runs, on both releases beside radosgw.
+
+- **Layer:** s3, op, driver, admin. **Cluster:** yes.
+- **Files:** where the S3 and the admin handler take the request's body; the mappers of its errors
+  (`readWholeParam` and `readChunkedParam` in `internal/op/parambody.go`, `readBodyUpTo` in
+  `internal/s3/bucket.go`, `readMetadataBody` in `internal/admin/metadata.go`, `bodyErr` in
+  `internal/driver/stripe.go`); their specs; `docs/differences.md`.
+- **Security boundary:** yes: it is what an untrusted client's body reaches. Adversarial review.
+- **Why.** Each mapper knows only `io.ErrUnexpectedEOF`, a body cut short. Any other error of
+  net/http's chunked reader passes up unmapped and is answered 500 InternalError, which counts as a
+  failure of the server's, and which SDKs retry. A PutObject and a PutBucketPolicy were run with each:
+
+  | The body | rgw-go | radosgw, both releases but where said |
+  |---|---|---|
+  | a bare LF behind a chunk size; the size `0x4` | 500 | 400 InvalidArgument |
+  | a size that is no hex number, is empty, is `-1` or is over 64 bits | 500 | 500 UnknownError |
+  | chunk data without its CRLF; a CR inside a chunk line | 500 | 500 UnknownError |
+  | a bare LF behind the last chunk's size | 500 | 400 InvalidArgument on v20.2.4; no answer in 4 s on v19.2.7 |
+  | a size of 17 digits with leading zeros; an extension of 5000 bytes; 20 of 1000 bytes | 500 | read as a valid body |
+  | a trailer line without a colon | 500 | 409 BucketAlreadyExists |
+  | a trailer name with a space | stored, 200 | 409 BucketAlreadyExists |
+  | a trailer line ended by a bare LF, then a stall | 500 at the timeout | 500 UnknownError on v20.2.4; no answer in 4 s on v19.2.7 |
+  | a body cut off inside or behind a chunk | 400 RequestTimeout | 404 NoSuchKey |
+
+  No failed write stored an object, or left one in the data pool, 9 MiB bodies included. The two rows
+  that differ by release may differ by how the bytes arrived; the task runs them again.
+- **Decision:** 400 InvalidArgument for every one that is 500 today. radosgw's answers are no model:
+  they are Boost error codes read as errnos (`docs/ceph-upstream-bugs.md`, "radosgw's beast frontend
+  passes Boost error codes off as errno"). Amazon S3 documents no error for a malformed chunked
+  Transfer-Encoding, and what it answers was not run. Of the codes it documents
+  ([Error responses](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Error.html)),
+  InvalidArgument is general and 400, and it is what rgw-go answers a malformed aws-chunked body
+  (`internal/auth/chunked.go`) and radosgw the first row. Rejected: IncompleteBody, which S3 defines by
+  the Content-Length; RequestTimeout, which SDKs retry, and the same bytes fail again.
+- **Behaviour:**
+  1. An error of the request's own body that is net/http's verdict on its framing is 400
+     InvalidArgument, on every route that reads a body: streamed, buffered, a form and the admin API.
+  2. The error is told apart where the body is taken, before any other reader wraps it, and not by its
+     text: net/http's errors have no type. A store's failure never passes there, stays 5xx, and is
+     never relabelled, one that wraps the same text included.
+  3. As today: a body cut short is 400 RequestTimeout; a read that times out ends the connection
+     without an answer; a canceled request and a failed connection keep their errors; the verdicts of
+     the reader that checks signatures and checksums pass through. `http.ErrBodyReadAfterClose` is our
+     own fault and stays 5xx.
+  4. The same holds inside the trailer. There net/http hides all three: a timeout, a cut and a failed
+     connection come back as the untyped errors of a malformed trailer
+     ([transfer.go:930-961](https://github.com/golang/go/blob/go1.27.5/src/net/http/transfer.go#L930-L961)),
+     so today the first is a 500 at the timeout, and by 1 it would be a 400. The body's error does not
+     tell them apart, but the connection does: its wrapper sees every read (`framingConn.Read`). So when
+     a read of the connection failed during the read of the body, that failure is the verdict: a timeout
+     ends the connection, an end of the stream is 400 RequestTimeout, and anything else is the failed
+     connection's. Not run. If it cannot be made to hold, 400 InvalidArgument for the three is accepted
+     and recorded.
+  5. Nothing is stored, as today. What the connection does is F81's.
+- **To settle in the task:** the trailer name with a space. rgw-go stores the object, since net/http
+  takes the line for valid; radosgw refuses it. Proposal: keep serving it and record it, since F81 ends
+  the connection and the body itself was whole.
+- **Specs:** on both releases: each row of the table on a PutObject and a PutBucketPolicy, with the
+  answer and nothing stored; one row on an upload's part, a DeleteObjects and an admin metadata PUT; a
+  trailer that stalls, one that is cut off and one whose connection is reset; a store failure during a chunked PutObject stays 5xx. Deliberate breaks: one mapper left out; the
+  mapping put where a store's error passes; a body cut short mapped with the rest; a
+  timeout inside the trailer answered.
+- **s3-tests (PP-19):** none: its client frames its own chunks.
+- **Registry:** `docs/differences.md`: the answers above, and what rgw-go refuses and radosgw stores,
+  the leading zeros and the long extensions, which net/http bounds. `docs/exclusions.md`: nothing.
+- **Depends on:** nothing. **PR:** one.
+
 ### Task F59: driver, a bucket's removal takes the OLH heads its index still names
 
 Found by V42's adversarial review on 2026-12-22, on the emulator on both releases. V42 keeps the OLH of a
@@ -3944,6 +4153,8 @@ key whose last version, the null one, a DELETE removed on a bucket never version
 | late sweep, once T-12's wrapper is on main | F78 | T-12's wrapper of the Ceph client |
 | late sweep, after the other fixes | F79 | WP-56 merged; T-12's fixture |
 | any time | F80 | nothing |
+| ahead of other new work | F81 | nothing |
+| after F81 | F82 | nothing |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -3981,6 +4192,8 @@ review.
 F78 was numbered the same day from T-12's work on the op's specs, and gets adversarial review.
 F79 was numbered the same day from WP-56's review, and gets adversarial review.
 F80 was numbered the same day from the search for what only multisite uses.
+F81 and F82 were numbered the same day from F32's runs of malformed chunked bodies, and get adversarial
+review.
 F59 was numbered on 2026-12-22 from V42's, and gets adversarial review.
 
 ## Defects

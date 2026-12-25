@@ -679,6 +679,7 @@ its checks against the source at a named tag.
 | [radosgw lets a suspended user upload through a browser form](#radosgw-lets-a-suspended-user-upload-through-a-browser-form) | [#83784](https://tracker.ceph.com/issues/83784) | [ceph/ceph#74591](https://github.com/ceph/ceph/pull/74591) | ✓ |
 | [radosgw judges a POST object without the bucket's tags](#radosgw-judges-a-post-object-without-the-buckets-tags) | [#82944](https://tracker.ceph.com/issues/82944), [#84123](https://tracker.ceph.com/issues/84123) and [#83411](https://tracker.ceph.com/issues/83411) are related | none | ✓ |
 | [radosgw matches a bucket policy's patterns however long that takes](#radosgw-matches-a-bucket-policys-patterns-however-long-that-takes) | none | none | ✓ |
+| [radosgw reads the body of a request as the next request unless its Transfer-Encoding holds chunked once, and last](#radosgw-reads-the-body-of-a-request-as-the-next-request-unless-its-transfer-encoding-holds-chunked-once-and-last) | none | [boostorg/beast#3098](https://github.com/boostorg/beast/pull/3098), [boostorg/beast#3100](https://github.com/boostorg/beast/pull/3100) |  |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -44561,3 +44562,58 @@ Every new entry adds its row to this table, in document order.
   [13bf60bce51](https://github.com/ceph/ceph/commit/13bf60bce515484d130d723085e9377a6c1caf6e)
   on 2026-12-09.
 - **Found:** the cluster runs of T-12, 2026-12-25.
+
+## radosgw reads the body of a request as the next request unless its Transfer-Encoding holds chunked once, and last
+
+- **Kind:** defect, in the Boost.Beast parser radosgw builds, possibly
+  security-relevant: request smuggling behind a proxy. A request with a
+  Transfer-Encoding in which `chunked` does not stand once, and last, and with
+  no Content-Length, is served as one without a body, and its connection is
+  kept, so the body's bytes are parsed as the next request. RFC 9112 has a
+  server answer 400 and close the connection when the last coding is not
+  `chunked` (section 6.3), and forbids a sender to apply `chunked` twice
+  (section 6.1). A proxy that
+  passes the header on and frames the body otherwise lets a client place a
+  request on a connection that the proxy shares between clients. Whether a
+  proxy in use does so was not examined.
+- **Evidence:** each pair of links is Boost 1.82.0's, which v19.2.7 builds, then
+  1.87.0's, which v20.2.4 builds.
+  - Beast's `do_field` reports no error for a Transfer-Encoding without
+    `chunked` in it, or with any coding behind the first `chunked`, a second
+    `chunked` too, and notes nothing
+    ([basic_parser.ipp:877-887](https://github.com/boostorg/beast/blob/boost-1.82.0/include/boost/beast/http/impl/basic_parser.ipp#L877-L887),
+    [basic_parser.ipp:783-793](https://github.com/boostorg/beast/blob/boost-1.87.0/include/boost/beast/http/impl/basic_parser.ipp#L783-L793)).
+    `finish_header` then finds neither a length nor chunks, and the request
+    complete
+    ([basic_parser.ipp:485-490](https://github.com/boostorg/beast/blob/boost-1.82.0/include/boost/beast/http/impl/basic_parser.ipp#L485-L490),
+    [basic_parser.ipp:450-455](https://github.com/boostorg/beast/blob/boost-1.87.0/include/boost/beast/http/impl/basic_parser.ipp#L450-L455)).
+  - Reproduced on radosgw v19.2.7 and v20.2.4, on 2026-12-24, over plain TCP
+    connections. An anonymous PUT with a Transfer-Encoding of `gzip`,
+    `identity`, `chunked, gzip`, `chunked, chunked` or no value, whose body was
+    a GET of a public object, was answered 411 MissingContentLength, and then
+    the GET was answered 200 with the object. A GET with the same header and
+    body was answered as without them, and then the inner GET 200. With
+    `gzip, chunked` the body was read by its chunks.
+  - The order of the fields decides beside a Content-Length: the length counts
+    when it comes behind such a Transfer-Encoding, and the request is 400 when
+    it comes before.
+- **Releases:** v19.2.7 and v20.2.4, run. Not run, but built with Boost 1.87.0
+  too: v21.1.2
+  ([BuildBoost.cmake:166](https://github.com/ceph/ceph/blob/v21.1.2/cmake/modules/BuildBoost.cmake#L166))
+  and Ceph at main 8b2bb769019
+  ([BuildBoost.cmake:196](https://github.com/ceph/ceph/blob/8b2bb769019d33788393efd5d11d5b0a7d2b3c2c/cmake/modules/BuildBoost.cmake#L196)).
+- **rgw-go:** unaffected. net/http answers each of these 501 and closes the
+  connection (`docs/differences.md`, "Header limit and malformed requests";
+  `internal/frontend/nethttp_test.go`).
+- **Upstream:** fixed in Boost.Beast on 2026-06-21 by
+  [boostorg/beast#3100](https://github.com/boostorg/beast/pull/3100), which
+  refuses such a request, and
+  [boostorg/beast#3098](https://github.com/boostorg/beast/pull/3098), which
+  refuses a Content-Length beside a Transfer-Encoding in either order; both are
+  in Boost 1.92.0. Ceph takes neither until it moves to that Boost, which
+  [ceph/ceph#72798](https://github.com/ceph/ceph/pull/72798), open, does for the
+  bundled one ([#81854](https://tracker.ceph.com/issues/81854)). Neither names
+  this defect, and the PR leaves the least system Boost at 1.87. A search of the
+  tracker and of ceph/ceph's pull requests on 2026-12-24 found no report of it.
+- **Found:** phase 2 unit F, Task F32, 2026-12-24, by sending radosgw what
+  net/http refuses.
