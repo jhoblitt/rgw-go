@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -292,6 +293,7 @@ var _ = Describe("the slots of a host's radosgw", func() {
 			h := rgwpause.NewHost(dir, 2, port)
 			slow := []string{"sh", "-c", `dir=$1; shift; { cat; i=0; while [ ! -e "$dir/go" ] && [ $((i += 1)) -lt 3000 ]; do sleep 0.02; done; } | "$@"`, "slow", dir}
 			k := take(ctx, h).Start(ctx, slow, []string{"sleep", "600"})
+			runtime.GC() // which takes nothing from a process that lives
 			tmp := filepath.Join(dir, "pid.tmp")
 			Expect(os.WriteFile(tmp, []byte(k.Pid), 0o600)).To(Succeed())
 			Expect(os.Rename(tmp, filepath.Join(dir, "pid"))).To(Succeed())
