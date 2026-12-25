@@ -4549,6 +4549,72 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
 - **Depends on:** nothing. **Not beside:** WP-61, C28 and V26, which change the same files' functions.
   **PR:** one. **Brief:** about 20 lines.
 
+### Task F91: a write that met a finished reshard goes to the new index at once
+
+Found on 2026-12-25 by WP-59's spec of a bucket resharded in a zone that logs data, and numbered here (PP-12).
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `guardReshard` and `blockWhileResharding` (`internal/driver/indexop.go`), their specs;
+  `docs/exclusions.md`.
+- **Security boundary:** yes: the request path. Adversarial review applies (PP-14).
+- **Why:** where the zone has `log_data`, a reshard keeps the old index shards, because the bucket's log is in
+  them
+  ([rgw_reshard.cc:669-677](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_reshard.cc#L669-L677),
+  [rgw_reshard.cc:896-904](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_reshard.cc#L896-L904)).
+  Nothing sets their status back, so they refuse guarded writes until the log's generation is trimmed.
+  rgw-go polls the shard that refused, and reads the bucket again only when that shard is gone or no longer
+  reads as resharding. Neither happens here. The write waits 10 times 45 s and is answered 500 UnknownError,
+  though the reshard is long done.
+- **Who meets it:**
+  - A request that read the bucket before the reshard committed, however much later its index write comes: a
+    PUT whose body arrives slowly, a long CompleteMultipartUpload.
+  - A request that began after it, on a gateway whose cached record is old: its watch missed the notify, or
+    F71's race kept the old record. That lasts until the next notify for the record, or the end of
+    `rgw_cache_expiry_interval`, 900 s by default.
+  - The completion worker, which reads the record through the same cache. The bucket's other refused
+    completions wait behind it.
+
+  Without `log_data` the old shards are removed, and the write moves on at its next read of the status.
+- **What radosgw does,** on both releases: after the first busy status it tries the bucket's reshard lock,
+  and reads the bucket again whether it gets the lock or not
+  ([rgw_rados.cc:8054-8115](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8054-L8115),
+  [rgw_rados.cc:8800-8861](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8800-L8861)).
+  After a finished reshard the lock is free, and it goes to the new shard without a wait. So this is rgw-go's
+  defect alone.
+- **Decision:** the bucket is read again in every round of the wait. rgw-go still takes no reshard lock and
+  clears no flag.
+- **Behaviour:**
+  1. When the shard's status reads as busy, the bucket instance is read past the metadata cache before the
+     pause. When it puts the object on another shard, the call goes there at once, and the count of calls
+     starts over, as after a wait today.
+  2. When it names the same shard, the reshard is under way or was interrupted: the wait, its length and its
+     answer stay as they are. Each round costs one read of the instance more.
+  3. A bucket that is gone answers as `refreshIndexOp` does today.
+  4. The record read is the one the rest of the operation uses, and it replaces the cached one.
+  5. A write that no shard refuses sends no op more than today.
+- **Not in it:** a read has no guard, so one with an old record reads the old index, as radosgw's does. A
+  radosgw whose cached record is old can clear the old shards' refusal (the registry, "radosgw with an old
+  cached bucket record reopens the index a reshard left behind"); a write with an old record then goes to
+  the old index, and rgw-go cannot tell.
+- **Seams:** none new.
+- **Specs,** on a cluster of each release, in a zone with `log_data`, the reshard by `radosgw-admin`:
+  - A PUT, a versioned PUT, a DELETE and a CompleteMultipartUpload held before their index write while the
+    bucket is resharded: each succeeds without a pause, and the new index lists what it wrote.
+  - The same PUT begun after the reshard on a gateway that still has the old record cached.
+  - A completion the old shard refused, sent again by the worker from an old cached record.
+  - A reshard under way, committed during the pause: the write goes on after that pause.
+  - An interrupted reshard: the reads of the status, the pauses and the 500 as today.
+  - A zone without `log_data`, and the ops of a write no reshard touches: as today.
+
+  Deliberate breaks: the read taken from the cache; the read made only once the rounds are used up; the pause
+  before the read; the count not started over.
+- **s3-tests (PP-19):** none: no S3 request reshards a bucket.
+- **Exclusions and registry:** `docs/exclusions.md`, "Dynamic resharding worker": the passage that says
+  rgw-go polls the shard that refused until it is gone changes. What stays excluded is the lock and the
+  clearing of the flag.
+- **Depends on:** nothing. F71 makes an old cached record rarer and replaces no part of this. **Not
+  beside:** F79, which changes the same file. **PR:** one. **Brief:** about 12 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -4593,6 +4659,7 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
 | any time | F80 | nothing |
 | ahead of other new work | F81 | nothing |
 | after F81 | F82 | nothing |
+| late sweep | F91 | nothing left; not beside F79, which changes the same file |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -4633,6 +4700,7 @@ F80 was numbered the same day from the search for what only multisite uses.
 F81 and F82 were numbered the same day from F32's runs of malformed chunked bodies, and get adversarial
 review.
 F59 was numbered on 2026-12-22 from V42's, and gets adversarial review.
+F91 was numbered on 2026-12-25 from WP-59's work, and gets adversarial review.
 
 ## Defects
 
