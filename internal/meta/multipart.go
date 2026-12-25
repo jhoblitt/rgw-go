@@ -1,7 +1,6 @@
 package meta
 
 import (
-	"encoding/binary"
 	"fmt"
 	"strconv"
 	"strings"
@@ -127,7 +126,7 @@ type UploadPartInfo struct {
 	PastPrefixes []string
 	// Cksum is Tentacle's std::optional<rgw::cksum::Cksum>, carried as
 	// encoded: nil when absent, else the presence byte 1 and the checksum's
-	// own ENCODE_START frame, as cksum.Cksum encodes it.
+	// own ENCODE_START frame, version 2, as cksum.Cksum encodes it.
 	Cksum []byte
 }
 
@@ -190,18 +189,34 @@ func DecodeUploadPartInfo(d *denc.Decoder) UploadPartInfo {
 }
 
 // decodeCksum reads a present rgw::cksum::Cksum as Cksum::decode does,
-// DECODE_START(2), and returns it as UploadPartInfo.Cksum carries it.
+// DECODE_START(2) with the flags 0 before version 2, and returns it as
+// UploadPartInfo.Cksum carries it: the version 2 record Cksum::encode writes
+// whatever version it read
+// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cksum.h#L258-L281 at v20.2.4).
+// The type and the digest's size are kept unchecked, for cksum.DecodeCksum to
+// refuse where the checksum is used.
 func decodeCksum(d *denc.Decoder) []byte {
 	h := d.BeginStruct(2)
-	body := d.RestOfStruct(h)
+	typ := d.U16()
+	size := d.U16()
+	digest := d.Raw(int(size))
+	var flags uint16
+	if h.Version >= 2 {
+		flags = d.U16()
+	}
 	d.EndStruct(h)
 	if d.Err() != nil {
 		return nil
 	}
-	out := make([]byte, 0, 7+len(body))
-	out = append(out, 1, h.Version, h.Compat)
-	out = binary.LittleEndian.AppendUint32(out, uint32(len(body))) //nolint:gosec // the body came from a u32 length
-	return append(out, body...)
+	e := denc.NewEncoder()
+	e.Bool(true)
+	f := e.BeginStruct(2, 1)
+	e.U16(typ)
+	e.U16(size)
+	e.Raw(digest)
+	e.U16(flags)
+	e.EndStruct(f)
+	return e.Bytes()
 }
 
 // MultipartUploadInfo is multipart_upload_info

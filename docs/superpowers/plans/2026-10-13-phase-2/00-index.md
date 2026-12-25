@@ -2516,6 +2516,7 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
    - F78, numbered on 2026-12-24 from T-12's work on the op's specs, waits for nothing, and goes before other new work. Until it lands an S3 DeleteBucket that parts of an upload overtake 15 times answers 204 and leaves the bucket.
    - F79, numbered on 2026-12-24 from WP-56's review and widened by the owner the same day, waits for nothing. It removes what only multisite uses, so it goes after other fixes.
    - F80, numbered on 2026-12-24, waits for nothing. Until it lands the Ceph dashboard, by reading, fails to show any bucket served by rgw-go.
+   - F83, numbered on 2026-12-25 from F38's audit, waits for nothing and is low priority: nothing is known to store the record it is about.
    - S29, numbered on 2026-12-22 from S20's review, waits for S20 and V42.
    - S30, numbered on 2026-12-22 from S22's measurements, waits for S22.
    - S31, numbered on 2026-12-22 from S27's review, waits for S27.
@@ -2555,7 +2556,7 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
    - F85 to F89, C29 and WP-62 wait for nothing, and S42 for S24. They go ahead of nothing.
    - F91, numbered on 2026-12-25 from WP-59's work, waits for nothing, not beside F79. Until it lands a write that read its bucket before a reshard, in a zone that logs data, waits 450 s and is answered 500.
    - S43 and S44 do not start before the owner's answer to the question each names. Each decides whom a bucket's policy lets in.
-   - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix.
+   - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix. It is done: it fixed a part checksum kept at the version it was read at, and recorded a sync policy's user, kept the same way, in `docs/differences.md`.
 3. **The hot-file rule** (PP-5, settled after the whole-plan review). Where two tasks only add a field, a helper or one call line to a shared file, no order is fixed: whichever lands first, the later rebases. A fixed order stays only where two tasks change the same function body: WP-6, V11 and BC-26 on the write-path op files, and V7b and WP-9 on `mp_complete.go`.
 4. **The cross-unit dependencies,** stated in each unit's Seams:
    - L and C consume V's versioned delete and delete-marker writers.
