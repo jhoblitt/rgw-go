@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -29,6 +31,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
+	"github.com/jhoblitt/rgw-go/internal/testutil/rgwpause"
 )
 
 // opCounts is the RADOS ops a request sent to its key's index shard and to the
@@ -1129,6 +1132,47 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
+		// Between the pass's settling of a record and its removal of it another
+		// removal stops and another write gives way to that, which the record then
+		// names: the pass leaves it for the next one.
+		DescribeTable("keeps a record that a write has renewed since the pass settled it",
+			func(ctx SpecContext, r denc.Release, listed bool) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				s.SetRandForTest(uniqueRand())
+				if listed {
+					mustNullPut(ctx, "tag-old", "old")
+				}
+				stoppedRemoval(ctx, "go-stopped")
+				overPut(ctx, "tag-first")
+				aged()
+				removes := cephtap.Step(func(x *radosclient.OmapRmKeysStep) bool {
+					return slices.Contains(x.Keys, driver.UnlistedKeyForTest(version("")))
+				})
+				before(removes, func() {
+					stoppedRemoval(ctx, "go-later")
+					overPut(ctx, "tag-later")
+				})
+				_, err := pass(ctx)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(records(ctx)).To(HaveKey("go-later"), "the later write's record")
+				Expect(pendingDels()).To(Equal([]string{"go-later"}))
+				aged()
+				_, err = pass(ctx)
+				Expect(err).NotTo(HaveOccurred())
+				settle(s)
+				Expect(records(ctx)).To(BeEmpty())
+				Expect(pendingDels()).To(BeEmpty())
+				Expect(string(nullData())).To(Equal("data-tag-later"))
+				sound(ctx)
+			},
+			Entry("of a version it listed, on Squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("of a version it listed, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("of a version that was listed all along, on Squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("of a version that was listed all along, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
+		)
+
 		// stalled parks a live delete of the null version after its prepare,
 		// having read the head of the write that gave way to it: nothing but
 		// the reader refuses that remover.
@@ -1682,6 +1726,38 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 			GinkgoHelper()
 			Expect(s.UnlinkObjInstanceForTest(ctx, rec, version(""), driver.OLHUnlink{NullVersion: true, SkipUpdate: true})).To(Succeed())
 		}
+		// theirDelete is a DELETE of the null version by a radosgw on the spec's
+		// site.
+		type theirDelete struct {
+			gw     *rgwpause.Gateway
+			client *s3.Client
+			at     *rgwpause.Hold
+			answer chan error
+		}
+		// theirs starts the radosgw, which reads the bucket's record as rec is now.
+		theirs := func(ctx context.Context) *theirDelete {
+			GinkgoHelper()
+			d := &theirDelete{answer: make(chan error, 1)}
+			d.gw, d.client = startRadosgw(ctx, c, rec)
+			return d
+		}
+		// stopBefore sends the DELETE, or has it go on, and stops it before its
+		// first later request that takes step to the object oid.
+		stopBefore := func(ctx context.Context, d *theirDelete, oid, step string) {
+			GinkgoHelper()
+			next := d.gw.Hold(rgwpause.At{Object: oid, Step: "exec rgw." + step})
+			if d.at != nil {
+				Expect(d.at.Release()).To(Succeed())
+			} else {
+				go func() {
+					_, err := d.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(rec.Info.Bucket.Name), Key: aws.String("k"), VersionId: aws.String(meta.NullInstance)})
+					d.answer <- err
+				}()
+			}
+			_, err := next.Reached(ctx)
+			Expect(err).NotTo(HaveOccurred(), "radosgw's DELETE before its %s", step)
+			d.at = next
+		}
 		// addCompletion matches the index completion of a write's ADD.
 		addCompletion := func(o cephtap.Op) bool {
 			return slices.ContainsFunc(o.Steps(), func(st radosclient.Step) bool {
@@ -1695,6 +1771,11 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 		// the log empty, would answer success with its data listed.
 		DescribeTable("a delete logged while a reader settles the one before is not undone once answered",
 			func(ctx SpecContext, r denc.Release, reader, who, when string) {
+				if who == "radosgw" {
+					// Its DELETE has the hosts' time, and the writes before it an
+					// earlier one.
+					clock.Add(-int64(time.Minute))
+				}
 				open(ctx, r)
 				stoppedDelete(ctx, "first", op.PutParams{})
 				if when != "over a write after the judgement" {
@@ -1703,14 +1784,20 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 				aged()
 				answer := make(chan error, 1)
 				var finish func()
+				var their *theirDelete
+				if who == "radosgw" {
+					their = theirs(ctx)
+					answer = their.answer
+				}
 				logged := func() {
 					if when == "over a write after the judgement" {
 						_, perr := nullPut(ctx, "tag-over", "over", op.PutParams{})
 						Expect(perr).NotTo(HaveOccurred(), "the write is acknowledged")
 					}
 					if who == "radosgw" {
-						logRemoval(ctx)
-						finish = func() { answer <- s.UpdateOLHForTest(ctx, rec, head(ctx, "")) }
+						stopBefore(ctx, their, shard, "bucket_unlink_instance")
+						stopBefore(ctx, their, shard, "bucket_read_olh_log")
+						finish = func() { Expect(their.at.Release()).To(Succeed()) }
 						return
 					}
 					parked, goOn := make(chan struct{}), make(chan struct{})
@@ -1775,6 +1862,52 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 			Entry("over a write after the judgement, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "pass", "rgw-go", "over a write after the judgement"),
 			Entry("beside a purge, on Squid", cephtest.On(denc.Squid), denc.Squid, "purge", "radosgw", ""),
 			Entry("beside a purge, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, "purge", "radosgw", ""),
+		)
+
+		// A radosgw stopped between its removal's prepare and the removal, which
+		// compares nothing of the data it finds there. No fence of the pass keeps
+		// it from the write that the pass has listed since (docs/differences.md, "a
+		// radosgw remover that resumes after a reader canceled its DEL"), and that
+		// one was answered 503. The key takes the next write either way.
+		DescribeTable("lists the write that gave way to a radosgw's DELETE, and loses it to the DELETE alone",
+			func(ctx SpecContext, r denc.Release, late bool) {
+				open(ctx, r)
+				namedPut(ctx, "v1", "one")
+				suspend()
+				s.SetRandForTest(uniqueRand())
+				mustNullPut(ctx, "tag-old", "old")
+				their := theirs(ctx)
+				stopBefore(ctx, their, shard, "bucket_prepare_op")
+				stopBefore(ctx, their, olhOID, "obj_remove")
+				Expect(pendingDels()).To(HaveLen(1))
+				laterPut(ctx, "tag-during")
+				goOn := func() {
+					Expect(their.at.Release()).To(Succeed())
+					Eventually(their.answer).WithTimeout(10*time.Second).Should(Receive(BeNil()), "radosgw's DELETE")
+				}
+				aged()
+				if !late {
+					before(fences, goOn)
+				}
+				n, err := pass(ctx)
+				Expect(err).NotTo(HaveOccurred())
+				if late {
+					Expect(n).To(Equal(1), "the write listed")
+					settledKey(ctx, "data-tag-during")
+					goOn()
+					Expect(headHoldsNullData()).To(BeFalse(), "radosgw's removal took it")
+				} else {
+					Expect(n).To(BeZero())
+					settledKey(ctx, "")
+				}
+				mustNullPut(ctx, "tag-after", "after")
+				settledKey(ctx, "after")
+				Expect(readNull(ctx)).To(Equal("after"))
+			},
+			Entry("before the pass's fence, on Squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("before the pass's fence, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("after the pass, on Squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("after the pass, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 
 		// Each writer of the null version, on a gateway whose clock is hours

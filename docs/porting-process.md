@@ -1370,7 +1370,8 @@ for something it did not cause.
 
 ## PP-74: Three reviews took a number that nothing reads for a check
 
-- **Severity:** Minor. **Status:** closed by T-12's schedules for the families they have, open for V25's.
+- **Severity:** Minor. **Status:** closed by T-12's schedules: V25's invariant over a recorded completion
+  is checked in the family of a stopped removal, and a named version's families are still to move.
 - **Observed:**
   - The V33 family of the schedule harness printed `gc=<n>`, the number of entries on the garbage
     collector's shards, on each schedule's line. Its comment said that it did not say whose tails
@@ -1386,3 +1387,18 @@ for something it did not cause.
   judge that the families use.
 - **Candidate home:** the review brief's questions: for each invariant a review calls covered, the
   check that reads it and the run in which it failed.
+
+## PP-75: A fix was said to be covered by schedules that could not reach it
+
+- **Severity:** Major. **Status:** closed by T-12's family of a stopped removal
+  (`internal/driver/schedule_stopped_integration_test.go`).
+- **Observed:**
+  - V33's fix for a pass that fenced the head of a recorded completion shipped with a family of
+    60,000 schedules cited as its coverage. None of those schedules had a multipart upload or a
+    pass in it, so neither the defect nor the fix ever ran there.
+  - A re-review found it by asking which schedule reaches the changed function, and not whether the
+    family was green.
+- **Cost:** a second fix round without a schedule, and a plan task (T-10) for the family.
+- **Improvement:** a family covers a fix when it is red on the commit before the fix, or under a
+  mutation that takes the fix out. The PR that brings the fix names that run.
+- **Candidate home:** the review brief's questions, beside PP-74's.

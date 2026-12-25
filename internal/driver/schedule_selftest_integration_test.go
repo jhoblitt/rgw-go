@@ -116,6 +116,20 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 		}
 	})
 
+	It("finds nothing wrong in tails whose reference is given back a second time", func() {
+		report := judged(nil, now(func(e *schedEnv, _ *keyState) {
+			share(e)
+			e.copiesOut("away")
+			ctx := context.Background()
+			schedMust("removing the null version", e.remove(ctx, 0, meta.NullInstance))
+			e.requests = append(e.requests, &request{Actor: after("removal", math.MaxInt), removes: true})
+			e.settled()
+			schedMust("collecting the garbage", e.gateways[0].GCProcessForTest(ctx, false))
+			e.queueTails("tag-shared\x00", e.state("v1").versions["v1"].tails...)
+		}))
+		Expect(report.Kinds()).To(BeEmpty(), "%v", report)
+	})
+
 	// The client sends an operation again when a connection breaks, and an OSD
 	// that lost its record of the first carries it out twice (plan task V50).
 	It("finds a head in place whose tails a delete queued between the two landings of the head's write", func() {
@@ -136,8 +150,54 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 			}
 			return e.judge(e.state(), nil)
 		})
-		Expect(report.Kinds()).To(HaveKeyWithValue(tailsQueued, report.Schedules), "%v%v", report, report.Last)
+		Expect(report.Known()).To(HaveKeyWithValue("V50 "+tailsQueued, report.Schedules), "%v%v", report, report.Last)
 	})
+
+	DescribeTable("finds, after a removal that stopped,", func(kinds []string, plant func(e *stopped, d *request)) {
+		report := runSchedules("self-test, stopped", 0, 2, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
+			e := &stopped{schedEnv: l.open(s, 1)}
+			e.suspended()
+			u := e.starts("first", 0)
+			e.settled()
+			d := e.stops(func() *request { return e.completes(0, "C0", u) })
+			plant(e, d)
+			e.ended()
+			out := cephsched.Outcome{}
+			for _, f := range append(e.stuck(), e.passFaults(e.state("v1"))...) {
+				out.Faults = append(out.Faults, f.Fault)
+			}
+			return out
+		})
+		var found []string
+		for kind := range report.Kinds() {
+			found = append(found, kind)
+		}
+		Expect(found).To(ConsistOf(kinds), "%v%v", report, report.Last)
+	},
+		Entry("what no pass has settled, and an upload that nobody ended", []string{removalLeft, recordLeft, uploadStuck}, func(_ *stopped, d *request) {
+			d.Dies = new(0)
+		}),
+		Entry("a pass that takes a later write's data", []string{laterTaken, recordLeft}, func(e *stopped, d *request) {
+			u := e.uploads[0]
+			e.Until(d.Actor, never)
+			e.Until(e.aborts("A", u).Actor, never)
+			e.Until(e.writes(0, "W", op.PutParams{}).Actor, never)
+			p := e.beside("P", nil, func(ctx context.Context) error { return e.remove(ctx, 0, meta.NullInstance) })
+			p.pass = true
+		}),
+		Entry("a write answered 200 that never landed", []string{neverLanded, recordLeft}, func(e *stopped, d *request) {
+			e.Until(d.Actor, never)
+			e.Until(e.aborts("A", e.uploads[0]).Actor, never)
+			e.joins(&request{stores: e.body("W")}, "W", func(ctx context.Context) error { return e.Wait(ctx, "nothing") })
+		}),
+		Entry("a pass that moves the head a completion has recorded", []string{heldMoved, removalLeft, recordLeft, uploadStuck}, func(e *stopped, d *request) {
+			d.Dies = new(0)
+			e.beside("P", nil, func(ctx context.Context) error {
+				_, err := e.gateways[0].FenceHeadForTest(ctx, e.rec, schedKey(""))
+				return err
+			}).pass = true
+		}),
+	)
 
 	DescribeTable("finds", func(kind string, before func(e *schedEnv), plant func(e *schedEnv, st *keyState) func()) {
 		report := judged(before, plant)
@@ -246,6 +306,14 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 			e.queueTails("tag-shared\x00", e.state("v1").versions[""].tails...)
 			e.takeOff(schedData, e.headOID(""))
 			e.takeOff(schedData, e.headOID("v1"))
+		})),
+		Entry("a copy one of whose tails is gone", copyBroken, nil, now(func(e *schedEnv, st *keyState) {
+			e.copiesOut("away")
+			e.takeOff(schedData, st.versions[""].tails[0].oid)
+		})),
+		Entry("a copy whose reference to shared tails is queued", copyBroken, nil, now(func(e *schedEnv, st *keyState) {
+			e.copiesOut("away")
+			e.queueTails("tag-away\x00", st.versions[""].tails...)
 		})),
 		Entry("a head in place one of whose tails is gone", tailsGone, nil, now(func(e *schedEnv, st *keyState) {
 			e.takeOff(schedData, st.versions[""].tails[0].oid)
@@ -405,6 +473,45 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 			e.sends(schedData, e.headOID(""), rewrite(), "T", func(w *radosclient.WriteOp) { w.SetXattr(tags.Attr, []byte("tagged")) })
 		}, func(e *schedEnv, _ *keyState) { e.takeOff(schedData, e.headOID("v1")) }),
 	)
+
+	It("excuses as V68 no write whose data a replay took by a removal that it had recorded itself", func() {
+		report := runSchedules("self-test of the excuses", 0, 1, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
+			e := l.open(s, 1)
+			e.suspended()
+			e.logRemoval()
+			x := e.gets(0, "X")
+			records := cephtap.Step(func(st *radosclient.SetXattrStep) bool { return st.Name == meta.AttrOLHVer })
+			schedReached(e.Until(x.Actor, cephsched.Sends(cephtap.Writes, records)), "the first replay's record")
+			at := e.lane.site.Place(schedData, "")
+			g := e.joins(&request{}, "G", func(ctx context.Context) error {
+				p, err := e.lane.site.Tap.Pool(ctx, at.Name, at.NS)
+				if err != nil {
+					return err
+				}
+				_, err = e.gateways[0].StatObject(ctx, e.rec, schedKey(""))
+				if err == nil {
+					err = e.Wait(ctx, "the write")
+				}
+				if err == nil {
+					w := radosclient.NewWriteOp()
+					w.Remove()
+					_, err = p.Write(ctx, e.headOID(""), w, radosclient.OpFlagNone)
+				}
+				return errors.Join(err, p.Close())
+			})
+			schedReached(e.Until(g.Actor, func(st cephsched.Step) bool { return st.Wait == "the write" }), "the replay's end")
+			e.Until(x.Actor, never)
+			w := e.writes(0, "W", op.PutParams{})
+			e.Until(w.Actor, never)
+			schedMust("the write", w.Err)
+			e.Until(g.Actor, never)
+			schedMust("the replay", g.Err)
+			e.Rest()
+			return e.judge(e.state("v1"), nil)
+		})
+		Expect(report.Kinds()).To(HaveKeyWithValue(writeLost, 1), "%v%v", report, report.Last)
+		Expect(report.Known()).NotTo(HaveKey("V68 "+writeLost), "%v", report)
+	})
 
 	DescribeTable("finds, of the tags of an object,", func(kind string, plant func(e *schedEnv, w *radosclient.WriteOp)) {
 		report := runSchedules("self-test", 0, 2, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {

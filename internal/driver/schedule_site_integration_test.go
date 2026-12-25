@@ -188,6 +188,14 @@ type schedEnv struct {
 	attrs    map[string][]byte
 	// requests are the schedule's, and what was there before them.
 	requests []*request
+	// unjudged are the kinds of fault that the family leaves out.
+	unjudged []string
+	// uploadIDs are the uploads whose abort queues their parts, though a
+	// request that took the completed head away may have before it. They are
+	// not removed twice.
+	uploadIDs []string
+	// kept are the keys of the other bucket that the schedule copies k to.
+	kept []string
 	// keeps says that the key has the version v1, which nothing here changes.
 	keeps bool
 	// small has every object fit in its head, without a tail.
@@ -223,6 +231,7 @@ func (l *schedLane) open(s *cephsched.Sched, gateways int) *schedEnv {
 
 	kv := maps.Clone(l.conf)
 	kv["rgw_max_chunk_size"], kv["rgw_obj_stripe_size"] = "64", "64"
+	kv["rgw_multipart_min_part_size"] = "1"
 	for i := range gateways {
 		// Its completions are its own in the schedule, not its requests'.
 		ctx := cephsched.Named(context.Background(), fmt.Sprint("gateway", i))
@@ -249,6 +258,11 @@ func (e *schedEnv) write(pool, oid string, w *radosclient.WriteOp) error {
 
 // on matches the operations on an object of the site's.
 func (e *schedEnv) on(pool, oid string) cephtap.Match { return e.lane.site.At(pool, "", oid) }
+
+// metaOID is the meta object of the upload of k of that id.
+func (e *schedEnv) metaOID(id string) string {
+	return e.rec.Info.Bucket.Marker + "__multipart_k." + id + ".meta"
+}
 
 func schedKey(instance string) meta.ObjKey { return meta.ObjKey{Name: "k", Instance: instance} }
 

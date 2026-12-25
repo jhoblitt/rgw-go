@@ -434,6 +434,9 @@ const IndexAwaitCap = indexAwaitCap
 // UnlistedSettle is unlistedSettle for the external specs.
 const UnlistedSettle = unlistedSettle
 
+// AttrMPCompletionTag is attrMPCompletionTag for the external specs.
+const AttrMPCompletionTag = attrMPCompletionTag
+
 // UnlistedOIDForTest is the name of info's unlisted-version object.
 func UnlistedOIDForTest(info *meta.BucketInfo) string { return unlistedOID(info) }
 

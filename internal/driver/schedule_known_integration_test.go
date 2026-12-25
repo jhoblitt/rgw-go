@@ -3,6 +3,7 @@
 package driver_test
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -15,6 +16,7 @@ import (
 
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
@@ -115,7 +117,63 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 		Entry("a DELETE is refused for a transition and answered 204", map[string]int{"V71 " + deleteKept: 1}, func(e *schedEnv) {
 			refusedFor(e, func() *request { return e.transitions(0, "O") })
 		}),
+		Entry("a pass removes the record that a write answered 503 counts on", map[string]int{"V76 " + refusedNotListed: 1}, func(e *schedEnv) {
+			e.suspended()
+			s := &stopped{schedEnv: e}
+			d := s.stops(func() *request { return e.writes(0, "W", op.PutParams{}) })
+			whole(e, e.gets(0, "G")) // carries the removal out
+			aged()
+			p := s.passes("P", false)
+			record := cephtap.Step(func(x *radosclient.OmapSetStep) bool { return x.Values[driver.UnlistedKeyForTest(schedKey(""))] != nil })
+			schedReached(e.Past(p.Actor, cephsched.Sends(cephtap.Writes, record)), "the pass's claim")
+			whole(e, e.writes(0, "X", op.PutParams{}))
+			whole(e, d)
+			e.Until(p.Actor, never)
+		}),
+		Entry("the passes leave a completion answered 503 to its client", map[string]int{"V77 " + refusedNotListed: 1, "V77 " + keyServes: 1, "V77 " + logLeft: 1}, func(e *schedEnv) {
+			e.keyOf("suspended plain")
+			s := &stopped{schedEnv: e}
+			up := s.starts("first", 0)
+			e.settled()
+			c := s.completes(0, "C", up)
+			schedReached(e.Until(c.Actor, cephsched.Sends(cephtap.Writes, e.on(schedData, e.headOID("")))), "the completion's head")
+			d := e.deletesNull(0, "D")
+			schedReached(e.Until(d.Actor, cephsched.Sends(cephtap.Calls("bucket_complete_op"))), "the DELETE's index completion")
+			past(e, c, "bucket_complete_op")
+			// Up to the last look at the entry but one, which still finds the
+			// DELETE's operation pending.
+			for range 8 {
+				schedReached(e.Past(c.Actor, func(st cephsched.Step) bool { return st.Wait == "backoff" }), "the completion's wait")
+			}
+			past(e, c, "bi_get")
+			past(e, c, "bi_get")
+			whole(e, d)
+			whole(e, c)
+		}),
 	)
+
+	It("is known by its steps: a pass makes the OLH anew on the head that a completion has recorded", func() {
+		report := runSchedules("known", 0, 2, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
+			e := &stopped{schedEnv: l.open(s, 2)}
+			e.suspended()
+			e.onlyNull()
+			up := e.starts("first", 0)
+			e.settled()
+			e.stops(func() *request { return e.writes(0, "W", op.PutParams{}) }).Dies = new(0)
+			aged()
+			p := e.passes("P", false)
+			past(e.schedEnv, &request{Actor: p.Actor}, "bucket_complete_op") // the cancel of the removal
+			c := e.completes(1, "C", up)
+			past(e.schedEnv, c, "bucket_clear_olh")
+			past(e.schedEnv, c, "bucket_complete_op")
+			c.Dies = new(0)
+			e.Until(p.Actor, never)
+			e.ended()
+			return e.settles("oPC")
+		})
+		Expect(report.Kinds()).To(BeEmpty(), "%v", report)
+		Expect(report.Known()).To(Equal(map[string]int{"WP-60 " + heldMoved: 2, "WP-60 " + uploadStuck: 2}), "%v", report)
+	})
 })
 
 // defect is one that the schedules still meet, with the open task of
@@ -136,6 +194,7 @@ var knownDefects = []defect{
 	{"V46", []string{listedNoData, olhMissing, keyServes, servedOther}, (*schedEnv).linkedOverNothing},
 	{"V46", []string{wrongAnswer}, (*schedEnv).refusedForDelete},
 	{"V48", []string{tailsLeft}, (*schedEnv).partOfLoser},
+	{"V50", []string{tailsQueued, tailsGone, unreadable, copyBroken}, (*schedEnv).landedTwice},
 	{"V52", []string{strayHead, listedNoData, unreadable, servedOther, keyServes, olhMissing}, (*schedEnv).wroteEmptyHead},
 	{"V52", []string{keyServes, servedOther}, (*schedEnv).servedEmptyHead},
 	{"V52", []string{logLeft}, (*schedEnv).wroteOverRefusedClear},
@@ -144,9 +203,13 @@ var knownDefects = []defect{
 	{"V69", []string{tailsLeft}, (*schedEnv).landedOnUnread},
 	{"V70", []string{tailsLeft}, (*schedEnv).clearedWithData},
 	{"V70", []string{entryStuck}, (*schedEnv).clearedBeforeEntry},
+	{"V70", []string{stats}, (*schedEnv).clearedBeforeCount},
 	{"V71", []string{deleteKept}, (*schedEnv).refusedForRewrite},
+	{"V76", []string{refusedNotListed}, (*schedEnv).recordRemovedLate},
+	{"V77", []string{refusedNotListed, keyServes, logLeft}, (*schedEnv).heldForUpload},
+	{"WP-60", []string{heldMoved, uploadStuck}, (*schedEnv).olhOverCompletion},
 	{"V60", []string{entryOther}, (*schedEnv).entryWentBackAwaited},
-	{"V64", []string{entryOther}, (*schedEnv).entryWentBackInOne},
+	{"V64", []string{entryOther, listedNoData, storedNotListed, storedNoEntry}, (*schedEnv).entryWentBackInOne},
 	// The class's own, which writes that two gateways send cannot avoid:
 	// https://tracker.ceph.com/issues/80894.
 	{"#80894", wentBackKinds, (*schedEnv).entryWentBackInTwo},
@@ -468,24 +531,32 @@ func (e *schedEnv) refusedForRewrite(f *found) bool {
 }
 
 // removedAgain: a replay carried out on the write's data a removal that the head
-// recorded as carried out before the write landed. It is this defect only where
-// neither of the replay's other guards could have told it: it had met no data
-// there since it read the log, and no other removal was pending in the entry.
-// Or it waited for the removal to leave the log, which nobody had trimmed.
+// it had just read records as carried out. It is this defect only where neither
+// of the replay's other guards could have told it. Either the head had recorded
+// it before the write landed, the replay had met no data there since it read the
+// log, and no other removal was pending in the entry. Or it waited for the
+// removal to leave the log, which nobody had trimmed. A replay that recorded the
+// removal itself before it took the data is no such one.
 func (e *schedEnv) removedAgain(f *found) bool {
 	head := e.headSteps()
-	took := tookLast(head, math.MaxInt)
-	if took == nil {
-		return false
-	}
 	landed := 0
 	for i := range head {
 		if head[i].stores && head[i].Who == f.about {
 			landed = head[i].At
 		}
 	}
-	recorded := slices.IndexFunc(head, func(h headStep) bool { return h.records() && h.At < landed })
-	if landed == 0 || landed > took.At || recorded < 0 {
+	i := slices.IndexFunc(head, func(h headStep) bool { return h.takes && h.At > landed })
+	if landed == 0 || i < 0 {
+		return false
+	}
+	took, judged := &head[i], 0
+	for _, st := range e.headReads() {
+		if st.Who == took.Who && st.At < took.At {
+			judged = st.At
+		}
+	}
+	recorded := slices.IndexFunc(head, func(h headStep) bool { return h.records() && h.At < judged })
+	if recorded < 0 {
 		return false
 	}
 	read := 0
@@ -494,10 +565,13 @@ func (e *schedEnv) removedAgain(f *found) bool {
 			read = st.At
 		}
 	}
+	if slices.ContainsFunc(head, func(h headStep) bool { return h.records() && h.Who == took.Who && h.At > read && h.At < took.At }) {
+		return false
+	}
 	if !slices.ContainsFunc(e.calls("bucket_trim_olh_log"), func(st cephsched.Step) bool { return st.At > head[recorded].At && st.At < read }) && read > landed {
 		return true
 	}
-	return read < landed && !e.metData(head, took.Who, read, landed) && !e.removalPending(took)
+	return head[recorded].At < landed && read < landed && !e.metData(head, took.Who, read, landed) && !e.removalPending(took)
 }
 
 // metData reports whether who read null data on the head between the steps.
@@ -545,6 +619,104 @@ func (e *schedEnv) clearedWithData(f *found) bool {
 func (e *schedEnv) clearedBeforeEntry(f *found) bool {
 	head := e.headSteps()
 	return f.about == nullData && slices.ContainsFunc(head, func(h headStep) bool { return h.clears() && !e.noData(head, h.At) })
+}
+
+// clearedBeforeCount: the next write of the key, which found no head after such
+// a clear, took the place of the entry left behind, and the entry is still counted.
+func (e *schedEnv) clearedBeforeCount(f *found) bool {
+	if f.extra != 1 {
+		return false
+	}
+	head := e.headSteps()
+	for i := range head {
+		if head[i].clears() && !e.noData(head, head[i].At) {
+			return slices.ContainsFunc(head[i+1:], func(h headStep) bool { return h.stores })
+		}
+	}
+	return false
+}
+
+// lastStored is the head's last step that stored data or took it, nil unless it
+// stored it.
+func lastStored(head []headStep) *headStep {
+	for i := range slices.Backward(head) {
+		if h := &head[i]; h.stores || h.takes {
+			if h.stores {
+				return h
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+// recordRemovedLate: a write whose data landed after a pass had read the head
+// was answered 503 and recorded nothing, since the pass's record was still
+// there, and the pass then removed that.
+func (e *schedEnv) recordRemovedLate(f *found) bool {
+	w := lastStored(e.headSteps())
+	if f.about != nullData || w == nil || !errors.Is(e.request(w.Who).Err, op.ErrSlowDown) {
+		return false
+	}
+	record := driver.UnlistedKeyForTest(schedKey(""))
+	removed := e.did(func(st cephsched.Step) bool {
+		return st.At > w.At && st.Who != w.Who && slices.ContainsFunc(st.Op.Steps(), func(step radosclient.Step) bool {
+			rm, ok := step.(*radosclient.OmapRmKeysStep)
+			return ok && slices.Contains(rm.Keys, record)
+		})
+	})
+	if len(removed) == 0 {
+		return false
+	}
+	recorded := slices.ContainsFunc(e.did(cephsched.Sends(cephtap.Writes)), func(st cephsched.Step) bool {
+		return st.Who == w.Who && st.At > w.At && slices.ContainsFunc(st.Op.Steps(), func(step radosclient.Step) bool {
+			set, ok := step.(*radosclient.OmapSetStep)
+			return ok && set.Values[record] != nil
+		})
+	})
+	pass := removed[len(removed)-1]
+	read := 0
+	for _, st := range e.headReads() {
+		if st.Who == pass.Who && st.At < pass.At {
+			read = st.At
+		}
+	}
+	return !recorded && read > 0 && read < w.At
+}
+
+// heldForUpload: the null version is of a completion that gave way to a removal
+// and was answered 503. Its upload has its write tag recorded, so that every pass
+// leaves the version, the removal in the log and its own record to the client.
+func (e *schedEnv) heldForUpload(f *found) bool {
+	w := lastStored(e.headSteps())
+	if f.about != nullData || w == nil || !errors.Is(e.request(w.Who).Err, op.ErrSlowDown) {
+		return false
+	}
+	head := e.lane.site.Object(schedData, "", e.headOID(""))
+	if _, recorded := e.gateways[0].UnlistedRemovalsForTest(context.Background(), e.rec, schedKey("")); !recorded || head == nil {
+		return false
+	}
+	return slices.ContainsFunc(e.uploadIDs, func(id string) bool {
+		up := e.lane.site.Object(schedExtra, "", e.metaOID(id))
+		return up != nil && len(up.Xattrs[driver.AttrMPCompletionTag]) > 0 && bytes.Equal(up.Xattrs[driver.AttrMPCompletionTag], head.Xattrs[meta.AttrIDTag])
+	})
+}
+
+// olhOverCompletion: a completion stored its data on a head without an OLH, and
+// a pass that listed it made the OLH there, with another write tag than the one
+// the upload has recorded.
+func (e *schedEnv) olhOverCompletion(f *found) bool {
+	head := e.headSteps()
+	for i := range head {
+		h := &head[i]
+		if h.stores || !slices.Contains(h.sets, meta.AttrIDTag) || !slices.Contains(h.sets, meta.AttrOLHIDTag) {
+			continue
+		}
+		if on := lastStored(head[:i]); on != nil && (f.about == h.Who || f.about == on.Who) {
+			return true
+		}
+	}
+	return false
 }
 
 // wentBack is the completions of the null version's entry of which the class
