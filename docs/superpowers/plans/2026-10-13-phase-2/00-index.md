@@ -689,6 +689,17 @@ merged (PP-12).
 
 ### Task S17: a Deny reads s3:signatureAge, s3:TlsVersion and s3:LocationConstraint
 
+**Checked on 2026-12-25: the fault stands** for all three keys: no code sets them. The Denies that Amazon
+documents on them do not hold, on either gateway, and a client whose presigned URL is too old, or whose TLS is
+too low, is served. POST object is served since BC-33, so (a) fills the form's credentials itself
+(`internal/op/postobject.go`). Start with (a), which closes a Deny that Amazon's own guide gives. (c) needs a
+document parsed before the request is authorized, for a policy that can only be an identity's, and goes last.
+Line numbers below are those of the day the section was written; go by the function's name.
+
+The policy specs need no store. Those that serve or create something run on a cluster of each release, by
+T-12's fixture. **Deliberate breaks:** each key given to an Allow; an age counted in seconds; a date ahead of
+the clock taken as young; a document that does not parse answered before the check.
+
 Found by S14's task review (Important 2), and numbered here before S14 merged (PP-12).
 
 - **Layer:** auth, the S3 handler, op and authz, in one slice per key. **Files:** (a) the auth
@@ -873,6 +884,15 @@ Found by S14's task review (Important 2), and numbered here before S14 merged (P
 
 ### Task S18: a Date Deny reads every W3C time form
 
+**Checked on 2026-12-25: the fault stands.** A Deny over a key held as written still reads its Date values
+through `policy.AsDate` alone (`Condition.EvalFor`, `internal/policy/condition.go`), which ends a time at `Z`.
+So a Deny written with `+00:00` never holds, on either gateway. `amazonAnswer` now serves an Allow too
+(`amazonAllows`, S31); this task changes neither. Line numbers below are those of the day the section was
+written; go by the function's name.
+
+**Deliberate breaks:** the new reading given to an Allow; an undefined answer taken to hold; an offset dropped
+in place of applied.
+
 Found by S14's adversarial review (outside the PR, older than it), and numbered here before S14
 merged (PP-12).
 
@@ -964,13 +984,22 @@ merged (PP-12).
 
 ### Task S19: a write's s3:PutObjectTagging check carries its tags whatever its query holds
 
+**Checked on 2026-12-25: the fault stands** (`opKeys`, `internal/authz/env.go:649`), and any requester can
+bring it by adding `tagging` to the query of a CreateMultipartUpload. A Deny of s3:PutObjectTagging on a
+request tag then does not hold. radosgw makes no such check at all, so rgw-go is never the laxer of the two.
+Its s3:PutObject check carries the tags whatever the query holds. WP-31 is merged, so nothing holds this task
+back. A POST object is told apart by its form already. Line numbers below are those of the day the section was
+written; go by the function's name.
+
+**Deliberate breaks:** the query read again for a write; the tagging op's own check given the header's tags.
+
 Found by the authorization sweep of 2026-11-21 (F-A), on main, and numbered here (PP-12). It
 overlaps public tracker [#82944](https://tracker.ceph.com/issues/82944), which reports the same
 keys missing from radosgw's s3:PutObject check, the gap S13 closed on rgw-go.
 
 - **Layer:** authz and op. **Files:** the policy environment (`opKeys`, `internal/authz/env.go`)
   and the write's check (`verifyACLAndTags`, `internal/op/writeacltags.go`), their specs;
-  `docs/differences.md`. **Cluster:** no.
+  `docs/differences.md`. **Cluster:** yes, both releases.
 - **Security boundary:** request authorization; adversarial review applies (PP-14).
 - **Why,** mechanism only:
   - `opKeys` gives an s3:PutObjectTagging check the `s3:RequestObjectTag/<key>` keys of the
@@ -1080,6 +1109,11 @@ Found by the authorization sweep of 2026-11-21 (F-B and R-2), on main, and numbe
 
 ### Task S21: a request reads its bucket's policy once
 
+**Checked on 2026-12-25: proposed to be dropped, for the owner to decide.** S40 took the part that cost: 1000
+keys under a 1 MiB policy went from tens of seconds to about one. What is left is the decode of the bucket's
+ACL, which S3 writes hold to 100 grants by default, and of its public-access block, four flags, once a key.
+Both are small beside the key's own RADOS operations. No answer changes.
+
 Found by the authorization sweep of 2026-11-21 (F-C), on main, and numbered here (PP-12).
 
 - **Narrowed on 2026-12-24:** S40 parses the bucket's policy and the identity's once a request. What is left
@@ -1186,6 +1220,15 @@ Found by the authorization sweep of 2026-11-21 (F-E), on main, and numbered here
 
 ### Task S23: a Deny reads aws:SourceIp as an address
 
+**Checked on 2026-12-25: the fault stands** (`sourceIP` and `cgiVar`, `internal/authz/env.go`). It takes a
+client that connects from a link-local IPv6 address, or an `rgw_remote_addr_param` whose header holds more
+than one address. Such a client passes a Deny written as an allow-list, on both gateways. The registry entry
+is there: "radosgw takes a peer address as aws:SourceIp unparsed, and NotIpAddress is false for one that does
+not parse". Line numbers below are those of the day the section was written; go by the function's name.
+
+The specs need no store. **Deliberate breaks:** the zone cut in an Allow too; a value that is no address left
+false under a negated operator; Behaviour 2 given to another key.
+
 Found by the authorization sweep of 2026-11-21 (F-D), on main, and numbered here (PP-12).
 
 - **Layer:** authz and policy. **Files:** S14's Deny-only context (`amazonKeys`,
@@ -1247,6 +1290,15 @@ Found by the authorization sweep of 2026-11-21 (F-D), on main, and numbered here
 
 ### Task S24: PutObjectTagging's check carries the tags its body sets
 
+**Checked on 2026-12-25: the fault stands** (`PutObjectTagging`, `internal/op/objectattrs.go`): the check runs
+before the body is read, so a Deny on a request tag does not hold for the op the key is documented for, and
+Amazon's own Allow example grants nothing. radosgw is the same. S16 is merged; S19 goes first. `Execute`
+refuses a missing object before it reads the body, and Behaviour 4 keeps that order. Line numbers below are
+those of the day the section was written; go by the function's name.
+
+**Deliberate breaks:** the body's tags left out of the check; a body that does not parse answered before the
+permission; a repeated key let through.
+
 Found by the authorization sweep of 2026-11-21 (R-1), on main, and numbered here (PP-12). It
 overlaps public tracker [#82944](https://tracker.ceph.com/issues/82944), the same keys missing
 from other checks.
@@ -1254,7 +1306,7 @@ from other checks.
 - **Layer:** op, s3 and authz. **Files:** PutObjectTagging (`internal/op/objectattrs.go`,
   `internal/s3/objectattrs.go`), the environment (`opKeys`, `internal/authz/env.go`), their
   specs; `docs/differences.md`; the rgw-go line of the registry entry the registry sweep adds.
-  **Cluster:** no.
+  **Cluster:** yes, both releases.
 - **Security boundary:** request authorization, and a client's document parsed before the
   request is authorized; adversarial review applies (PP-14).
 - **Why:**
@@ -1360,6 +1412,15 @@ Found by the authorization sweep of 2026-11-21 (R-3), on main, and numbered here
 - **Depends on:** nothing. **PR:** one. **Brief:** about 25 lines.
 
 ### Task S26: a Deny reads s3:x-amz-copy-source in the form the copy reads its source by
+
+**Checked on 2026-12-25: the fault stands** (`copyKeys`, `internal/authz/env.go`): the key is the header as
+sent, so any requester passes a Deny on one source by spelling it another way, on both gateways. The source's
+own permissions are still checked. Line numbers below are those of the day the section was written; go by the
+function's name.
+
+The policy specs need no store; the copies that are served run on a cluster of each release. **Deliberate
+breaks:** each of the two added forms left out; the forms given to an Allow; a decode of the task's own in
+place of the copy's.
 
 Found by the authorization sweep of 2026-11-21 (O-1, an observation), on main, and numbered
 here (PP-12). The brief asked whether it is a task or a note. It is a task: a Deny that another
@@ -1487,6 +1548,12 @@ Found by S15's work (its report's concern 2), and numbered here before S15 merge
 
 ### Task S28: an ACL's owner and grantees are parsed once, as radosgw parses them
 
+**Checked on 2026-12-25: the fault stands** (`DecodeGrant` and `Owner`, `internal/acl`). It needs a stored id
+that holds `$` where a tenant would, which no S3 request makes, so it is a matter of the bytes and of rare
+users and not of what a client can do. The specs need no store: the goldens are recorded, and the owner check
+is the evaluator's. Line numbers below are those of the day the section was written; go by the function's
+name. **Deliberate breaks:** the id parsed again on encode, and in the owner check.
+
 Found by the rados-formats fuzz run of 2026-11-21 to 2026-11-28 (its F2), on main, and numbered
 here (PP-12). Mechanism only.
 
@@ -1494,8 +1561,7 @@ here (PP-12). Mechanism only.
   `acl.Owner` (`internal/acl/grant.go`, `internal/acl/policy.go`) and every reader of their ids:
   `internal/acl/eval.go`, `internal/acl/s3xml.go`, `internal/authz/identity.go`,
   `internal/authz/write.go`, the ops that parse an ACL's owner id (`internal/op/bucketsubres.go`,
-  `internal/op/ownership.go`, `internal/op/objectread.go`, `internal/op/bucketops.go`) and
-  memstore (`internal/memstore/bucket.go`); their specs; `docs/ceph-upstream-bugs.md`.
+  `internal/op/ownership.go`, `internal/op/objectread.go`, `internal/op/bucketops.go`); their specs; `docs/ceph-upstream-bugs.md`.
   **Cluster:** no.
 - **Security boundary:** authorization: which user an ACL's owner and grantees name; adversarial
   review applies (PP-14).
@@ -1540,8 +1606,7 @@ here (PP-12). Mechanism only.
      request names once, as today, and holds the result.
   4. The JSON dumps and the S3 XML write the string form, as today.
   5. Every id whose string form parses back to itself is read and written as today.
-- **Seams:** the type of the two id fields, with opfakes, driverfakes and memstore as the
-  hot-file rule says, and each reader listed under Files.
+- **Seams:** the type of the two id fields, and each reader listed under Files.
 - **Specs:** per release:
   - the fuzz run's ids, a grant to `$$t$$u` and an owner `$$a$b`, and the form `t$$$u` its
     differential pass met: decoded and re-encoded to the bytes ceph-dencoder writes at each
@@ -2223,7 +2288,7 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
    - The cluster tasks of every unit run one at a time.
    - The recording tasks, which append to the parity ledgers, land one at a time through the controller.
    - The tasks numbered on 2026-11-28 from the sweeps of 2026-11-21 and 2026-11-28 wait for no wave. F21, F24, F26, F27, F28, F29, F30, F32, V32, C16, WP-33, WP-35, WP-36 and WP-37 start at once, and so does F22. F22 ships with F23, F25 waits for nothing, F31 for F30, and WP-34 for WP-33. The write side added to V28 follows V28's delete side. C16 merges apart from V27 and V28, which change the same file.
-   - V33, V34 and V35, numbered on 2026-11-28 from V25's task review and its adversarial review, start once V25 lands. V34 and V35 change the relist's placement, so they merge one after the other.
+   - V33, V34 and V35, numbered on 2026-11-28 from V25's task review and its adversarial review, start once V25 lands. V34 is done, by ee3b3883dc8.
    - F33, F34, F35, S28 and WP-38, numbered on 2026-11-28 from the fuzz runs of 2026-11-21 to 2026-11-28, wait for no wave and start at once; S28 merges apart from any open task that changes `internal/acl`. The same runs added three forms to F21 and a measurement to S22.
    - F61, numbered on 2026-12-22 from F33's adversarial review, waits for F33.
    - F71, numbered on 2026-12-23 from T-12's work on a flaky spec, waits for F66 and for T-12's wrapper of the Ceph client. Until it lands a gateway can serve a user for 15 minutes after the suspension.
