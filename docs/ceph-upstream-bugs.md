@@ -26916,7 +26916,8 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw's listing repair of a null version's list entry overwrites or removes the key's version marker
 
-- **Kind:** defect, data corruption (the bucket index). Not
+- **Kind:** defect, data corruption (the bucket index), and deletes
+  acknowledged that remove nothing (**Impact**). Not
   security-relevant: every trigger needs a suspended bucket, which a bucket
   with object lock cannot be, so no locked version is reached; other users'
   versions with an instance sit under their own keys, which the repair does
@@ -27020,6 +27021,21 @@ Every new entry adds its row to this table, in document order.
     [rgw_reshard.cc:1110-1155](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_reshard.cc#L1110-L1155)).
     A resent completion that lands after the marker's link there leaves the
     marker pending as a slow one does.
+  - A DeleteObject of `versionId=null` is a third writer, with nothing dead.
+    It prepares its DEL on the null version's entry. A PutObject without a
+    version that lands before the DEL completes links the null version, and
+    the link copies the DEL into the list entry. The DEL's completion clears
+    it at the data key alone, as above, so the list entry stays pending and
+    the next listing repairs from it.
+  - Only the key's first link or unlink writes the marker: `bucket_link_olh`
+    and `bucket_unlink_instance` call `convert_plain_entry_to_versioned`
+    where the key has no OLH entry
+    ([cls_rgw.cc:1768-1799](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1768-L1799) and
+    [cls_rgw.cc:1903-1910](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1903-L1910),
+    [cls_rgw.cc:1909-1940](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1909-L1940) and
+    [cls_rgw.cc:2050-2057](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2050-L2057)).
+    A key that has one and has lost its marker does not get it back from its
+    next writes.
 - **Impact:** each consequence follows from the collision, and the review
   of phase 2 task V9 verified each at v19.2.7 and v20.2.4. Without its
   marker the plain key no longer leads `read_key_entry` to the null
@@ -27034,6 +27050,39 @@ Every new entry adds its row to this table, in document order.
   completion has not landed and a delete after it, so the index corruption
   is that much easier to reach; the marker itself is listed from the OLH
   head's state for as long as it stays.
+
+  A DeleteObject is then answered 204 and removes nothing. One radosgw alone
+  does it, on a key of a suspended bucket with a version v1 and a null
+  version:
+  1. a DeleteObject of `versionId=null` is held between its index prepare
+     and its completion, a PutObject of the key answers 200, and the delete
+     goes on;
+  2. a listing overwrites the marker: the null version is listed twice and
+     counted once more in the bucket's stats;
+  3. a DeleteObject of `versionId=null` answers 204 and removes both entries.
+     The key has an OLH entry and no plain entry;
+  4. a PutObject of the key answers 200, and the key reads as its data. From
+     here each DeleteObject of `versionId=null` answers 204, and the data
+     stays, listed and served;
+  5. a DeleteObject of the key answers 204 and the key reads 404. The data is
+     still served by `versionId=null`, and the listing shows it and the null
+     delete marker, both as the latest.
+
+  Once the bucket's versioning is enabled again, a PutObject of the key from
+  step 4 answers 404 NoSuchKey: the link demotes the null version first and
+  does not find it
+  ([cls_rgw.cc:1778-1789](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1778-L1789), [cls_rgw.cc:1919-1930](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1919-L1930)).
+  `radosgw-admin bucket check --fix`, with and without `--check-objects`,
+  `bucket check olh --fix` and `bucket check unlinked --fix` leave the key as
+  it is. The bucket cannot be deleted either: DeleteBucket answers
+  BucketNotEmpty when every listed version has been deleted with a 204.
+  `radosgw-admin bucket rm --purge-objects` removes it, and leaves the null
+  version's head in the data pool.
+
+  Without the listing in step 2, every one of these deletes does what it
+  answers. Run on 2026-12-25 on disposable clusters of v19.2.7 and v20.2.4,
+  the delete held by stopping radosgw at its class call, with the same index
+  after each step on both.
 - **Releases:** v19.2.7 and v20.2.4.
 - **rgw-go:** sends no repair for the null version's list entry
   (`checkDiskState`, `internal/driver/list.go`; `docs/differences.md`, "A
@@ -27078,15 +27127,23 @@ Every new entry adds its row to this table, in document order.
   `internal/driver/lc_actions.go`), which "removes a null delete marker that
   took a slow completion's pending op from the null entry it replaced,
   though its listing shows the OLH head's mtime"
-  (`internal/driver/lc_bucket_test.go`) pins.
+  (`internal/driver/lc_bucket_test.go`) pins. On a key that a radosgw's
+  listing left without its marker, rgw-go's deletes answer 204 and leave the
+  data as radosgw's do, and its own DeleteObject of `versionId=null` takes
+  the marker's overwritten entry too; phase 2 tasks V55, V56 and C22 mend
+  that.
 - **Upstream:** [#81603](https://tracker.ceph.com/issues/81603) (Fix Under
   Review), opened 2026-10-09, names the overwrite as its second root cause,
   reached through list entries that racing PUTs and DELETEs orphan. A comment
   of ours of 2026-10-31 adds the reshard trigger, reproduced on a disposable
   cluster at v20.2.4. Its fix,
   [ceph/ceph#72554](https://github.com/ceph/ceph/pull/72554), approved and open
-  on 2026-12-22, has the class skip a suggestion whose stored entry is a
-  version marker.
+  on 2026-12-25, has the class skip a suggestion whose stored entry is a
+  version marker. By reading its head 1d9ce546e94, that covers the
+  DeleteObject's order too: the update of step 2 is skipped, the marker
+  stays, and step 3 finds the null version behind it. A key that has lost its
+  marker already is not mended, as the issue says of corrupted indexes. The
+  DeleteObject's trigger and its consequence are not in the issue.
 - **Found:** phase 2 task V3a's review, which left whether the class updates
   or removes the marker untraced; traced at v19.2.7 and v20.2.4 by phase 2
   task V9, 2026-10-20, whose fix round took triage, which confirmed the key
@@ -27095,7 +27152,8 @@ Every new entry adds its row to this table, in document order.
   sent before the bucket's versioning was set by the same review's round 2,
   the same day; the one-gateway reshard trigger and the failed null write's
   cancel by phase 2 task V12b's review, 2026-10-27. Each was derived from the
-  source.
+  source. The DeleteObject's trigger, and the deletes that remove nothing, were
+  found by phase 2 task T-12's work on V76, 2026-12-25, on a cluster.
 
 ## radosgw's listing never repairs a version's list entry
 
