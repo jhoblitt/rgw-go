@@ -3252,8 +3252,15 @@ review and verified against the tree.
 - **Some bucket sub-records are carried opaque in phase 0.**
   RGWBucketInfo's object-lock configuration and sync policy are kept as
   the encoded bytes radosgw wrote and written back unchanged; the compat
-  check of each is still applied. This keeps them byte-exact by
-  construction. The object-lock configuration is decoded where it is
+  check of each is still applied. This keeps them byte-exact, with one
+  exception: a pipe of a sync policy holds an `rgw_user`, and one of
+  version 1, as an Octopus radosgw wrote it, stays version 1 when rgw-go
+  writes the bucket, where radosgw writes version 2 with an empty
+  namespace
+  ([rgw_user_types.h:60-75](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_user_types.h#L60-L75),
+  [rgw_user_types.h:60-75](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_user_types.h#L60-L75)).
+  Both releases read the two as the same user. A zonegroup's sync policy
+  is carried the same way. The object-lock configuration is decoded where it is
   read, and PutObjectLockConfiguration encodes the one it stores. A
   configuration that passes the compat check but does not decode, a
   configuration radosgw never writes, loads with its bucket: rgw-go's
@@ -3282,6 +3289,16 @@ review and verified against the tree.
   `radosgw-admin sync group create` would be. The admin API's
   `GET /admin/realm/period` answers 501 NotImplemented for such a period,
   where radosgw renders it.
+- **Two records no gateway writes re-encode differently.** A
+  `multipart_upload_info` whose retention or legal hold holds a value while
+  its exist flag is off loses the value in rgw-go, where radosgw keeps it;
+  both take it as absent
+  ([rgw_sal_rados.cc:3601-3610](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3601-L3610),
+  [rgw_sal_rados.cc:4445-4454](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4445-L4454)).
+  An `entity_addr_t` with a socket address of length 0, in a lock's holder,
+  stays so in rgw-go, where Ceph writes zeros at full length. rgw-go writes
+  back neither an upload info nor a lock's holder that it read, so nothing
+  stored differs.
 - **radosgw does not key class request shapes on the cluster release;
   rgw-go does, and that is stricter.** Request-struct bumps keep their
   compat version at 1, so a newer radosgw sends the newest shape

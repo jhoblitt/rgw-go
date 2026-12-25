@@ -631,8 +631,10 @@ func (p SyncPolicy) MarshalJSON() ([]byte, error) {
 	return []byte(`{"groups":[]}`), nil
 }
 
-// Encode writes the policy's bytes unchanged, as rgw_sync_policy_info::encode
-// at version 1 writes a policy decoded from them.
+// Encode writes the policy's bytes unchanged. rgw_sync_policy_info::encode
+// writes the same for a policy decoded from them, unless a pipe holds an
+// rgw_user of version 1, which it writes as version 2 (docs/differences.md,
+// "Some bucket sub-records are carried opaque in phase 0").
 func (p SyncPolicy) Encode(e *denc.Encoder, _ denc.Release) {
 	if p.Raw == nil {
 		e.Raw(emptySyncPolicy)
