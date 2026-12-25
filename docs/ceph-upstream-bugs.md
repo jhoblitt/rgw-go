@@ -103,7 +103,7 @@ its checks against the source at a named tag.
 | [radosgw spins or stops caching on a negative usage-log or quota interval](#radosgw-spins-or-stops-caching-on-a-negative-usage-log-or-quota-interval) | [#81226](https://tracker.ceph.com/issues/81226) | [ceph/ceph#72261](https://github.com/ceph/ceph/pull/72261) | ✓ |
 | [radosgw's ARN conditions compare each ARN component with the text after it](#radosgws-arn-conditions-compare-each-arn-component-with-the-text-after-it) | [#84111](https://tracker.ceph.com/issues/84111) | [ceph/ceph#74912](https://github.com/ceph/ceph/pull/74912) | ✓ |
 | [radosgw takes any policy Action starting with a wildcard for every action](#radosgw-takes-any-policy-action-starting-with-a-wildcard-for-every-action) | [#81229](https://tracker.ceph.com/issues/81229) | [ceph/ceph#72262](https://github.com/ceph/ceph/pull/72262) | ✓ |
-| [radosgw reads a tagging body whose root is not Tagging as an empty tag set](#radosgw-reads-a-tagging-body-whose-root-is-not-tagging-as-an-empty-tag-set) | none | none | ✓ |
+| [radosgw reads a tagging body whose root is not Tagging as an empty tag set](#radosgw-reads-a-tagging-body-whose-root-is-not-tagging-as-an-empty-tag-set) | [#82405](https://tracker.ceph.com/issues/82405) | [ceph/ceph#73582](https://github.com/ceph/ceph/pull/73582), [ceph/ceph#75858](https://github.com/ceph/ceph/pull/75858), [ceph/ceph#75859](https://github.com/ceph/ceph/pull/75859) | ✓ |
 | [compressor_zlib_winsize 8 writes zlib blocks radosgw cannot read back](#compressor_zlib_winsize-8-writes-zlib-blocks-radosgw-cannot-read-back) | none | none | ✓ |
 | [radosgw's zstd decompress reports success on a frame that fails or decodes short](#radosgws-zstd-decompress-reports-success-on-a-frame-that-fails-or-decodes-short) | [#77334](https://tracker.ceph.com/issues/77334) | [ceph/ceph#69733](https://github.com/ceph/ceph/pull/69733) |  |
 | [radosgw's zlib decompress reports success on a truncated stream](#radosgws-zlib-decompress-reports-success-on-a-truncated-stream) | none | none | ✓ |
@@ -129,7 +129,7 @@ its checks against the source at a named tag.
 | [cls_user reset_user_stats2 drops the stats of every page but the last](#cls_user-reset_user_stats2-drops-the-stats-of-every-page-but-the-last) | none | none | ✓ |
 | [Squid's negated condition operators hold when any pair differs, and its Null ignores its values](#squids-negated-condition-operators-hold-when-any-pair-differs-and-its-null-ignores-its-values) | [#73146](https://tracker.ceph.com/issues/73146), [#74736](https://tracker.ceph.com/issues/74736) | [ceph/ceph#65606](https://github.com/ceph/ceph/pull/65606), [ceph/ceph#67188](https://github.com/ceph/ceph/pull/67188), [ceph/ceph#67214](https://github.com/ceph/ceph/pull/67214), [ceph/ceph#68444](https://github.com/ceph/ceph/pull/68444), [ceph/ceph#67213](https://github.com/ceph/ceph/pull/67213), [ceph/ceph#68445](https://github.com/ceph/ceph/pull/68445) |  |
 | [radosgw's date conditions wrap past 2554 and before 1970](#radosgws-date-conditions-wrap-past-2554-and-before-1970) | none | none | ✓ |
-| [radosgw swaps aws:CurrentTime and aws:EpochTime](#radosgw-swaps-awscurrenttime-and-awsepochtime) | pending | pending | ✓ |
+| [radosgw swaps aws:CurrentTime and aws:EpochTime](#radosgw-swaps-awscurrenttime-and-awsepochtime) | [#82377](https://tracker.ceph.com/issues/82377) | [ceph/ceph#73317](https://github.com/ceph/ceph/pull/73317) | ✓ |
 | [radosgw never expires a presigned SigV4 URL dated before 1970](#radosgw-never-expires-a-presigned-sigv4-url-dated-before-1970) | none | none | ✓ |
 | [radosgw does not check aws-chunked framing against x-amz-decoded-content-length](#radosgw-does-not-check-aws-chunked-framing-against-x-amz-decoded-content-length) | none | none | ✓ |
 | [radosgw answers GetObjectTagging with 200 and no body when the tags do not decode](#radosgw-answers-getobjecttagging-with-200-and-no-body-when-the-tags-do-not-decode) | none | none | ✓ |
@@ -203,7 +203,7 @@ its checks against the source at a named tag.
 | [radosgw's copy drops its tail references after a head write that timed out](#radosgws-copy-drops-its-tail-references-after-a-head-write-that-timed-out) | [#80899](https://tracker.ceph.com/issues/80899) | [ceph/ceph#72098](https://github.com/ceph/ceph/pull/72098) |  |
 | [radosgw's copy keeps its tail references when its head write loses a race](#radosgws-copy-keeps-its-tail-references-when-its-head-write-loses-a-race) | [#80899](https://tracker.ceph.com/issues/80899), [#80902](https://tracker.ceph.com/issues/80902) | [ceph/ceph#72098](https://github.com/ceph/ceph/pull/72098) |  |
 | [Squid labels a copy to another storage class with its source's class](#squid-labels-a-copy-to-another-storage-class-with-its-sources-class) | [#23264](https://tracker.ceph.com/issues/23264) | [ceph/ceph#63794](https://github.com/ceph/ceph/pull/63794), [ceph/ceph#69277](https://github.com/ceph/ceph/pull/69277) |  |
-| [radosgw's copy of an object onto itself can land its old manifest on tails queued for the GC](#radosgws-copy-of-an-object-onto-itself-can-land-its-old-manifest-on-tails-queued-for-the-gc) | pending | pending | ✓ |
+| [radosgw's copy of an object onto itself can land its old manifest on tails queued for the GC](#radosgws-copy-of-an-object-onto-itself-can-land-its-old-manifest-on-tails-queued-for-the-gc) | [#80900](https://tracker.ceph.com/issues/80900) | [ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101), [ceph/ceph#75043](https://github.com/ceph/ceph/pull/75043), [ceph/ceph#75044](https://github.com/ceph/ceph/pull/75044) | ✓ |
 | [radosgw fails every tail-sharing copy on a zero rgw_max_copy_obj_concurrent_io](#radosgw-fails-every-tail-sharing-copy-on-a-zero-rgw_max_copy_obj_concurrent_io) | pending | pending | ✓ |
 | [radosgw's bucket creation retry leaks the abandoned instance and repeats its log layout](#radosgws-bucket-creation-retry-leaks-the-abandoned-instance-and-repeats-its-log-layout) | none | none | ✓ |
 | [radosgw reports a bucket whose owner link failed as created](#radosgw-reports-a-bucket-whose-owner-link-failed-as-created) | none | none | ✓ |
@@ -212,7 +212,7 @@ its checks against the source at a named tag.
 | [radosgw's bucket delete unlinks a bucket re-created under the same name from its owner](#radosgws-bucket-delete-unlinks-a-bucket-re-created-under-the-same-name-from-its-owner) | none | none | ✓ |
 | [Tentacle cannot delete an indexless bucket it created](#tentacle-cannot-delete-an-indexless-bucket-it-created) | none | none | ✓ |
 | [radosgw takes a SigV4 request without x-amz-content-sha256 as UNSIGNED-PAYLOAD](#radosgw-takes-a-sigv4-request-without-x-amz-content-sha256-as-unsigned-payload) | pending | pending |  |
-| [rgw_s3_auth_disable_signature_url denies header-signed requests too](#rgw_s3_auth_disable_signature_url-denies-header-signed-requests-too) | none | none | ✓ |
+| [rgw_s3_auth_disable_signature_url denies header-signed requests too](#rgw_s3_auth_disable_signature_url-denies-header-signed-requests-too) | [#82341](https://tracker.ceph.com/issues/82341) | [ceph/ceph#73600](https://github.com/ceph/ceph/pull/73600) | ✓ |
 | [radosgw keeps repeated SigV4 query keys in arrival order](#radosgw-keeps-repeated-sigv4-query-keys-in-arrival-order) | pending | pending | ✓ |
 | [radosgw never checks a SigV4 credential scope's date, region or service](#radosgw-never-checks-a-sigv4-credential-scopes-date-region-or-service) | pending | pending |  |
 | [radosgw's ListMultipartUploads drops its common prefixes and the uploads under them](#radosgws-listmultipartuploads-drops-its-common-prefixes-and-the-uploads-under-them) | none | none | ✓ |
@@ -303,7 +303,7 @@ its checks against the source at a named tag.
 | [radosgw hands a cloud tier's secret key to any holder of zone=read](#radosgw-hands-a-cloud-tiers-secret-key-to-any-holder-of-zoneread) | [#76359](https://tracker.ceph.com/issues/76359) | [ceph/ceph#68690](https://github.com/ceph/ceph/pull/68690) |  |
 | [radosgw's global ratelimit set rewrites the period config unguarded](#radosgws-global-ratelimit-set-rewrites-the-period-config-unguarded) | pending | pending | ✓ |
 | [radosgw hands the zone's system key to any holder of zone=read](#radosgw-hands-the-zones-system-key-to-any-holder-of-zoneread) | [#83765](https://tracker.ceph.com/issues/83765) | [ceph/ceph#74526](https://github.com/ceph/ceph/pull/74526) | ✓ |
-| [radosgw's account modify answers BucketAlreadyExists for a taken name or email](#radosgws-account-modify-answers-bucketalreadyexists-for-a-taken-name-or-email) | pending | pending | ✓ |
+| [radosgw's account modify answers BucketAlreadyExists for a taken name or email](#radosgws-account-modify-answers-bucketalreadyexists-for-a-taken-name-or-email) | [#82344](https://tracker.ceph.com/issues/82344) | [ceph/ceph#73493](https://github.com/ceph/ceph/pull/73493), [ceph/ceph#73875](https://github.com/ceph/ceph/pull/73875), [ceph/ceph#73874](https://github.com/ceph/ceph/pull/73874) | ✓ |
 | [radosgw's bucket delete and user purge orphan the objects of a bucket with no zonegroup id](#radosgws-bucket-delete-and-user-purge-orphan-the-objects-of-a-bucket-with-no-zonegroup-id) | pending | pending | ✓ |
 | [radosgw's user suspension and account adoption act on another owner's bucket through a stale list entry](#radosgws-user-suspension-and-account-adoption-act-on-another-owners-bucket-through-a-stale-list-entry) | [#83804](https://tracker.ceph.com/issues/83804) | [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611) | ✓ |
 | [radosgw cannot suspend a user whose bucket list names a bucket that is gone](#radosgw-cannot-suspend-a-user-whose-bucket-list-names-a-bucket-that-is-gone) | [#83804](https://tracker.ceph.com/issues/83804) | [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611) | ✓ |
@@ -703,26 +703,25 @@ Every new entry adds its row to this table, in document order.
     reshard", adds the guard: "no changes to the bucket index should be
     allowed while resharding". It is in v20.0.0 and later (v20.2.4
     `rgw_rados.cc:10823` and `:11061`).
-  - It is not on the squid branch as of a742f50 (2026-09-03).
-- **Releases:** Squid, every release through v19.2.7, which still sends both
+  - It is on the squid branch since 2026-11-05 (497ce63ec34), and in no squid
+    release up to v19.2.8.
+- **Releases:** Squid, every release through v19.2.8; v19.2.7 still sends both
   suggestions unguarded ([rgw_rados.cc:10095-10098](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10095-L10098)
   and [rgw_rados.cc:10331-10334](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10331-L10334)).
 - **rgw-go:** follows the cluster's release. Its Tentacle-level listing guards
   its suggestions; its Squid-level listing matches radosgw and does not.
   `docs/exclusions.md` states the guard per release. Realized in
-  `internal/driver` (`list.go`'s `suggest`).
+  `internal/driver` (`list.go`'s `sendSuggestions`). Plan task F85 guards them
+  on both releases.
 - **Upstream:** [#81000](https://tracker.ceph.com/issues/81000), which we
   filed, requests the squid backport of 461be1cd3d5, which came with
   [ceph/ceph#59609](https://github.com/ceph/ceph/pull/59609). The backport,
-  [ceph/ceph#72254](https://github.com/ceph/ceph/pull/72254), a draft, is a
-  clean cherry-pick of 461be1cd3d5 that keeps Casey Bodley as its author. It
-  is open, and its backport audit fails: the audit needs a source tracker for
-  ceph/ceph#59609, which merged in 2024 without one.
+  [ceph/ceph#72254](https://github.com/ceph/ceph/pull/72254), a clean cherry-pick
+  of 461be1cd3d5, merged to the squid branch on 2026-11-05 (497ce63ec34).
+  v19.2.8 does not contain it.
   [#81217](https://tracker.ceph.com/issues/81217), created for
-  ceph/ceph#59609 with Backport set to squid, now supplies that link, and a
-  comment on ceph/ceph#72254 points to it. Moving #81217 to Pending Backport
-  and rerunning or overriding the audit are reserved to the Ceph release
-  team, so the audit stays red until they act.
+  ceph/ceph#59609 with Backport set to squid, is the source tracker its
+  backport audit asked for.
 - **Found:** final phase 0 review, 2026-09-26.
 
 ## check_disk_state removes a multipart part's index entry from the wrong shard
@@ -3081,9 +3080,10 @@ Every new entry adds its row to this table, in document order.
   maintainer's comment there calls it a duplicate of the drift fix for
   [#74713](https://tracker.ceph.com/issues/74713), but that fix is what added
   the reserve-only recompute, and every branch still recomputes only in
-  reserve. The fix in review is
-  [ceph/ceph#72212](https://github.com/ceph/ceph/pull/72212) (open), opened
-  on 2026-09-29, after #80994, by the issue's assignee. It recomputes the
+  reserve. The fix is
+  [ceph/ceph#72212](https://github.com/ceph/ceph/pull/72212), opened
+  on 2026-09-29, after #80994, by the issue's assignee, and merged to main on
+  2026-12-19 (e4aa3f8bad9). It recomputes the
   reserved size on every write path, not only in reserve. We open no
   competing pull request.
 - **Found:** reported by rgw-rs (rados-rs CEPH-BUG-002); verified 2026-09-27.
@@ -3119,8 +3119,13 @@ Every new entry adds its row to this table, in document order.
   as "no reservation"; the class commits id 0 like any other.
 - **Upstream:** [#80996](https://tracker.ceph.com/issues/80996), whose
   confirmation note carries the live runs and a C++ reproducer, `repro.cc`;
-  its fix, [ceph/ceph#72163](https://github.com/ceph/ceph/pull/72163), skips
-  NO_ID when the id wraps, adds no test, and is in review.
+  its fix, [ceph/ceph#72163](https://github.com/ceph/ceph/pull/72163), merged to
+  main on 2026-11-12 (d3fd6a8f27a), skips NO_ID when the id wraps and adds no
+  test. Its backports to squid,
+  [ceph/ceph#73873](https://github.com/ceph/ceph/pull/73873) (2026-12-03), and
+  to tentacle, [ceph/ceph#73872](https://github.com/ceph/ceph/pull/73872)
+  (2026-12-17), are merged and in no tag; the one to umbrella,
+  [ceph/ceph#73871](https://github.com/ceph/ceph/pull/73871), is open.
 - **Found:** reported by rgw-rs (rados-rs CEPH-BUG-003); verified 2026-09-27;
   reproduced 2026-09-29 on disposable Squid and Tentacle clusters.
 
@@ -4199,9 +4204,10 @@ Every new entry adds its row to this table, in document order.
   `internal/frontend/spec.go`); `docs/differences.md` records the
   difference.
 - **Upstream:** we filed [#81305](https://tracker.ceph.com/issues/81305).
-  The fix in review is
-  [ceph/ceph#72305](https://github.com/ceph/ceph/pull/72305) (draft), which
-  makes the IPv6 branch return on the port's error, as the IPv4 branch does.
+  The fix,
+  [ceph/ceph#72305](https://github.com/ceph/ceph/pull/72305), merged to main
+  on 2026-11-03 (96b47fcae82), makes the IPv6 branch return on the port's
+  error, as the IPv4 branch does.
   No earlier tracker issue or pull request reports it. Searched 2026-09-29,
   each search first run on a known match:
   - the tracker's full text, all projects, for `parse_endpoint`,
@@ -4375,8 +4381,8 @@ Every new entry adds its row to this table, in document order.
   ([rgw_rest_s3.cc:1658-1676](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_rest_s3.cc#L1658-L1676)).
 - **rgw-go:** reproduces it on both releases: its ListBuckets reads none of
   the three parameters and writes neither element (`listBuckets`,
-  `internal/s3/listbuckets.go`). Revisit when a floor release carries the
-  fix.
+  `internal/s3/listbuckets.go`). Whether rgw-go follows the fix before a floor
+  release has it is open.
 - **Upstream:** [#72315](https://tracker.ceph.com/issues/72315), "support
   paginated s3 ListBuckets", resolved on main by
   [ceph/ceph#64742](https://github.com/ceph/ceph/pull/64742) (checked at
@@ -4979,8 +4985,8 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw reads a tagging body whose root is not Tagging as an empty tag set
 
-- **Kind:** defect, unfixed through main at 8aa24c51928 (2026-10-30).
-  Unreproduced: derived from the source.
+- **Kind:** defect, fixed on main by 1bb21e3c5be (2026-12-24); unfixed at
+  v19.2.7 and v20.2.4. Unreproduced: derived from the source.
 - **Evidence:** `rgw_xml.h`, `rgw_xml.cc` and `rgw_tag_s3.cc` are the same
   blobs at v19.2.6 and v20.2.4, so each of their lines below holds at both.
   - PutObjectTagging and PutBucketTagging parse the body, then look its root
@@ -5024,10 +5030,13 @@ Every new entry adds its row to this table, in document order.
   shared zone alike: `tags.ParseXML` reads a root other than `Tagging` as
   the empty set, and the spec "reads a document whose root is not Tagging as
   the empty set" (`internal/tags/xml_test.go`) pins it. Because rgw-go
-  behaves as radosgw does, `docs/differences.md` has no entry for it.
-- **Upstream:** none for this defect. A prior-art search on 2026-10-01 found
-  no issue or fix PR for the silent clearing; it is unfiled while filing is
-  paused. Related, and to be cited when it is filed:
+  behaves as radosgw does, `docs/differences.md` has no entry for it. Plan task
+  F84 refuses such a body on both releases.
+- **Upstream:** [#82405](https://tracker.ceph.com/issues/82405), whose fix,
+  [ceph/ceph#73582](https://github.com/ceph/ceph/pull/73582), merged to main
+  on 2026-12-24 (1bb21e3c5be), makes the root mandatory in all three places. Its
+  backports, [ceph/ceph#75858](https://github.com/ceph/ceph/pull/75858) and
+  [ceph/ceph#75859](https://github.com/ceph/ceph/pull/75859), are open. Related:
   [#44967](https://tracker.ceph.com/issues/44967) (2020) reported the same
   wrong-root input crashing the pre-rework handler, which dereferenced
   `find_first("Tagging")` unchecked.
@@ -5140,8 +5149,9 @@ Every new entry adds its row to this table, in document order.
   (`internal/compression/zstd.go`). `docs/differences.md` records the
   difference.
 - **Upstream:** [#77334](https://tracker.ceph.com/issues/77334)
-  (2026-06-11), with an open fix,
-  [ceph/ceph#69733](https://github.com/ceph/ceph/pull/69733), which checks
+  (2026-06-11), with a fix,
+  [ceph/ceph#69733](https://github.com/ceph/ceph/pull/69733), merged to main
+  on 2026-11-13 (ce17991f65b), which checks
   `ZSTD_decompressStream`'s result and requires the decoded length to match
   the block's length header. Not ours to file.
 - **Found:** phase 1 unit R, Task 2, 2026-10-01, transcribing radosgw's
@@ -6577,6 +6587,7 @@ Every new entry adds its row to this table, in document order.
   every value is `true`, so it does not grant the requests that lack the key
   its `false` asks for, as Squid's radosgw does (`docs/differences.md`, "On
   Squid an Allow's Null holds only when its values ask for the key's absence").
+  Plan task S41 gives Squid Tentacle's evaluation for both effects.
 - **Upstream:** fixed upstream and tracked; both first shipped in a stable
   release in v20.2.3, and main carries them, still at 8aa24c51928
   (2026-10-30), from the development tags v21.0.0 (NotEquals) and v21.0.1
@@ -6585,12 +6596,14 @@ Every new entry adds its row to this table, in document order.
     main by 225241d6ae6 ([ceph/ceph#65606](https://github.com/ceph/ceph/pull/65606),
     merged 2025-10-06) and backported to tentacle as a3732175a7c
     ([ceph/ceph#67214](https://github.com/ceph/ceph/pull/67214)); the squid
-    backport [ceph/ceph#67213](https://github.com/ceph/ceph/pull/67213) is open.
+    backport [ceph/ceph#67213](https://github.com/ceph/ceph/pull/67213) merged on
+    2026-11-16 (b007b427819).
   - Null: [#74736](https://tracker.ceph.com/issues/74736), fixed on main by
     1d0c8c286cc ([ceph/ceph#67188](https://github.com/ceph/ceph/pull/67188),
     merged 2026-04-17) and backported to tentacle as ec9e7445814
     ([ceph/ceph#68444](https://github.com/ceph/ceph/pull/68444)); the squid
-    backport [ceph/ceph#68445](https://github.com/ceph/ceph/pull/68445) is open.
+    backport [ceph/ceph#68445](https://github.com/ceph/ceph/pull/68445) merged on
+    2026-12-03 (9c4ebe3d7e9). v19.2.8 contains neither squid backport.
 - **Found:** phase 1 unit Z, Task 3, 2026-10-02, transcribing
   `Condition::eval` at both tags; derived from the source. Its Null half
   reproduced by phase 2 task S9's s3-test
@@ -6663,8 +6676,9 @@ Every new entry adds its row to this table, in document order.
 ## radosgw swaps aws:CurrentTime and aws:EpochTime
 
 - **Kind:** defect, security-relevant: a Deny bounded in time by a numeric
-  `aws:EpochTime` condition never applies; unfixed through main at
-  8aa24c51928 (2026-10-30). Unreproduced: derived from the source.
+  `aws:EpochTime` condition never applies; fixed on main by
+  d86ca14c07d (2026-11-13), unfixed at v19.2.7 and v20.2.4.
+  Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/`; each pair of lines is v19.2.6's,
   then v20.2.4's, and a single line is the same at both.
   - `rgw_build_iam_environment` sets `aws:CurrentTime` to the request time
@@ -6706,8 +6720,12 @@ Every new entry adds its row to this table, in document order.
   an ISO 8601 date and time and `aws:EpochTime` as seconds, so a numeric
   condition on `aws:EpochTime` applies to it, and it also holds where
   radosgw's values meet it (`docs/differences.md`, "A Deny reads the
-  condition keys Amazon S3 sets").
-- **Upstream:** reported to the Ceph security team (security@ceph.io) on
+  condition keys Amazon S3 sets"). Plan task S42 sets both keys as the fix does.
+- **Upstream:** [#82377](https://tracker.ceph.com/issues/82377), whose fix,
+  [ceph/ceph#73317](https://github.com/ceph/ceph/pull/73317), "rgw: Fix
+  reversed time assignments in IAM policy environment", merged to main on
+  2026-11-13 (d86ca14c07d); its tracker asks for backports to squid, tentacle
+  and umbrella. Reported to the Ceph security team (security@ceph.io) on
   2026-10-12; awaiting response.
 - **Found:** phase 1 planning of unit Z, recorded by unit Z's Task 12,
   2026-10-08, reading `rgw_build_iam_environment` at both tags; derived
@@ -7002,7 +7020,8 @@ Every new entry adds its row to this table, in document order.
   system identity gets past them (`GetAccountInfo` and `RemoveAccount`,
   `internal/op/adminaccount.go`; `accountCaps`, `internal/admin/dispatch.go`).
   `test/admin/baseline/squid.json` holds both calls' subtests as skipped,
-  and `tentacle.json` as passed.
+  and `tentacle.json` as passed. Plan task F88 checks `accounts` on both
+  releases.
 - **Upstream:** fixed upstream before this entry; not found by us.
   - Fixed on main by [ceph/ceph#65480](https://github.com/ceph/ceph/pull/65480)
     (187573e9e7d, merged 2025-10-22), the admin API's account-quota work,
@@ -7010,8 +7029,8 @@ Every new entry adds its row to this table, in document order.
   - Fixed on tentacle by [ceph/ceph#66905](https://github.com/ceph/ceph/pull/66905)
     (c6b80a3b67e, merged 2026-05-04), first released in v20.2.2.
   - The squid backport,
-    [ceph/ceph#66919](https://github.com/ceph/ceph/pull/66919), was open on
-    2026-10-02. A squid backport,
+    [ceph/ceph#66919](https://github.com/ceph/ceph/pull/66919), is still
+    open on 2026-12-25. A squid backport,
     [ceph/ceph#71186](https://github.com/ceph/ceph/pull/71186), was closed
     unmerged, so v19.2.6 keeps the defect.
   - [#69544](https://tracker.ceph.com/issues/69544), a sibling report, is
@@ -9551,7 +9570,8 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#72100](https://github.com/ceph/ceph/pull/72100), closed on
   2026-11-17, with
   [ceph/ceph#72096](https://github.com/ceph/ceph/pull/72096) (workunit tests) and
-  [ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101). As it stood at
+  [ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101), which guards a copy
+  onto itself and merged on 2026-12-09 (77766ca18e7). As it stood at
   f834483a818 it answers a refused removal without a condition as success,
   whatever refused it, and so brings v19.2.6's loss above back. Run on
   2026-12-24 against v20.2.6 OSDs, 100 rounds of a PUT and a DELETE on a bucket
@@ -10022,7 +10042,8 @@ Every new entry adds its row to this table, in document order.
   succeeded, and a pool it cannot open, a deleted one included, a put it
   cannot schedule or one that fails ends the pass before the removal
   (`freeEntries` and `shardPass`, `internal/driver/gc.go`).
-  `docs/differences.md` has no entry for it.
+  `docs/differences.md` has no entry for it. Plan task C29 skips an object whose
+  pool is gone, on both releases.
 - **Upstream:** [#68169](https://tracker.ceph.com/issues/68169)
   (Backporting) reports the deleted pool, and
   [#77098](https://tracker.ceph.com/issues/77098) the stall behind an entry
@@ -10034,9 +10055,8 @@ Every new entry adds its row to this table, in document order.
     73535b105de, 7b77cbc4466, is first tagged in v21.1.1. It is not on squid
     at 226f1401666 (2026-10-12), which has no pick of 73535b105de, and not
     in v19.2.7 (Releases, above).
-  - [ceph/ceph#70396](https://github.com/ceph/ceph/pull/70396), listed here
-    as the tentacle backport, has no merge on the tentacle branch, and the
-    branch at ab83d026c29 (2026-10-12) has no pick of 73535b105de.
+  - [ceph/ceph#70396](https://github.com/ceph/ceph/pull/70396), the
+    tentacle backport, is open on 2026-12-25.
 
   This entry earlier called ceph/ceph#70395 a merged squid backport, a
   claim never checked against the branch. The branch heads are the ceph
@@ -10862,8 +10882,15 @@ Every new entry adds its row to this table, in document order.
   ConcurrentModification or 404 NoSuchKey, leaving the newer object or the
   deletion (`shareTails` and `copyData`, `internal/driver/copy.go`, and
   `headWrite.expect`, `internal/driver/headwrite.go`; `docs/differences.md`,
-  "A copy onto itself is guarded on the head it read").
-- **Upstream:** pending: sent for reproduction and disclosure.
+  "A copy onto itself is guarded on the head it read"). Plan task V51's second
+  pull request tries such a copy again, as the fix does.
+- **Upstream:** [#80900](https://tracker.ceph.com/issues/80900), whose fix,
+  [ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101), merged to main
+  on 2026-12-09 (77766ca18e7). It guards the copy on the ID tag it read, starts
+  again from a fresh read up to twice when the guard fails, and then answers
+  500 InternalError. Its backports,
+  [ceph/ceph#75043](https://github.com/ceph/ceph/pull/75043) and
+  [ceph/ceph#75044](https://github.com/ceph/ceph/pull/75044), are open.
 - **Found:** phase 1 unit W, Task 8 review, 2026-10-05, reading
   `copy_obj`'s self-copy path with `write_meta`; derived from the source,
   not reproduced. The form that streams: V44's implementation and review,
@@ -11212,8 +11239,9 @@ Every new entry adds its row to this table, in document order.
 
 ## rgw_s3_auth_disable_signature_url denies header-signed requests too
 
-- **Kind:** defect, unfixed through main at 8aa24c51928 (2026-10-30): an
-  over-denial gated on the operator's configuration, which fails closed, not
+- **Kind:** defect, fixed on main by dd4c7a4d7f4 (2026-11-26), unfixed at v19.2.7
+  and v20.2.4: an over-denial gated on the operator's configuration, which
+  fails closed, not
   security-relevant. Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/`.
   - The option is documented as presigned-only: "If enabled, any request
@@ -11240,13 +11268,15 @@ Every new entry adds its row to this table, in document order.
   v20.2.4 and main 8aa24c51928.
 - **rgw-go:** mirrors it, so a cluster that sets the option behaves the
   same with either gateway (`Verifier.Authenticate`,
-  `internal/auth/verifier.go`).
-- **Upstream:** none. A prior-art search found no report or fix. The option
+  `internal/auth/verifier.go`). Plan task F87 refuses presigned requests alone.
+- **Upstream:** [#82341](https://tracker.ceph.com/issues/82341), whose fix,
+  [ceph/ceph#73600](https://github.com/ceph/ceph/pull/73600), merged to main
+  on 2026-11-26 (dd4c7a4d7f4) and names no backport. It refuses a request whose
+  signature is in the query or whose query holds `x-amz-algorithm`. The option
   came with [#64797](https://tracker.ceph.com/issues/64797), which its
   commit message names, through
   [ceph/ceph#56044](https://github.com/ceph/ceph/pull/56044) on main
-  (checked at 8aa24c51928) and ceph/ceph#56343 on squid. The fix would check
-  that the route is the query string before refusing.
+  (checked at 8aa24c51928) and ceph/ceph#56343 on squid.
 - **Found:** phase 1 unit A's plan, transcribing `get_auth_data`;
   registered in unit A, Task 10, 2026-10-05. Not reproduced.
 
@@ -11703,7 +11733,8 @@ Every new entry adds its row to this table, in document order.
   the single decoding the handlers' own `args.get` calls see.
   The marker a user's bucket listing answers for a name that is not UTF-8
   (`listedMarker`, `internal/admin/bucket.go`) counts on the second
-  decoding, so it changes with `Args.String` if rgw-go ever follows the fix.
+  decoding, so it changes with `Args.String` when plan task F88 takes
+  the fix.
 - **Upstream:** [#83360](https://tracker.ceph.com/issues/83360), another
   reporter's, seen on running releases, and its fix,
   [ceph/ceph#74090](https://github.com/ceph/ceph/pull/74090), merged to main
@@ -15654,7 +15685,8 @@ Every new entry adds its row to this table, in document order.
   (`internal/op/getobject.go`) unquotes with `Unquote`
   (`internal/op/readconds.go`), as `rgw_string_unquote` does, and compares
   by prefix; `make read-gate` compares both gateways' answers to each of
-  these conditions.
+  these conditions. Plan task WP-62 takes `*` as ceph/ceph#64428 does,
+  on both releases.
 - **Upstream:** [#80924](https://tracker.ceph.com/issues/80924) (Fix Under
   Review), filed on 2026-09-27, reports the prefix comparison in both of
   its paths: the write path's `check_preconditions`, under "Squid's PUT
@@ -16491,8 +16523,14 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** reproduces it: the account modify passes the store's
   `ErrAccountAlreadyExists` through as `ErrBucketAlreadyExists`, radosgw's
   answer (`internal/op/adminaccount.go`), and the admin gate compares the
-  two gateways' bodies byte for byte.
-- **Upstream:** pending: triage will classify it.
+  two gateways' bodies byte for byte. Plan task F88 answers AccountAlreadyExists.
+- **Upstream:** [#82344](https://tracker.ceph.com/issues/82344), whose fix,
+  [ceph/ceph#73493](https://github.com/ceph/ceph/pull/73493), merged to main
+  on 2026-11-13 (9f1909077e0) and answers AccountAlreadyExists. Its backports,
+  [ceph/ceph#73875](https://github.com/ceph/ceph/pull/73875), merged on
+  2026-12-17 and in no tag, and
+  [ceph/ceph#73874](https://github.com/ceph/ceph/pull/73874), open, are to
+  tentacle and umbrella.
 - **Found:** phase 1 unit N, Task 7, recorded by Task 13, 2026-10-12.
 
 ## radosgw's bucket delete and user purge orphan the objects of a bucket with no zonegroup id
@@ -19966,8 +20004,8 @@ Every new entry adds its row to this table, in document order.
   PutBucketEncryption document is held to S3's schema and AWS's values").
   A configuration radosgw stored this way decodes and renders as stored.
 - **Upstream:** [#82406](https://tracker.ceph.com/issues/82406), with its
-  fix, [ceph/ceph#73555](https://github.com/ceph/ceph/pull/73555), under
-  review on 2026-12-23.
+  fix, [ceph/ceph#73555](https://github.com/ceph/ceph/pull/73555), merged to main
+  on 2026-12-24 (5368271ae9a).
 - **Found:** phase 2 planning, 2026-10-13, from the source; confirmed by
   Task BC-23, 2026-10-16. The 200 for an unknown algorithm reproduced on
   running v19.2.7 and v20.2.4 by Task BC-25's s3-tests, 2026-10-20.
@@ -20262,7 +20300,8 @@ Every new entry adds its row to this table, in document order.
     [#83115](https://tracker.ceph.com/issues/83115) to tentacle and
     [#83114](https://tracker.ceph.com/issues/83114) to umbrella, are New;
   - [ceph/ceph#73555](https://github.com/ceph/ceph/pull/73555)
-    ([#82406](https://tracker.ceph.com/issues/82406)), open, refuses an
+    ([#82406](https://tracker.ceph.com/issues/82406)), merged at main
+    5368271ae9a, refuses an
     empty `SSEAlgorithm`, and so a key id beside one;
   - [ceph/ceph#75291](https://github.com/ceph/ceph/pull/75291)
     ([#83751](https://tracker.ceph.com/issues/83751)), open, refuses
@@ -21195,13 +21234,13 @@ Every new entry adds its row to this table, in document order.
     2866fcf20c7 on 2026-06-22.
   - tentacle: the backport 5f25f2bb0e2, from
     [ceph/ceph#69647](https://github.com/ceph/ceph/pull/69647), merged as
-    20cd4f8aa07 on 2026-08-21, in no tag.
+    20cd4f8aa07 on 2026-08-21, first in v20.2.5.
   - squid: [ceph/ceph#69648](https://github.com/ceph/ceph/pull/69648),
     merged as 50137a456e2 on 2026-10-20, in no tag.
   - reef: [ceph/ceph#69649](https://github.com/ceph/ceph/pull/69649),
     closed unmerged.
   - umbrella: [ceph/ceph#69651](https://github.com/ceph/ceph/pull/69651),
-    merged as 4694f79c41b on 2026-07-28, tracked as
+    merged as 4694f79c41b on 2026-07-28, first in v21.1.1, tracked as
     [#77585](https://tracker.ceph.com/issues/77585).
 - **Found:** phase 2 research, 2026-10-13, comparing `host_name_rule` with
   main's `match_rule`; confirmed by task BC-2, 2026-10-15, which found the
@@ -26660,8 +26699,8 @@ Every new entry adds its row to this table, in document order.
   data is excluded (`docs/exclusions.md`, "Multisite").
 - **Upstream:** [#81779](https://tracker.ceph.com/issues/81779); the fix,
   [ceph/ceph#72708](https://github.com/ceph/ceph/pull/72708), "rgw: pass
-  null_verid explicitly in set_olh's update_olh calls", is open and under
-  review (checked 2026-11-02).
+  null_verid explicitly in set_olh's update_olh calls", merged to main on
+  2026-11-03 (fa3cb18bc56).
 - **Found:** phase 2 Task V5b, 2026-10-20, transcribing the bilog flags of
   `apply_olh_log`'s removals; triage the same day rated it conditionally
   security-relevant. Derived from the source, not reproduced.
@@ -26860,9 +26899,10 @@ Every new entry adds its row to this table, in document order.
   "resumes a round that ended on the null version after it").
 - **Upstream:** [#83208](https://tracker.ceph.com/issues/83208), "rgw:
   bucket listings replay versions when a page ends on a null version",
-  Fix Under Review, with backports to tentacle and umbrella requested. Its
-  fix, [ceph/ceph#73935](https://github.com/ceph/ceph/pull/73935), not yet
-  merged, has `cls_bucket_list_ordered`, `cls_bucket_list_unordered`
+  with backports to tentacle and umbrella requested. Its
+  fix, [ceph/ceph#73935](https://github.com/ceph/ceph/pull/73935), merged to
+  main on 2026-12-01 (a68011c2457), has `cls_bucket_list_ordered`,
+  `cls_bucket_list_unordered`
   and `list_objects_ordered` and `list_objects_unordered` resume after a
   null version of a listing with versions by naming its instance `null`
   (`rgw_list_resume_marker`). Read from the tracker and the pull request on
@@ -43859,7 +43899,8 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** no report of the DELETE was found on 2026-12-22. How a key
   comes to have versions on such a bucket is
   [#83184](https://tracker.ceph.com/issues/83184), whose fix,
-  [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901), open, ignores a
+  [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901), merged to main
+  on 2026-12-24 (c163de7e6c1), ignores a
   write's `versionId` unless versioning is enabled. It ends new keys of this
   kind and does not mend the DELETE of those that exist. The null version
   listed twice, once the entry that names its old list entry is gone, is the
@@ -43923,7 +43964,8 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** no report of the 404 was found on 2026-12-22. That such a
   bucket's writes keep their `versionId` is
   [#83184](https://tracker.ceph.com/issues/83184), and its fix,
-  [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901), open, ends the
+  [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901), merged to main
+  on 2026-12-24 (c163de7e6c1), ends the
   404 too, since the write then names no version.
   [#85466](https://tracker.ceph.com/issues/85466) is a NoSuchKey of a write
   with another cause.
@@ -44170,7 +44212,8 @@ Every new entry adds its row to this table, in document order.
   and of ceph/ceph's pull requests for `ExistingObjectTag` and
   `rgw_iam_add_objtags` found no report of it.
   [#83175](https://tracker.ceph.com/issues/83175) and its fix,
-  [ceph/ceph#73895](https://github.com/ceph/ceph/pull/73895), open, are of
+  [ceph/ceph#73895](https://github.com/ceph/ceph/pull/73895), merged to main
+  on 2026-12-23 (cf3e01e7c45), are of
   another defect of the same check on later releases: the tag read leaves the
   delete naming the current version, which it then removes for good on an
   enabled bucket.
