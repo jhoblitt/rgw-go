@@ -590,28 +590,39 @@ var _ = Describe("DeleteObjects", cephtest.CheckCluster, func() {
 			)))
 		})
 
-		It("cuts the key, its version and the cause at a rune's start within the bound, beside their lengths", func(ctx SpecContext) {
-			long := "a" + strings.Repeat("é", op.MaxLoggedLenForTest)
-			unreadable(long)
-			es := entriesOf(long)
-			es[0].Key.Instance = long
-			w, logs := watch(), captureDebugLogs()
-			Expect(op.Run(ctx, m.op(es, nil), f.multiReq("x"))).To(Succeed())
-			cause := answered(w, es[0].Key).Error()
-			// The bound falls inside a two-byte rune of each, and the cut leaves
-			// that rune out.
-			for _, s := range []string{long, cause} {
-				Expect(utf8.RuneStart(s[op.MaxLoggedLenForTest])).To(BeFalse(), "%q", s)
-			}
-			Expect(records(logs, keyMsg)).To(ConsistOf(SatisfyAll(
-				HaveKeyWithValue("key", long[:op.MaxLoggedLenForTest-1]),
-				HaveKeyWithValue("key_len", BeEquivalentTo(len(long))),
-				HaveKeyWithValue("instance", long[:op.MaxLoggedLenForTest-1]),
-				HaveKeyWithValue("instance_len", BeEquivalentTo(len(long))),
-				HaveKeyWithValue("error", cause[:op.MaxLoggedLenForTest-1]),
-				HaveKeyWithValue("error_len", BeEquivalentTo(len(cause))),
-			)))
-		})
+		// The cause names the object, by the bucket's id, which holds the gateway's
+		// number, and then by the version. So the number's length says whether the
+		// bound falls inside a two-byte rune of the cause, and of two versions whose
+		// lengths differ by one byte it does for one.
+		DescribeTable("cuts the key, its version and the cause at a rune's start within the bound, beside their lengths",
+			func(ctx SpecContext, before string) {
+				long := "a" + strings.Repeat("é", op.MaxLoggedLenForTest)
+				Expect(utf8.RuneStart(long[op.MaxLoggedLenForTest])).To(BeFalse(), "%q", long)
+				unreadable(long)
+				es := entriesOf(long)
+				es[0].Key.Instance = before + long
+				w, logs := watch(), captureDebugLogs()
+				Expect(op.Run(ctx, m.op(es, nil), f.multiReq("x"))).To(Succeed())
+				cause := answered(w, es[0].Key).Error()
+				// cut leaves out the rune that the bound falls inside.
+				cut := func(s string) string {
+					if utf8.RuneStart(s[op.MaxLoggedLenForTest]) {
+						return s[:op.MaxLoggedLenForTest]
+					}
+					return s[:op.MaxLoggedLenForTest-1]
+				}
+				Expect(records(logs, keyMsg)).To(ConsistOf(SatisfyAll(
+					HaveKeyWithValue("key", cut(long)),
+					HaveKeyWithValue("key_len", BeEquivalentTo(len(long))),
+					HaveKeyWithValue("instance", cut(es[0].Key.Instance)),
+					HaveKeyWithValue("instance_len", BeEquivalentTo(len(es[0].Key.Instance))),
+					HaveKeyWithValue("error", cut(cause)),
+					HaveKeyWithValue("error_len", BeEquivalentTo(len(cause))),
+				)))
+			},
+			Entry("of a version that the bound falls inside a rune of", ""),
+			Entry("of a version one byte longer, that it falls between two runes of", "a"),
+		)
 	})
 	Describe("on a versioned bucket", func() {
 		// call is one delete the store saw.
