@@ -70,6 +70,8 @@ type sseCall struct {
 	header              map[string]string
 	body                []byte
 	sigV2               bool
+	// unsigned sends the request with no signature, as a form is sent.
+	unsigned bool
 	// tls has the request pass for one that came over TLS, to a proxy that
 	// says so.
 	tls bool
@@ -128,9 +130,11 @@ func sseSend(ctx context.Context, g sseGateway, c sseCall) (adminResponse, error
 	for name, v := range c.header {
 		req.Header.Set(name, v)
 	}
-	if c.sigV2 {
+	switch {
+	case c.unsigned:
+	case c.sigV2:
 		sseSignV2(req, c.key)
-	} else {
+	default:
 		req.Header.Set("X-Amz-Content-Sha256", unsignedPayloadHash)
 		if err = signtest.Sign(ctx, req, c.key.creds(), unsignedPayloadHash, "us-east-1"); err != nil {
 			return adminResponse{}, fmt.Errorf("signing %s: %w", what, err)
@@ -975,7 +979,7 @@ func policyRows() []sseRow {
 // without a key server", records of the same release's radosgw, but where
 // docs/differences.md says it does not; and radosgw is held to the same table,
 // so that the table stays true of both releases. SSE-C's rows are left out, as
-// rgw-go answers them 501, and a POST object's.
+// rgw-go answers them 501.
 //
 // Neither the Rook store nor rgw-go-up's rgw-go serves TLS, so the table's TLS
 // column is reached as it is behind a proxy that ends TLS: both gateways trust
@@ -1072,6 +1076,39 @@ var _ = Describe("the encryption gate", Ordered, ContinueOnFailure, Label("integ
 		Entry("written through rgw-go", "rgw-go", "radosgw"),
 	)
 
+	// expectAnswers sends writes, each named in whats, and requires each answer
+	// to be the wanted one and the buckets to hold what the answers say.
+	expectAnswers := func(ctx context.Context, writes []*sseWrite, whats map[*sseWrite]string) {
+		GinkgoHelper()
+		sseEach(ctx, writes, func(ctx context.Context, w *sseWrite) error {
+			resp, err := sseSend(ctx, w.gateway, w.call)
+			w.got = sseAnswerOf(resp)
+			return err
+		})
+		// Every answer that is not the wanted one is named, since a fault in
+		// one rule shows in many.
+		var wrong []string
+		for _, w := range writes {
+			if w.got.Status/100 == 2 {
+				w.left()
+			}
+			if w.got != w.want {
+				wrong = append(wrong, fmt.Sprintf("%s: got %s, want %s", whats[w], w.got, w.want))
+			}
+		}
+		AddReportEntry("requests sent", len(writes))
+		Expect(wrong).To(BeEmpty(), "\n%s", strings.Join(wrong, "\n"))
+
+		// A refusal leaves nothing, and a 200 what it says.
+		sseEach(ctx, slices.Collect(maps.Keys(buckets)), func(ctx context.Context, what string) error {
+			held, err := sseHeld(ctx, clients["radosgw"], buckets[what])
+			if want := buckets[what].leavings(); err == nil && held.leavings() != want {
+				err = fmt.Errorf("the bucket with %s holds %s, and its answers left %s", what, held.leavings(), want)
+			}
+			return err
+		})
+	}
+
 	DescribeTable("answers a write that asks for encryption as the table does, but where docs/differences.md says it does not",
 		func(ctx SpecContext, tag string, rows func() []sseRow) {
 			var writes []*sseWrite
@@ -1088,33 +1125,7 @@ var _ = Describe("the encryption gate", Ordered, ContinueOnFailure, Label("integ
 				}
 				writes = append(writes, ws...)
 			}
-			sseEach(ctx, writes, func(ctx context.Context, w *sseWrite) error {
-				resp, err := sseSend(ctx, w.gateway, w.call)
-				w.got = sseAnswerOf(resp)
-				return err
-			})
-			// Every answer that is not the wanted one is named, since a fault in
-			// one rule shows in many.
-			var wrong []string
-			for _, w := range writes {
-				if w.got.Status == http.StatusOK {
-					w.left()
-				}
-				if w.got != w.want {
-					wrong = append(wrong, fmt.Sprintf("%s: got %s, want %s", whats[w], w.got, w.want))
-				}
-			}
-			AddReportEntry("requests sent", len(writes))
-			Expect(wrong).To(BeEmpty(), "\n%s", strings.Join(wrong, "\n"))
-
-			// A refusal leaves nothing, and a 200 what it says.
-			sseEach(ctx, slices.Collect(maps.Keys(buckets)), func(ctx context.Context, what string) error {
-				held, err := sseHeld(ctx, clients["radosgw"], buckets[what])
-				if want := buckets[what].leavings(); err == nil && held.leavings() != want {
-					err = fmt.Errorf("the bucket with %s holds %s, and its answers left %s", what, held.leavings(), want)
-				}
-				return err
-			})
+			expectAnswers(ctx, writes, whats)
 		},
 		Entry("asked by the request", "asking", askingRows),
 		Entry("asked by the bucket's default", "default", defaultRows),
@@ -1122,6 +1133,25 @@ var _ = Describe("the encryption gate", Ordered, ContinueOnFailure, Label("integ
 		Entry("asked by a requester the bucket refuses", "stranger", refusedRows),
 		Entry("asked under a policy that requires an encryption", "policy", policyRows),
 	)
+
+	It("answers a POST object that asks for encryption as the table does, but where docs/differences.md says it does not", Label("postobject"), func(ctx SpecContext) {
+		var writes []*sseWrite
+		whats := map[*sseWrite]string{}
+		for i, r := range postRows() {
+			what := fmt.Sprintf("%s, into a bucket with %s", r.what, r.bucket)
+			Expect(buckets).To(HaveKey(r.bucket), what)
+			if !(sseRow{put: r.want}).alike() {
+				Expect(r.diffs).NotTo(BeEmpty(), "%s: the gateways differ, and no entry of docs/differences.md is named", what)
+			}
+			ws := r.postWrites([]sseGateway{gateways["radosgw"], gateways["rgw-go"]}, buckets[r.bucket], stranger, fmt.Sprintf("form-%d", i))
+			for _, w := range ws {
+				whats[w] = fmt.Sprintf("%s: a POST object, fields %q, headers %q, query %q, of %s through %s, over TLS %t (%q)",
+					manifest.Release, r.fields, r.header, r.query, what, w.gateway.name, w.call.tls, r.diffs)
+			}
+			writes = append(writes, ws...)
+		}
+		expectAnswers(ctx, writes, whats)
+	})
 
 	// docs/ceph-upstream-bugs.md, "radosgw passes an unencrypted part through a
 	// policy that requires encryption". The upload names no encryption, and the

@@ -451,7 +451,7 @@ its checks against the source at a named tag.
 | [radosgw's lifecycle configuration put and delete fail on a lost bucket race instead of retrying](#radosgws-lifecycle-configuration-put-and-delete-fail-on-a-lost-bucket-race-instead-of-retrying) | pending | pending | ✓ |
 | [radosgw's PutBucketLifecycle compares 16 bytes of a Content-MD5 of any length](#radosgws-putbucketlifecycle-compares-16-bytes-of-a-content-md5-of-any-length) | pending | pending | ✓ |
 | [radosgw's PutBucketLifecycle logs the body's MD5 as a C string, reading past its stack array](#radosgws-putbucketlifecycle-logs-the-bodys-md5-as-a-c-string-reading-past-its-stack-array) | pending | pending | ✓ |
-| [radosgw cuts a POST upload's file at its boundary's text mid-line](#radosgw-cuts-a-post-uploads-file-at-its-boundarys-text-mid-line) | pending | pending | ✓ |
+| [radosgw cuts a POST upload's file at its boundary's text mid-line](#radosgw-cuts-a-post-uploads-file-at-its-boundarys-text-mid-line) | [#82333](https://tracker.ceph.com/issues/82333) | none | ✓ |
 | [radosgw holds every POST form field in memory before it authenticates the form](#radosgw-holds-every-post-form-field-in-memory-before-it-authenticates-the-form) | [#83796](https://tracker.ceph.com/issues/83796) | [ceph/ceph#74603](https://github.com/ceph/ceph/pull/74603) | ✓ |
 | [radosgw cuts a POST form's quoted parameter at a semicolon](#radosgw-cuts-a-post-forms-quoted-parameter-at-a-semicolon) | pending | pending | ✓ |
 | [radosgw stores a POST form with no file part, or a file part no delimiter ends](#radosgw-stores-a-post-form-with-no-file-part-or-a-file-part-no-delimiter-ends) | pending | pending | ✓ |
@@ -11565,8 +11565,9 @@ Every new entry adds its row to this table, in document order.
 ## radosgw lets a public ACL through a block of public ACLs on PutObject's grant headers, CopyObject and CreateMultipartUpload
 
 - **Kind:** defect, security-relevant, medium: a bypass of a bucket's
-  BlockPublicAcls (triage estimate CVSS 5.3-6.6). Unreproduced end to end:
-  derived from the source.
+  BlockPublicAcls (triage estimate CVSS 5.3-6.6). Reproduced for POST
+  object on running v19.2.7 and v20.2.4 radosgw, 2026-12-25; the rest is
+  unreproduced end to end, derived from the source.
 - **Evidence:** paths are under `src/rgw/`; lines are v19.2.6's unless
   marked.
   - A bucket's BlockPublicAcls is checked in two places only
@@ -11620,7 +11621,11 @@ Every new entry adds its row to this table, in document order.
     name holds a NUL after a checksum algorithm's](#tentacles-post-policy-excepts-a-field-whose-name-holds-a-nul-after-a-checksum-algorithms)"
     compounds it: the smuggled `acl` needs no condition either, so a policy
     silent on `acl` gives a public object on a bucket configured to forbid
-    one.
+    one. Reproduced by s3-tests' `test_post_object_block_public_acls`: under
+    the block, radosgw answered 204 to a form with each of `public-read`,
+    `public-read-write` and `authenticated-read`. The POST object gate
+    (`test/integration/phase2_postobject_test.go`) reads the first back from
+    radosgw without credentials.
   - **The fix shape for POST object.** Copying RGWPutObj's check into
     RGWPostObj would not fix it. That check tests `s->canned_acl`
     against the public canned names, and `s->canned_acl` holds the
@@ -11659,7 +11664,8 @@ Every new entry adds its row to this table, in document order.
   writes"; its backports,
   [ceph/ceph#75805](https://github.com/ceph/ceph/pull/75805) to tentacle and
   [ceph/ceph#75806](https://github.com/ceph/ceph/pull/75806) to umbrella, are
-  open. Before it, all but POST object was reported to the Ceph security team (security@ceph.io) on
+  open; a search of the tracker and of ceph/ceph's pull requests on 2026-12-25 found
+  no other. Before it, all but POST object was reported to the Ceph security team (security@ceph.io) on
   2026-10-07; awaiting response. A prior-art search found no report or
   fix. The nearest work covers the canned ACLs alone:
   [#49135](https://tracker.ceph.com/issues/49135) and its fix,
@@ -11667,7 +11673,7 @@ Every new entry adds its row to this table, in document order.
   PutObject's canned_acl comparisons for BlockPublicAcls".
 - **Found:** phase 1 unit W, Task 10, 2026-10-05, auditing the write ops'
   public-access checks; POST object by phase 2 task BC-30's re-review,
-  2026-10-19; derived from the source, not reproduced.
+  2026-10-19, from the source; reproduced by task BC-34.
 
 ## RESTArgs::get_string url-decodes an admin argument a second time
 
@@ -28379,8 +28385,8 @@ Every new entry adds its row to this table, in document order.
     [rgw_rest.cc:1359-1361](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1359-L1361)), so the
     rest of the line and the headers after it are read as the part's data.
   - Reproduced on v19.2.7 and v20.2.4, 2026-10-21, by the s3-tests test
-    `test_post_object_boundary_inside_file_data` (commit ea7dea4dba8, not
-    yet merged: it waits for rgw-go to serve POST object): radosgw answered
+    `test_post_object_boundary_inside_file_data`, and again on 2026-12-25,
+    when its result went into both ledgers: radosgw answered
     204 to a form whose file holds `abc`, then `--` and the form's boundary
     with more data on the same line, and the object read back as `abc`.
 - **Trigger:** a file holding `--` and its form's boundary inside a line:
@@ -28410,9 +28416,10 @@ Every new entry adds its row to this table, in document order.
   a header line is read whole, so such a file and its filename are kept as
   sent (docs/differences.md, "A POST form part ends only at a delimiter
   line"). s3-tests'
-  `test_post_object_boundary_inside_file_data` covers it, in jhoblitt/ceph
-  ea7dea4dba8, pending its merge into `rgw-go-s3tests`.
-- **Upstream:** pending; prior art not searched.
+  `test_post_object_boundary_inside_file_data` covers it.
+- **Upstream:** we filed [#82333](https://tracker.ceph.com/issues/82333), which
+  is open, with no fix. A search of the tracker and of ceph/ceph's pull
+  requests on 2026-12-25 found no other.
 - **Found:** phase 2 planning, the B unit's defect 18, from the source;
   recorded by task BC-29, 2026-10-21. Reproduced on running clusters by
   phase 2's s3-tests stage 1, 2026-10-21.
@@ -29151,7 +29158,9 @@ Every new entry adds its row to this table, in document order.
 - **Trigger:** any POST object, with `rgw_enable_usage_log` set.
 - **Impact:** its `post_obj` entry has `bytes_received` 0, so an operator
   who bills or limits by the usage log misses every browser upload.
-- **Releases:** v19.2.7 and v20.2.4. Fixed on main by 7d2484c45b4
+- **Releases:** v19.2.7 and v20.2.4, reproduced on running clusters of both
+  by the POST object gate, 2026-12-25
+  (`test/integration/phase2_postobject_test.go`). Fixed on main by 7d2484c45b4
   (2026-04-23), which enables the filter around both reads
   ([rgw_rest.cc:1236-1238](https://github.com/ceph/ceph/blob/7d2484c45b4b7ec0129e701717e83ef20a52b753/src/rgw/rgw_rest.cc#L1236-L1238)),
   and in v21.0.1.
@@ -29163,7 +29172,8 @@ Every new entry adds its row to this table, in document order.
   is merged, as are its backports to Tentacle,
   [ceph/ceph#68959](https://github.com/ceph/ceph/pull/68959), and Squid,
   [ceph/ceph#68960](https://github.com/ceph/ceph/pull/68960), which
-  v20.2.4 and v19.2.7 do not have.
+  v20.2.4 and v19.2.7 do not have. A search of the tracker and of
+  ceph/ceph's pull requests on 2026-12-25 found no other.
 - **Found:** the phase 2 plan's research (decision B11).
 
 ## radosgw answers 400 for a POST object it has stored when success_action_status is no number
@@ -29225,7 +29235,17 @@ Every new entry adds its row to this table, in document order.
     calls no `send_response`
     ([rgw_rest.cc:676-750](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L676-L750),
     [rgw_rest.cc:681-750](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L681-L750)).
-- **Trigger:** any form that `get_params` refuses.
+  - `send_response` copies an `err_msg` that is empty over a message
+    `execute` left in the error document, so a refusal of the encryption a form
+    asks for loses its message too. The gateway's own checks of the encryption
+    names in `get_params` write to the error document and keep theirs
+    ([rgw_rest_s3.cc:154-272](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L154-L272),
+    [rgw_rest_s3.cc:151-269](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L151-L269)).
+    The encryption gate shows both on each release
+    (`test/integration/phase2_encryption_test.go`), 2026-12-25.
+- **Trigger:** a form that `get_params` refuses for anything but encryption
+  names that do not go together or a default that does not decode, or whose
+  encryption radosgw cannot give.
 - **Impact:** the author of a form learns the code alone, InvalidArgument or
   AccessDenied, and not which field or condition is wrong. Amazon S3 names it.
 - **Releases:** v19.2.7 and v20.2.4.
@@ -44591,19 +44611,20 @@ Every new entry adds its row to this table, in document order.
   lets the user write to, before the suspension or after it.
 - **Impact:** the suspension does not stop the user's writes into those buckets, nor those of whoever holds a form the
   user signed, until the form's policy expires.
-- **Releases:** v19.2.7 and v20.2.4, reproduced on running clusters by the tracker issue below.
+- **Releases:** v19.2.7 and v20.2.4, reproduced on running clusters by the tracker issue below, and on 2026-12-25 by
+  s3-tests' `test_post_object_suspended_user`, whose form radosgw answered 204.
 - **rgw-go:** not affected: its POST object refuses the form 403 UserSuspended once its signer is known
   (`PostObject.authenticate`, `internal/op/postobject.go`; `docs/differences.md`, "A suspended user's browser form is
   refused").
 - **Upstream:** we filed [#83784](https://tracker.ceph.com/issues/83784), whose fix,
   [ceph/ceph#74591](https://github.com/ceph/ceph/pull/74591), is open. A search of the tracker and of ceph/ceph's pull
-  requests on 2026-12-23 found no other.
+  requests on 2026-12-25 found no other.
 - **Found:** the phase 2 plan's review of POST object (decision B11).
 
 ## radosgw judges a POST object without the bucket's tags
 
-- **Kind:** security defect (authorization), reproduced on v20.2.6. A Deny of
-  s3:PutObject conditioned on the bucket's `s3:ResourceTag` refuses a PutObject
+- **Kind:** security defect (authorization), reproduced on v19.2.7, v20.2.4 and
+  v20.2.6. A Deny of s3:PutObject conditioned on the bucket's `s3:ResourceTag` refuses a PutObject
   and lets the same user's browser form store the same object.
 - **Evidence:** paths are under `src/rgw/`; each pair of links is v19.2.7's,
   then v20.2.4's.
@@ -44652,6 +44673,9 @@ Every new entry adds its row to this table, in document order.
     one on another value, every request was served. An existing object that
     holds the tag itself made CreateMultipartUpload of its key answer 403, so
     the multipart checks read the object's own tags as `s3:ResourceTag`.
+  - Reproduced for the form on v19.2.7 and v20.2.4, 2026-12-25, by s3-tests'
+    `test_post_object_bucket_policy_deny_resource_tag`: under the Deny radosgw
+    refused a PutObject 403 and answered the same user's form 204.
 - **Impact:** a policy that closes every bucket with a given tag to writes, or
   to one user's writes, does not close it to a form that user signs, or to an
   anonymous one where the bucket grants anonymous writes.

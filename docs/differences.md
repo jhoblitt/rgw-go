@@ -9139,7 +9139,7 @@ rgw-go does the following.
   [rgw_cksum.h:318-334](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cksum.h#L318-L334)).
   Squid's `match_policy_vars` makes no such exception
   ([rgw_policy_s3.cc:105-121](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_policy_s3.cc#L105-L121)),
-  so by its source it answers s3-tests' `test_post_object_upload_checksum`
+  so it answers s3-tests' `test_post_object_upload_checksum`
   403 AccessDenied, "Policy missing condition: x-amz-checksum-sha256".
   rgw-go makes Tentacle's exception on both releases, since it serves
   single-object checksums on Squid too (`postpolicy.Policy.Check`). It
@@ -14084,7 +14084,18 @@ does the following.
   at v20.2.4).
 - **A POST object's refusal says why.** radosgw's `get_params` words its
   refusals of a form, of the policy's failed condition among them, but the
-  error document of each has an empty `<Message>`
+  error document of each has an empty `<Message>`. So has a refusal of the
+  encryption the form asks for, once the requester is authorized:
+  `send_response` writes its own empty message over the one the encryption
+  gave
+  ([rgw_rest_s3.cc:3406](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3406),
+  [rgw_rest_s3.cc:3542](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3542)).
+  A refusal of encryption names that do not go together, or of a default that
+  does not decode, does carry its message, which `get_encryption_defaults`
+  puts in the error document itself
+  ([rgw_rest_s3.cc:154-272](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L154-L272),
+  [rgw_rest_s3.cc:151-269](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L151-L269)),
+  and rgw-go sends the same
   (`docs/ceph-upstream-bugs.md`, "[radosgw sends no message with its refusal of
   a POST object's
   form](ceph-upstream-bugs.md#radosgw-sends-no-message-with-its-refusal-of-a-post-objects-form)").
