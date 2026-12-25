@@ -235,9 +235,9 @@ func suppliedArmor(digest []byte, asked *int) func() (string, bool) {
 // an object of the data pool, and every checksum a part record sent to the
 // extra pool's meta objects carries, is a record a v20.2.4 radosgw reads:
 // one cksum.DecodeCksum takes, of a type of at most 8, its index into
-// radosgw's table. It reads the ops, not the objects: the PUT fixture's fake
-// cluster is a Squid one, whose mp_upload_part_info_update stores the record
-// as a Squid OSD re-encodes it, without the checksum.
+// radosgw's table. It reads the ops, not the objects: a Squid OSD's
+// mp_upload_part_info_update stores the record as it re-encodes it, without
+// the checksum.
 func expectReadableChecksums(c cluster) {
 	GinkgoHelper()
 	check := func(where string, b []byte) {

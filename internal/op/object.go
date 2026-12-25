@@ -321,9 +321,8 @@ type CopyParams struct {
 	// IfMatch and IfNoneMatch are the x-amz-copy-source-if-match and
 	// -if-none-match conditions, which copy_obj applies to the source's ETag.
 	// The op checks them against the source state before CopyObject; the
-	// RADOS driver does not check them again, while memstore does. "" is
-	// unset, and a header present with an empty value arrives as a single
-	// NUL (storeCondition).
+	// RADOS driver does not check them again. "" is unset, and a header
+	// present with an empty value arrives as a single NUL (storeCondition).
 	IfMatch, IfNoneMatch string
 	// Tag is the write tag: radosgw passes the request id
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5672 at v19.2.6,

@@ -24,7 +24,7 @@ const (
 	// It is the op-scoped form of the full-try radosgw sets through
 	// set_pool_full_try on every I/O context. Every op through a Pool already
 	// runs with full-try, so on a goceph Pool the flag is redundant; it
-	// remains for op-scoped use, and fakerados accepts it.
+	// remains for op-scoped use.
 	OpFlagFullTry   OpFlags = 1 << 6
 	OpFlagReturnVec OpFlags = 1 << 10 // LIBRADOS_OPERATION_RETURNVEC
 )
