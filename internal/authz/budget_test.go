@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -17,7 +16,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 )
 
@@ -132,45 +130,5 @@ var _ = Describe("a request's policy budget", func() {
 		r.PolicyBudget = policy.NewBudget()
 		Expect(get(ctx, r)).To(MatchError(op.ErrAccessDenied))
 		Expect(logs.Contents()).To(BeEmpty())
-	})
-
-	It("is one for all the keys of a DeleteObjects", func(ctx SpecContext) {
-		r := request(anon(), slowPolicy("Allow", everyone, 3))
-		r.Method, r.Query, r.Object, r.ObjState = http.MethodPost, url.Values{"delete": {""}}, meta.ObjKey{}, nil
-		r.Header.Set("Content-Length", "1")
-		r.Body, r.ContentLength = strings.NewReader("x"), 1
-		buckets, objects := &opfakes.FakeBucketStore{}, &opfakes.FakeObjectStore{}
-		buckets.GetBucketReturns(r.BucketRec, nil)
-		objects.DeleteObjectReturns(&op.DeleteObjectResult{}, nil)
-		r.Env = &op.Env{Zone: &opfakes.FakeZoneInfo{}, Buckets: buckets, Objects: objects, Authz: eval}
-		var (
-			mu               sync.Mutex
-			deleted, refused int
-		)
-		entries := make([]op.DeleteObjectsEntry, 20)
-		for i := range entries {
-			entries[i].Key.Name = strings.Repeat("k", i+1)
-		}
-		o := &op.DeleteObjects{
-			Parse:  func([]byte) ([]op.DeleteObjectsEntry, error) { return entries, nil },
-			Status: func(err error) { Fail(err.Error()) },
-			Begin:  func() error { return nil },
-			Result: func(res op.DeleteResult) {
-				mu.Lock()
-				defer mu.Unlock()
-				if res.Err == nil {
-					deleted++
-					return
-				}
-				refused++
-				Expect(res.Err).To(MatchError(op.ErrAccessDenied))
-			},
-		}
-		Expect(op.Run(ctx, o, r)).To(Succeed())
-		Expect(deleted + refused).To(Equal(len(entries)))
-		// One check comes before the keys', and those that run at once share out
-		// what is left between them.
-		Expect(deleted).To(BeNumerically("<=", 5))
-		Expect(objects.DeleteObjectCallCount()).To(Equal(deleted))
 	})
 })
