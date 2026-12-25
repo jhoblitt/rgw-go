@@ -2,8 +2,6 @@ package op
 
 import "context"
 
-//counterfeiter:generate . LifecycleStore
-
 // LifecycleStore keeps a bucket's entry in the lifecycle shard its key
 // hashes to, the list radosgw's lifecycle threads walk. Each call holds the
 // shard's lock while it writes, as guard_lc_modify does

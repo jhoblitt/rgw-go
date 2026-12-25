@@ -29,8 +29,6 @@ type UsageEntry struct {
 	SuccessfulOps uint64
 }
 
-//counterfeiter:generate . UsageLogger
-
 // UsageLogger accumulates usage entries; the driver flushes them on its schedule.
 type UsageLogger interface {
 	Log(ctx context.Context, e UsageEntry)
