@@ -6303,6 +6303,77 @@ The orders below were then held on a cluster of each release. Main has it.
   change the same pass or what a null removal is held to. V52 deals with the empty object a double landing can leave there.
   **PR:** one. **Brief:** about 20 lines.
 
+### Task V78: a transition beside a delete that is refused leaves an older version current
+
+Found on 2026-12-25 by T-12's schedules: seed 78 of the family "a transition beside deletes", 39 in 3,000 on both releases.
+T-12 then held the steps in order on a cluster of each release. Main has it.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/delete_versioned.go` (`relistVersion`) and `internal/driver/unlisted.go`, or
+  `internal/driver/put_versioned.go` (`linkTransition`), by the decision below;
+  `internal/driver/schedule_known_integration_test.go`, specs; `docs/differences.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **The order,** on a key with the versions v1 and v2, v2 current:
+  1. A lifecycle transition of v2, T, has read v2 and the epoch to link it at, which is the OLH entry's.
+  2. A delete of v2 that is held to the version it read, D, logs its unlink. The class takes v2 off the list and makes v1
+     current at a new epoch.
+  3. T writes v2's head, which gets a new write tag. The unlink's landing before or after that write changes nothing.
+  4. D's replay finds the new tag, refuses the removal, records v2 as unlisted and trims the log.
+  5. T reads the OLH entry. No removal of v2 is left in its log and it names v1, so T links v2 at its old epoch. That
+     lists v2 and leaves v1 current.
+  6. D's relist finds v2 listed and does nothing. `keepCurrent` does nothing either, since the entry names v1.
+- **Why:** each of the two leaves v2's place to the other. The transition links at an old epoch so that it never puts a
+  version over one written since, and cannot tell that v1 is current only through an unlink that was refused. The relist
+  knows that, but takes a version that is listed for one listed where it belongs.
+- **Which deletes:** those held to a state, which are a delete on a bucket with object lock, one whose policy names the
+  object's tags, and lifecycle's own. A plain DELETE of a version takes the head as it is, and v2 goes.
+- **What a client sees,** alike on both releases, until the key's next write or marker:
+  - D is answered an error, or nobody waits for its answer. v2 is stored whole, and listed with IsLatest false above v1.
+  - A GET of the key gives v1, though v2 was written after it and nothing removed it. A GET of v2 by its id gives v2.
+  - By reading, `If-Match` on the key is judged on v1. No NoncurrentVersionExpiration removes v2 while the state lasts,
+    since it keeps the first version that is listed.
+- **V71 does not end it.** Its loop is for deletes that are held to no state, and none of those meets this order. A held
+  one keeps `deleteChecked`'s loop, which already removes v2 on its next try. V71 only turns the answer past that loop's
+  rounds into SlowDown. The state is left where no try follows: the client has given up, a retention, a legal hold or a tag
+  that landed meanwhile refuses the next try, the rounds are used up, or the delete is lifecycle's, which has one try. Seed
+  78 has a client that gave up, and the order held by hand a delete with one try; the others are by reading.
+- **radosgw** does not do it, by reading both releases. Its replay removes the version and compares no write tag, so no delete
+  is refused over a transition ([rgw_rados.cc:8529-8541](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8529-L8541),
+  [rgw_rados.cc:9275-9287](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9275-L9287)).
+  Its transition does link at the old epoch, unguarded, whatever a delete did meanwhile
+  ([rgw_rados.cc:3369-3375](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3369-L3375),
+  [rgw_rados.cc:3490-3496](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3490-L3496)).
+  That gives other states, which the registry has: "radosgw's lifecycle transition of a version writes its head unguarded"
+  and "radosgw's lifecycle transition hides the current version once another version of its key has been removed". No new
+  entry.
+- **To settle first:** which of the two puts v2 back.
+  1. The relist. Recommended. A round that finds the version listed and not current goes on while it is the newest that
+     is listed and the OLH is the one of the unlink, and links it at epoch 0 with the guards of any other relist.
+     The reader of the bucket's record has to judge alike, since it drops the record of a version that it finds listed.
+     Tried in `relistVersion` alone, on both releases: the order held by hand ends with v2 current, and the schedules
+     that meet the state fall from 39 to 14 in 3,000. One of the 14, seed 99, was read: a GET's replay refused the
+     removal and recorded v2, T listed it below v1, and D, refused by a legal hold, dropped the record because v2 was
+     listed. The other 13 were not read.
+  2. The transition, which would link at the entry's epoch when the version was current at its first read and the entry
+     now names an older one. It has to know that no delete meant that, which only the bucket's record of unlisted versions
+     says. Not tried.
+- **Behaviour:**
+  1. After the order above v2 is current again, with no further request.
+  2. A version that a newer one is listed above, or whose OLH was made again since the unlink, stays where it is.
+  3. A delete that lands after the refused one is not undone.
+  4. A relist that finds its version current sends the ops it sends today, but for the list's read.
+- **Specs:** on both releases: the order above, held step by step, for a delete with one try and for one whose client gives
+  up; seed 99's, where a GET's replay records v2; a legal hold that lands before the next try; a write of v3 between steps 5
+  and 6; a second delete of v2 there, which is answered 204; the null version in v2's place, on a suspended bucket, whose
+  relist is another function (`relistNull`) and which no schedule has drawn. The fix takes out T-12's excuse for V78
+  (`knownDefects`), and `make check-schedules` is green at its default without it.
+- **s3-tests (PP-19):** none: the order needs steps held apart.
+- **Exclusions and registry:** `docs/differences.md`, "A lifecycle transition beside a delete that is refused can leave an
+  older version current", goes.
+- **Depends on:** T-12's step 3, whose schedules find it and whose excuse it takes out. After V71. Not beside V28, V35, V62 or
+  V71, which change the same relist or the deletes that call it, nor beside V65 if the transition is what changes. V52
+  changes a read's code: either order. **PR:** one. **Brief:** about 20 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -6353,6 +6424,7 @@ recordings land one at a time through the controller.
 | after C26 | V74, then V73 | C25 and C26 merged: both build on C25's second link and on the list's order that C26 settles, and change the same code, as C27 does. Each loses the read of an acknowledged write, in a state only a radosgw's failed clear brings, so they go ahead of C-unit and V-unit work that loses none |
 | after T-12's step 2 | V76, not beside V60, V68 or V70 | step 2 merged, whose schedules find it and whose excuse it takes out. The write it leaves unlisted was answered 503, and it takes a DELETE stalled for minutes, so it goes ahead of nothing |
 | after WP-60 and T-12's step 2 | V77, not beside V60, V68, V70 or V76 | WP-60 merged, which keeps an upload's exits once a pass gives its head a new tag. The write it leaves unlisted was answered 503, so it goes ahead of nothing |
+| after V71 and T-12's step 3 | V78, not beside V28, V35, V62 or V65 | step 3 merged, whose schedules find it and whose excuse it takes out, and V71, which changes the deletes that call the same relist. The key reads as an older version until its next write, so it goes before V76 and V77, which lose no acknowledged write's read |
 
 - V37 changes the purge's finish (`internal/driver/purge_finish.go`), as F59 and F77 do, so the three merge one
   after the other. V39 touches none of those files and may run beside them.

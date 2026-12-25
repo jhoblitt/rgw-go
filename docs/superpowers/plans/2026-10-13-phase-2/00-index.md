@@ -35,7 +35,7 @@ The set's files:
 | File | Unit | Tasks |
 |---|---|---|
 | `00-index.md` | this index, and the shared tasks S1 to S36 and S38 to S44 | 43 |
-| `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V77 |
+| `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V78 |
 | `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
 | `C-lifecycle.md` | lifecycle configuration and the worker | C1-C29 |
 | `B-bucket-config.md` | CORS, website, encryption configuration, ownership controls, public access block, policy status, POST object | BC-2 to BC-35 |
@@ -2549,6 +2549,7 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
    - V75, numbered on 2026-12-25 from C25's third review, waits for C25, not beside V72, V73, V74 or C27. A key whose OLH head is gone while its entry stands refuses every PUT of either gateway, and radosgws alone can bring that, so it goes before V74.
    - V76, numbered on 2026-12-25 from T-12's schedules, waits for T-12's step 2, not beside V60, V68 or V70. Until it lands a null PUT answered 503 can stay stored and in no listing for good, and rgw-go then refuses to delete the bucket. No acknowledged write is lost, so it goes ahead of nothing.
    - V77, numbered on 2026-12-25 from T-12's schedules, waits for WP-60 and T-12's step 2, not beside V60, V68, V70 or V76. Until it lands a null CompleteMultipartUpload answered 503 can stay readable and in no listing until its client, or another write or delete of the key, ends that. No acknowledged data is lost, so it goes ahead of nothing.
+   - V78, numbered on 2026-12-25 from T-12's schedules, waits for V71 and T-12's step 3, not beside V28, V35, V62 or V65. Until it lands a lifecycle transition of a key's newest version that meets a refused delete of it can leave an older version current until the key's next write. No data is lost, but the read of an acknowledged write is, so it goes before V76 and V77.
    - Tasks of different units that change the same functions run one after the other: F58, F59 and F77 with V37; WP-43, WP-47 and F78 with V36; WP-48, WP-50 and WP-59 with V48; WP-59 with V51; WP-49 with V58, since both change `setOLH`; WP-61 with V51 and WP-49; F90 with WP-61, C28 and V26; F85 with V56 and V57; WP-62 with V39 and V52; F84 with S24; F87 with WP-41; and F89 with S28. Within a unit, S41 is not beside S18, S23, S33 or S35; S42 not beside S17, S18, S26, S35 or S36; S43 and S44 not beside each other, S21 or S23; C28 not beside C21, C23, C27 or C29; C29 not beside C24; F86 not beside F47, F68, F70, F72 or F89; and F88 not beside F67 or F75.
    - S40, numbered on 2026-12-24 from S32, waits for S32, whose limit does not count a parse.
    - S41 to S44, C28, C29, F84 to F90, WP-61 and WP-62, numbered on 2026-12-25, are fixes Ceph has merged that rgw-go lacks. The owner's rule takes a merged fix on both releases; what S43 and S44 leave open is not settled by it.

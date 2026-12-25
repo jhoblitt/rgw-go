@@ -22103,6 +22103,22 @@ the correct S3 result, in RADOS state radosgw reads as its own.
   version is listed with its old storage class, current as before, and the
   transition is logged as not done and decided again at a later pass,
   which moves it.
+- **A lifecycle transition beside a delete that is refused can leave an
+  older version current.** A delete held to the version it read, one on a
+  bucket with object lock, one whose bucket policy names the object's tags or
+  lifecycle's own, takes the version off the list before its replay compares
+  the version's write tag. A transition of the key's newest version that writes
+  the head in between has that replay refuse the removal, and then finds the
+  version below current, over which it does not link its own. The delete's
+  relist finds the version listed and leaves it there. Where the delete does
+  not try again, its client having given up or a legal hold having landed, the
+  version stays stored and listed with `IsLatest` false. Until the key's next
+  write or delete marker a GET of the key gives the older version, and only a
+  GET by version id gives the newer one. No data is lost. radosgw's replay
+  compares no write tag and removes the version
+  ([rgw_rados.cc:8529-8541](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8529-L8541),
+  [rgw_rados.cc:9275-9287](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9275-L9287)).
+  Task V78 mends it.
 - **A lifecycle transition adds no default retention.** radosgw's
   transition rewrites a version as a `PUT_OBJ_CREATE` write, and
   `_do_write_meta` gives such a write without a retention the bucket's
