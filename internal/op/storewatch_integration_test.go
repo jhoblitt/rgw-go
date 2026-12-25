@@ -81,3 +81,17 @@ func (w *deleteWatch) removed() []removal {
 	defer w.mu.Unlock()
 	return append([]removal(nil), w.removals...)
 }
+
+// completeWatch passes a completion on to the store and keeps what it was
+// given.
+type completeWatch struct {
+	op.MultipartStore
+	up    *op.Upload
+	parts []op.CompletePart
+}
+
+func (w *completeWatch) Complete(ctx context.Context, up *op.Upload, parts []op.CompletePart) (*op.PutResult, error) {
+	given := *up
+	w.up, w.parts = &given, parts
+	return w.MultipartStore.Complete(ctx, up, parts)
+}
