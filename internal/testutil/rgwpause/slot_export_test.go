@@ -6,7 +6,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"syscall"
+
+	. "github.com/onsi/ginkgo/v2"
 
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 	"github.com/jhoblitt/rgw-go/internal/testutil/checkrun"
@@ -25,8 +28,14 @@ const (
 
 // NewHost has its locks in dir. Each stands for a spec process, as a lock is
 // the file's that opened it. Its port is not SlotPort, on which the host's
-// radosgw are.
-func NewHost(dir string, slots int, port string) *Host { return newHost(dir, slots, port) }
+// radosgw are. It lives as long as the spec, as theHost does as long as its
+// process: a host that nothing refers to is collected, and the kernel lets go
+// of its seat.
+func NewHost(dir string, slots int, port string) *Host {
+	h := newHost(dir, slots, port)
+	DeferCleanup(func() { runtime.KeepAlive(h) })
+	return h
+}
 
 func (h *host) Take(ctx context.Context, waiting func(holders []string)) (*Slot, error) {
 	return h.take(ctx, waiting)
