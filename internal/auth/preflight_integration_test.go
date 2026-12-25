@@ -31,10 +31,52 @@ var _ = Describe("Verifier on a signed CORS preflight", cephtest.CheckCluster, f
 	BeforeEach(func(ctx SpecContext) {
 		cfg = auth.DefaultConfig()
 		cfg.Now = fixedNow
-		store = cephsite.New(ctx, cephsite.Config{Now: fixedNow})
+		store = newUncachedStore(ctx)
 		store.AddUser(user("alice", nil))
 		v = auth.New(cfg, store, store)
 	})
+
+	It("takes no rgwx-uid on a system user's preflight", func(ctx SpecContext) {
+		store.AddUser(user("carol", func(u *meta.UserInfo) { u.System = 1 }))
+		store.AddUser(user("t1$bob", nil))
+		store.AddAccount(meta.AccountInfo{ID: "RGW00000000000000001", Tenant: "acct-tenant", Name: "acme"})
+		for _, f := range signedRoutes {
+			for _, uid := range []string{"t1%24bob", "RGW00000000000000001"} {
+				asked := lookups(store)
+				req := f.build(ctx, http.MethodOptions, "/plain/k?rgwx-uid="+uid, preflightHeaders(http.MethodGet), accessKeyOf("carol"), wrongSecret)
+				res, err := v.Authenticate(ctx, req, 0)
+				Expect(err).NotTo(HaveOccurred(), "%s rgwx-uid=%s", f.name, uid)
+				Expect(res.Identity.Owner).To(Equal(meta.UserOwner(meta.UserID{ID: "carol"})), "%s rgwx-uid=%s", f.name, uid)
+				Expect(res.Identity.Tenant).To(BeEmpty(), "%s rgwx-uid=%s", f.name, uid)
+				Expect(objects(asked)).To(Equal([]string{"AKCAROL", "carol"}), "%s rgwx-uid=%s: nobody else is looked up", f.name, uid)
+			}
+		}
+	})
+
+	// A forged request of any other method gets the same refusal, so the
+	// preflight tells its sender nothing a forged GET does not.
+	DescribeTable("refuses a preflight whose key does not resolve to an active key in its user's record, as a forged request of any method",
+		func(ctx SpecContext, change func(*meta.UserInfo), want error) {
+			editUser(store, "alice", change)
+			for _, f := range signedRoutes {
+				for _, m := range []string{http.MethodOptions, http.MethodGet} {
+					req := f.build(ctx, m, "/plain/k", preflightHeaders(http.MethodGet), accessKeyOf("alice"), wrongSecret)
+					_, err := v.Authenticate(ctx, req, 0)
+					Expect(err).To(MatchError(want), "%s %s", f.name, m)
+				}
+			}
+		},
+		Entry("a key the index knows but the user's record lost",
+			func(u *meta.UserInfo) { u.AccessKeys = nil }, op.ErrAccessDenied),
+		Entry("an inactive key the index still names the user of",
+			func(u *meta.UserInfo) {
+				k := u.AccessKeys[accessKeyOf("alice")]
+				k.Active = false
+				u.AccessKeys[accessKeyOf("alice")] = k
+			}, op.ErrInvalidAccessKeyID),
+		Entry("an account user whose account does not load",
+			func(u *meta.UserInfo) { u.AccountID = "RGW00000000000000001" }, op.ErrAccessDenied),
+	)
 
 	It("grants a preflight for each CORS method whatever its signature, on every signed route", func(ctx SpecContext) {
 		for _, f := range signedRoutes {

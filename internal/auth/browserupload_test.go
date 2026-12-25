@@ -1,13 +1,11 @@
 package auth_test
 
 import (
-	"context"
 	"crypto/hmac"
 	"crypto/sha1" //nolint:gosec // SigV2 signs with HMAC-SHA1
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -16,7 +14,6 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/auth"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
@@ -162,23 +159,8 @@ var _ = Describe("Verifier.AuthenticateBrowserUpload", func() {
 		)
 	})
 
-	Context("the identity", func() {
-		It("carries the key's user's stored attrs, where its identity policies live", storeless.Spec, func(ctx SpecContext) {
-			rec := &op.UserRecord{Info: user("alice", nil), Attrs: map[string][]byte{"user.rgw.user-policy": []byte("policies")}}
-			users := &opfakes.FakeUserStore{}
-			users.GetUserByAccessKeyReturns(rec, nil)
-			res, err := auth.New(cfg, users, nil).AuthenticateBrowserUpload(ctx, v2Form(accessKeyOf("alice"), secretOf("alice"), s3testsPolicy))
-			Expect(err).NotTo(HaveOccurred())
-			Expect(res.Identity.Attrs).To(Equal(rec.Attrs))
-			_, key := users.GetUserByAccessKeyArgsForCall(0)
-			Expect(key).To(Equal(accessKeyOf("alice")))
-		})
-	})
-
 	It("refuses an empty key id or signature before it looks the key up, as AWSEngine::authenticate does", storeless.Spec, func(ctx SpecContext) {
-		users := &opfakes.FakeUserStore{}
-		users.GetUserByAccessKeyReturns(nil, op.ErrNoSuchUser)
-		verifier := auth.New(cfg, users, nil)
+		verifier := auth.New(cfg, noUsers{}, nil)
 		for what, creds := range map[string]op.BrowserUploadCredentials{
 			"SigV2 without a signature":    {AccessKey: accessKeyOf("alice"), Policy: s3testsPolicy},
 			"SigV2 without a key":          {Signature: s3testsAliceSignature, Policy: s3testsPolicy},
@@ -189,7 +171,6 @@ var _ = Describe("Verifier.AuthenticateBrowserUpload", func() {
 			res, err := verifier.AuthenticateBrowserUpload(ctx, creds)
 			refusedAsAccessDenied(res, err, what)
 		}
-		Expect(users.GetUserByAccessKeyCallCount()).To(BeZero())
 	})
 
 	It("is refused when rgw_s3_auth_use_rados leaves no backend", storeless.Spec, func(ctx SpecContext) {
@@ -198,18 +179,5 @@ var _ = Describe("Verifier.AuthenticateBrowserUpload", func() {
 		refusedAsAccessDenied(res, err, "SigV2")
 		res, err = auth.New(cfg, nil, nil).AuthenticateBrowserUpload(ctx, aliceV4())
 		refusedAsAccessDenied(res, err, "SigV4")
-	})
-
-	It("ends a key lookup its client's departure cut short as a gone client's", storeless.Spec, func(ctx SpecContext) {
-		rctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		users := &opfakes.FakeUserStore{}
-		users.GetUserByAccessKeyStub = func(ctx context.Context, _ string) (*op.UserRecord, error) {
-			cancel()
-			return nil, fmt.Errorf("reading users.keys/AKALICE: %w", ctx.Err())
-		}
-		res, err := auth.New(cfg, users, nil).AuthenticateBrowserUpload(rctx, aliceV4())
-		refusedAsAccessDenied(res, err, "")
-		Expect(err).To(MatchError(context.Canceled), "the protocol handler ends the request instead of answering it")
 	})
 })

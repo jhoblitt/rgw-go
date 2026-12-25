@@ -4,9 +4,9 @@ package auth_test
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -14,8 +14,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/auth"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -29,7 +30,7 @@ var _ = Describe("Verifier identities", cephtest.CheckCluster, func() {
 	BeforeEach(func(ctx SpecContext) {
 		cfg = auth.DefaultConfig()
 		cfg.Now = fixedNow
-		store = cephsite.New(ctx, cephsite.Config{Now: fixedNow})
+		store = newUncachedStore(ctx)
 		store.AddUser(user("alice", func(u *meta.UserInfo) {
 			u.OpMask = op.OpTypeRead
 			u.Caps = meta.Caps{"users": 1}
@@ -129,43 +130,98 @@ var _ = Describe("Verifier identities", cephtest.CheckCluster, func() {
 		_, err = authenticate(ctx, signedAs(ctx, newGet(ctx, "http://s3.example.com/"), "grace"))
 		Expect(err).To(MatchError(op.ErrInvalidAccessKeyID), "no index names an inactive key")
 
-		rec, err := store.GetUser(ctx, meta.UserID{ID: "grace"})
-		Expect(err).NotTo(HaveOccurred())
-		users := &opfakes.FakeUserStore{}
-		users.GetUserByAccessKeyReturns(rec, nil)
-		_, err = auth.New(cfg, users, nil).Authenticate(ctx, signedAs(ctx, newGet(ctx, "http://s3.example.com/"), "grace"), anyPayload)
-		Expect(err).To(MatchError(op.ErrInvalidAccessKeyID), "a store that returns the inactive key's user")
+		indexKey(store, accessKeyOf("grace"), "grace")
+		_, err = authenticate(ctx, signedAs(ctx, newGet(ctx, "http://s3.example.com/"), "grace"))
+		Expect(err).To(MatchError(op.ErrInvalidAccessKeyID), "an index that names the inactive key's user")
 		Expect(err.Error()).NotTo(ContainSubstring("AKGRACE"), "an inactive key")
 
-		rec, err = store.GetUser(ctx, meta.UserID{ID: "alice"})
-		Expect(err).NotTo(HaveOccurred())
-		rec.Info.AccessKeys = nil
-		users.GetUserByAccessKeyReturns(rec, nil)
-		_, err = auth.New(cfg, users, nil).Authenticate(ctx, signedAs(ctx, newGet(ctx, "http://s3.example.com/"), "alice"), anyPayload)
+		editUser(store, "alice", func(u *meta.UserInfo) { u.AccessKeys = nil })
+		_, err = authenticate(ctx, signedAs(ctx, newGet(ctx, "http://s3.example.com/"), "alice"))
 		Expect(err).To(MatchError(op.ErrAccessDenied), "a key the index knows but the record lost")
 		Expect(err.Error()).NotTo(ContainSubstring("AKALICE"), "a key the record lost")
 	})
 
-	It("logs a failed key lookup other than a missing user with its code, and none of the request's credentials", func(ctx SpecContext) {
+	It("takes the access key id from the lookup, not from the stored key", func(ctx SpecContext) {
+		editUser(store, "alice", func(u *meta.UserInfo) {
+			k := u.AccessKeys["AKALICE"]
+			k.ID = ""
+			u.AccessKeys["AKALICE"] = k
+		})
+		asked := lookups(store)
+		Expect(get(ctx, "alice").Identity.AccessKey).To(Equal("AKALICE"))
+		Expect(objects(asked)).To(Equal([]string{"AKALICE", "alice"}))
+	})
+
+	DescribeTable("logs a key lookup's store failure once, under the request's id, with its code and none of the request's credentials",
+		func(ctx SpecContext, fail func(cephtap.Pick), limit time.Duration, storeErr error, code string) {
+			const id = "tx000000000000000000001-0068d7a1b2-4155-z"
+			buf := captureLog()
+			fail(store.Site.On(cephtap.Reads, store.Site.At(store.AccessKey("AKALICE"))))
+			req := signedAs(ctx, newGet(ctx, "http://s3.example.com/"), "alice")
+			rctx, cancel := context.WithTimeout(op.WithRequestID(ctx, id), limit)
+			defer cancel()
+			_, err := authenticate(rctx, req)
+			Expect(err).To(MatchError(op.ErrInvalidAccessKeyID), "LocalEngine::authenticate denies any lookup failure")
+			Expect(err).NotTo(MatchError(storeErr), "the store's error stays out of the answer")
+			Expect(err.Error()).NotTo(ContainSubstring("AKALICE"))
+			Expect(logRecords(buf)).To(ConsistOf(SatisfyAll(failedKeyLookup(code), HaveKeyWithValue("request_id", id))))
+			_, sig, _ := strings.Cut(req.Header.Get("Authorization"), "Signature=")
+			Expect(sig).NotTo(BeEmpty())
+			Expect(buf.String()).NotTo(ContainSubstring("AKALICE"), "the access key")
+			Expect(buf.String()).NotTo(ContainSubstring(secretOf("alice")), "the secret")
+			Expect(buf.String()).NotTo(ContainSubstring(sig), "the signature")
+		},
+		Entry("a read the OSD refuses for the caps of the gateway's key",
+			func(p cephtap.Pick) { p.Refuse(cephtap.EPERM) }, time.Minute, radosclient.ErrPermission, "AccessDenied"),
+		Entry("a read that timed out",
+			func(p cephtap.Pick) { p.Refuse(cephtap.ETIMEDOUT) }, time.Minute, radosclient.ErrTimedOut, "RequestTimeout"),
+		Entry("an expired deadline, radosgw's RequestTimeout",
+			func(p cephtap.Pick) { p.Before(func(ctx context.Context, _ cephtap.Op) { <-ctx.Done() }).Send() },
+			time.Second, context.DeadlineExceeded, "RequestTimeout"),
+	)
+
+	It("refuses a key lookup its client's departure cut short as a gone client's, logging no error", func(ctx SpecContext) {
 		buf := captureLog()
-		users := &opfakes.FakeUserStore{}
-		// A store's error names the index object it read, the key itself.
-		users.GetUserByAccessKeyReturns(nil, fmt.Errorf("%w: reading users.keys/AKALICE: rados: timed out", op.ErrServiceUnavailable))
-		req := signedAs(ctx, newGet(ctx, "http://s3.example.com/"), "alice")
-		_, err := auth.New(cfg, users, nil).Authenticate(ctx, req, anyPayload)
+		rctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		store.Site.On(cephtap.Reads, store.Site.At(store.AccessKey("AKALICE"))).
+			Before(func(context.Context, cephtap.Op) { cancel() }). // net/http cancels a request's context once its connection is gone
+			Send()
+		_, err := authenticate(rctx, signedAs(ctx, newGet(ctx, "http://s3.example.com/"), "alice"))
 		Expect(err).To(MatchError(op.ErrInvalidAccessKeyID))
+		Expect(err).To(MatchError(context.Canceled), "the protocol handler ends the request instead of answering it")
 		Expect(err.Error()).NotTo(ContainSubstring("AKALICE"))
+		Expect(logRecords(buf)).To(BeEmpty(), "logged at debug: the store did nothing wrong")
+	})
+
+	It("denies an rgwx-uid user that does not load, and logs a failure other than a missing user without the rgwx-uid", func(ctx SpecContext) {
+		buf := captureLog()
+		pool, ns, oid := store.User(meta.UserID{Tenant: "t1", ID: "bob"})
+		store.Site.On(cephtap.Reads, store.Site.At(pool, ns, oid)).Refuse(cephtap.ETIMEDOUT)
+		asked := lookups(store)
+		req := signedAs(ctx, newGet(ctx, "http://s3.example.com/?rgwx-uid=t1%24bob"), "carol")
+		_, err := authenticate(ctx, req)
+		Expect(err).To(MatchError(op.ErrAccessDenied))
+		Expect(err).NotTo(MatchError(radosclient.ErrTimedOut), "the store's error stays out of the answer")
+		Expect(err.Error()).NotTo(ContainSubstring("bob"))
+		Expect(objects(asked)).To(Equal([]string{"AKCAROL", "carol", "t1$bob"}))
 		recs := logRecords(buf)
 		Expect(recs).To(HaveLen(1))
 		Expect(recs[0]).To(HaveKeyWithValue("level", "ERROR"))
-		Expect(recs[0]).To(HaveKeyWithValue("code", "ServiceUnavailable"))
-		_, sig, _ := strings.Cut(req.Header.Get("Authorization"), "Signature=")
-		Expect(buf.String()).NotTo(ContainSubstring("AKALICE"))
-		Expect(buf.String()).NotTo(ContainSubstring(secretOf("alice")))
-		Expect(buf.String()).NotTo(ContainSubstring(sig))
+		Expect(recs[0]).To(HaveKeyWithValue("code", "RequestTimeout"))
+		Expect(buf.String()).NotTo(ContainSubstring("bob"))
 
 		buf.Reset()
-		_, err = authenticate(ctx, signWith(ctx, newGet(ctx, "http://s3.example.com/"), "AKNOBODY", "x", fixedNow()))
+		store.Site.Remove(pool, ns, oid)
+		_, err = authenticate(ctx, req)
+		Expect(err).To(MatchError(op.ErrAccessDenied))
+		Expect(err).NotTo(MatchError(op.ErrNoSuchUser), "the store's error stays out of the answer")
+		Expect(logRecords(buf)).To(BeEmpty(), "a missing user is not an error to log")
+	})
+
+	It("logs no lookup of a key nobody has", func(ctx SpecContext) {
+		buf := captureLog()
+		_, err := authenticate(ctx, signWith(ctx, newGet(ctx, "http://s3.example.com/"), "AKNOBODY", "x", fixedNow()))
 		Expect(err).To(MatchError(op.ErrInvalidAccessKeyID))
 		Expect(logRecords(buf)).To(BeEmpty(), "an unknown key is not an error to log")
 	})
