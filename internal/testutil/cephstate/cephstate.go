@@ -208,7 +208,8 @@ func (c *Cluster) finish() {
 	c.checkHung()
 }
 
-// removers is how many of a spec's namespaces its end empties at once.
+// removers is how many pools and shared pools' namespaces a spec's end empties
+// at once.
 const removers = 8
 
 // empty removes what is stored in the spec's namespaces. The run's pools go
@@ -218,9 +219,18 @@ func (c *Cluster) empty() {
 	defer cancel()
 	g, ctx := errgroup.WithContext(ctx)
 	g.SetLimit(removers)
+	own := map[string][]string{} // the namespaces in the run's own pools
 	for at := range c.places.Range {
 		at := at.(meta.Pool) //nolint:errcheck,forcetypeassert // own stores nothing else
+		if at.Name == cephtest.RunPool() || at.Name == cephtest.RunDataPool() {
+			own[at.Name] = append(own[at.Name], at.NS)
+			continue
+		}
+		// The run's client may not list the whole of a pool it shares.
 		g.Go(func() error { return cephlink.Empty(ctx, c.client, at.Name, at.NS) })
+	}
+	for pool, namespaces := range own {
+		g.Go(func() error { return cephlink.EmptyEach(ctx, c.client, pool, namespaces) })
 	}
 	Expect(g.Wait()).To(Succeed(), "removing what the spec stored")
 }

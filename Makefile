@@ -338,18 +338,19 @@ CLUSTER_START_WITH ?=
 # is: a spec's name, which FOCUS matches, may hold any character that a shell,
 # or make without $(value), would act on. make gives its commands a variable of
 # its command line too, and expands it for them unless it is unexported.
-unexport PKGS FOCUS PROCS REPLACE CLUSTER_START_WITH CLUSTER_DISK CLUSTER_DISK_GB
+unexport PKGS FOCUS PART PROCS REPLACE CLUSTER_START_WITH CLUSTER_DISK CLUSTER_DISK_GB
 CHECKCLUSTER_TARGETS = check-cluster check-cluster-build check-cluster-run check-schedules cluster-shared
 $(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_RELEASE = $(value RELEASE)
 $(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_TAGS = $(SPEC_TAGS)
 $(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_PACKAGES = $(value PKGS)
 $(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_FOCUS = $(value FOCUS)
+$(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_PART = $(value PART)
 $(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_PROCS = $(value PROCS)
 $(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_REPLACE = $(value REPLACE)
 $(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_START_WITH = $(value CLUSTER_START_WITH)
 
 .PHONY: check-cluster
-check-cluster: need-release ## Run the RELEASE's cluster specs, or those of PKGS that match FOCUS, on the shared cluster or this checkout's own
+check-cluster: need-release ## Run the RELEASE's cluster specs, or those of PKGS that match FOCUS, or a PART of them (1/3), on the shared cluster or this checkout's own
 	ROOKET=$(ROOKET_BIN) $(CGO_RUN_RELEASE) go run "-tags=$(GO_TAGS)" ./hack/checkcluster run
 
 # check-cluster in two, for a host where builds take a lock: the first

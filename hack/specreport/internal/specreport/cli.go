@@ -193,8 +193,12 @@ func summary(runs []Results) []string {
 	for i := range runs {
 		run := &runs[i]
 		rec := run.Record
-		lines = append(lines, fmt.Sprintf("%s: cluster %s, %s, %d writes, first spec after %.0f s",
-			rec.Release, rec.FSID, rec.CephVersion, rec.Writes, rec.Seconds["to_first_spec"]))
+		name := rec.Release
+		if rec.Part != "" {
+			name += " " + rec.Part
+		}
+		lines = append(lines, fmt.Sprintf("%s: cluster %s, %s, %d writes, first spec after %.0f s, the specs took %.0f s",
+			name, rec.FSID, rec.CephVersion, rec.Writes, rec.Seconds["to_first_spec"], rec.Seconds["specs"]))
 		for _, s := range run.Suites {
 			for i := range s.Results {
 				res := &s.Results[i]

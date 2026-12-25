@@ -38,6 +38,7 @@ type runOptions struct {
 	release  string
 	prebuilt bool // run the checkout's build, and compile nothing
 	focus    string
+	part     checkrun.Part
 	procs    int
 	timeout  time.Duration
 	patterns []string
@@ -67,13 +68,13 @@ func (r *runner) phase(name string, f func() error) error {
 func (r *runner) ginkgo(ctx context.Context, conf string, b binaries) error {
 	args := []string{
 		"run", "--procs=" + strconv.Itoa(r.procs), "--keep-going", "--no-color",
-		"--timeout=" + r.timeout.String(), "--label-filter=" + checkrun.Filter(r.release), "--silence-skips",
+		"--timeout=" + r.timeout.String(), "--label-filter=" + r.part.Filter(r.release), "--silence-skips",
 		"--output-dir=" + r.out, "--json-report=" + specrun.ReportFile,
 	}
 	if r.focus != "" {
 		args = append(args, "--focus="+r.focus)
 	}
-	env := []string{checkrun.ConfEnv + "=" + conf, checkrun.RunEnv + "=" + r.name}
+	env := []string{checkrun.ConfEnv + "=" + conf, checkrun.RunEnv + "=" + r.name, checkrun.PartEnv + "=" + r.part.String()}
 	args = slices.Concat(b.ginkgo[1:], args, b.specs)
 	cmd := r.command(ctx, env, b.ginkgo[0], args...)
 	// The specs' processes inherit the locks, and hold them on if the run is
@@ -226,7 +227,7 @@ func (r *runner) verdict(ctx context.Context, check func(context.Context) error,
 	}
 	if specs == nil && len(faults) == 0 {
 		if passed == 0 {
-			return fmt.Errorf("%w: the filter %q and the focus %q leave none", errNoSpecs, checkrun.Filter(r.release), r.focus)
+			return fmt.Errorf("%w: the filter %q and the focus %q leave none", errNoSpecs, r.part.Filter(r.release), r.focus)
 		}
 		fmt.Fprintf(r.stdout, "check-cluster: %d specs passed on %s, Ceph %s\n", passed, r.site.Name, r.site.Version)
 		return nil
@@ -245,7 +246,7 @@ func (r *runner) verdict(ctx context.Context, check func(context.Context) error,
 // picked that did not, for each failure outside a spec, and for each of pkgs
 // that no suite is of.
 func (r *runner) tally(suites []specrun.Suite, pkgs []string) (passed int, faults []string, err error) {
-	filter, err := types.ParseLabelFilter(checkrun.Filter(r.release))
+	filter, err := types.ParseLabelFilter(r.part.Filter(r.release))
 	if err != nil {
 		return 0, nil, fmt.Errorf("the label filter: %w", err)
 	}
@@ -290,7 +291,7 @@ func (r *runner) tally(suites []specrun.Suite, pkgs []string) (passed int, fault
 // counted.
 func (r *runner) record(ctx context.Context, c *cluster, start time.Time) error {
 	rec := specrun.Record{
-		Release: r.release, Run: r.name, Root: r.root, Procs: r.procs, Packages: r.patterns, Focus: r.focus,
+		Release: r.release, Run: r.name, Root: r.root, Part: r.part.String(), Procs: r.procs, Packages: r.patterns, Focus: r.focus,
 	}
 	var err error
 	if rec.FSID, err = c.FSID(); err != nil {

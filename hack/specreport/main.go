@@ -19,7 +19,8 @@
 // one that passed and is not expected, so that a list made from other sources
 // fails too; a suite that did not succeed; a run that does not name its
 // cluster, names that of another release's run, or ran on another Ceph than
-// hack/rooket pins for its release; and a run whose pools Ceph counted no
+// hack/rooket pins for its release; a part of a
+// release's specs that no run had; and a run whose pools Ceph counted no
 // write to.
 //
 // A flag can also come from SPECREPORT_ and its name in capitals, or from the

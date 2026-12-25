@@ -3,6 +3,8 @@
 package cephlink_test
 
 import (
+	"strconv"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -39,5 +41,44 @@ var _ = Describe("a spec's namespace", cephtest.CheckCluster, Ordered, func() {
 				return nil
 			})).To(Succeed())
 		}
+	})
+})
+
+var _ = Describe("EmptyEach", cephtest.CheckCluster, func() {
+	It("empties the namespaces given and no other, of objects under a locator too", func(ctx SpecContext) {
+		c, pool := cephlink.Cluster(), cephtest.RunDataPool()
+		mine, other, empty := cephlink.Namespace(), cephlink.Namespace(), cephlink.Namespace()
+		in := func(ns string) radosclient.Pool {
+			GinkgoHelper()
+			p, err := c.Pool(ctx, pool, ns)
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(p.Close)
+			return p
+		}
+		store := func(p radosclient.Pool, oid string) {
+			GinkgoHelper()
+			w := radosclient.NewWriteOp()
+			w.WriteFull([]byte("x"))
+			_, err := p.Write(ctx, oid, w, radosclient.OpFlagNone)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		names := func(ns string) (oids []string) {
+			GinkgoHelper()
+			Expect(in(ns).ListObjects(ctx, func(oid, _ string) error {
+				oids = append(oids, oid)
+				return nil
+			})).To(Succeed())
+			return oids
+		}
+		for i := range 20 {
+			store(in(mine), "o"+strconv.Itoa(i))
+		}
+		store(in(mine).WithLocator("elsewhere"), "located")
+		store(in(other), "stays")
+		Expect(names(mine)).To(HaveLen(21))
+
+		Expect(cephlink.EmptyEach(ctx, c, pool, []string{empty, mine})).To(Succeed())
+		Expect(names(mine)).To(BeEmpty())
+		Expect(names(other)).To(ConsistOf("stays"))
 	})
 })

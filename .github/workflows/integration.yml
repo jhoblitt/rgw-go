@@ -4,14 +4,15 @@
 # baseline, make admin-parity and make admin-gate. The seam microbenchmark is
 # not run here. On every pull request, both releases, and on demand. Each
 # release's job is integration-cluster.yml, called once per release. The specs
-# job runs the specs that share a cluster, make check-cluster, on a cluster of
-# its own for each release.
+# job runs the specs that share a cluster, make check-cluster, in PARTS parts,
+# each on a cluster of its own for each release.
 #
 # A cluster job holds a runner for half an hour, and the account runs 20 jobs
 # at once. So the jobs of static.yml, a few minutes each, come first and no
-# cluster starts unless they pass; the two releases' specs run one after the
-# other, which keeps a pull request to three clusters of this workflow's at a
-# time; and a new push cancels the run before it.
+# cluster starts unless they pass; the specs job holds at most three runners
+# (max-parallel), so a pull request has at most five clusters of this
+# workflow's at a time, and three pull requests leave room for the short jobs;
+# and a new push cancels the run before it.
 #
 # The workflow always starts and its changes job decides whether the pull
 # request needs the clusters: a required check that a trigger's path filter
@@ -28,6 +29,12 @@ on:
 permissions:
   contents: read
 
+# PARTS is how many parts each release's cluster specs run in, a job and a
+# cluster each. Raise it when a part's specs take over 25 minutes, which the
+# integration job's summary tells. hack/checkcluster deals the specs out.
+env:
+  PARTS: 3
+
 # Keyed by event too, so that a dispatch never cancels a pull request's run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
@@ -40,7 +47,13 @@ jobs:
     outputs:
       run: ${{ steps.filter.outputs.run }}
       lifecycle: ${{ steps.filter.outputs.lifecycle }}
+      parts: ${{ steps.parts.outputs.parts }}
     steps:
+      # A matrix cannot read env, so it gets the parts from here.
+      - name: Number the parts of the cluster specs
+        id: parts
+        run: echo "parts=$(jq -cn '[range(1; ($ENV.PARTS | tonumber) + 1)]')" >>"$GITHUB_OUTPUT"
+
       - name: Check out repository
         if: github.event_name == 'pull_request'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -140,10 +153,12 @@ jobs:
     if: github.repository == 'jhoblitt/rgw-go' && needs.changes.outputs.run == 'true'
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 3
       matrix:
+        part: ${{ fromJSON(needs.changes.outputs.parts) }}
         release: [squid, tentacle]
     runs-on: ubuntu-latest
+    # 9 minutes to the first spec, 25 of specs, and room for the diagnostics.
     timeout-minutes: 45
     env:
       RELEASE: ${{ matrix.release }}
@@ -163,25 +178,32 @@ jobs:
           release: ${{ matrix.release }}
           gocache: specs
 
+      # The runner's disk takes 40 to 60 syncs a second, and a spec makes one
+      # write after another, so there it is the disk that four processes wait
+      # for. In memory it takes 6 GiB at most.
       - name: Start the cluster
         id: cluster
         uses: ./.github/actions/rooket-cluster
         with:
           release: ${{ matrix.release }}
           populate: "false"
+          disk: memory
 
       # Its locks have to be in a directory the runner is sure to have.
       - name: Run the cluster specs
         env:
           XDG_RUNTIME_DIR: ${{ runner.temp }}
-        run: make check-cluster "RELEASE=${RELEASE}"
+          PART: ${{ matrix.part }}
+          # Before the job's own limit, which would leave no report.
+          CHECKCLUSTER_TIMEOUT: 30m
+        run: make check-cluster "RELEASE=${RELEASE}" "PART=${PART}/${PARTS}"
 
       # The two files by name: the directory holds the run's keyring too.
       - name: Upload the specs' report
         if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cluster-specs-${{ matrix.release }}
+          name: cluster-specs-${{ matrix.release }}-${{ matrix.part }}
           # A rerun of the job uploads it again.
           overwrite: true
           path: |
@@ -199,7 +221,7 @@ jobs:
         if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cluster-specs-diagnostics-${{ matrix.release }}
+          name: cluster-specs-diagnostics-${{ matrix.release }}-${{ matrix.part }}
           path: ${{ runner.temp }}/diagnostics
           retention-days: 14
           if-no-files-found: ignore
@@ -294,7 +316,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: ${{ runner.temp }}/specs
-          pattern: "{expected-specs,cluster-specs-squid,cluster-specs-tentacle}"
+          pattern: "{expected-specs,cluster-specs-squid-*,cluster-specs-tentacle-*}"
 
       - name: Hold the reports to the list
         if: ${{ !cancelled() && needs.changes.outputs.run == 'true' && needs.static.result == 'success' }}
@@ -302,4 +324,4 @@ jobs:
           set -o pipefail
           specs="${RUNNER_TEMP}/specs"
           go run ./hack/specreport judge --expected "${specs}/expected-specs/expected.json" \
-            "${specs}/cluster-specs-squid" "${specs}/cluster-specs-tentacle" | sed 's/^/- /' | tee -a "$GITHUB_STEP_SUMMARY"
+            "${specs}"/cluster-specs-* | sed 's/^/- /' | tee -a "$GITHUB_STEP_SUMMARY"

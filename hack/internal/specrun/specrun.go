@@ -112,6 +112,9 @@ type Expected map[string][]Spec
 type Record struct {
 	Release string `json:"release"`
 	Run     string `json:"run"`
+	// Part is the part of the release's specs the run had, as checkrun.Part
+	// writes it, and empty when it had them all.
+	Part string `json:"part,omitempty"`
 	// Root is the checkout the suites' paths in the report start with.
 	Root string `json:"root"`
 	// FSID and CephVersion are what the cluster reports of itself.

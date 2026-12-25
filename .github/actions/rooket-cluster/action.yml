@@ -16,6 +16,10 @@ inputs:
     description: Whether to write the fixed data set through the cluster's radosgw, true or false
     required: false
     default: "true"
+  disk:
+    description: Where the OSD's disk is, as make cluster-up's CLUSTER_DISK takes it, empty for the runner's disk
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -86,7 +90,8 @@ runs:
       shell: bash
       env:
         RELEASE: ${{ inputs.release }}
-      run: make cluster-up "RELEASE=${RELEASE}"
+        DISK: ${{ inputs.disk }}
+      run: make cluster-up "RELEASE=${RELEASE}" "CLUSTER_DISK=${DISK}"
 
     - name: Populate the cluster
       if: inputs.populate == 'true'

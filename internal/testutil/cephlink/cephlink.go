@@ -5,9 +5,13 @@ package cephlink
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"strconv"
 	"sync"
 	"time"
 
+	"github.com/ceph/go-ceph/rados"
 	. "github.com/onsi/ginkgo/v2" //nolint:revive // Ginkgo's DSL is meant to be dot-imported
 	. "github.com/onsi/gomega"    //nolint:revive // Gomega's DSL is meant to be dot-imported
 	"golang.org/x/sync/errgroup"
@@ -93,7 +97,7 @@ func Pool(ctx context.Context) radosclient.Pool {
 	return p
 }
 
-// removers is how many of a namespace's objects Empty removes at once.
+// removers is how many objects Empty, and how many EmptyEach, removes at once.
 const removers = 8
 
 // Empty removes every object of a namespace.
@@ -105,13 +109,82 @@ func Empty(ctx context.Context, c radosclient.Cluster, pool, ns string) error {
 	g, ctx := errgroup.WithContext(ctx)
 	g.SetLimit(removers)
 	err = p.ListObjects(ctx, func(oid, locator string) error {
-		g.Go(func() error {
-			w := radosclient.NewWriteOp()
-			w.Remove()
-			_, werr := p.WithLocator(locator).Write(ctx, oid, w, radosclient.OpFlagNone)
-			return werr
-		})
+		g.Go(func() error { return remove(ctx, p, oid, locator) })
 		return nil
 	})
 	return errors.Join(g.Wait(), err, p.Close())
+}
+
+// lister is a connection of librados's own, since radosclient lists one
+// namespace at a time.
+var lister = sync.OnceValues(func() (*rados.Conn, error) {
+	name := cephtest.RunClient()
+	conn, err := rados.NewConnWithClusterAndUser("ceph", name)
+	if err != nil {
+		return nil, fmt.Errorf("connecting as %s: %w", name, err)
+	}
+	limit := strconv.Itoa(int(emptyLimit.Seconds()))
+	err = errors.Join(conn.ReadConfigFile(cephtest.Conf()),
+		conn.SetConfigOption("client_mount_timeout", limit), conn.SetConfigOption("rados_osd_op_timeout", limit))
+	if err == nil {
+		err = conn.Connect()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("connecting as %s: %w", name, err)
+	}
+	return conn, nil
+})
+
+// EmptyEach removes every object of the namespaces in one of the run's own
+// pools. It lists the pool once, where Empty lists each namespace: a site has
+// some thirty, most of them empty, and to list one asks every placement group.
+func EmptyEach(ctx context.Context, c radosclient.Cluster, pool string, namespaces []string) error {
+	conn, err := lister()
+	if err != nil {
+		return err
+	}
+	ioctx, err := conn.OpenIOContext(pool)
+	if err != nil {
+		return fmt.Errorf("opening pool %s: %w", pool, err)
+	}
+	defer ioctx.Destroy()
+	ioctx.SetNamespace(rados.AllNamespaces)
+	it, err := ioctx.Iter()
+	if err != nil {
+		return fmt.Errorf("listing pool %s: %w", pool, err)
+	}
+	defer it.Close()
+
+	pools := map[string]radosclient.Pool{}
+	g, removal := errgroup.WithContext(ctx)
+	g.SetLimit(removers)
+	var errs []error
+	for it.Next() {
+		ns := it.Namespace()
+		if !slices.Contains(namespaces, ns) {
+			continue
+		}
+		p, ok := pools[ns]
+		if !ok {
+			if p, err = c.Pool(ctx, pool, ns); err != nil {
+				errs = append(errs, err)
+				break
+			}
+			pools[ns] = p
+		}
+		oid, locator := it.Value(), it.Locator()
+		g.Go(func() error { return remove(removal, p, oid, locator) })
+	}
+	errs = append(errs, it.Err(), g.Wait())
+	for _, p := range pools {
+		errs = append(errs, p.Close())
+	}
+	return errors.Join(errs...)
+}
+
+func remove(ctx context.Context, p radosclient.Pool, oid, locator string) error {
+	w := radosclient.NewWriteOp()
+	w.Remove()
+	_, err := p.WithLocator(locator).Write(ctx, oid, w, radosclient.OpFlagNone)
+	return err
 }

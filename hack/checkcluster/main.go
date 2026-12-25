@@ -1,9 +1,9 @@
 // Command checkcluster runs the specs that need a Ceph cluster on one that
 // other runs may share, and keeps the clusters a host shares.
 //
-//	make check-cluster RELEASE=squid|tentacle [PKGS="./internal/s3 ./internal/cls/..."] [FOCUS=regexp] [PROCS=4]
+//	make check-cluster RELEASE=squid|tentacle [PKGS="./internal/s3 ./internal/cls/..."] [FOCUS=regexp] [PART=1/3] [PROCS=4]
 //	make check-cluster-build [PKGS=...]
-//	make check-cluster-run RELEASE=squid|tentacle [PKGS=...] [FOCUS=regexp] [PROCS=4]
+//	make check-cluster-run RELEASE=squid|tentacle [PKGS=...] [FOCUS=regexp] [PART=1/3] [PROCS=4]
 //	make cluster-shared RELEASE=squid|tentacle [REPLACE=true]
 //
 // checkcluster run compiles the packages whose specs carry
@@ -14,6 +14,11 @@
 // its client when it ends, and when it starts those of runs that began over
 // three hours ago and have no process left. A killed run's specs run on, and
 // keep its slots and its pools until they end.
+//
+// With --part=1/3 a run has the first of three parts of the specs, which CI runs
+// on a cluster each. A spec's own text says which part it is in
+// (checkrun.Part), so no list has to be kept, and the parts have about as many
+// specs each. An ordered container's specs stay together.
 //
 // checkcluster build compiles the packages, the runner and Ginkgo into
 // hack/checkcluster/out/bin/, and run --built runs them in place of compiling.
