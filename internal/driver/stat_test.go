@@ -7,6 +7,7 @@ import (
 	"context"
 	"log/slog"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -20,6 +21,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -43,6 +45,21 @@ func (h panicOnMessage) Handle(ctx context.Context, r slog.Record) error {
 		return nil
 	}
 	return h.Handler.Handle(ctx, r)
+}
+
+// panickingContext is a context that panics with msg once it is armed, which
+// injects a panic into the client call that asks it whether it has ended.
+type panickingContext struct {
+	context.Context
+	armed atomic.Bool
+	msg   string
+}
+
+func (c *panickingContext) Err() error {
+	if c.armed.Load() {
+		panic(c.msg)
+	}
+	return c.Context.Err()
 }
 
 var _ = Describe("StatObject and PrefetchObject", cephtest.CheckCluster, func() {
@@ -93,6 +110,95 @@ var _ = Describe("StatObject and PrefetchObject", cephtest.CheckCluster, func() 
 		st, err = s.PrefetchObject(ctx, plain, meta.ObjKey{Name: "nope"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(st).To(Equal(want))
+	})
+
+	It("names and locates an underscore key as get_obj_bucket_and_oid_loc does", func(ctx SpecContext) {
+		reads := c.Record(cephtap.Reads)
+		st, err := s.StatObject(ctx, plain, meta.ObjKey{Name: "_underscore.bin"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(st.Exists).To(BeFalse())
+		ops := reads.Ops()
+		Expect(ops).To(HaveLen(1), "the read went through the located handle")
+		Expect(ops[0].Locator).To(Equal(marker + "__underscore.bin"))
+		Expect(ops[0].OID).To(Equal(marker + "___underscore.bin"))
+	})
+
+	It("issues one op: the version read, getxattrs, stat and, for a prefetch, one read of rgw_max_chunk_size at 0", func(ctx SpecContext) {
+		head(marker+"_k", []byte("abc"), map[string][]byte{
+			meta.AttrETag:     []byte("e"),
+			version.XattrName: encode(meta.ObjVersion{Ver: 5, Tag: "t"}),
+		})
+		s2, err := c.open(ctx, map[string]string{"rgw_zone": store, "rgw_max_chunk_size": "1048576"}, driver.Options{})
+		Expect(err).NotTo(HaveOccurred())
+		reads := c.Record(cephtap.Reads)
+
+		st, err := s2.StatObject(ctx, plain, meta.ObjKey{Name: "k"})
+		Expect(err).NotTo(HaveOccurred())
+		ops := reads.Ops()
+		Expect(ops).To(HaveLen(1))
+		Expect(ops[0].Pool).To(Equal(c.Place(testDataPool, "")))
+		Expect(ops[0].OID).To(Equal(marker + "_k"))
+		Expect(ops[0].Flags).To(Equal(radosclient.OpFlagNone))
+		steps := ops[0].Steps()
+		Expect(stepTypes(steps)).To(Equal([]string{"*radosclient.ExecStep", "*radosclient.GetXattrsStep", "*radosclient.StatStep"}),
+			"cls_version_read first (prepare_op_for_read), then getxattrs and stat2: raw_obj_stat, rgw_rados.cc:8843-8851")
+		Expect(steps[0]).To(And(HaveField("Class", "version"), HaveField("Method", "read")))
+		Expect(st.Epoch).To(Equal(c.Object(testDataPool, "", marker+"_k").Version))
+		Expect(st.Version).To(Equal(meta.ObjVersion{Ver: 5, Tag: "t"}))
+		Expect(st.Head).To(BeNil())
+
+		st, err = s2.PrefetchObject(ctx, plain, meta.ObjKey{Name: "k"})
+		Expect(err).NotTo(HaveOccurred())
+		ops = reads.Ops()
+		Expect(ops).To(HaveLen(2))
+		steps = ops[1].Steps()
+		Expect(stepTypes(steps)).To(Equal([]string{"*radosclient.ExecStep", "*radosclient.GetXattrsStep", "*radosclient.StatStep", "*radosclient.ReadStep"}))
+		Expect(steps[3]).To(And(HaveField("Offset", BeZero()), HaveField("Length", BeEquivalentTo(1<<20)), HaveField("Buf", HaveLen(1<<20))),
+			"rgw_max_chunk_size from the store's options, not its default")
+		Expect(st.Head).To(Equal([]byte("abc")))
+	})
+
+	It("maps a failed head read through radosgw's error table", func(ctx SpecContext) {
+		c.On(cephtap.Reads, c.At(testDataPool, "", marker+"_k")).Refuse(cephtap.EPERM)
+		_, err := s.PrefetchObject(ctx, plain, meta.ObjKey{Name: "k"})
+		Expect(err).To(MatchError(op.ErrAccessDenied))
+	})
+
+	Describe("the prefetch's head buffer", func() {
+		It("does not go back to the free list when its read is abandoned to the context, and no later get is lent it", func(ctx SpecContext) {
+			head(marker+"_k", []byte("abc"), map[string][]byte{meta.AttrETag: []byte("e")})
+			buf := make([]byte, 4<<20)
+			s.PutBufForTest(&buf)
+			draws := s.CountDrawsForTest(&buf)
+			gate := c.On(cephtap.Reads, c.At(testDataPool, "", marker+"_k")).MayNotLand().Hold()
+			rctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := s.PrefetchObject(rctx, plain, meta.ObjKey{Name: "k"})
+				done <- err
+			}()
+			gate.Next(ctx) // the prefetch's read is in flight
+			Expect(draws()).To(Equal(1), "the read goes into a head buffer of rgw_max_chunk_size")
+			cancel()
+			Eventually(done).Should(Receive(HaveOccurred()))
+			Expect(s.IdleBufsForTest(4<<20)).To(BeZero(), "the abandoned op may still fill the buffer, so it did not go back")
+			Expect(s.LentBufBytesForTest()).To(BeZero(), "and it is not counted as lent")
+			next := s.GetBufForTest(4 << 20)
+			Expect(&(*next)[0]).NotTo(BeIdenticalTo(&buf[0]), "a later get of 4 MiB is not lent the abandoned op's buffer")
+		})
+
+		It("is not counted as lent after its read panics, which the request's recovery survives", func(ctx SpecContext) {
+			head(marker+"_k", []byte("abc"), map[string][]byte{meta.AttrETag: []byte("e")})
+			rctx := &panickingContext{Context: ctx, msg: "read"}
+			c.Before(func(context.Context, cephtap.Op) { rctx.armed.Store(true) }, cephtap.Reads, c.At(testDataPool, "", marker+"_k"))
+			Expect(func() {
+				_, err := s.PrefetchObject(rctx, plain, meta.ObjKey{Name: "k"})
+				Expect(err).NotTo(HaveOccurred())
+			}).To(PanicWith("read"))
+			Expect(s.LentBufBytesForTest()).To(BeZero())
+			Expect(s.IdleBufsForTest(4<<20)).To(BeZero(), "a buffer the panicking read may still fill does not go back")
+		})
 	})
 
 	It("decodes a head-only object: size, mtime, epoch, version, attrs, etag, write tag, class and content type, without data", func(ctx SpecContext) {

@@ -16,7 +16,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/radosclient/radosclientfakes"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 	"github.com/jhoblitt/rgw-go/test/bench/seam"
 )
@@ -53,21 +53,23 @@ func composed(w interface {
 }
 
 // shapeWrites runs one iteration of the seam benchmark's shape name at rel
-// against a pool that answers every op with success, and returns the
-// compositions of the writes the iteration issued, Prepare's left out.
-func shapeWrites(ctx context.Context, name string, rel denc.Release) []composition {
+// against a pool of c's own, and returns the compositions of the writes the
+// iteration issued, Prepare's left out.
+func shapeWrites(ctx context.Context, c *site, name string, rel denc.Release) []composition {
 	GinkgoHelper()
 	shapes, err := seam.ByName([]string{name})
 	Expect(err).NotTo(HaveOccurred())
 	sh := shapes[0]
-	pool := &radosclientfakes.FakePool{}
+	c.AddPool("bench-"+name, "")
+	pool, err := c.Pool(ctx, "bench-"+name, "")
+	Expect(err).NotTo(HaveOccurred())
 	Expect(sh.Prepare(ctx, pool, rel, 1)).To(Succeed())
-	prepared := pool.WriteCallCount()
+	writes := c.Record(cephtap.Writes, cephtap.In(c.Place("bench-"+name, "")))
 	Expect(sh.Run(ctx, pool, 0, 0)).To(Succeed())
-	out := make([]composition, 0, pool.WriteCallCount()-prepared)
-	for i := prepared; i < pool.WriteCallCount(); i++ {
-		_, _, w, flags := pool.WriteArgsForCall(i)
-		out = append(out, composed(w, flags))
+	ops := writes.Ops()
+	out := make([]composition, 0, len(ops))
+	for i := range ops {
+		out = append(out, composed(ops[i].Write, ops[i].Flags))
 	}
 	Expect(out).To(HaveLen(sh.Ops()), "shape %s's writes against its Ops", name)
 	return out
@@ -105,7 +107,7 @@ var _ = Describe("the seam benchmark's PUT shapes", cephtest.CheckCluster, func(
 			Expect(c.Reads(testDataPool, "", headOID)).To(BeZero(), "a new object's head is not read")
 			heads := c.WritesTo(testDataPool, "", headOID)
 			Expect(heads).To(HaveLen(1), "one head write")
-			Expect([]composition{composed(heads[0], heads[0].Flags())}).To(Equal(shapeWrites(ctx, "headwrite4k", rel)),
+			Expect([]composition{composed(heads[0], heads[0].Flags())}).To(Equal(shapeWrites(ctx, c, "headwrite4k", rel)),
 				"the head write against headwrite4k")
 
 			index := c.WritesTo(rookIndexPool, "", shard)
@@ -113,7 +115,7 @@ var _ = Describe("the seam benchmark's PUT shapes", cephtest.CheckCluster, func(
 			for _, w := range index {
 				got = append(got, composed(w, w.Flags()))
 			}
-			Expect(got).To(Equal(shapeWrites(ctx, "indexrtt", rel)), "the index prepare and complete against indexrtt")
+			Expect(got).To(Equal(shapeWrites(ctx, c, "indexrtt", rel)), "the index prepare and complete against indexrtt")
 		},
 		Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
 		Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
