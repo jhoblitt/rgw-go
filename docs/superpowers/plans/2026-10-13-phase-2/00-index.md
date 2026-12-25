@@ -709,7 +709,7 @@ Found by S14's task review (Important 2), and numbered here before S14 merged (P
   (`internal/s3/handler.go`); (b) `s3.ParseRequest` (`internal/s3/request.go`) and the request;
   (c) CreateBucket (`internal/op/bucketops.go`, `internal/s3/bucket.go`) and the request; for
   each, S14's Deny-only context in `internal/authz/env.go`; their specs; `docs/differences.md`;
-  `docs/ceph-upstream-bugs.md`. **Cluster:** no.
+  `docs/ceph-upstream-bugs.md`. **Cluster:** yes, both releases.
 - **Security boundary:** policy evaluation is authorization, and (c) parses a client's document
   before the request is authorized; adversarial review applies (PP-14).
 - **Why:** S14 leaves the three keys absent, as radosgw does, because rgw-go does not hold their
@@ -777,8 +777,7 @@ Found by S14's task review (Important 2), and numbered here before S14 merged (P
        clock reading. A Deny on `NumericGreaterThan` then refuses a URL dated further ahead than
        its bound as it refuses one signed longer ago, so whatever date a URL names, such a Deny
        serves it only within the bound of that date. No Amazon text read gives a value there.
-     - POST object is not served until BC-32 and BC-33 (`internal/s3/postobject.go:10`). Whichever
-       of (a) and BC-32 lands second fills the credentials' `x-amz-date` from the form.
+     - POST object is served since BC-33, so (a) fills the credentials' `x-amz-date` from the form.
   2. **(b) `s3:TlsVersion`** is "the TLS version used by the client", compared as a number:
      Amazon's examples deny "lower than 1.2, for example, 1.1 or 1.0" under `NumericLessThan`
      `1.2` and allow "higher than 1.1, for example, 1.2, 1.3"
@@ -880,7 +879,8 @@ Found by S14's task review (Important 2), and numbered here before S14 merged (P
   The rgw-go line of the registry's "radosgw sets few of the condition keys Amazon S3 sets on S3
   requests" names the keys set.
 - **Depends on:** S14. **PR split:** (a), (b) and (c), each with its specs, its s3-test and pin
-  move, and its differences and registry edits, in any order. **Brief:** about 110 lines.
+  move, and its differences and registry edits: (a) first, (c) last. **Not beside:** another task that
+  changes `internal/authz/env.go` (S19, S24, S26, F45). **Brief:** about 110 lines.
 
 ### Task S18: a Date Deny reads every W3C time form
 
@@ -980,7 +980,8 @@ merged (PP-12).
   conditions read no UTC offset" records at both tags, and that entry's rgw-go line says a Deny
   reads them for a key held as written too.
 - **Depends on:** S14, which changes the same Deny evaluation (`policy.Statement`'s conditions
-  and `policy.Condition.EvalFor`). **PR:** one. **Brief:** about 50 lines.
+  and `policy.Condition.EvalFor`). **Not beside:** S23, which changes the same evaluation.
+  **PR:** one. **Brief:** about 50 lines.
 
 ### Task S19: a write's s3:PutObjectTagging check carries its tags whatever its query holds
 
@@ -1025,7 +1026,7 @@ keys missing from radosgw's s3:PutObject check, the gap S13 closed on rgw-go.
 - **Behaviour:**
   1. A write's s3:PutObjectTagging check carries the `s3:RequestObjectTag/<key>` keys of the
      tags the write stores, whatever its query holds: PutObject, CreateMultipartUpload,
-     CopyObject under the rule WP-31 gives it, and later the POST upload.
+     CopyObject under its tagging directive, and the POST upload.
   2. The tagging op's own check is S24's.
   3. No other check changes.
 - **Seams:** the caller of the s3:PutObjectTagging check says which check it is, a write's or
@@ -1046,8 +1047,9 @@ keys missing from radosgw's s3:PutObject check, the gap S13 closed on rgw-go.
 - **Exclusions and registry:** `docs/differences.md`, "A write's ACL and tag headers need
   s3:PutObjectAcl and s3:PutObjectTagging", already promises the keys and needs no change beyond
   a sentence that the query plays no part. No registry entry: the check is not radosgw's.
-- **Depends on:** WP-31, which changes the same check and its caller. **PR:** one. **Brief:**
-  about 35 lines.
+- **Depends on:** nothing left: WP-31 is merged. **Order:** first of the three that change this check: F45 uses
+  its seam to judge the tags a copy keeps, and S24 follows F45. **Not beside:** those two, S17 and S26.
+  **PR:** one. **Brief:** about 35 lines.
 
 ### Task S20: DeleteObjects judges each key with the key's tags
 
@@ -1107,67 +1109,63 @@ Found by the authorization sweep of 2026-11-21 (F-B and R-2), on main, and numbe
   entry.
 - **Depends on:** nothing. **PR:** one. **Brief:** about 35 lines.
 
-### Task S21: a request reads its bucket's policy once
+### Task S21: a request decodes its bucket's ACL and public-access block once
 
-**Checked on 2026-12-25: proposed to be dropped, for the owner to decide.** S40 took the part that cost: 1000
-keys under a 1 MiB policy went from tens of seconds to about one. What is left is the decode of the bucket's
-ACL, which S3 writes hold to 100 grants by default, and of its public-access block, four flags, once a key.
-Both are small beside the key's own RADOS operations. No answer changes.
+**Low priority.** What is left of this task is the bucket's ACL and its public-access block. Every check of a
+request still decodes both, so a DeleteObjects decodes them once a key. It is worth doing because one small
+request chooses how often the gateway does that work, up to 1000 times, and because the policies beside them
+are already read once, which leaves two rules for one set of inputs. The part that cost most is done:
+2ee6f7967d8 (S40) parses the bucket's and the identity's policies once a request.
 
 Found by the authorization sweep of 2026-11-21 (F-C), on main, and numbered here (PP-12).
 
-- **Narrowed on 2026-12-24:** S40 parses the bucket's policy and the identity's once a request. What is left
-  here is the bucket's ACL and its public-access block, which every check still decodes.
-- **Layer:** authz and op. **Files:** the evaluator's preludes (`internal/authz/evaluator.go`,
-  `internal/authz/load.go`), the request (`internal/op/request.go`), their specs. **Cluster:**
-  no.
-- **Security boundary:** the request path, what an untrusted request can make the gateway
-  compute; adversarial review applies (PP-14).
+- **Layer:** authz and op. **Files:** `requestBucket`, `explicitBucket` and `explicitPrelude`
+  (`internal/authz/evaluator.go`), `publicAccess` (`internal/authz/load.go`), the parses a request holds
+  (`internal/op/parsedpolicies.go`), their specs. **Cluster:** no.
+- **Security boundary:** the request path, what an untrusted request can make the gateway compute, and an
+  input of every authorization; adversarial review applies (PP-14).
 - **Why,** mechanism only:
-  - No parsed policy is kept. `op.BucketPolicyFor` parses the stored text on every call
-    (`internal/op/policystatus.go:90-103`), and every `Verify` entry of the evaluator reaches
-    it (`bucketPolicy`, `internal/authz/load.go:27-29`; `requestBucket` and `explicitBucket`,
-    `internal/authz/evaluator.go:409-460`).
-  - DeleteObjects makes the check once for each key (`internal/op/deleteobjects.go:417-425`),
-    up to `rgw_delete_multi_obj_max_num` keys (`:369-380`) and `rgw_multi_obj_del_max_aio` at
-    once (`:385-393`). Each check also decodes the identity's policies, the bucket's ACL and
-    its public-access block, and the governance bypass adds an evaluation for each key that
-    exists (`bypassAllowed`, `internal/op/objectlock.go:136-146`).
-  - The op's own permission check refuses only the marked refusals
-    (`internal/op/deleteobjects.go:136-141`), so a key whose check refuses still costs its
-    parse.
-  - A bucket policy may be as large as `rgw_max_put_param_size`
-    (`internal/s3/bucketsubres.go:50-66`). So the work of one small request grows with the
-    product of its keys and the policy's size.
-  - radosgw parses the bucket's policy once for a request
-    ([rgw_op.cc:598-615](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L598-L615), [rgw_op.cc:628-645](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L628-L645)) and each
-    key's check reads it ([rgw_op.cc:6837-6847](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6837-L6847),
-    [rgw_op.cc:7765-7775](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7765-L7775)).
-- **Decision:** what authorizes a request on a bucket is read once for that request and that
-  bucket record. Reason: it bounds a request to one parse for each bucket it names, as radosgw
-  is bounded, with no cache to invalidate. Rejected: a cache of parsed policies across requests,
-  which needs the metadata cache's invalidation and is a performance change, not this fix; S22
-  bounds the cost of the one parse that remains.
+  - `requestBucket` and `explicitBucket` call `op.BucketACLFor` and `publicAccess` on the bucket's stored
+    attrs at each check, and `explicitPrelude` decodes the request bucket's block once more.
+  - DeleteObjects checks each key, up to `rgw_delete_multi_obj_max_num` of them, and the governance bypass
+    adds an evaluation for each key that exists.
+  - An ACL written through S3 holds at most `rgw_acl_grants_max_num` grants, 100 by default, and the block is
+    four flags. So the cost is bounded and small beside a policy's, which is why the priority is low.
+  - radosgw reads the ACL into `s->bucket_acl` once a request
+    ([rgw_op.cc:494-623](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L494-L623),
+    [rgw_op.cc:524-653](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L524-L653)).
+- **Decision:** both are held as `Request.BucketPolicy` holds a policy: once for a request and a bucket
+  record, for as long as those parses are held and no longer. Reason: the lifetime, the locking and the
+  release while a client is read or written are settled there. Rejected: a cache across requests, which
+  needs the metadata cache's invalidation.
 - **Behaviour:**
-  1. The parsed bucket policy, the bucket's ACL, its public-access block and the identity's
-     policies are read once for a request and a bucket record, and every check of that request
-     on that record uses them: the request's own bucket check, DeleteObjects' check of each key,
-     and each bypass check.
-  2. Every answer is unchanged: the same refusals, marked or unmarked as today.
-  3. The inputs belong to the record they were read from. A check on a record read again, as a
-     retried bucket write reads one, reads them again.
-- **Seams:** the request holds the inputs it has read, keyed by the bucket record, and both
-  preludes (`requestPrelude`, `internal/authz/evaluator.go:345-358`; `explicitPrelude`, `:364`)
-  take them from there. It is safe for the concurrent checks DeleteObjects makes.
-- **Specs:** per release:
-  - a DeleteObjects of 1, 10 and 100 keys parses its bucket's policy once, counted by a hook on
-    the parse, with and without the bypass header on an object-lock bucket;
-  - the existing answers of DeleteObjects, of a copy with a source in another bucket and of a
-    retried bucket write, unchanged;
-  - the per-key checks under the race detector.
+  1. **First, a measurement:** the processor time of a DeleteObjects of 1000 keys on a bucket with an ACL of
+     100 grants and a public-access block, before the change and again after it. The pull request gives both.
+  2. Within a request the ACL and the block of a bucket record are decoded once, and every check on that
+     record uses them: the request's own bucket check, each key's, and each bypass check.
+  3. Every answer is unchanged, and so is which refusal wins and whether it is marked. An undecodable ACL is
+     marked in `requestBucket` and unmarked in `explicitBucket`; an undecodable block is joined with the
+     policy's error, and is none for an admin.
+  4. A decode belongs to the record it was read from. A copy's source is judged by its own bucket's ACL and
+     block, and a record read again, as a retried bucket write reads one, is decoded again.
+  5. A decode that failed fails every later check of that record in the same way.
+- **Seams:** two more kinds of parse beside the policies in `internal/op/parsedpolicies.go`. No check may
+  change what it is given, since DeleteObjects' checks run side by side.
+- **Specs,** without a store:
+  - a DeleteObjects of 1, 10 and 100 keys decodes each of the two once, counted by a hook on the decode, with
+    and without the bypass header;
+  - a copy between two buckets with different ACLs and blocks, and a retried bucket write whose second record
+    differs: each judged by its own;
+  - an ACL and a block that do not decode, for an owner, another user and an admin, at the first check and at
+    a later one: the answers of today;
+  - the checks of many keys at once under the race detector.
+
+  Deliberate breaks: a decode at each check; the source judged by the destination's ACL; a failure forgotten
+  at the second check.
 - **s3-tests (PP-19):** none: the cost is not something an S3 response shows.
-- **Exclusions and registry:** none: radosgw parses once, and so does rgw-go after this task.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 30 lines.
+- **Exclusions and registry:** none: radosgw reads them once, and so does rgw-go after this task.
+- **Depends on:** nothing left: S40 is merged. **Not beside:** S28, or a task that changes
+  `internal/authz/evaluator.go`. **PR:** one. **Brief:** about 20 lines.
 
 ### Task S22: a policy parse costs time linear in its document
 
@@ -1181,7 +1179,7 @@ Found by the authorization sweep of 2026-11-21 (F-E), on main, and numbered here
   - The parser adds each principal and each resource to its statement through a scan of what
     the statement already holds (`internal/policy/parse.go:547-571`), so a statement of n
     distinct principals or resources costs about n²/2 comparisons to parse.
-  - A stored bucket policy is parsed for each request that reaches its bucket's check (S21),
+  - A stored bucket policy is parsed for each request that reaches its bucket's check (S40),
     and PutBucketPolicy takes a document as large as `rgw_max_put_param_size`
     (`internal/s3/bucketsubres.go:50-66`). The sweep measured seconds for one parse at that
     size. The xml-policy fuzz run (its F2) timed one statement on Tentacle on 2026-11-21, with
@@ -1286,13 +1284,14 @@ Found by the authorization sweep of 2026-11-21 (F-D), on main, and numbered here
   nor set the gateway's `rgw_remote_addr_param`. The report says so.
 - **Exclusions and registry:** `docs/differences.md`, "A Deny reads the condition keys Amazon S3
   sets", takes `aws:SourceIp`'s value and Behaviour 2; the rgw-go line of the registry entry.
-- **Depends on:** S14, which is on main. **PR:** one. **Brief:** about 35 lines.
+- **Depends on:** S14, which is on main. **Not beside:** S18, which changes the same evaluation.
+  **PR:** one. **Brief:** about 35 lines.
 
 ### Task S24: PutObjectTagging's check carries the tags its body sets
 
 **Checked on 2026-12-25: the fault stands** (`PutObjectTagging`, `internal/op/objectattrs.go`): the check runs
 before the body is read, so a Deny on a request tag does not hold for the op the key is documented for, and
-Amazon's own Allow example grants nothing. radosgw is the same. S16 is merged; S19 goes first. `Execute`
+Amazon's own Allow example grants nothing. radosgw is the same. S16 is merged; S19 goes first, then F45. `Execute`
 refuses a missing object before it reads the body, and Behaviour 4 keeps that order. Line numbers below are
 those of the day the section was written; go by the function's name.
 
@@ -1344,7 +1343,7 @@ from other checks.
      reads its body (`internal/op/deleteobjects.go:116-123`). The differences entry records it.
 - **Seams:** the op carries the parsed set, or its error, from `Init` to `Execute`; the request
   carries the set for the environment, as it carries `List` and `Lock`
-  (`internal/op/request.go:123-129`), which may also serve S19's seam for a write's tags.
+  (`internal/op/request.go:123-129`), beside the seam S19 gives a write's tags.
 - **Specs:** per release:
   - under a bucket Deny of s3:PutObjectTagging with `StringEquals` on a request tag: a body
     that sets it refused 403 with the object's tags unchanged, another value served;
@@ -1358,8 +1357,8 @@ from other checks.
   known-differences lines.
 - **Exclusions and registry:** a `docs/differences.md` entry; the rgw-go line of the registry
   entry.
-- **Depends on:** S16 and S19: S16 changes the same handler and decides the repeated key, and
-  S19 changes the same case of `opKeys`. **PR:** one. **Brief:** about 40 lines.
+- **Depends on:** S19, which changes the same case of `opKeys`, and F45, which uses it next. S16, which decides
+  the repeated key, is merged. **Not beside:** S17 and S26. **PR:** one. **Brief:** about 40 lines.
 
 ### Task S25: a statement matches an ARN's account by the comparison that grants less
 
@@ -1429,7 +1428,7 @@ it does not wait on Amazon's exact form.
 
 - **Layer:** authz. **Files:** the copy's keys and S14's Deny-only context
   (`internal/authz/env.go`), their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
-  **Cluster:** no.
+  **Cluster:** yes, both releases.
 - **Security boundary:** policy evaluation is authorization; adversarial review applies
   (PP-14).
 - **Why,** mechanism only:
@@ -1480,7 +1479,8 @@ it does not wait on Amazon's exact form.
   keys Amazon S3 sets"; a `docs/ceph-upstream-bugs.md` entry for radosgw's side, mechanism only,
   possibly security-relevant and sent to rgw-bug-reproduction (PP-4), unless the registry sweep
   has added it.
-- **Depends on:** S14, which is on main. **PR:** one. **Brief:** about 35 lines.
+- **Depends on:** S14, which is on main. **Not beside:** S17, S19, S24 and F45, which change the same file.
+  **PR:** one. **Brief:** about 35 lines.
 
 ### Task S27: UploadPart and UploadPartCopy take no ACL header
 
@@ -1624,7 +1624,7 @@ here (PP-12). Mechanism only.
   goes to the rgw-bug-reproduction session too.
 - **Depends on:** nothing. **Merge order:** it changes two fields every ACL reader touches, so
   it merges apart from any open task that changes `internal/acl` or authz's ACL checks, S5
-  among them, one after the other. **PR:** one. **Brief:** about 40 lines.
+  among them, one after the other. **Not beside:** S21. **PR:** one. **Brief:** about 40 lines.
 
 ### Task S29: a delete on a suspended bucket reads the tags of the null version it removes
 
@@ -2283,12 +2283,12 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
 
 ## Order
 
-1. **Before any phase 2 task:** unit F, the floor bump, then the deferred benchmark run on v19.2.7 and v20.2.4 (spec §9), then S1, S2 and S3 in parallel, S4 once S1 lands, S5 at once, S6 once V2 lands, S7 once V10, BC-17, BC-23, BC-10 and BC-28a land, S8 and S11 at once, S9 and S10 once L7 lands, S12 once S8 lands, S13 once S12 lands, S14 once S9 lands, S15 and S16 once S13 lands, S17 and S18 once S14 lands, S19 once WP-31 lands, S20, S21, S22, S23, S25 and S26 at once, S24 once S16 and S19 land, S27 once S15 lands, and S28 at once, apart from any open task that changes `internal/acl`.
+1. **Before any phase 2 task:** unit F, the floor bump, then the deferred benchmark run on v19.2.7 and v20.2.4 (spec §9), then S1, S2 and S3 in parallel, S4 once S1 lands, S5 at once, S6 once V2 lands, S7 once V10, BC-17, BC-23, BC-10 and BC-28a land, S8 and S11 at once, S9 and S10 once L7 lands, S12 once S8 lands, S13 once S12 lands, S14 once S9 lands, S15 and S16 once S13 lands, S17 and S18 once S14 lands, S19 once WP-31 lands, S20, S21, S22, S23, S25 and S26 at once, S24 once S16, S19 and F45 land, S27 once S15 lands, and S28 at once, apart from any open task that changes `internal/acl`.
 2. **Then the units in parallel**, each in its own file's waves. V's foundation (V0 to V3b) comes first among the units, because L and C consume its OLH seams. B and WP start with S2, and the T and SM units start at once. Within the waves:
    - The cluster tasks of every unit run one at a time.
    - The recording tasks, which append to the parity ledgers, land one at a time through the controller.
    - The tasks numbered on 2026-11-28 from the sweeps of 2026-11-21 and 2026-11-28 wait for no wave. F21, F24, F26, F27, F28, F29, F30, F32, V32, C16, WP-33, WP-35, WP-36 and WP-37 start at once, and so does F22. F22 ships with F23, F25 waits for nothing, F31 for F30, and WP-34 for WP-33. The write side added to V28 follows V28's delete side. C16 merges apart from V27 and V28, which change the same file.
-   - V33, V34 and V35, numbered on 2026-11-28 from V25's task review and its adversarial review, start once V25 lands. V34 is done, by ee3b3883dc8.
+   - V33 and V35, numbered on 2026-11-28 from V25's task review and its adversarial review, start once V25 lands. The transition's link is done, by ee3b3883dc8.
    - F33, F34, F35, S28 and WP-38, numbered on 2026-11-28 from the fuzz runs of 2026-11-21 to 2026-11-28, wait for no wave and start at once; S28 merges apart from any open task that changes `internal/acl`. The same runs added three forms to F21 and a measurement to S22.
    - F61, numbered on 2026-12-22 from F33's adversarial review, waits for F33.
    - F71, numbered on 2026-12-23 from T-12's work on a flaky spec, waits for F66 and for T-12's wrapper of the Ceph client. Until it lands a gateway can serve a user for 15 minutes after the suspension.

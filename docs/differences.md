@@ -11068,7 +11068,7 @@ differ, rgw-go does the following.
     (`docs/ceph-upstream-bugs.md`, "[radosgw's bucket delete leaves the OLH
     head of a key whose last delete could not clear
     it](ceph-upstream-bugs.md#radosgws-bucket-delete-leaves-the-olh-head-of-a-key-whose-last-delete-could-not-clear-it)"),
-    as radosgw's does; tracked by V29.
+    as radosgw's does; tracked by F59.
   - On a mixed fleet radosgw's lifecycle lists none of these versions, and
     its bucket delete and purge leave the object, a few omap keys in the
     index pool, beside the versions' heads and tails.
@@ -15385,8 +15385,8 @@ does the following.
   Those two, and the tag header rgw-go refuses where the fix stores it
   ("CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys
   of the ACL and the tags they set", below), are the three places rgw-go's
-  copy differs from the fix; whether rgw-go follows it in each is an open
-  question, which plan task F45 decides. An
+  copy differs from the fix. Plan task F45 has rgw-go do as the fix does in
+  the two copies, and keeps the refusal. An
   UploadPart's tag header, which only its part's head stores and nothing
   enforces, needs s3:PutObject alone, and its ACL headers are refused
   ("UploadPart and UploadPartCopy take no ACL header").
@@ -15563,8 +15563,8 @@ does the following.
   of it serves, and which radosgw's fix of the directive serves too, storing
   the set its `set_from_string` parsed and checking nothing else
   ([rgw_rest_s3.cc:3984-3995](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_rest_s3.cc#L3984-L3995)):
-  whether rgw-go keeps the refusal is the third part of the open question
-  plan task F45 decides. A copy under COPY, which
+  rgw-go keeps the refusal, since storing tags that no reader can decode is
+  no fix. A copy under COPY, which
   does not store the header, is
   served whatever it holds, under either metadata directive, and a
   CreateMultipartUpload refuses such a header once authorized, before it

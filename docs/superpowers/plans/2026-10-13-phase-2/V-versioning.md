@@ -3174,189 +3174,6 @@ Mechanism only:
   then the write side (Behaviour 7), which uses the first's read past the cache and its op
   error. **Brief:** about 50 lines for the delete side and about 35 for the write side.
 
-### Task V29: a bucket delete leaves no OLH head behind
-
-**Checked on 2026-12-25: proposed to go into F59, for the owner to decide.** The purge half is done:
-6183983141e has an admin purge read the whole index and remove each OLH head it names (`finishPurge` and
-`removeKeptHeads`, `internal/driver/purge_finish.go`). The S3 bucket delete still leaves the head, since
-`deleteBucket` calls `removeKeptHeads` only after a purge. F59 plans the same removal for that delete, for
-more ways into the state, and needs no record. Its Behaviour 3 takes in the state below, a head with a pending
-attr.
-
-If the owner keeps this task apart, the record of Behaviour 2 is not to be built: the index still names every
-such head, so the purge's read of it finds them all, one radosgw's delete left among them.
-
-Found by V24's lifecycle-and-listing PR, in its run of V21's adversarial harness, and numbered here
-before that PR merged (PP-12). That PR adds its registry entry, "radosgw's bucket delete leaves the
-OLH head of a key whose last delete could not clear it". The delete of a key's last version clears
-the key's OLH: `clearOLHHead` removes the pending attrs older than `rgw_olh_pending_timeout_sec`, an
-hour by default (`internal/driver/olh_head.go:28-32`), then removes the head guarded on its OLH tag,
-its `olh.ver` and no pending attr, and a removal those guards refuse leaves the index alone
-(`internal/driver/olh_head.go:772-793`), as `clear_olh` does
-([rgw_rados.cc:8616-8624](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8616-L8624),
-[rgw_rados.cc:9362-9370](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9362-L9370)).
-`finishOLHLog` takes that refusal for success and trims nothing when it keeps no refused removal
-(`internal/driver/olh_head.go:702-711`), as `apply_olh_log` does
-([rgw_rados.cc:8550-8556](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8550-L8556),
-[rgw_rados.cc:9296-9302](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9296-L9302)),
-and so does `checkRemoval`'s clear (`clearVersionlessOLH`, `internal/driver/olh.go:1504-1528`). The
-head stays, and the key's version marker and OLH entry stay in the index. Nothing comes back for
-them: a read of the key replays its log only while a pending attr remains (`followOLH`,
-`internal/driver/olh_head.go:373-387`), so once the attr expires no read clears the OLH, and only
-the key's next write takes the head over. DeleteBucket finds none of it:
-
-- its listing skips a version marker
-  ([cls_rgw.cc:604-608](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L604-L608),
-  [cls_rgw.cc:654-658](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L654-L658))
-  and the OLH entry's namespace (V24's Behaviour 4);
-- its recount counts a plain entry that exists with no flags and an instance entry that exists, so
-  neither (`checkIndexCount`, `internal/driver/bucketops.go:396-400`;
-  [cls_rgw.cc:3035-3114](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L3035-L3114),
-  [cls_rgw.cc:3361-3434](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L3361-L3434));
-- its removal takes the index shards alone (`cleanIndex`, `internal/driver/bucketops.go:143-167`),
-  as `delete_bucket`'s does
-  ([rgw_rados.cc:5368-5371](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5368-L5371),
-  [rgw_rados.cc:6008-6009](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6008-L6009)).
-
-So the head stays in the data pool, named by nothing. The pending attr that refuses the clear is one
-no log entry names:
-
-- a relist's init that the backstop or a stalled call cut in flight, its link never sent (`setOLH`
-  with `olhRelink.finish`, `internal/driver/olh.go:344-347` and `internal/driver/olh.go:374-380`;
-  `docs/differences.md`, "A replay keeps a named version that a later link in the same log names");
-- a link or unlink whose outcome is unknown and that never landed ("A versioned link or unlink whose
-  outcome is unknown keeps its pending attr");
-- a gateway stop between an init and its link, rgw-go's or radosgw's.
-
-V24's harness parts K1 (the relist's backstop passing before each of its ops) and K2 (one of its
-calls stalled at each op) leave 126 versions unlisted, all listed again by that PR. In 10 of them
-the key, emptied through S3 inside the hour after the relist's init was cut and its bucket then
-deleted, leaves only its OLH head, no data and one pending attr. With the drain run past
-`rgw_olh_pending_timeout_sec`, so that the attr has expired before the last delete, all 126 leave
-nothing.
-
-- **Layer:** driver. **Files:** the replay's clear (`finishOLHLog` and `clearOLHHead` in
-  `internal/driver/olh_head.go`, and `clearVersionlessOLH`, which `checkRemoval` calls, in
-  `internal/driver/olh.go`) and the OLH index seam it records through (`olhIndex` in
-  `internal/driver/olh_head.go`, `bucketOLHIndex` in `internal/driver/olh_index.go`); DeleteBucket
-  (`deleteBucket` in `internal/driver/bucketops.go`, on both its paths, `DeleteBucket` and
-  `DeleteBucketPurged`); the record's object, beside the unlisted-version object V24's
-  lifecycle-and-listing PR adds; their specs (`internal/driver/olh_head_test.go`,
-  `internal/driver/delete_expect_test.go`, whose relist specs drive the backstop, and the exports
-  beside them); `docs/differences.md`; in `docs/ceph-upstream-bugs.md`, the rgw-go line of the entry
-  above; `docs/rados-format-opportunities.md`, beside the entry V24's lifecycle-and-listing PR adds
-  for its object. **Cluster:** no.
-- **Security boundary:** quota accounting and the bucket-deletion path; adversarial review applies
-  (PP-14). The head holds no data and no stats count it; nothing here changes what the index counts
-  or what the recount decides. Every text on the quota side, here, in `docs/differences.md` and in
-  the registry, states the mechanism only.
-- **Behaviour:**
-  1. After a bucket delete, no OLH head of the bucket's keys is left in the data pool, on every path
-     rgw-go observes (Behaviour 5 names the rest). A key's last delete inside
-     `rgw_olh_pending_timeout_sec` of a cut init, then DeleteBucket, leave what the same two leave
-     once the attr has expired: nothing of the key.
-  2. The mechanism: the clear's refusal is recorded, and DeleteBucket removes the recorded heads.
-     - A clear that a pending attr refuses, `finishOLHLog`'s or `clearVersionlessOLH`'s, records the
-       key in a per-bucket rgw-go object in the bucket's index pool, through the OLH index seam, as
-       V24's lifecycle-and-listing PR records an unlisted version. A clear refused because another
-       writer moved the OLH, its OLH tag or its `olh.ver`, is not recorded: that writer's replay owns
-       the key. The record follows the refusal, the one fact the replay observes, and the delete
-       answers as today. A record that fails is logged, and the head stays as it does today.
-     - DeleteBucket reads the record and each recorded head after the removal's claim and before
-       its recount. Once the recount has read zero, and before the index's removal, it removes each
-       recorded head that holds no null data (`holdsNullData`, `internal/driver/olh.go:1411`),
-       guarded on the head as read: its OLH tag, its write tag, its `olh.ver`, and the pending attrs
-       it read and no other. A head gone or holding data is passed over. A head another writer has
-       moved since the read, a new pending attr included, refuses the bucket: BucketNotEmpty with the
-       claim dropped, as the recount's refusal does, and a retry reads it again. The admin removal
-       with `purge-objects` (`DeleteBucketPurged`) skips the recount and removes the recorded heads
-       the same way. The record's object goes with the bucket, as V24's does.
-     - The record lives in an object of its own, not in V24's unlisted-version object. That object's
-       consumer reads a record with an empty instance as the null version's and removes one that
-       does not parse (`parseUnlistedKey` and `settleUnlisted` at that PR's head), so it would relist
-       or drop this record, as would a gateway running V24 without V29 during a rolling upgrade.
-       Lifecycle does not read it.
-  3. Why, against the candidates, each checked at origin/main:
-     - DeleteBucket waiting out, or clearing, a stale pending attr before it removes the index,
-       bounded by `rgw_olh_pending_timeout_sec`. DeleteBucket has no read that names the key, since
-       its listing and its recount pass over a key with no version (above), so it cannot find the
-       attr. The bound is an hour by default, which a request cannot hold, and a 409 until then would
-       keep a bucket its owner has emptied for that hour, where radosgw deletes it. The clear is kept,
-       as Behaviour 2's removal, made where the recount shows the attr's writer can lose nothing.
-     - The relist's paired write clearing its own init on every path. The init's op tag is made
-       before its write (`internal/driver/olh_head.go:182-186`), so an init cut in flight could be
-       canceled after it, the cancel ordered behind it as `resetCurrent`'s is
-       (`internal/driver/delete_versioned.go:1108-1117`). That covers one source alone. A link whose
-       outcome is unknown keeps its attr on purpose, so that a follow replays it if it lands late
-       (`internal/driver/olh.go:396-398`), and a cancel would undo that. A gateway stop, any other
-       writer's unknown outcome, and radosgw's writers leave the same attr. Not chosen, and not needed
-       once the refusal is recorded.
-     - DeleteBucket removing the OLH heads with no data that its emptiness check finds. Chosen, but
-       the check finds none today. Finding them needs a read that names the key: `bi_list` or a read
-       of the shards' OLH namespace, which D8 keeps out and which would need the owner's ruling, as
-       V24's design (B) did; or a record written where rgw-go observes the refusal. The record is
-       V24's design (A) applied to this state, and costs a write on that rare path alone.
-  4. Why removing over a pending attr younger than the timeout is safe there, which radosgw's clear
-     never does. Every writer whose init stands on a head with no version either holds an index
-     entry the recount counts once its init has landed, or links only entries the index's removal
-     takes. A write of a named version completes its index entry, awaited, before its link and its
-     init (`linkVersion`, `internal/driver/put_versioned.go:339-363`; D5). A null write inits with
-     its head write, which puts its data in the head, so the removal passes that head over. An
-     unlink, a relist and a transition act on a version the recount counts. Reading the heads before
-     the recount and removing after it holds that order: an attr read was inited before the
-     recount, and one inited after the read refuses the removal. Trace, before implementing, every
-     writer whose init can stand on such a head, the delete marker's and the null delete marker's
-     included, whose links write their entries after the recount, and record the result; a writer
-     that breaks the argument refuses the removal instead.
-  5. Not covered, and recorded in `docs/differences.md`: radosgw's last delete on a mixed fleet,
-     which records nothing, and radosgw's bucket delete, which reads no record and leaves the head
-     and the record's object; a gateway stop between the refused clear and its record; and, by
-     reading, a gateway stop between a last delete's head op and its clear, which leaves the head
-     with no pending attr and no refusal to record. A head left so stays, as radosgw leaves it.
-  6. The RADOS format stays byte-identical. The head's removal removes an object radosgw's
-     `clear_olh` removes, writing nothing in its place; the index is removed whole as today; the
-     record is a new rgw-go object radosgw neither reads nor removes. Record that object in
-     `docs/rados-format-opportunities.md`, with what a mixed fleet's radosgw bucket delete leaves;
-     record in `docs/differences.md` the removal over a young pending attr, where radosgw's bucket
-     delete leaves the head; and make the registry entry's rgw-go line say what rgw-go does.
-- **Specs:** on both releases, against the emulator:
-  - K1's and K2's shape: a refused delete of v1 whose relist's init lands while its call ends at
-    the backstop, and once with that init stalled until the backstop passes, leaving the init's
-    pending attr and v1 unlisted. Past V24's settle age DeleteBucket lists v1 again and answers 409;
-    v1 is deleted by its id inside `rgw_olh_pending_timeout_sec`, its clear refused and the key
-    recorded. DeleteBucket then deletes the bucket, and no OLH head, head or tail of v1, index
-    shard, or object of either record is left;
-  - the same with the attr expired before the delete: the clear removes the head as today, and
-    nothing is recorded;
-  - `checkRemoval`'s clear refused by a pending attr records the key the same way; a clear refused
-    by another writer's move records nothing;
-  - a live writer's init standing at the clear, whose link lands after: the key holds its version
-    and DeleteBucket answers 409 from its listing as today. Once that version is deleted and its
-    clear lands, DeleteBucket passes over the record of a head that is gone and deletes;
-  - an init landing between DeleteBucket's read of a recorded head and its removal: BucketNotEmpty,
-    the claim dropped, the head and its attrs kept; the same for a null write's head write;
-  - the admin removal with `purge-objects` removes a recorded head;
-  - a record that fails: the delete answers as today, logged, and DeleteBucket leaves the head,
-    pinned as recorded;
-  - radosgw's last delete, its replay taking the refused clear for success and writing no record:
-    DeleteBucket leaves the head, pinned as recorded;
-  - V21's adversarial harness with V24's lifecycle-and-listing part: K1's and K2's 126 schedules
-    leave nothing without the drain past the pending timeout, and J5's and K5's stay as that PR
-    leaves them;
-  - V24's specs pass.
-
-  No s3-tests test: a backstop that parts a relist's writes, or a stalled call, is not something an
-  S3 client can arrange, and the head is seen only through RADOS.
-- **Depends on:** V24 and V28. **Why:** V24's lifecycle-and-listing PR adds the relists
-  lifecycle's pass and DeleteBucket run (`relistUnlisted`), each under the backstop a refused
-  delete's relist has, and lists again the version a cut relist leaves, so a bucket whose owner
-  then empties it through S3 inside the hour reaches its delete, which #675's recount refused
-  while that version stayed unlisted. Its record object and consumer are the shape this task's
-  record follows. **Merge order:** V29 shares `internal/driver/olh.go` with V25, whose links go
-  through `setOLH` there, and with V28, whose store paths change it, and edits other entries of
-  `docs/differences.md`, so it goes after V28, as the Order has it. V26 and V27 share no code
-  file with it. **PR:** one. **Brief:** about 45 lines.
-
 ### Task V30: a failed versioned write whose removal fails leaves its version reachable
 
 **Checked on 2026-12-25: the fault stands.** `removeUnlinkedVersion` (`internal/driver/olh.go`) logs a removal
@@ -3483,8 +3300,8 @@ with overlapping requests, and the others only behind a call that stalls for min
 now also be `stalled`, which ages by its own time as a pending one does. Line numbers below are those of the
 day the section was written; go by the function's name.
 
-**Two PRs,** so that the task need not wait for V28, which is not merged. The first is Behaviours 2 and 3 and
-the "own entries still logged" part of 1. The second is the `skip` part, once V28's delete side is on main.
+**Two PRs,** so that only the second waits for V28. The first, after V30, is Behaviours 2 and
+3 and the "own entries still logged" part of 1. The second is the `skip` part, once V28's delete side is on main.
 
 Found by V23's task re-review 3 (its m2, and its note on #679's consumer) and its adversarial
 re-run 3, which name the case "concern 6", pre-existing at main, and numbered here before V23 merged
@@ -3692,11 +3509,11 @@ V23's record of each removal a replay left undone, in `rgw-go.unlisted.<bucket i
   No s3-tests test: a replay overtaken on every pass, a removal deferred to its bound, a check
   stalled past 256 s and a pending entry a stopped gateway leaves are not things an S3 client can
   arrange.
-- **Depends on:** V23, V28 and V30. **Why:** V23's R1, record and check are what this task
-  changes; V28's guard closes the `skip` path; and the record is V30's kind, which it keeps.
-  **Merge order:** V31 shares `internal/driver/olh.go` with V25, V28, V29 and V30, and the
-  record with V30, so it goes after V30, as the Order has it. **PR:** one. **Brief:** about 45
-  lines.
+- **Depends on:** V28 for the second PR alone, and V30, which goes first; V23 is merged.
+  **Why:** V23's R1, record and check are what this task changes; V28's guard closes the `skip` path; and the record is V30's kind, which it keeps.
+  **Merge order:** V31 shares `internal/driver/olh.go` with V25, V28 and V30, and the
+  record with V30, so it goes after V30, as the Order has it. **PR:** two, as above.
+  **Brief:** about 45 lines.
 
 ### Task V32: a version id holding `_` names no version
 
@@ -3911,217 +3728,12 @@ named version's first link is safe, since no client knows its id before the link
 - **Depends on:** V25, whose read, wait, compare list and record it uses. **PR:** one.
   **Brief:** about 45 lines.
 
-### Task V34: a lifecycle transition's link lists a version below an OLH made again since its decision
-
-**Checked on 2026-12-25: done by ee3b3883dc8,** "remove a noncurrent version only while it is noncurrent". A
-transition's link compares the key's OLH entry and makes no version current over another it names
-(`errOLHEntryBehind`), and one that finds no entry is refused (`errNoOLHEntry`,
-`internal/driver/put_versioned.go` and `internal/driver/lc_transition.go`). `docs/ceph-upstream-bugs.md`,
-"radosgw's lifecycle transition makes an older version current over a client's newer write", holds radosgw's
-side. Nothing is left to build. The section stays until the owner takes it out.
-
-Found by V25's adversarial review (O1) while it proved its I2, ruled outside V25, since nothing on
-the path is V25's but its entry read and compare, and numbered here before V25 merged (PP-12). The
-review's probe ADV11 ran at V25's head on both releases; it was not run on main, whose link meets
-it the same way by reading. Mechanism only:
-
-- A key's last listed version, v2, is unlinked by a delete whose replay keeps its head: a removal
-  its guard refused, or one kept for the version's lock, which V23's record names under the OLH
-  tag the unlink was sent under (`recordUnlisted`, `internal/driver/unlisted.go:204-250`). With
-  no other version listed the replay clears the key's OLH, its head and its index entry, as
-  radosgw's `clear_olh` does (`clearOLHHead`, `internal/driver/olh_head.go:815`).
-- A write of the key makes the OLH again under a fresh tag, its epochs starting again at 2
-  ([cls_rgw.cc:1503-1517](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1503-L1517),
-  [cls_rgw.cc:1630-1644](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1630-L1644)),
-  and is acknowledged.
-- A lifecycle transition's link of v2 then lands at the epoch the transition chose before its
-  rewrite, v2's own or the old OLH entry's (`transitionEpoch`,
-  `internal/driver/lc_transition.go:201-215`), above the new OLH's. `linkTransition` reads the
-  OLH entry, gives way to a removal of v2 its pending log holds, and compares the entry as read
-  (`internal/driver/put_versioned.go:428-441`), and links on a missing entry as on an empty one
-  (`:431-432`). It never asks whether the entry is the one v2 was linked under, and the class
-  promotes the link of the higher epoch
-  ([cls_rgw.cc:1749-1766](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1749-L1766),
-  [cls_rgw.cc:1890-1907](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1890-L1907)).
-
-What is left, as ADV11 printed it on both releases: the link answers success, v2 and v9 are
-listed, v2 current and named by the OLH, and GET serves v2. The acknowledged write stays stored and
-is no longer current until the key's next write: the older-version-current outcome V21's
-adversarial harness counts. The relist has the test the link lacks: `remade` compares the record's tag with the OLH
-entry's (`internal/driver/delete_versioned.go:1277-1295`), and a version of the old OLH goes below
-every version of the new one, at epoch 1 (`relistVersion`, `:796-799`; `relinkBelow`,
-`:1206-1220`).
-
-What a lifecycle pass must meet. For a named version, the transition's checks between its listing
-and its link read the head alone: `listedAs` takes the head's existence, ETag and mtime
-(`internal/driver/lc_actions.go:330-345`), the probe the head's RADOS version
-(`internal/driver/lc_transition.go:108-111`), and the rewrite lands only on the head as read
-(`copyData` with raw set, `internal/driver/copy.go:568-576`). A version unlinked with its head
-untouched passes all three. So the pass reaches the link over an OLH made again when, after its
-listing gave it v2 and before its link: v2 is unlinked and kept as above; no other version of the
-key is listed, so the replay clears the OLH; v2's own relist ends before it links (ADV11 ends it
-with a 1 ns backstop); and a write of the key lands. The refused delete is lifecycle's own
-expiration, the one delete that is guarded (`internal/driver/lc_actions.go:294`), whose tag the
-transition's own rewrite can move (V25's review, I2), or a client's delete of a version a replay
-kept for its lock. ADV11 calls the link directly (`LinkTransitionForTest`), at v2's own epoch, as
-V25's specs do. Against main, per the review: a transition that links before the write links v2
-on the missing entry and makes the OLH again, and the write then goes current above it, which is
-the right order; one that links after the write is this task's defect.
-
-radosgw's link has no such test either. Its transition links at the listed entry's
-`versioned_epoch`
-([rgw_lc.cc:1515-1516](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L1515-L1516),
-[rgw_lc.cc:1561-1562](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L1561-L1562))
-through `set_olh`, which reads the OLH head again on each try and sends that head's tag
-([rgw_rados.cc:8694](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8694) and
-[rgw_rados.cc:8160](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8160),
-[rgw_rados.cc:9440](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9440) and
-[rgw_rados.cc:8906](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8906)),
-so a link over an OLH made again passes the class's tag compare
-([cls_rgw.cc:1768-1777](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1768-L1777),
-[cls_rgw.cc:1909-1918](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1909-L1918)).
-radosgw keeps no version stored through a clear by itself: its replay removes every instance its
-log names before it clears
-([rgw_rados.cc:8529-8556](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8529-L8556),
-[rgw_rados.cc:9275-9302](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9275-L9302)).
-It reaches the link through its unguarded rewrite (docs/ceph-upstream-bugs.md, "radosgw's lifecycle
-transition of a version writes its head unguarded"): a delete of the key's last version during the
-copy removes it and clears the OLH, a write makes the OLH again, the rewrite writes the head and
-the instance entry back, and the link at the version's own epoch promotes the deleted version over
-the newer write. That entry's evidence has the link land below the OLH entry's epoch, which holds
-only while another version keeps the key's OLH. By reading at both tags, not run.
-
-- **Layer:** driver. **Files:** the transition's link (`linkTransition` in
-  `internal/driver/put_versioned.go`; `transitionEpoch` and `keepCurrent` in
-  `internal/driver/lc_transition.go`); the relist's placement (`relistVersion`, `relistBelow`,
-  `relinkBelow` and `remade` in `internal/driver/delete_versioned.go`), shared with the link;
-  the read of a version's record (`internal/driver/unlisted.go`); their specs;
-  `docs/differences.md`, "A lifecycle transition keeps the current version current"; the
-  registry entry and the correction below. **Cluster:** no.
-- **Security boundary:** the versioned write's and lifecycle's path; adversarial review applies
-  (PP-14). The outcome is an acknowledged write no longer served.
-- **Decision:** the transition's link treats an OLH made again as the relist does, so a version
-  of the old OLH goes below every version of the new one and is never linked current over a newer
-  write. Each round of the link judges from what it reads itself, never from an epoch read from
-  another OLH:
-  - a version the round finds not listed is listed as the relist and the record's reader list
-    it: below every version of an OLH made again since its unlink, its record's OLH tag against
-    the entry's (`remade`); below a newer listed version otherwise; current at a fresh epoch only
-    when neither holds;
-  - a version the round finds listed links at the round's OLH entry's epoch when that entry names
-    it, and otherwise at its own epoch as its entry holds it at the round.
-
-  Reason: an OLH made again holds only versions linked after the clear, and its epochs cannot be
-  compared with the old OLH's, so only the tag of the OLH the version belongs to says it is older
-  than all of them. For a version not listed, that tag is its record's: the replays and give-ways
-  that leave a stored version unlisted record it under the OLH tag they read (V23, V24, V25), and
-  Behaviour 6 settles the rest. The relist and the record's reader already end there, and ADV10's
-  control ends there too (listed v9, v2; v9 current).
-  Rejected:
-  - carrying the tag `transitionEpoch` reads to the link and comparing it there. The clear and
-    the write can both land before that read, which then carries the new OLH's tag, and the link
-    would still land above the write;
-  - a link that gives way and leaves the version to the reader. The rewrite has landed, a version
-    whose link fails is kept and listed ("A lifecycle transition whose index completion or link
-    fails keeps the version"), and the reader would list it below anyway, after the settle age.
-- **Behaviour:**
-  1. Each round of `linkTransition`, after V25's read of the version's entry, reads whether the
-     version is listed, as the relist reads it (`listed`, `internal/driver/stat.go:170-178`).
-  2. Not listed: the round reads the version's record and places the version by the relist's
-     rule (`relistVersion`, `internal/driver/delete_versioned.go:763-799`): below every version
-     at epoch 1 when the OLH entry was made again since the record's tag (`relinkBelow`), below
-     the newest listed version when that one is newer, and current at a fresh epoch otherwise.
-     Its link compares the OLH entry as read and the version's entry by V25's compare, so a
-     writer landing since refuses the round and the next reads again. A round that finds no OLH
-     entry links the version current and makes the OLH again, and a later write goes current
-     above it, as today.
-  3. Listed: the round links at the OLH entry's epoch when the entry names the version, as
-     `transitionEpoch` chooses today, and otherwise at the version's own epoch as the round reads
-     its entry, not the listing's.
-  4. The link below leaves one entry of the name flagged current. The class's link at an old epoch
-     adds FLAG_VER and clears nothing
-     ([cls_rgw.cc:1410-1427](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1410-L1427),
-     [cls_rgw.cc:1537-1554](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1537-L1554)),
-     so the version's instance entry must carry no current flag when it lands. The transition's
-     own index completion lands before the link; the task shows that it leaves the entry without
-     the flag and that no link of the version can set it again without moving the OLH entry the
-     round compares, or it resets the entry first, as `relistBelow` does
-     (`internal/driver/delete_versioned.go:1185`).
-  5. `keepCurrent` runs after the link as today. When the OLH made again names the version, its
-     own relist having linked it there, `keepCurrent` lists it current again at the entry's epoch
-     (`internal/driver/lc_transition.go:245-292`).
-  6. Trace, before implementing: the records Behaviour 2 reads. V25's give-way from the
-     transition's link and from `keepCurrent` writes the OLH tag of the round, the new OLH's once
-     the OLH has been made again, and V25's review (I2) asks that a give-way never replace the tag
-     of a record that exists. The task shows, after V25's ruling, that every record the link can
-     meet names the OLH its version was unlinked from, and what the link does with a version not
-     listed that has no record, which must never be current over a newer write; it pins both.
-  7. Trace: a version listed under the new OLH, its relist having linked it there under the fresh
-     tag (`docs/differences.md:7855-7860`). The task shows the epoch the round reads from its
-     entry once the transition's own index completion has landed, and pins that the version stays
-     listed once, where its relist put it.
-  8. Trace: the null version of a key with no OLH entry at the decision, a plain entry, whose OLH
-     a versioned write makes before the link. The task shows whether that link reaches the class
-     and pins that it never lists the null version current over that write.
-  9. The RADOS state stays radosgw's: each link is the class's `link_olh` at an epoch the relist
-     already sends, and the reads the rounds add write nothing.
-- **Seams:** the relist's placement, callable for one round of a link that is not the relist's
-  own: the version, its entry as V25 read it, its record's OLH tag and the OLH entry as the round
-  read it. V25's entry read, compare and give-way record are used as V25 leaves them.
-- **Specs:** on both releases, against the emulator:
-  - ADV11's schedule: v1 and v2 put; v1 deleted; a refused delete of v2 whose relist ends at a
-    1 ns backstop, so v2 is unlisted and recorded and the OLH cleared; a PutObject of v9, which
-    makes the OLH again at epoch 2; then the transition's link of v2 at its own epoch. The link
-    answers success; v9 and v2 are listed, v9 current and named by the OLH; GET serves v9; v2 is
-    non-current, in its target class and readable by id. The reader at the settle age then finds
-    v2 listed, links nothing and removes its record;
-  - its control, the transition before the write: v2 links on the missing entry, current; the
-    write then goes current above it; GET serves v9, as on main;
-  - the same link at the old OLH entry's epoch, which `transitionEpoch` chooses when the old OLH
-    named v2;
-  - through a lifecycle pass, the clear and the write both landing while the pass is parked
-    after its decision (`lcStepDecided`), so that `transitionEpoch` reads the OLH made again; the
-    clear landing there and the write after the rewrite, so that it reads no OLH entry; both after
-    its reread (`lcStepReread`); and both after its head write, before its link (a write hook):
-    each ends as ADV11's schedule does;
-  - the OLH not cleared, another version listed: the link lands as today;
-  - the OLH made again by v2's own relist, with no write since: the link below, then
-    `keepCurrent` lists v2 current; one entry of the name flagged current; GET serves v2;
-  - a writer's link landing between the round's read and its link refuses that link, and the next
-    round reads the new entry;
-  - a DEL pending on v2's entry after the OLH was made again: V25's give-way, and the reader then
-    lists v2 below v9 (Behaviour 6);
-  - Behaviour 7's and 8's traces, as the task settles them;
-  - V21's adversarial harness with V22's and V25's additions, and a family for this schedule,
-    2000 schedules a family: no older version current over a newer acknowledged write, no listed
-    version without data and no new lost delete.
-- **s3-tests (PP-19):** none: the window needs a version unlinked with its head kept, its key's OLH
-  cleared and made again, and a lifecycle pass held between its listing and its link. An S3 client
-  can neither hold a pass there nor time a replay's refusal into it.
-- **Exclusions and registry:** `docs/differences.md`, "A lifecycle transition keeps the current
-  version current", says what the link does over an OLH made again, and that radosgw's link lands
-  at the version's own epoch above the new OLH's. A `docs/ceph-upstream-bugs.md` entry for
-  radosgw's transition linking a version over an OLH made again, mechanism only, linked with
-  "radosgw's lifecycle transition of a version writes its head unguarded", whose evidence sentence
-  on the link landing below the OLH entry's epoch is corrected to the case where another version
-  keeps the OLH; its rgw-go line. The outcome, a deleted version served over a newer acknowledged
-  write, is possibly security-relevant, so the entry goes to the rgw-bug-reproduction session too.
-- **Depends on:** V25. **Why:** V25's entry read, compare and give-way record are what the link
-  carries, and its ruling on its review's I2, a give-way's record tag, is what Behaviour 6
-  builds on. **Merge order:** nothing else: it shares `internal/driver/put_versioned.go` with
-  V30 and V33, which change `linkVersion`'s other branches, `internal/driver/lc_transition.go`
-  with C16, which changes `transitionListed`, and `internal/driver/delete_versioned.go` with
-  V26 to V28. It calls the relist's placement and may factor it out of `relistVersion` for the
-  Seam; where an open task changes that function's body too, the two merge one after the
-  other, and otherwise the hot-file rule fixes no order. **PR:** one. **Brief:** about 50
-  lines.
-
 ### Task V35: a relist places a version by the OLH generation it was unlinked from
 
 **Checked on 2026-12-25: the fault stands.** `removeVersionOnce` still hands `relistVersion` the OLH tag its
 own unlink read (`internal/driver/delete_versioned.go`), so `remade` compares the new OLH's tag with itself,
 and an older version can become current over a newer, acknowledged write. That write stays stored and listed.
-V34 is done, so nothing orders this task but the other tasks that change `delete_versioned.go`. Line numbers
+Nothing orders this task but the other tasks that change `delete_versioned.go`. Line numbers
 below are those of the day the section was written; go by the function's name.
 
 Found by V25's adversarial re-review, in R1's Scope, while it proved R1; ruled outside V25, since
@@ -4195,7 +3807,7 @@ OLH entry, with no tag compare
 ([cls_rgw.cc:1749-1760](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1749-L1760),
 [cls_rgw.cc:1890-1901](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1890-L1901))
 — and radosgw reaches it only by linking at an epoch read earlier, which is its lifecycle
-transition's link (V34) and multisite sync's, a zone rgw-go does not serve. So no registry entry
+transition's link and multisite sync's, a zone rgw-go does not serve. So no registry entry
 of radosgw's is warranted here, and the defect being rgw-go's own rather than Ceph's, nothing goes
 to the rgw-bug-reproduction session (PP-4).
 
@@ -4327,9 +3939,9 @@ to the rgw-bug-reproduction session (PP-4).
   must take the generation from a record of its own or place the version conservatively; radosgw
   writes no such field, so a version it wrote would carry none. No `docs/ceph-upstream-bugs.md`
   entry: radosgw lists no unlisted version again, as above.
-- **Depends on:** V25, V8c, V23 and V24. **Why:** V25 merges first: its ruling 2 keeps a
+- **Depends on:** V25, V8c, V23 and V24. All are merged. **Why:** V25: its ruling 2 keeps a
   record's OLH tag once written, which is what makes that tag the generation the version was
-  unlinked in, and the decision rests on it. V8c, V23 and V24 are merged, and supply what the
+  unlinked in, and the decision rests on it. V8c, V23 and V24 supply what the
   task builds on: V8c `remade` and the unlink's tag, V23 the record's `olh_tag` and the rule
   that no relist lists its version current over a newer version another refusal holds out of
   the listing, V24 the reader that relists a settled record. **Merge order:** it shares
@@ -4337,271 +3949,147 @@ to the rgw-bug-reproduction session (PP-4).
   `internal/driver/unlisted.go` with V24's merged code alone, so the hot-file rule fixes no
   order there. **PR:** one. **Brief:** about 45 lines.
 
-### Task V36: driver, what a multipart abort answers when a modification is pending
+### Task V36: driver, an abort that meets a pending modification answers 503
 
-**Checked on 2026-12-25: proposed to be dropped, for the owner to decide.** The code is as described: every
-`errNotRemovable`, the pending arm of `removableEntry` among them, is answered 500 (`recordedCompleted`,
-`internal/driver/mp_abort.go`). But the reason below does not hold: the AWS SDKs retry a 500 as they retry a
-503, so the split changes no client's behaviour. It would touch a path that guards acknowledged data for a
-status alone.
+**Low priority.** What is left is one status. An AbortMultipartUpload that finds another op pending on the
+index entry of the upload's completed version removes nothing and answers 500, though the same abort succeeds
+once that op has landed or expired. 503 says so. It is worth doing for whoever reads the logs, where a 500
+reads as a fault of the gateway, and for a client that retries a 503 alone. The AWS SDKs retry both, so nothing
+changes for them.
 
-V25's round-4 re-review found it. Accepted with no action inside V25 because changing the code
-touches every refusal in the abort path and its entry, which is more than that PR's change.
-Numbered here because PP-12 forbids a ledger line being a finding's only record.
+V25's round-4 re-review found it, and it was numbered here because PP-12 forbids a ledger line being a
+finding's only record.
 
-- **Layer:** driver. **Cluster:** no.
-- **Files:** `internal/driver/mp_abort.go` and the refusals it reaches, their specs, and the entry
-  that maps them; `docs/differences.md`.
-- **Security boundary:** yes — the abort path is reached by an untrusted request, and V25 is why
-  this file is sensitive. Adversarial review applies.
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `removableEntry`, `removableEntryRead` and `recordedCompleted`
+  (`internal/driver/mp_abort.go`), their specs; `docs/differences.md`.
+- **Security boundary:** yes: an untrusted request reaches the abort, and the path guards acknowledged data.
+  Adversarial review applies.
 - **Why:**
-  - V25 made the abort refuse rather than proceed when it finds the upload's state modified under
-    it, and every such refusal answers **500**. V25's own review established that the path cannot
-    answer 409: `errNotRemovable` intercepts `ECANCELED` before `op.FromRADOS` could map it, so
-    every refusal in that path is 500. (This was asserted wrongly once, in V25's first differences
-    bullet and in the controller's ruling text, before the re-review checked it. Do not restate the
-    409 claim.)
-  - 503 is the file's own idiom for retry-later, and a pending modification is exactly that: the
-    client's correct response is to retry, which 500 does not say and 503 does.
-  - What makes this a task rather than a one-line change is the blast radius: the code reaches these
-    refusals from several arms, and the entry maps them for the whole path, so changing one changes
-    what the others answer too.
-- **Decision:** the pending-modification arm answers **503** and the other refusals keep 500, if and
-  only if the task can separate them without widening what 503 covers. Reason: a retryable condition
-  should say so, and 503 is the idiom already in the file. If the arms cannot be separated cleanly,
-  the answer stays 500 everywhere and `docs/differences.md` records why — a half-done split that
-  makes an unretryable failure look retryable is worse than the status quo.
+  - `removableEntry` refuses in three arms: a link of the version landed; another op is pending on its index
+    entry; the entry is another write's. Each wraps `errNotRemovable`, and `recordedCompleted` answers every
+    one of them with `op.ErrInternalError`.
+  - The second arm alone ends by itself. `removableEntryRead` cancels an op older than the index's tag timeout,
+    120 seconds by default, and reads again, so an op it still finds is a young one. It lands, or a later
+    abort cancels it.
+  - The file answers 503 already where an abort's own lock ran short (`lockTermLeft`).
+- **Decision:** the pending arm answers `op.ErrServiceUnavailable`; every other refusal keeps its 500. The arm
+  carries a second marker beside `errNotRemovable`, which stays, since other callers look for that one
+  (`internal/driver/mp_cleanup.go`, `internal/driver/put_versioned.go`). Rejected: 503 for them all, which
+  would call a state that no retry changes a passing one. No refusal of this path is a 409.
 - **Behaviour:**
-  1. An abort that finds a modification pending answers 503, and a client that retries after the
-     modification lands succeeds.
-  2. Every other refusal in the path answers what it answers today.
-  3. No answer leaves the head in place with its parts retired — V25's invariant, which this must
-     not disturb, and which its 15 probe specs assert.
-  4. A write in the abort's window still turns a 204 into a refusal, never a refusal into a 204 and
-     never into a removal.
-- **Seams:** `errNotRemovable` and the entry that maps the path's errors.
-- **Specs:** the pending-modification arm asserting 503; each other refusal asserting its own code;
-  V25's probe specs still green, per release.
-- **s3-tests (PP-19):** a test that an abort racing a modification answers a retryable status, if the
-  race can be driven from s3-tests at all; if it cannot, the task says so rather than deferring it.
-- **Exclusions and registry:** `docs/differences.md` records the status rgw-go answers where radosgw
-  answers otherwise, and drops V25's 409 claim if any of it survives.
-- **Depends on:** V25 merged. **PR:** one. **Brief:** about 20 lines.
+  1. An abort that finds an op younger than the tag timeout pending on the version's entry answers 503
+     ServiceUnavailable. It removes nothing and cancels its own prepare.
+  2. The same abort succeeds, or answers what the version's new state calls for, once that op has landed or
+     is older than the timeout.
+  3. Every other refusal answers what it answers today.
+  4. No answer leaves the head in place with its parts retired (V25's invariant).
+  5. A write in the abort's window still turns a 204 into a refusal, never a refusal into a 204 and never into
+     a removal.
+- **Seams:** the second marker.
+- **Specs,** on a cluster of each release, through `internal/testutil/cephsite` and `cephtap`:
+  - a young prepare of another writer on the version's entry: 503, with the head, the parts, the upload and
+    the entry as they were but for nothing of the abort's own; then the prepare completed, and in a second
+    case past the timeout, and the abort sent again;
+  - a link that landed, and an entry of another write: 500, nothing removed;
+  - V25's probe specs, unchanged.
 
-### Task V37: a key with an instance on a bucket whose versioning is not enabled keeps the bucket from every removal path
+  Deliberate breaks: 503 for one of the other arms; the pending arm no longer an `errNotRemovable`; the
+  abort's own prepare left behind.
+- **s3-tests (PP-19):** none: an S3 client cannot leave an op pending on an index entry.
+- **Exclusions and registry:** `docs/differences.md`: the text on an abort "refused by another op pending on the
+  version" says 503, and the rest of that passage keeps its 500.
+- **Depends on:** nothing left: V25 is merged. **Not beside:** WP-34, or a task that changes
+  `internal/driver/mp_abort.go` or `internal/driver/mp_cleanup.go`. **PR:** one. **Brief:** about 20 lines.
 
-**Checked on 2026-12-25: the fault stands,** and since 6183983141e it has a place to be mended. A DELETE by id
-of a version on a bucket never versioned still leaves its list entry; V62, not merged, mends that. What is
-then left is an id that holds an underscore: `DeleteObject` refuses it (`internal/driver/delete.go`), its
-entry stays listed, and `removeLeft` (`internal/driver/purge_finish.go`) takes a listed name for one a client
-wrote and answers BucketNotEmpty. So no purge removes the bucket, where radosgw's does. Line numbers below are
-those of the day the section was written; go by the function's name.
+### Task V37: a listed version at an id with an underscore keeps the bucket from every removal
 
-**Decision, in place of the open one below.** `finishRemovals` treats a version at such an id as left over
-though it is listed, since no request to rgw-go can name or remove it. It removes the version's head through
-`purgeRef`, then its instance entry and its list entry, and the key's OLH as for any other last version. A
-listed entry that is pending counts too, and so does a head without a manifest. An entry whose write began
-within the index's tag timeout keeps the bucket, as today, since a radosgw may be writing it. The purge's own
-reference keeps its present callers.
+V32's task review found it, for any version a bucket that was never versioned holds. V62 lets a DELETE by id
+clear such a version's entry, at every id a request can name. What is then left is an id that holds an
+underscore, which no request to rgw-go names (V32). This task closes that, and with it two findings of V32's
+later reviews that end in the same place: a head without a manifest at such an id, and an entry at such an id
+that is still pending and has its head. Radosgw removes such a bucket, so it is rgw-go's own defect.
 
-That covers V38 and V41. Specs to add for them: such an entry whose head has no manifest; one that is pending
-and has its head, which the listing passes over; and one that is pending and has none. After either purge no
-entry, head or tail is left. **Deliberate breaks:** the rule for a listed name kept for such an id; a write
-begun just now not waited for; the rule given to an id without an underscore.
-
-V32's task review found it, reproduced with a **non-aliased** instance, and it is numbered here
-before V32 merged (PP-12). It is rgw-go's own defect rather than a difference rgw-go chose:
-radosgw removes such a bucket, and `docs/differences.md` already tells an operator that the admin
-removal with `purge-objects` is the way out of a bucket rgw-go answers BucketNotEmpty. It is its
-own task because the state needs no aliased instance at all, so V32's exemption neither causes it
-nor can close it.
-
-- **Layer:** driver, with the admin purge's op. **Cluster:** yes, both releases.
-- **Files:** `internal/driver/bucketops.go` (`deleteBucket`, `checkBucketEmpty`),
-  `internal/driver/purge.go` (the bypass-gc purge's index completion),
-  `internal/op/adminpurge.go` (`PurgeObjects`, `RemoveBucketBypassGC`), their specs;
-  `docs/differences.md`.
-- **Security boundary:** yes — `deleteBucket` is on the DeleteBucket request path, which an
-  untrusted request reaches, and the task changes what that path tolerates. Adversarial review
-  applies (PP-14, the owner's 2026-10-31 reading).
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `finishRemovals`, `removeLeft` and what they call (`internal/driver/purge_finish.go`);
+  the comment of `unfollowedHeads.StatObject` (`internal/driver/stat.go`);
+  `internal/driver/aliased_instance_test.go` and the specs of the purge; `docs/differences.md`.
+- **Security boundary:** yes: it removes objects, and the ids are ones whose head's name can be another key's.
+  Adversarial review applies (PP-14).
 - **Why:**
-  - **The state.** An index entry in the plain range naming a key whose instance is not empty, on
-    a bucket whose versioning is not enabled. radosgw leaves it: `RGWPutObj` overwrites the
-    object's instance only inside `if (s->bucket->versioning_enabled())`, so on any other bucket
-    the instance taken from the request's `versionId` stays
+  - **The state.** An entry in the listing's range with an instance that holds an underscore, on a bucket whose
+    versioning is not enabled. radosgw writes it: `RGWPutObj` replaces the instance only inside
+    `if (s->bucket->versioning_enabled())`, so elsewhere the request's `versionId` stays
     ([rgw_op.cc:4278-4285](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4278-L4285),
-    [rgw_op.cc:4491-4498](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4491-L4498));
-    and `versioned_target` is true for any non-empty instance, so `set_olh` runs and that version
-    becomes the key's current one
+    [rgw_op.cc:4491-4498](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4491-L4498)),
+    and `versioned_target` is true for any instance, so `set_olh` makes that version the key's current one
     ([rgw_rados.cc:3312-3315](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3312-L3315),
     [rgw_rados.cc:3369-3371](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3369-L3371);
     [rgw_rados.cc:3433-3436](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3433-L3436),
     [rgw_rados.cc:3490-3492](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3490-L3492)).
-    rgw-go's own driver PutObject writes the same shape when handed such a key; V32's task review
-    reproduced the bucket's end state at `q`@`zzz`.
-  - **Why no path removes the bucket**, as the V32 round established it. `checkBucketEmpty`
-    refuses, as BucketNotEmpty, on any listed entry whose parsed key name has an empty namespace,
-    and `deleteBucket` calls it before every `purged` gate
-    (`internal/driver/bucketops.go:368-384`, `:696-741`), so `DeleteBucketPurged` refuses such a
-    bucket as a plain `DeleteBucket` does. The bypass-gc purge's index completion is keyed on the
-    instance-carrying key (`bypassPurge.head` through `deleteObjIndex`,
-    `internal/driver/purge.go` and `internal/driver/delete.go`), so the class's `complete_del`
-    acts on the instance entry and the plain-range entry the listing shows survives. And
-    `op.PurgeObjects` treats `ErrNoSuchKey` as already gone and skips
-    (`internal/op/adminpurge.go:92-105`). For the aliased sub-case V32 refuses there is a fourth
-    fact — without V32's purge-scoped reference the bypass-gc purge's first act on such an entry
-    is a head read that answers NoSuchKey, so the command never runs its data pass at all — but
-    that one is V32's, and the first three need no aliased instance.
-  - **radosgw does not share it.** `RadosBucket::remove` lists with versions, loops while the
-    listing is truncated, removes each listed object, tolerates `-ENOENT` from that removal, and
-    goes on to remove the bucket with no second emptiness check
+  - **Why no purge removes the bucket.** `DeleteObject` refuses the id (`internal/driver/delete.go`), so the
+    ordinary purge leaves the entry. The bypass-gc purge frees the head and its tails, but its index completion
+    acts on the instance entry, not on the listed one. `checkBucketEmpty` then answers BucketNotEmpty, and so
+    does `removeLeft`, which takes a listed name for one a client wrote.
+  - **radosgw** lists, removes what is listed, takes -ENOENT from a removal, and removes the bucket without a
+    second look
     ([rgw_sal_rados.cc:350-391](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L350-L391),
     [rgw_sal_rados.cc:367-410](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L367-L410)).
-    Its only emptiness refusal is `-ENOTEMPTY` when the listing is non-empty and
-    `delete_children` is false, so an entry its removal pass does not clear does not keep the
-    bucket.
-  - **The docs say the opposite**, and the task corrects them. `docs/differences.md:8425-8427`
-    ends a paragraph "so a DeleteBucket answers 409 BucketNotEmpty, its index counting an entry no
-    listing shows, until the admin removal with `purge-objects`", which reads as the general way
-    out of a bucket rgw-go answers BucketNotEmpty and is false for this state. The state that
-    paragraph describes is an orphaned **instance** entry, which `checkBucketEmpty` does not list
-    and which only `checkIndexCount` counts, and `purged` skips `checkIndexCount` — so the clause
-    is true of the state it was written for. The correction therefore names the gate each state
-    meets rather than deleting the clause, and that distinction is the task's to confirm from the
-    code before it writes either sentence.
-- **Decision:** the bucket becomes removable by the path `docs/differences.md` already names, and
-  the mechanism is the task's to choose from the code, under one constraint: whatever clears the
-  entry must run where the bucket's index is still readable and the listing still shows that
-  entry, because `checkBucketEmpty` reads that listing and runs before every `purged` gate.
-  Reason: a bucket no command removes is worse than any candidate mechanism's cost, and radosgw's
-  own removal tolerates an entry its pass did not clear rather than refusing on it. Rejected:
-  having `deleteBucket` skip `checkBucketEmpty` when `purged` — that would let a bucket with real
-  data go whenever a purge reported success, and `checkBucketEmpty` is radosgw's own check.
+  - **A head without a manifest** at such an id: the bypass-gc purge passes over it (`bypassPurge.object`) for
+    the ordinary purge to delete, which refuses the id. At any other id the ordinary purge deletes it. Whether
+    either gateway can write such a head is not shown.
+  - **A pending entry** at such an id: the listing's check is told that there is no head and suggests the entry
+    away, so neither purge sees it listed. It can arise, by reading and not run: `link_olh` copies the
+    version's instance entry into its list entry with every op pending on it
+    ([cls_rgw.cc:1410-1427](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1410-L1427),
+    [cls_rgw.cc:1537-1554](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1537-L1554)).
+- **Decision:** a purge takes a version at such an id as left over, though it is listed, since no request to
+  rgw-go can name or remove it. The finish removes its head through `purgeRef`, then its instance entry and its
+  list entry, and the key's OLH as for any last version. That must come before the check that finds the bucket
+  empty, since the check refuses a listed entry. Rejected: a purged bucket's removal that skips
+  `checkBucketEmpty`, which would let real data go; a listing that reads such heads through the purge's
+  reference, which the request path shares; the request path's `DeleteObject` taking the id.
 - **Behaviour:**
-  1. A bucket holding only such entries is removed by `radosgw-admin bucket rm --purge-objects`,
-     and by the same with `--bypass-gc`, and after either the bucket's index holds no entry and
-     the data pool holds no head and no tail of those keys.
-  2. A plain `DeleteBucket` on such a bucket still answers 409 BucketNotEmpty while the entry is
-     listed, as it does for any listed entry. That answer does not change.
-  3. A bucket holding real data is still refused by both removals. Nothing the task adds lets a
-     purge that did not empty the bucket remove it.
-  4. The instance need not be aliased: the outcome is the same for `q`@`zzz` and for `q`@`x_y`,
-     and the specs cover both, so the fix cannot be an accidental widening of V32's exemption.
-  5. The two purges agree on what they leave: a second run of either command on the same bucket
-     is a no-op answering NoSuchBucket, not a second partial pass.
-- **Seams:** none new if the entry is cleared inside the purge. If the task instead changes what
-  `deleteBucket` tolerates, the seam is the predicate that decides which listed entry refuses the
-  removal of a purged bucket; it is named, spec'd on its own, and the task's report says why the
-  purge could not carry it.
-- **Specs:** on both releases, on a cluster of each release, through `internal/testutil/cephsite` and `cephtap`:
-  - a bucket with one key at a non-empty, non-aliased instance written through the driver's own
-    PutObject: `bucket rm --purge-objects` removes it, and so does the same with `--bypass-gc`;
-  - the same over the shape V32's probe P7 captured from rgw-go's own writer — the version
-    marker, the list entry in the plain range, the instance entry, the version head, a tail stripe
-    and the key's OLH head — asserting each of them gone;
-  - the same with an aliased instance, asserting the same outcome, so the fix is not
-    instance-shaped;
-  - a bucket with one ordinary object: both removals still refuse, and `DeleteBucket` answers
-    BucketNotEmpty;
-  - a plain `DeleteBucket` on the first bucket: 409 BucketNotEmpty, unchanged;
-  - each removal run twice: NoSuchBucket the second time.
-- **s3-tests (PP-19):** none through S3. The state needs a write that keeps a `versionId` on a
-  bucket that is not versioning-enabled, which rgw-go's S3 layer ignores by design (this unit's
-  defect 9, D3), and both removals are `radosgw-admin`. The admin parity ledger is where the cases
-  belong, and the task records them there rather than deferring a test it cannot write.
-- **Exclusions and registry:** `docs/differences.md`: the clause at `:8425-8427` is corrected to
-  name the gate each state meets, and the sentence V32's own entry carries — that no path removes
-  such a bucket — goes with the fix. `docs/ceph-upstream-bugs.md` gains nothing: this is rgw-go's
-  defect, not radosgw's.
-- **After V62** (2026-12-23): V62's DELETE clears the entry of every id that names a version, and
-  both purges delete by id, so what is left here is the aliased ids, the clause in
-  `docs/differences.md` and the specs.
-- **Depends on:** V32 merged, whose differences entry this makes false and whose predicate the
-  aliased arm of the specs needs; V62 merged. **PR:** one. **Brief:** about 30 lines.
+  1. `radosgw-admin bucket rm --purge-objects`, with and without `--bypass-gc`, removes a bucket whose entries
+     sit at such ids. No index entry, head, tail or OLH head of those keys is left.
+  2. The same holds for such a version whose head has no manifest, and for one whose listed entry is pending,
+     with its head or without it. No listing, purge or removal answers an error for any of them.
+  3. A head with a manifest releases its tails as today: under the refcount tag with `--bypass-gc`, through the
+     garbage collector otherwise. The bypass-gc purge still skips a key's OLH head.
+  4. An entry whose write began within the index's tag timeout keeps the bucket, since a radosgw may be
+     writing it.
+  5. A bucket that holds a client's data at any other id, or at none, is still refused by the finish when that
+     data is listed after the purge.
+  6. A plain DeleteBucket on such a bucket answers 409 BucketNotEmpty while the entry is listed, as today.
+  7. No request path gains the purge's reference: a GET, HEAD, attr write or delete that names such an id
+     answers as today, before it reads or writes anything. The callers of `purgeRef` stay the ones it has.
+  8. A second run of either command answers NoSuchBucket.
+- **Seams:** the predicate that tells such an id from one a request can name, V32's own.
+- **Specs,** on a cluster of each release, through `internal/testutil/cephsite` and `cephtap`, each for both
+  purges:
+  - a radosgw's PutObject with `versionId=x_y` on a bucket never versioned, and the same with one at `zzz`
+    beside it: the bucket goes, and each of the version marker, the list entry, the instance entry, the head, a
+    tail and the OLH head is gone;
+  - such a version whose head has no manifest; one whose listed entry is pending, with its head, and with none;
+  - a head without a manifest at an ordinary id: freed by the ordinary purge, as today;
+  - a write at such an id begun just now: the bucket is kept, and goes once the timeout has passed;
+  - an ordinary object written between the purge and its finish: the bucket and the object are kept;
+  - a plain DeleteBucket: 409; a request's DELETE, GET and HEAD of the id: the answers of today, with no
+    index write;
+  - each removal run twice.
 
-### Task V38: a head with no manifest is freed by no purge
-
-**Checked on 2026-12-25: proposed to go into V37, for the owner to decide.** At an ordinary id the ordinary
-purge deletes such a head, and `removeHead` takes one without a manifest. At an id that holds an underscore
-`finishRemovals` frees it once it is not listed. The one case left is a listed entry at such an id, and V37 as
-now written removes that with its head. Whether either gateway can write a head without a manifest is still
-not shown.
-
-V32's adversarial review confirmed and measured it (F2); V32's fix round recorded it without
-fixing it, by the coordinator's ruling, and it is numbered here before V32 merged (PP-12).
-
-- **Layer:** driver. **Cluster:** no.
-- **Files:** `internal/driver/purge.go` (`bypassPurge.object`'s early return for a head with no
-  manifest, and the purge-scoped reference V32 adds), `internal/op/adminpurge.go`
-  (`PurgeObjects`), their specs; `docs/differences.md`.
-- **Security boundary:** yes — the ordinary purge removes through the request path's own
-  `DeleteObject`, which an untrusted request reaches, and V32's refusal there is what a careless
-  fix would relax. Adversarial review applies (PP-14).
-- **Why:**
-  - **What such a head does today.** `bypassPurge.object` reads the head first and returns early,
-    doing nothing, when the head carries no manifest (`internal/driver/purge.go:183-195`); its own
-    doc says so, "without one, nothing is done here and the ordinary purge deletes the object"
-    (`:170-172`). That hand-off was true before V32. With V32 it is not: the ordinary purge
-    deletes through `op.PurgeObjects`, which calls `DeleteObject` and treats `ErrNoSuchKey` as
-    already gone (`internal/op/adminpurge.go:92-105`), and V32's `DeleteObject` answers
-    `ErrNoSuchKey` for an aliased instance before it reads anything. So for an aliased instance
-    neither purge frees the head: the bypass-gc purge declines it by the manifest test and the
-    ordinary purge declines it by the refusal. Lifecycle will not reach it either — it reads every
-    candidate through the stat path V32 refuses and tolerates `ErrNoSuchKey` as a delete outcome.
-  - **It is a regression, not an unclosable gap.** Measured base to head on the seeded shape
-    (V32's probe P5): the head was gone after the ordinary purge at base and present at head, with
-    the data object left in the pool.
-  - **Reachability is unreproduced and stays so until a release shows it (PP-11).** Neither the
-    implementer nor the reviewer could produce a manifest-less head from either gateway's current
-    write path: every rgw-go `PutObject` writes a manifest, a delete marker has no head at all,
-    and radosgw's `_do_write_meta` always writes the manifest attribute. So the shape is a legacy
-    or hand-written object, and settling whether one can arise at a named release is the task's
-    own first step, not a premise it may assume.
-- **Decision:** such a head is freed by a purge whose job is to free it, and which purge is the
-  task's to choose from the code, under two constraints. It must not relax the request path's own
-  `DeleteObject`: that refusal is V32's behaviour and the only thing that keeps a request from
-  naming another key's head, so the path must be purge-scoped. And the choice must hold for a head
-  with no manifest at an **ordinary** instance too, since that head meets the same early return
-  and the fix must not be instance-shaped. Reason: the two purges between them are the whole of
-  the operator's reclamation, so a shape neither takes is storage no command frees. Rejected:
-  dropping the manifest test from `bypassPurge.object` — the bypass-gc purge's whole job is to
-  release the tails the manifest names before the head goes, so removing a head it can read no
-  manifest from would skip that release; whether such an object has tails at all is part of what
-  the task must settle.
-- **Behaviour:**
-  1. A head with no manifest at an aliased instance is freed by an admin purge, and the task's
-     report names the invocation that frees it.
-  2. The same head at an ordinary instance is freed by the same path. The behaviour does not
-     depend on the instance.
-  3. The request path's own `DeleteObject` still refuses an aliased instance before it reads or
-     writes anything, which is V32's behaviour and must not be relaxed.
-  4. A head with a manifest is unaffected: the bypass-gc purge still releases its tails under the
-     refcount tag before removing it, and the ordinary purge still queues them for the collector.
-  5. A key's OLH head is still skipped by the bypass-gc purge, for its own recorded reason.
-  6. The task records, at a named release, whether a manifest-less head can arise from either
-     gateway's write path. If it cannot, the behaviour above still ships, since the path is
-     reachable by a legacy object, and the status stays unreproduced.
-- **Seams:** the purge-scoped reference V32 introduces, and the seam its stat path takes it
-  through — reused rather than widened. The task adds no second exemption.
-- **Specs:** on both releases, against the emulator, over a seeded head carrying no manifest:
-  - at an aliased instance: the chosen purge frees it, and nothing of the key is left in the data
-    pool;
-  - at an ordinary instance: the same;
-  - V32's P5 shape as a regression test: the ordinary purge's outcome at this head equals base's;
-  - a head with a manifest: tails released under the refcount tag, head and index entry gone,
-    unchanged;
-  - a key's OLH head: still skipped;
-  - a request's `DeleteObject` at an aliased instance: still `ErrNoSuchKey`, with no index read
-    and no index write. A mutation that removes the refusal must fail this spec.
-- **s3-tests (PP-19):** none: no S3 client can write a head without a manifest, and both purges are
-  `radosgw-admin`. The admin parity ledger carries the purge cases the task adds.
-- **Exclusions and registry:** `docs/differences.md`: V32's sentence leaving the manifest-less head
-  to the ordinary purge goes, and the entry "The admin bucket removal with bypass-gc leaves a
-  versioned key's OLH head to the ordinary purge" is extended or corrected to match what the task
-  settles. `docs/ceph-upstream-bugs.md` gains an entry only if the task finds radosgw's own purges
-  share the gap.
-- **Depends on:** V32 merged, whose refusal and whose purge-scoped reference it builds on.
-  **PR:** one. **Brief:** about 25 lines.
+  `internal/driver/aliased_instance_test.go` pins the pending entry's head as left behind; that spec now
+  asserts that it is freed. Deliberate breaks: the listed-name rule kept for such an id; a write begun just now
+  not waited for; the rule given to an id without an underscore; `DeleteObject`'s refusal taken out.
+- **s3-tests (PP-19):** none: rgw-go ignores a write's `versionId` by design, and both removals are
+  `radosgw-admin`. The admin parity ledger carries the cases.
+- **Exclusions and registry:** `docs/differences.md`, "A version id holding an underscore names no version": the
+  passages "That skip has a cost" and "No path removes a bucket whose entry stays listed" go, and so does the
+  hazard in the comment of `unfollowedHeads.StatObject`. "The admin bucket removal with bypass-gc leaves a
+  versioned key's OLH head to the ordinary purge" is read again against the result.
+  `docs/ceph-upstream-bugs.md`: nothing.
+- **Depends on:** V62. V32 is merged. **Not beside:** F59 and F77, which change the same removal. **PR:** one.
+  **Brief:** about 30 lines.
 
 ### Task V39: a key whose current version sits at an aliased instance answers 404 for a request naming no version
 
@@ -4787,112 +4275,6 @@ left it rather than changing it — "F5 is an unsettled observation about `compl
 - **Depends on:** T-12, by the owner on 2026-12-23, since its specs would otherwise be written twice;
   V33 merged, whose cancels and whose record the enumeration reads. **PR:** one. **Brief:** about 25
   lines.
-
-### Task V41: the pending-entry disk check reads its head through the purge's reference, so the entry stays listed and the purge still frees it
-
-**Checked on 2026-12-25: proposed to go into V37, for the owner to decide.** The purge no longer lives by the
-listing alone: it reads the whole index and frees the head an instance entry names (`finishRemovals`,
-`internal/driver/purge_finish.go`), which the Decision below had rejected and 6183983141e built. So the
-listing needs no second reference to such heads, and V37 as now written removes the entry.
-
-The entry can arise, by reading. `link_olh` copies a version's instance entry into its list entry, with every
-op then pending on it
-([cls_rgw.cc:1410-1427](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1410-L1427),
-[cls_rgw.cc:1537-1554](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1537-L1554)), so an
-op on the version that overlaps its link leaves it listed and pending. It has not been run.
-
-V32's re-review found it with a probe no earlier one had: every earlier probe seeded the pending
-aliased entry **headless**, and this one seeded it carrying the head it names. Numbered here
-before V32 merged (PP-12), and it is the better half of a finding whose other half — the cost of
-the skip, written down — lands in V32's own PR.
-
-- **Layer:** driver. **Cluster:** no.
-- **Files:** the disk check's head read (`internal/driver/stat.go:326-328` at V32's head, reached
-  from `internal/driver/list.go:725`), the purge-scoped reference V32 adds
-  (`internal/driver/readpool.go`) and the seam its stat path takes it through
-  (`internal/driver/stat.go`), `internal/driver/purge.go`, their specs; `docs/differences.md`.
-- **Security boundary:** yes — the listing is on the request path, which an untrusted request
-  reaches, and the change widens where the purge's reference form is used. Adversarial review
-  applies (PP-14).
-- **Why:**
-  - **What the skip buys, and it is not nothing.** V32's fix round made the disk check answer "no
-    version" for an instance-carrying key. That is what keeps the check from meeting the head
-    reference's refusal, which at round 0 failed every listing, every purge and every bucket
-    removal on such a bucket — a bucket removable by no path, admin included. Nothing here
-    reopens that: the refusal must not reach the check.
-  - **What it costs on the shape the new probe seeds.** When the pending aliased entry **carries
-    the head it names**, the skip hides the entry from the listing, so the purge never sees it.
-    Measured: at base the entry lists and the bypass-gc purge frees its head and its tail; at
-    V32's head the head is left present with the tail unfreed, and the purged bucket delete still
-    succeeds — so the data is left named by nothing at all.
-  - **The third outcome is better than either.** Read the check's head through the purge's own
-    reference form, which tolerates the aliased shape, and the entry **stays listed** and the
-    purge **frees it**. That beats base rather than matching it: base lists the entry and frees
-    the head, and so does this, while the refusal still never reaches the check. By V32's own
-    principle — the refusal is right for request paths and wrong for cleanup paths — the purge's
-    reference belongs here, because the listing the purge starts from is a cleanup path's critical
-    road even though the same listing also answers a client.
-  - **Reachability is unreproduced**, as the originating finding's own premise is. A prepare keys
-    the bucket-index-prefixed instance entry, which listings skip, so whether a prepare can leave
-    a pending entry in the plain range **carrying its head** is exactly what nobody has shown. That
-    is why V32's PR changed no code here and why this is a task: its first step is to establish
-    whether such an entry can arise, at a named release, and it must say plainly that if it cannot,
-    the task reduces to deleting the hazard note V32's PR leaves behind.
-  - **The cost is already recorded, so this task's job is to remove it, not to document it again.**
-    V32's PR carries the clause in `docs/differences.md` and in the check's own comment; this task
-    deletes both when it removes the condition they describe.
-- **Decision:** the disk check reads its head through the purge's reference rather than answering
-  no version, under two constraints. The refusal must still not reach the check on any shape, since
-  that is the failure V32's fix round closed. And the widening must stay narrow enough to stay
-  auditable: V32's review established that the purge's reference has exactly two callers, to which
-  V32's acceptance fix added `uploadHead` (`internal/driver/aliased.go`), which only reads, and that
-  nothing stores the reference-form function value, which is what makes the exemption reviewable,
-  so another caller is added by name rather than by threading a flag through the read. Reason: of
-  the three outcomes — refuse the listing, hide the entry, or read the head and list it — only the
-  third leaves no data unnamed and no bucket unremovable, and the mechanism for it already exists.
-  Rejected: having the purge enumerate the index itself rather than going through the listing — it
-  would give the purge a second view of the index to keep consistent with the listing's, for one
-  entry shape.
-- **Behaviour:**
-  1. A pending plain-range entry at an aliased instance that **carries its head** is listed by
-     both the ordered and the unordered listing, and the disk check does not reconcile it away.
-  2. A bypass-gc purge of that bucket frees the head and its tails, and the bucket is then removed
-     by the purged bucket delete, with no index entry left.
-  3. A pending plain-range entry at an aliased instance whose head is **absent** keeps V32's fix
-     round's behaviour: the check finds no head, the entry is reconciled away, and the bucket is
-     listable and removable, as it is at base.
-  4. No listing, purge or bucket removal answers an error for either shape. The refusal reaches no
-     listing path.
-  5. No request path gains the purge's reference. A GET, HEAD, stat, delete or attribute write
-     naming such an instance answers exactly as it does after V32, with a mutation that lets one
-     resolve such a head failing a spec.
-  6. The task records, at a named release, whether a prepare can leave a pending plain-range entry
-     carrying its head. If it cannot, the behaviour above still ships where it is cheap, and the
-     task says which parts it dropped and why.
-- **Seams:** the reference-form seam V32 introduces at its stat path, which gains another named
-  caller. The task's report lists the callers after the change, as V32's review enumerated them
-  before it.
-- **Specs:** on both releases, against the emulator, with the entry seeded both ways:
-  - pending aliased entry carrying its head: listed by both listings; the bypass-gc purge frees the
-    head and the tail; the purged bucket delete removes the bucket;
-  - the differential against base on the same fixture: base frees them but only because the entry
-    is listed, and head must free them with the entry listed too — the acceptance test;
-  - pending aliased entry with no head: reconciled away, bucket removable, as V32's fix round
-    leaves it;
-  - an absent (not pending, not a delete marker) aliased entry: unchanged from V32's fix round;
-  - an ordinary instance in both shapes: unchanged;
-  - every request-path op at such an instance: V32's answers, unchanged, with the mutation of
-    Behaviour 5;
-  - the reference-form callers: a spec or a check that fails when a caller outside the cleanup
-    paths takes it.
-- **s3-tests (PP-19):** none: the entry shape is seeded below the S3 layer and the purges are
-  `radosgw-admin`. The admin parity ledger carries the purge case if the task's first step finds
-  the shape reachable.
-- **Exclusions and registry:** `docs/differences.md`: the clause V32's PR adds for the skipped
-  entry's cost is deleted in the same change that removes the cost, and the bypass-gc entry says
-  what the purge now reaches. `docs/ceph-upstream-bugs.md` gains nothing.
-- **Depends on:** V32 merged, whose check, whose reference form and whose recorded cost this
-  changes. **PR:** one. **Brief:** about 25 lines.
 
 ### Task V42: a DELETE naming no version of a key with an OLH head, on a bucket never versioned, answers NotImplemented
 
@@ -6186,7 +5568,7 @@ releases. V49's author traced five seeds, and all five are one mechanism.
     replay in place of the GETs, and 1 of 4,000 with plain DELETEs among them. No radosgw is needed, nor a gateway that
     stops.
   - **No other task has it.** V22 is about named versions, whose links are never late over another write's data. V25 and
-    V33 look for a removal that is prepared, not for one that is only logged. V34 gives a transition's link the guard
+    V33 look for a removal that is prepared, not for one that is only logged. ee3b3883dc8 gave a transition's link the guard
     that is missing here.
   - **radosgw's** link compares nothing either. Its replay removes the data whatever has linked it since and leaves the
     list entry ("[radosgw's replay of an OLH log removes a version that a later entry of the same log
@@ -6779,11 +6161,11 @@ recordings land one at a time through the controller.
 | 8 | V7b, V8b, V8c | V7a, V8a, V9 |
 | 9 | V11, V12b | V7b, V8b |
 | 10 | V12a, V14a | V11, V13d |
-| 11 | V16, then V15a, then V17, then V18, then V19, then V20, then V15b, then V15c, then V21, then V22, then V23, then V24, then V25, then V26, then V27, then V28, then V29, then V30, then V31 | everything above, WP-22 |
+| 11 | V16, then V15a, then V17, then V18, then V19, then V20, then V15b, then V15c, then V21, then V22, then V23, then V24, then V25, then V26, then V27, then V28, then V30, then V31, whose first PR need not wait for V28 | everything above, WP-22 |
 | sweep | V32 | nothing: it changes no OLH code and can start at once |
-| after V25 | V33, V35 (V34 is done, by ee3b3883dc8) | V25, whose read, wait, compare list and record V33 uses, whose entry read, compare and give-way record V34's link carries, and whose rule that a record keeps its OLH tag V35's placement rests on |
-| late | V36, unless the owner drops it | V25 merged |
-| after V32 | V41, then V38, then V37 (once V62 has merged), then V39; V42 beside them | V32 merged, whose refusal, purge-scoped reference and differences entry the four change |
+| after V25 | V33, V35 | V25, whose read, wait, compare list and record V33 uses, whose entry read, compare and give-way record a transition's link carries (ee3b3883dc8), and whose rule that a record keeps its OLH tag V35's placement rests on |
+| late, low priority | V36 | V25 merged; not beside WP-34 |
+| after V32 | V37 (once V62 has merged), V39; V42 beside them | V32 merged, whose refusal, purge-scoped reference and differences entry they change; V37 not beside F59 and F77 |
 | after V33 | V43 | V33 and V32 merged; V32's completion reads the current version for a replay V43 found it still needs |
 | after T-12 | V40 | V33 merged; T-12 |
 | after V43 | V44 at once, right behind V43; then V45, then V46 | V43 merged, whose guarded completion V45 extends and whose schedules V46 uses; V46 changes `internal/driver/olh.go` as V45 does; V44 mends a write lost on main |
@@ -6809,14 +6191,11 @@ recordings land one at a time through the controller.
 | after C25 | V75, before V74; not beside V72, V73, V74 or C27 | C25 merged, which changes `setOLH` too. A key in the state refuses every write of both gateways, and radosgws alone can bring it, so it goes before V74 and V73 |
 | after C26 | V74, then V73 | C25 and C26 merged: both build on C25's second link and on the list's order that C26 settles, and change the same code, as C27 does. Each loses the read of an acknowledged write, in a state only a radosgw's failed clear brings, so they go ahead of C-unit and V-unit work that loses none |
 
-- V41, V38 and V37 all change the purge (`internal/driver/purge.go`) and the reference form V32
-  leaves, so they merge one after the other in that order: V41 settles where the reference may be
-  read from, V38 settles which head a purge frees, and V37 settles what the bucket delete then
-  tolerates. V39 touches none of those files and may run beside them.
+- V37 changes the purge's finish (`internal/driver/purge_finish.go`), as F59 and F77 do, so the three merge one
+  after the other. V39 touches none of those files and may run beside them.
 - V28 ships as two PRs, its delete side and then its write side (its Behaviour 7, added
   2026-11-28).
 - V31 ships as two PRs, and only its second waits for V28's delete side.
-- V37 takes in V38 and V41, and F59 takes in V29, once the owner agrees (2026-12-25).
 - V10's recording PR is a cluster task the controller schedules after its first PR merges.
 - The critical path is V1, V3b, V4, V5a, V5b, V5c, V7a, V7b, V11, V14a, V15a. L and C start
   their versioned work from V6, V8a, V8c and V9 (index, Order 2); L4 and C10b need V8c for

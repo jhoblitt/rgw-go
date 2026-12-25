@@ -1541,9 +1541,8 @@ Found by the multipart and admin sweep of 2026-11-21 (F3), on main, and numbered
 - **Security boundary:** the request path, what an untrusted request can make the gateway read
   and hold; adversarial review applies (PP-14).
 - **Why,** mechanism only:
-  - Nothing bounds how many parts an upload registers: a part may be empty, UploadPart takes any
-    32-bit number (WP-33), and `rgw_multipart_part_upload_limit` is checked only against the
-    parts a completion names (`internal/op/completemultipart.go:177-179`).
+  - Nothing bounds how many parts an upload holds that a radosgw took: a part may be empty, and its UploadPart
+    takes any 32-bit number. rgw-go's takes numbers up to 10,000 (WP-33).
   - `listPartsPage` falls back, whenever the page after its marker is not numbered
     consecutively, to the whole omap, every value decoded and held, of which it returns one
     page (`internal/driver/mp_list.go:102-129`). That memory draws on no budget (`readMeta`'s
@@ -1594,7 +1593,8 @@ Found by the multipart and admin sweep of 2026-11-21 (F3), on main, and numbered
 - **s3-tests (PP-19):** none: a cost, on an upload of a size the suite does not make.
 - **Exclusions and registry:** a `docs/differences.md` entry for the one pass and the bound;
   `docs/memory.md`; the rgw-go line of the registry entry.
-- **Depends on:** WP-33, which changes the same listing. **PR:** one. **Brief:** about 30 lines.
+- **Depends on:** nothing left: WP-33 is merged. **Not beside:** V36, or a task that changes
+  `internal/driver/mp_cleanup.go`. **PR:** one. **Brief:** about 30 lines.
 
 ### Task WP-35: a completion's part checksums are compared with the parts stored
 
@@ -1881,13 +1881,13 @@ a tag key twice have been pinned since, in `internal/authz/repeatedtagkey_test.g
 - **Exclusions and registry:** none.
 - **Depends on:** WP-31 merged. **PR:** one. **Brief:** about 10 lines.
 
-### Task WP-41: the repeated `x-amz-trailer` refusal on every route, or the fail-open clause owned
+### Task WP-41: the repeated `x-amz-trailer` refusal on every route
 
 **Checked on 2026-12-25: the fault stands.** `checksumField` (`internal/s3/checksum.go`) still reads the last
 instance alone, and `docs/differences.md` still calls it "the one place the reading stays fail-open". Any
 anonymous or SigV2 write can meet it: a checksum trailer that an earlier instance lists is not compared, and
-the write succeeds. The refusal is the decision, and the other choice below is a fallback. A POST object reads
-the name from its form (`trailerNames`, `internal/op/checksumreq.go`), not from a header, and does not change.
+the write succeeds. A POST object reads the name from its form (`trailerNames`,
+`internal/op/checksumreq.go`), not from a header, and does not change.
 Line numbers below are those of the day the section was written; go by the function's name.
 
 WP-36's task review found it (its Important 2), after WP-36's own report mis-scoped the work;
@@ -1924,10 +1924,7 @@ numbered here because PP-12 forbids a ledger line being a finding's only record.
     [rgw_asio_client.cc:36-66](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_client.cc#L36-L66)
     at v20.2.4). That is the whole trade, and the route asymmetry goes with it.
 - **Decision:** the arity rule applies on every route, refusing a request that carries more than one
-  instance of the field — unless the task finds the rule cannot be stated where every instance is
-  in view without a second copy of it, in which case the fail-open clause is owned instead: the
-  difference entry names which routes read the last instance and what such a write then stores, and
-  a spec pins it so it cannot drift. Reason: a rule that holds on one route and not another is the
+  instance of the field. Reason: a rule that holds on one route and not another is the
   shape a reader gets wrong, and the parity cost is a request no legitimate client sends — an
   intermediary that legally splits `x-amz-trailer: a, b` into two field lines already fails a SigV4
   signature today, so the change only moves which error such traffic gets, and on an unsigned route
@@ -1971,8 +1968,7 @@ numbered here because PP-12 forbids a ledger line being a finding's only record.
   obligation was left to the controller as a coordination item; this task does not inherit that
   deferral.
 - **Exclusions and registry:** `docs/differences.md:2129-2160`: the repeated-header bullet loses its
-  SigV4-only qualifier and its fail-open clause if the refusal becomes route-independent, and gains
-  an explicit per-route statement if it does not. `docs/ceph-upstream-bugs.md` gains nothing:
+  SigV4-only qualifier and its fail-open clause. `docs/ceph-upstream-bugs.md` gains nothing:
   radosgw's last-instance reading is its frontend's documented behaviour, not a defect.
 - **Depends on:** WP-36 merged. **PR:** one. **Brief:** about 25 lines.
 
