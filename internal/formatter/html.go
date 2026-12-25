@@ -25,7 +25,7 @@ func NewHTML(pretty bool) Formatter {
 }
 
 // NewAdminHTML is NewHTML for a document the admin API serves, whose text
-// drops the runes XML cannot carry. Only internal/admin may call it, for the
+// marks the bytes XML cannot carry. Only internal/admin may call it, for the
 // reason NewAdminXML gives.
 func NewAdminHTML(pretty bool) Formatter {
 	h := &htmlFormatter{}

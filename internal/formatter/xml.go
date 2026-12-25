@@ -17,7 +17,7 @@ type xmlFormatter struct {
 	failure
 	pretty, lowercased bool
 	// admin says this formatter writes the admin API's documents, whose text
-	// drops the bytes XML cannot carry (text, xmlCharData). The S3 responses
+	// marks the bytes XML cannot carry (text, xmlCharData). The S3 responses
 	// keep radosgw's bytes, so the website error page's formatter and any
 	// other outside the admin handler leaves this false
 	// (docs/differences.md, "A member's name is escaped in JSON and an
@@ -41,15 +41,15 @@ func NewXML(pretty, lowercased bool) Formatter {
 	return &xmlFormatter{pretty: pretty, lowercased: lowercased}
 }
 
-// NewAdminXML is NewXML for a document the admin API serves, whose text drops
-// the runes XML cannot carry. Every other caller takes NewXML, which keeps
+// NewAdminXML is NewXML for a document the admin API serves, whose text marks
+// the bytes XML cannot carry. Every other caller takes NewXML, which keeps
 // radosgw's bytes.
 //
 // Only internal/admin may call this. Nothing mechanical enforces it, and
 // nothing needs to today: internal/admin imports internal/s3, so internal/s3
 // cannot import internal/admin, and no other package renders an admin
 // document. A package that calls it from outside the admin handler would put
-// U+FFFD into a response that is radosgw's byte for byte.
+// marks into a response that is radosgw's byte for byte.
 func NewAdminXML(pretty, lowercased bool) Formatter {
 	return &xmlFormatter{pretty: pretty, lowercased: lowercased, admin: true}
 }

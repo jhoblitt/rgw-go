@@ -27,14 +27,18 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// markedByte is one mark of an admin JSON text: U+FFFD and a byte past ASCII as
-// two upper-case hex digits.
-var markedByte = regexp.MustCompile("\ufffd[89A-F][0-9A-F]")
+// jsonMark and xmlMark are one mark of an admin document's text: U+FFFD and a
+// byte as two upper-case hex digits, which JSON writes for a byte past ASCII
+// alone.
+var (
+	jsonMark = regexp.MustCompile("\ufffd[89A-F][0-9A-F]")
+	xmlMark  = regexp.MustCompile("\ufffd[0-9A-F][0-9A-F]")
+)
 
 // The names below are put into the store as another gateway or a metadata put
 // may leave them there; some no route of rgw-go's would create. marked is the
 // text raw is listed as, and spelled is raw percent-encoded.
-var _ = Describe("an admin JSON document over bytes that are not UTF-8", cephtest.CheckCluster, func() {
+var _ = Describe("an admin document over bytes it cannot carry", cephtest.CheckCluster, func() {
 	const raw, spelled, marked = "h\xffx", "h%FFx", "h\ufffdFFx"
 	var fx *siteFixture
 	setup := func(ctx context.Context, rel denc.Release) {
@@ -108,42 +112,54 @@ var _ = Describe("an admin JSON document over bytes that are not UTF-8", cephtes
 		GinkgoHelper()
 		Expect(utf8.ValidString(doc)).To(BeTrue(), "not UTF-8: %q", doc)
 		Expect(json.Unmarshal([]byte(doc), v)).To(Succeed(), doc)
-		Expect(markedByte.ReplaceAllString(doc, "")).NotTo(ContainSubstring("\ufffd"), "a byte replaced and not marked")
+		Expect(jsonMark.ReplaceAllString(doc, "")).NotTo(ContainSubstring("\ufffd"), "a byte replaced and not marked")
 	}
 
+	// routes are the paths, each with a query, of the documents that answer with
+	// a stored name or value.
+	routes := func(ctx context.Context) []string {
+		GinkgoHelper()
+		paths := []string{
+			"/admin/user?list",
+			"/admin/user?uid=" + url.QueryEscape("h%FFx"),
+			"/admin/user?uid=" + url.QueryEscape("h%25FFx") + "&stats=true",
+			"/admin/bucket?stats=false",
+			"/admin/bucket?stats=true",
+			"/admin/bucket?uid=" + url.QueryEscape("h%FFx") + "&stats=true",
+			"/admin/bucket?bucket=" + url.QueryEscape("h%FFx"),
+			"/admin/bucket?bucket=" + url.QueryEscape("h%FFx") + "&policy",
+			"/admin/bucket?index&check-objects=true&fix=true&bucket=" + url.QueryEscape("h%FFx"),
+			"/admin/usage?show-summary=true",
+			"/admin/metadata/user?",
+			"/admin/metadata/bucket?max-entries=10",
+			"/admin/metadata/bucket.instance?",
+			"/admin/metadata/user?key=" + url.QueryEscape(raw),
+			"/admin/metadata/bucket?key=" + url.QueryEscape(raw),
+		}
+		var instances []string
+		parsed(get("/admin/metadata/bucket.instance"), &instances)
+		Expect(instances).To(HaveLen(3))
+		for _, name := range []string{raw, spelled} {
+			rec, err := fx.store.GetBucket(ctx, "", name)
+			Expect(err).NotTo(HaveOccurred())
+			paths = append(paths, "/admin/metadata/bucket.instance?key="+url.QueryEscape(name+":"+rec.Info.Bucket.ID))
+		}
+		return paths
+	}
 	DescribeTable("parses on every route that answers with a stored name or value",
 		func(ctx SpecContext, rel denc.Release) {
 			setup(ctx, rel)
 			listNUL(ctx)
-			paths := []string{
-				"/admin/user?list",
-				"/admin/user?uid=" + url.QueryEscape("h%FFx"),
-				"/admin/user?uid=" + url.QueryEscape("h%25FFx") + "&stats=true",
-				"/admin/bucket",
-				"/admin/bucket?stats=true",
-				"/admin/bucket?uid=" + url.QueryEscape("h%FFx") + "&stats=true",
-				"/admin/bucket?bucket=" + url.QueryEscape("h%FFx"),
-				"/admin/bucket?bucket=" + url.QueryEscape("h%FFx") + "&policy",
-				"/admin/bucket?index&check-objects=true&fix=true&bucket=" + url.QueryEscape("h%FFx"),
-				"/admin/usage?show-summary=true",
-				"/admin/metadata/user",
-				"/admin/metadata/bucket?max-entries=10",
-				"/admin/metadata/bucket.instance",
-				"/admin/metadata/user?key=" + url.QueryEscape(raw),
-				"/admin/metadata/bucket?key=" + url.QueryEscape(raw),
-			}
-			var instances []string
-			parsed(get("/admin/metadata/bucket.instance"), &instances)
-			Expect(instances).To(HaveLen(3))
-			for _, name := range []string{raw, spelled} {
-				rec, err := fx.store.GetBucket(ctx, "", name)
-				Expect(err).NotTo(HaveOccurred())
-				paths = append(paths, "/admin/metadata/bucket.instance?key="+url.QueryEscape(name+":"+rec.Info.Bucket.ID))
-			}
-			for _, p := range paths {
+			for _, p := range routes(ctx) {
 				By(p)
 				var v any
 				parsed(get(p), &v)
+				for _, format := range []string{"xml", "html"} {
+					By(p + " in " + format)
+					doc := get(p + "&format=" + format)
+					Expect(xmlElements(doc)).NotTo(BeEmpty())
+					Expect(xmlMark.ReplaceAllString(doc, "")).NotTo(ContainSubstring("\ufffd"), "a byte replaced and not marked")
+				}
 			}
 		},
 		Entry("Squid", cephtest.On(denc.Squid), denc.Squid),
@@ -166,6 +182,53 @@ var _ = Describe("an admin JSON document over bytes that are not UTF-8", cephtes
 			}
 			parsed(get("/admin/bucket?bucket=test"), &stats)
 			Expect(stats.Tagset).To(Equal(map[string]string{marked: "v" + marked, spelled: "v" + spelled, "é": "vé", "z": "vz"}))
+		},
+		Entry("Squid", cephtest.On(denc.Squid), denc.Squid),
+		Entry("Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
+	)
+
+	DescribeTable("marks in XML and HTML the bytes of a listed name XML cannot carry, and no other",
+		func(ctx SpecContext, rel denc.Release) {
+			setup(ctx, rel)
+			listNUL(ctx)
+			const nonchar = "n\ufffdEF\ufffdBF\ufffdBF"
+			// texts are the texts of the innermost elements named el, sorted.
+			texts := func(path, el string) []string {
+				GinkgoHelper()
+				var out []string
+				for _, m := range regexp.MustCompile("<"+el+">([^<]*)</"+el+">").FindAllStringSubmatch(get(path), -1) {
+					out = append(out, m[1])
+				}
+				slices.Sort(out)
+				return out
+			}
+			users := []string{"admin", "h%FFx", marked, "nocaps", nonchar, "é"}
+			Expect(texts("/admin/metadata/user?format=xml", "key")).To(ConsistOf(users))
+			Expect(texts("/admin/user?list&format=xml", "key")).To(ConsistOf(users))
+			for _, path := range []string{"/admin/metadata/user?format=html", "/admin/user?list&format=html"} {
+				var items []string
+				for _, li := range texts(path, "li") {
+					if name, ok := strings.CutPrefix(li, "key: "); ok {
+						items = append(items, name)
+					}
+				}
+				Expect(items).To(ConsistOf(users), path)
+			}
+			Expect(texts("/admin/bucket?format=xml", "bucket")).To(ConsistOf("h%FFx", marked, "test"))
+			Expect(texts("/admin/bucket?format=html", "li")).To(ConsistOf("bucket: h%FFx", "bucket: "+marked, "bucket: test"))
+			index := "/admin/bucket?index&check-objects=true&fix=true&bucket=test&format="
+			objects := []string{"a\ufffd00b", "h%FFx", marked, nonchar, "é"}
+			Expect(texts(index+"xml", "object")).To(ConsistOf(objects))
+			doc := get(index + "html")
+			for _, name := range objects {
+				Expect(doc).To(ContainSubstring("<li>object: " + name + "</li>"))
+			}
+			stats := get("/admin/bucket?bucket=test&format=xml")
+			Expect(stats).To(ContainSubstring(`<_escaped name="h%FFx">v` + marked + `</_escaped>`))
+			Expect(stats).To(ContainSubstring(`<_escaped name="h%25FFx">v` + spelled + `</_escaped>`))
+			stats = get("/admin/bucket?bucket=test&format=html")
+			Expect(stats).To(ContainSubstring("<li>" + marked + ": v" + marked + "</li>"))
+			Expect(stats).To(ContainSubstring("<li>" + spelled + ": v" + spelled + "</li>"))
 		},
 		Entry("Squid", cephtest.On(denc.Squid), denc.Squid),
 		Entry("Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
