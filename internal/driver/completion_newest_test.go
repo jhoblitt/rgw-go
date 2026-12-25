@@ -1,7 +1,8 @@
+//go:build integration
+
 package driver_test
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"runtime"
@@ -18,135 +19,60 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// syncBuffer is a log sink the completion goroutines write while a spec
-// reads it.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-// completeOps records the bucket_complete_op requests that gateways send, in
-// order.
-type completeOps struct {
-	mu  sync.Mutex
-	ops []rgwcls.CompleteOp
-}
-
-func (r *completeOps) record(steps []radosclient.Step) {
-	for _, st := range steps {
-		if e, ok := st.(*radosclient.ExecStep); ok && e.Method == "bucket_complete_op" {
-			r.mu.Lock()
-			r.ops = append(r.ops, rgwcls.DecodeCompleteOp(denc.NewDecoder(e.In)))
-			r.mu.Unlock()
-		}
-	}
-}
-
-func (r *completeOps) all() []rgwcls.CompleteOp {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]rgwcls.CompleteOp(nil), r.ops...)
-}
-
-// runStore starts s's workers until the returned stop is called, and stop
-// reports what Run returned.
-func runStore(ctx context.Context, s *driver.Store) (stop func() error) {
-	runCtx, cancel := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() { done <- s.Run(runCtx) }()
-	return func() error {
-		cancel()
-		var err error
-		Eventually(done).WithTimeout(10 * time.Second).Should(Receive(&err))
-		return err
-	}
-}
-
-// nameOnShard is the first of o0, o1, ... whose shard of rec is oid when
-// same, and another when not.
-func nameOnShard(rec *op.BucketRecord, oid string, same bool) string {
-	for i := 0; ; i++ {
-		if name := fmt.Sprintf("o%d", i); (indexShardOID(rec, name) == oid) == same {
-			return name
-		}
-	}
-}
-
 // The order of an entry's completions as one gateway sends them.
-var _ = Describe("the completion manager", func() {
+var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 	const bucketID = "zone-ceph-objectstore.4156.1"
 	var (
-		c    *fakerados.Cluster
+		c    *site
 		sent *completeOps
 		rec  *op.BucketRecord
 		key  meta.ObjKey
 		oid  string
 	)
-	BeforeEach(func() {
-		c = newIndexCluster()
+	BeforeEach(func(ctx SpecContext) {
+		c = newIndexSite(ctx)
 		key = meta.ObjKey{Name: "k"}
 		sent = &completeOps{}
+		c.After(func(_ context.Context, o cephtap.Op) { sent.record(o.Steps()) }, cephtap.Writes)
 		rec = testBucket(bucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
 		oid = indexShardOID(rec, "k")
 	})
 
-	// The specs below hold the completions of the tags hold is given until open
-	// is called, and record every one as it lands.
-	var st *driver.Store
-	// left has the held tags whose completion is on its way.
-	var left sync.Map
-	BeforeEach(func() { left.Clear() })
-	holdOn := func(ctx context.Context, r denc.Release, tags ...string) (open func(tag string)) {
-		GinkgoHelper()
-		gate, lands := map[string]chan struct{}{}, sent
-		DeferCleanup(func() { settle(st) }) // once the gates below are open
-		opens := map[string]func(){}
-		for _, tag := range tags {
-			ch := make(chan struct{})
-			gate[tag], opens[tag] = ch, sync.OnceFunc(func() { close(ch) })
-			DeferCleanup(opens[tag])
-		}
-		ac := &aroundCluster{Cluster: c}
-		ac.setWriteCtx(func(ctx context.Context, w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-			if cp, ok := completionOf(w); ok && gate[cp.Tag] != nil {
-				left.Store(cp.Tag, true)
-				select {
-				case <-gate[cp.Tag]:
-				case <-ctx.Done():
-					return 0, ctx.Err()
-				}
-			}
-			ver, err := send()
-			lands.record(w.Steps())
-			return ver, err
-		})
-		var err error
-		st, err = driver.Open(ctx, ac, conf(nil), driver.Options{Release: &r})
-		Expect(err).NotTo(HaveOccurred())
-		st.SetReshardWaitForTest(20 * time.Millisecond)
-		return func(tag string) { opens[tag]() }
-	}
+	// The specs below hold the completions of the tags hold is given, each once
+	// and until open is called, and record every one as it lands.
+	var (
+		st    *driver.Store
+		gates map[string]*cephtap.Gate
+	)
 	hold := func(ctx context.Context, tags ...string) (open func(tag string)) {
 		GinkgoHelper()
-		return holdOn(ctx, denc.Squid, tags...)
+		gates = map[string]*cephtap.Gate{}
+		for _, tag := range tags {
+			gates[tag] = c.On(func(o cephtap.Op) bool {
+				if o.Kind != cephtap.KindWrite {
+					return false
+				}
+				cp, ok := completionOf(o.Write)
+				return ok && cp.Tag == tag
+			}).Hold()
+			DeferCleanup(gates[tag].Open)
+		}
+		var err error
+		st, err = openOn(ctx, c, nil, driver.Options{})
+		Expect(err).NotTo(HaveOccurred())
+		st.SetReshardWaitForTest(20 * time.Millisecond)
+		return func(tag string) {
+			GinkgoHelper()
+			waits, cancel := context.WithTimeout(ctx, soon)
+			defer cancel()
+			gates[tag].Next(waits).Send()
+		}
 	}
 	landed := func() []string {
 		var tags []string
@@ -174,18 +100,18 @@ var _ = Describe("the completion manager", func() {
 	}
 	hasLeft := func(tag string) {
 		GinkgoHelper()
-		Eventually(func() bool { _, ok := left.Load(tag); return ok }).WithPolling(time.Millisecond).Should(BeTrue(), tag)
+		Eventually(gates[tag].Held).WithTimeout(soon).WithPolling(time.Millisecond).Should(HaveLen(1), tag)
 	}
 	drained := func() {
 		GinkgoHelper()
-		Eventually(st.PendingCompletionsForTest).WithTimeout(5 * time.Second).Should(BeZero())
+		Eventually(st.PendingCompletionsForTest).WithTimeout(soon).Should(BeZero())
 		_, unanswered := st.OrderedEntriesForTest()
 		Expect(unanswered).To(BeZero())
 	}
 	forgotten := func() {
 		GinkgoHelper()
 		drained()
-		Eventually(func() int { all, _ := st.OrderedEntriesForTest(); return all }).WithTimeout(5 * time.Second).Should(BeZero())
+		Eventually(func() int { all, _ := st.OrderedEntriesForTest(); return all }).WithTimeout(soon).Should(BeZero())
 	}
 	// listsAs expects the entry to be that of the ADD at epoch, or gone for 0.
 	listsAs := func(epoch uint64) {
@@ -205,7 +131,7 @@ var _ = Describe("the completion manager", func() {
 			complete(ops[0], first, ver(2))
 			hasLeft("first")
 			complete(ops[1], second, ver(3))
-			Eventually(landed).Should(Equal([]string{"second"}))
+			Eventually(landed).WithTimeout(soon).Should(Equal([]string{"second"}))
 			open("first")
 			drained()
 			for i, op := range []string{ops[1], ops[0]} {
@@ -240,7 +166,7 @@ var _ = Describe("the completion manager", func() {
 		hasLeft("first")
 		for i, s := range steps {
 			complete(s.op, xs[i], ver(s.at))
-			Eventually(landed).WithPolling(time.Millisecond).Should(HaveLen(i+1), "while the first has not answered")
+			Eventually(landed).WithTimeout(soon).WithPolling(time.Millisecond).Should(HaveLen(i+1), "while the first has not answered")
 			o := sent.all()[i]
 			Expect([]any{o.Op, o.Ver}).To(Equal([]any{s.goes, ver(s.below)}), "%d: %s", i, s.op)
 		}
@@ -303,9 +229,9 @@ var _ = Describe("the completion manager", func() {
 		complete("ADD", older, ver(2))
 		stacks := make([]byte, 1<<22)
 		goroutines := func() string { return string(stacks[:runtime.Stack(stacks, true)]) }
-		Eventually(goroutines).WithTimeout(10*time.Second).Should(ContainSubstring("driver.(*poolCache).get("), "the look-up waits")
+		Eventually(goroutines).WithTimeout(soon).Should(ContainSubstring("driver.(*poolCache).get("), "the look-up waits")
 		complete("ADD", newer, ver(3))
-		Eventually(landed).WithTimeout(5 * time.Second).Should(Equal([]string{"newer"}))
+		Eventually(landed).WithTimeout(soon).Should(Equal([]string{"newer"}))
 		release()
 		drained()
 		o := sent.all()[1]
@@ -316,7 +242,7 @@ var _ = Describe("the completion manager", func() {
 	It("remembers an entry's newest completion for a second after the last has answered, and has older ones go below it", func(ctx SpecContext) {
 		hold(ctx)
 		Expect(st.OrderMemoryForTest()).To(Equal(time.Second))
-		const memory = 500 * time.Millisecond
+		const memory = 2 * time.Second
 		st.SetOrderMemoryForTest(memory)
 		newest, loser, older := prepared(ctx, key, "newest"), prepared(ctx, key, "loser"), prepared(ctx, key, "older")
 		complete("ADD", newest, ver(9))
@@ -350,7 +276,7 @@ var _ = Describe("the completion manager", func() {
 		complete("ADD", slow, ver(4))
 		time.Sleep(3 * memory)
 		complete("ADD", last, ver(3))
-		Eventually(landed).Should(Equal([]string{"first", "last"}))
+		Eventually(landed).WithTimeout(soon).Should(Equal([]string{"first", "last"}))
 		Expect(sent.all()[1].Op).To(Equal(rgwcls.OpCancel))
 		open("slow")
 		forgotten()
@@ -368,7 +294,7 @@ var _ = Describe("the completion manager", func() {
 		complete("ADD", newest, ver(4))
 		time.Sleep(2 * memory)
 		complete("ADD", older, ver(3))
-		Eventually(landed).Should(Equal([]string{"before", "older"}))
+		Eventually(landed).WithTimeout(soon).Should(Equal([]string{"before", "older"}))
 		Expect(sent.all()[1].Op).To(Equal(rgwcls.OpCancel))
 		open("newest")
 		drained()
@@ -408,21 +334,21 @@ var _ = Describe("the completion manager", func() {
 	}
 
 	for _, r := range []denc.Release{denc.Squid, denc.Tentacle} {
-		It(fmt.Sprintf("lists the newest of three overlapping writes when the oldest completes last, on %s", r), func(ctx SpecContext) {
-			open := holdOn(ctx, r, "newest", "middle")
+		It(fmt.Sprintf("lists the newest of three overlapping writes when the oldest completes last, on %s", r), cephtest.On(r), func(ctx SpecContext) {
+			open := hold(ctx, "newest", "middle")
 			newest, middle, oldest := prepared(ctx, key, "newest"), prepared(ctx, key, "middle"), prepared(ctx, key, "oldest")
 			complete("ADD", newest, ver(5))
 			complete("ADD", middle, ver(4))
 			open("newest")
-			Eventually(landed).Should(Equal([]string{"newest"}))
+			Eventually(landed).WithTimeout(soon).Should(Equal([]string{"newest"}))
 			open("middle")
 			drained()
 			complete("ADD", oldest, ver(3))
 			drained()
 			listsAs(5)
 		})
-		It(fmt.Sprintf("lists the newest write though one of an older epoch comes after the cancel of a third, on %s", r), func(ctx SpecContext) {
-			open := holdOn(ctx, r, "newest")
+		It(fmt.Sprintf("lists the newest write though one of an older epoch comes after the cancel of a third, on %s", r), cephtest.On(r), func(ctx SpecContext) {
+			open := hold(ctx, "newest")
 			newest, loser, older := prepared(ctx, key, "newest"), prepared(ctx, key, "loser"), prepared(ctx, key, "older")
 			complete("ADD", newest, ver(9))
 			complete("CANCEL", loser, rgwcls.EntryVer{})
@@ -434,9 +360,9 @@ var _ = Describe("the completion manager", func() {
 	}
 
 	// elsewhere opens another gateway of the bucket.
-	elsewhere := func(ctx context.Context, r denc.Release) *driver.Store {
+	elsewhere := func(ctx context.Context) *driver.Store {
 		GinkgoHelper()
-		g, err := driver.Open(ctx, c, conf(nil), driver.Options{Release: &r})
+		g, err := openOn(ctx, c, nil, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
 		return g
 	}
@@ -456,26 +382,25 @@ var _ = Describe("the completion manager", func() {
 			listsAs(9)
 			Expect(c.Header(rookIndexPool, "", oid).Stats[rgwcls.CategoryMain].NumEntries).To(BeEquivalentTo(1))
 		}
-		It(fmt.Sprintf("leaves another gateway's newer write listed when the first of two DELs of one epoch lands behind it, on %s", r), func(ctx SpecContext) {
-			open := holdOn(ctx, r, "first")
+		It(fmt.Sprintf("leaves another gateway's newer write listed when the first of two DELs of one epoch lands behind it, on %s", r), cephtest.On(r), func(ctx SpecContext) {
+			open := hold(ctx, "first")
 			first, second := prepared(ctx, key, "first"), prepared(ctx, key, "second")
-			writer := elsewhere(ctx, r)
+			writer := elsewhere(ctx)
 			write := preparedBy(ctx, writer, key, "write")
 			complete("DEL", first, ver(8))
 			hasLeft("first")
 			complete("ADD", write, ver(9))
 			settle(writer)
 			complete("DEL", second, ver(8))
-			Consistently(func() string { en, _ := c.Entry(rookIndexPool, "", oid, "k"); return en.Tag }).
-				WithTimeout(100*time.Millisecond).Should(Equal("write"), "time for the second to land")
+			Eventually(landed).WithTimeout(soon).Should(Equal([]string{"write", "second"}))
 			open("first")
 			drained()
 			isWrites()
 		})
-		It(fmt.Sprintf("leaves another gateway's newer write listed when a third's DEL of the epoch of two before it lands last, on %s", r), func(ctx SpecContext) {
-			holdOn(ctx, r)
+		It(fmt.Sprintf("leaves another gateway's newer write listed when a third's DEL of the epoch of two before it lands last, on %s", r), cephtest.On(r), func(ctx SpecContext) {
+			hold(ctx)
 			first, second := prepared(ctx, key, "first"), prepared(ctx, key, "second")
-			writer, deleter := elsewhere(ctx, r), elsewhere(ctx, r)
+			writer, deleter := elsewhere(ctx), elsewhere(ctx)
 			write, third := preparedBy(ctx, writer, key, "write"), preparedBy(ctx, deleter, key, "third")
 			complete("ADD", write, ver(9))
 			settle(writer)
@@ -486,19 +411,19 @@ var _ = Describe("the completion manager", func() {
 			settle(deleter)
 			isWrites()
 		})
-		It(fmt.Sprintf("leaves another gateway's newer write listed when it lands between the DELs of rising epochs of this one, on %s", r), func(ctx SpecContext) {
-			open := holdOn(ctx, r, "first")
+		It(fmt.Sprintf("leaves another gateway's newer write listed when it lands between the DELs of rising epochs of this one, on %s", r), cephtest.On(r), func(ctx SpecContext) {
+			open := hold(ctx, "first")
 			first, second, third := prepared(ctx, key, "first"), prepared(ctx, key, "second"), prepared(ctx, key, "third")
-			writer := elsewhere(ctx, r)
+			writer := elsewhere(ctx)
 			write := preparedBy(ctx, writer, key, "write")
 			complete("DEL", first, ver(6))
 			hasLeft("first")
 			complete("DEL", second, ver(7))
-			time.Sleep(50 * time.Millisecond) // for the second to land, if none holds it
+			Eventually(landed).WithTimeout(soon).Should(Equal([]string{"second"}))
 			complete("ADD", write, ver(9))
 			settle(writer)
 			complete("DEL", third, ver(8))
-			time.Sleep(50 * time.Millisecond) // and the third
+			Eventually(landed).WithTimeout(soon).Should(Equal([]string{"second", "write", "third"}))
 			open("first")
 			drained()
 			isWrites()
@@ -512,9 +437,9 @@ var _ = Describe("the completion manager", func() {
 		complete("ADD", oldest, ver(6))
 		complete("ADD", older, ver(7))
 		open("newest")
-		Eventually(landed).Should(Equal([]string{"newest"}))
+		Eventually(landed).WithTimeout(soon).Should(Equal([]string{"newest"}))
 		open("oldest")
-		Eventually(landed).Should(Equal([]string{"newest", "oldest"}))
+		Eventually(landed).WithTimeout(soon).Should(Equal([]string{"newest", "oldest"}))
 		open("older")
 		drained()
 		listsAs(9)
@@ -553,7 +478,7 @@ var _ = Describe("the completion manager", func() {
 		for i, epoch := range []uint64{2, 3, 5, 4} {
 			complete("ADD", xs[i], ver(epoch))
 		}
-		Eventually(landed).Should(ConsistOf("second", "third", "older"))
+		Eventually(landed).WithTimeout(soon).Should(ConsistOf("second", "third", "older"))
 		open("first")
 		drained()
 		for _, o := range sent.all() {
@@ -571,11 +496,11 @@ var _ = Describe("the completion manager", func() {
 		complete("ADD", older, ver(3))
 		hasLeft("older")
 		complete("ADD", newest, ver(4))
-		Eventually(st.QueuedCompletionsForTest).Should(Equal(1))
+		Eventually(st.QueuedCompletionsForTest).WithTimeout(soon).Should(Equal(1))
 		open("oldest")
-		Eventually(st.QueuedCompletionsForTest).Should(Equal(2))
+		Eventually(st.QueuedCompletionsForTest).WithTimeout(soon).Should(Equal(2))
 		open("older")
-		Eventually(st.QueuedCompletionsForTest).Should(Equal(3))
+		Eventually(st.QueuedCompletionsForTest).WithTimeout(soon).Should(Equal(3))
 		setReshardStatus(ctx, c, oid, rgwcls.ReshardNone)
 		stop := runStore(ctx, st)
 		drained()
@@ -590,7 +515,7 @@ var _ = Describe("the completion manager", func() {
 		setReshardStatus(ctx, c, oid, rgwcls.ReshardInProgress)
 		complete("ADD", x, ver(0))
 		complete("ADD", x, ver(0))
-		Eventually(landed).WithTimeout(5 * time.Second).Should(Equal([]string{"tag", "tag"}))
+		Eventually(landed).WithTimeout(soon).Should(Equal([]string{"tag", "tag"}))
 		setReshardStatus(ctx, c, oid, rgwcls.ReshardNone)
 		stop := runStore(ctx, st)
 		forgotten()
@@ -605,7 +530,7 @@ var _ = Describe("the completion manager", func() {
 			x := prepared(ctx, key, tag)
 			setReshardStatus(ctx, c, oid, rgwcls.ReshardInProgress)
 			complete("ADD", x, ver(epoch))
-			Eventually(st.QueuedCompletionsForTest).Should(Equal(1))
+			Eventually(st.QueuedCompletionsForTest).WithTimeout(soon).Should(Equal(1))
 			_, unanswered := st.OrderedEntriesForTest()
 			Expect(unanswered).To(Equal(1))
 		}

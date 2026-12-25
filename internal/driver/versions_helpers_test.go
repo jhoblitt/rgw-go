@@ -15,7 +15,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
 )
 
 // The helpers here are for the specs of versions on a real cluster and for
@@ -221,47 +220,6 @@ func orNull(instance string) string {
 		return "null"
 	}
 	return instance
-}
-
-// sendFunc sends a write op as its pool would.
-type sendFunc = func() (uint64, error)
-
-// aroundCluster is a fakerados cluster whose pools hand each write op to
-// writeCtx, when it is set, with its call's context and the call that sends it.
-type aroundCluster struct {
-	*fakerados.Cluster
-	mu       sync.Mutex
-	writeCtx func(ctx context.Context, op *radosclient.WriteOp, send sendFunc) (uint64, error)
-}
-
-func (c *aroundCluster) setWriteCtx(fn func(ctx context.Context, op *radosclient.WriteOp, send sendFunc) (uint64, error)) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.writeCtx = fn
-}
-
-func (c *aroundCluster) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
-	p, err := c.Cluster.Pool(ctx, pool, namespace)
-	if err != nil {
-		return nil, err
-	}
-	return &aroundPool{Pool: p, c: c}, nil
-}
-
-type aroundPool struct {
-	radosclient.Pool
-	c *aroundCluster
-}
-
-func (p *aroundPool) Write(ctx context.Context, oid string, op *radosclient.WriteOp, flags radosclient.OpFlags) (uint64, error) {
-	p.c.mu.Lock()
-	withCtx := p.c.writeCtx
-	p.c.mu.Unlock()
-	send := func() (uint64, error) { return p.Pool.Write(ctx, oid, op, flags) }
-	if withCtx != nil {
-		return withCtx(ctx, op, send)
-	}
-	return send()
 }
 
 // comparesEntry reports whether st compares an index entry with one read

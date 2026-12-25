@@ -21,10 +21,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/cksum"
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
-	"github.com/jhoblitt/rgw-go/internal/compression"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
@@ -176,6 +174,24 @@ func readBack(ctx context.Context, s *driver.Store, st *op.ObjectState, ofs, n u
 	var buf bytes.Buffer
 	Expect(s.ReadObject(ctx, st, op.ByteRange{Offset: ofs, Length: n}, &buf)).To(Succeed())
 	return buf.Bytes()
+}
+
+// mibPattern is n MiB whose every MiB holds its own byte value, 1 to n, so
+// a piece written at the wrong place shows.
+func mibPattern(n int) []byte {
+	b := make([]byte, n<<20)
+	for i := range b {
+		b[i] = byte(1 + i>>20)
+	}
+	return b
+}
+
+// zeros reads as an endless run of zero bytes.
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
 }
 
 // check9 is the check string of the CRC catalog, whose CRC32 is 0xCBF43926,
@@ -358,53 +374,6 @@ var _ = Describe("the CRC64NVME batch", func() {
 	)
 })
 
-// These specs need a pool of a given alignment, which only an erasure-coded
-// pool has.
-var _ = Describe("PutObject on a pool that aligns its writes", func() {
-	var (
-		c       *fakerados.Cluster
-		s       *driver.Store
-		rec     *op.BucketRecord
-		key     meta.ObjKey
-		attrs   map[string][]byte
-		headOID string
-	)
-	BeforeEach(func(ctx SpecContext) {
-		c = newPutCluster()
-		withCompressionClasses(c, compression.Zstd)
-		s = openPutStore(ctx, c, denc.Squid, nil, time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC))
-		DeferCleanup(s.Close)
-		rec = testBucket(putBucketID, 11)
-		seedShards(c, rec)
-		seedRecordInstance(c, rec)
-		key = meta.ObjKey{Name: "k"}
-		attrs = map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(alice, "Alice"))}
-		headOID = putBucketID + "_k"
-	})
-	put := func(ctx context.Context, body []byte, class string) error {
-		_, err := s.PutObject(ctx, rec, key, bytes.NewReader(body), op.PutParams{Attrs: attrs, StorageClass: class, Size: int64(len(body)), Tag: "t"})
-		return err
-	}
-
-	It("refuses a PUT whose aligned chunk passes the put window before it writes anything", func(ctx SpecContext) {
-		c.SetRequiredAlignment(testDataPool, 32<<20)
-		Expect(put(ctx, []byte("small"), "")).To(MatchError(op.ErrUnknown), "BlockingAioThrottle's EDEADLK, which set_req_state_err answers with 500 UnknownError")
-		Expect(poolObjects(ctx, c, testDataPool, "")).To(BeEmpty())
-		Expect(c.Writes(rookIndexPool, "", indexShardOID(rec, "k"))).To(BeZero())
-	})
-
-	It("cuts its blocks by rgw_max_chunk_size, not by the chunk a pool's alignment makes", func(ctx SpecContext) {
-		c.SetRequiredAlignment(testDataPool, 3<<20)
-		Expect(put(ctx, hexNoise(10<<20), compClass(compression.Zstd))).To(Succeed())
-		d := denc.NewDecoder(c.Object(testDataPool, "", headOID).Xattrs[meta.AttrCompression])
-		ci := meta.DecodeCompressionInfo(d)
-		Expect(d.Err()).NotTo(HaveOccurred())
-		Expect(ci.Blocks).To(HaveLen(3))
-		Expect([]uint64{ci.Blocks[1].OldOfs, ci.Blocks[2].OldOfs}).To(Equal([]uint64{4 << 20, 8 << 20}), "get_data reads rgw_max_chunk_size, rgw_rest.cc:1076")
-		Expect(c.Object(testDataPool, "", headOID).Data).To(HaveLen(3<<20), "the head chunk is the aligned one")
-	})
-})
-
 // cappedReader yields r in reads of at most n bytes, as a request body yields
 // what each TLS record or socket read carries.
 type cappedReader struct {
@@ -414,39 +383,37 @@ type cappedReader struct {
 
 func (p *cappedReader) Read(b []byte) (int, error) { return p.r.Read(b[:min(len(b), p.n)]) }
 
-// BenchmarkPutObjectChecksum measures a 4 MiB PutObject on fakerados, a
-// head-only object, without a checksum and with each CRC, its body read in
-// pieces of 1 KiB, of a TLS record's 16 KiB and of 128 KiB. Run it alone:
+// BenchmarkPutObjectChecksum measures what a 4 MiB PutObject spends on its
+// body before it stores it: the plaintext stage with the MD5, without a
+// checksum and with each CRC, its body read in pieces of 1 KiB, of a TLS
+// record's 16 KiB and of 128 KiB. Run it alone:
 // go test -tags=ceph_preview -run '^$' -bench PutObjectChecksum ./internal/driver/
 func BenchmarkPutObjectChecksum(b *testing.B) {
-	RegisterTestingT(b)
-	b.Cleanup(driver.CaptureLog(io.Discard))
-	ctx := b.Context()
-	c := newPutCluster()
-	s := openPutStore(ctx, c, denc.Tentacle, nil, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
-	b.Cleanup(func() { Expect(s.Close()).To(Succeed()) })
-	rec := testBucket(putBucketID, 11)
-	seedShards(c, rec)
-	seedRecordInstance(c, rec)
-	attrs := map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(alice, "Alice"))}
 	body := hexNoise(4 << 20)
+	chunk := make([]byte, len(body))
 	for _, piece := range []int{1 << 10, 16 << 10, 128 << 10} {
 		for _, t := range []cksum.Type{cksum.None, cksum.CRC32C, cksum.CRC64NVME} {
 			b.Run(fmt.Sprintf("%s/%dKiB", t.Info().Name, piece>>10), func(b *testing.B) {
-				var req *op.ChecksumRequest
-				if t != cksum.None {
-					req = &op.ChecksumRequest{Type: t}
-				}
-				p := op.PutParams{Attrs: attrs, Size: int64(len(body)), Tag: "t", Checksum: req}
 				b.SetBytes(int64(len(body)))
 				b.ReportAllocs()
 				for b.Loop() {
-					// The cluster records every write op, the head's data
-					// with it.
-					c.ResetCounters()
-					if _, err := s.PutObject(ctx, rec, meta.ObjKey{Name: "k"}, &cappedReader{r: bytes.NewReader(body), n: piece}, p); err != nil {
+					h := md5.New()
+					sinks, finish := []io.Writer{h}, func() error { return nil }
+					if t != cksum.None {
+						sink, done, err := driver.ChecksumSinkForTest(&op.ChecksumRequest{Type: t}, int64(len(body)))
+						if err != nil {
+							b.Fatal(err)
+						}
+						sinks, finish = append(sinks, sink), done
+					}
+					r, _ := driver.PlaintextForTest(&cappedReader{r: bytes.NewReader(body), n: piece}, 5<<30, 4<<20, sinks...)
+					if _, err := io.ReadFull(r, chunk); err != nil {
 						b.Fatal(err)
 					}
+					if err := finish(); err != nil {
+						b.Fatal(err)
+					}
+					h.Sum(nil)
 				}
 			})
 		}

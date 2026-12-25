@@ -7,8 +7,9 @@
 // integration build tag, runs none of them, and writes to --expected the
 // specs that make check-cluster must run on each release. It fails when a
 // spec of such a file outside test/ is not run by exactly one of make
-// integration and make check-cluster, and when such a file declares specs of
-// which no suite has one.
+// integration and make check-cluster, unless it is a measurement run by hand,
+// labeled measure in a file named *_measure_test.go, and when such a file
+// declares specs of which no suite has one.
 //
 // specreport remind says how many specs that is, for the end of make check,
 // which runs none of them.

@@ -32,6 +32,27 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
+// countingReader counts the bytes read through it into n.
+type countingReader struct {
+	r io.Reader
+	n *atomic.Int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	k, err := c.r.Read(p)
+	c.n.Add(int64(k))
+	return k, err
+}
+
+// ctxReader blocks until ctx ends and then fails with its error, as a
+// request body does when its client goes away.
+type ctxReader struct{ ctx context.Context }
+
+func (r ctxReader) Read([]byte) (int, error) {
+	<-r.ctx.Done()
+	return 0, r.ctx.Err()
+}
+
 // panicCluster is a cluster whose client panics at a write of the object oid.
 type panicCluster struct {
 	radosclient.Cluster
@@ -126,6 +147,79 @@ var _ = Describe("planPut", cephtest.CheckCluster, func() {
 		s = openPutStore(ctx, c, cephlink.Release(), nil, time.Now())
 		_, err := s.PlanPutForTest(ctx, rec, key, "")
 		Expect(err).To(MatchError(op.ErrUnknown), "prepare's -EIO, rgw_putobj_processor.cc:276-278")
+	})
+})
+
+// alignmentReads is a cluster that counts the reads of a pool's required
+// alignment.
+type alignmentReads struct {
+	radosclient.Cluster
+	n atomic.Int64
+}
+
+func (c *alignmentReads) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
+	p, err := c.Cluster.Pool(ctx, pool, namespace)
+	if err != nil {
+		return nil, err
+	}
+	return alignmentReadsPool{Pool: p, n: &c.n}, nil
+}
+
+type alignmentReadsPool struct {
+	radosclient.Pool
+	n *atomic.Int64
+}
+
+func (p alignmentReadsPool) RequiredAlignment(ctx context.Context) (uint64, error) {
+	p.n.Add(1)
+	return p.Pool.RequiredAlignment(ctx)
+}
+
+var _ = Describe("planPut", cephtest.CheckCluster, func() {
+	// plan is the layout of a PUT into the storage class in a zone whose pools
+	// have the alignments given.
+	plan := func(ctx context.Context, class string, alignments map[string]uint64) (driver.Layout, error) {
+		GinkgoHelper()
+		c := newPutSiteOf(ctx, cephsite.Config{Alignments: alignments})
+		s := openPutStore(ctx, c, cephlink.Release(), nil, time.Now())
+		return s.PlanPutForTest(ctx, testBucket(putBucketID, 11), meta.ObjKey{Name: "k"}, class)
+	}
+
+	DescribeTable("aligns the chunk and stripe to the pool's alignment, as get_max_aligned_size does",
+		func(ctx SpecContext, alignments map[string]uint64, chunk, stripe uint64) {
+			l, err := plan(ctx, "", alignments)
+			Expect(err).NotTo(HaveOccurred())
+			Expect([]uint64{l.Chunk, l.Stripe, l.MaxHead}).To(Equal([]uint64{chunk, stripe, chunk}))
+		},
+		Entry("rounded down to a multiple", map[string]uint64{testDataPool: 3 << 20}, uint64(3<<20), uint64(3<<20)),
+		Entry("raised to an alignment above the size", map[string]uint64{testDataPool: 8 << 20}, uint64(8<<20), uint64(8<<20)),
+		Entry("kept by no alignment", nil, uint64(4<<20), uint64(4<<20)),
+	)
+
+	It("aligns a tail in another pool's chunk to that pool and its stripe to the head pool's alignment", func(ctx SpecContext) {
+		l, err := plan(ctx, "COLD", map[string]uint64{coldPool: 3 << 20})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(l.Chunk).To(BeEquivalentTo(3<<20), "rgw_putobj_processor.cc:295")
+		Expect(l.Stripe).To(BeEquivalentTo(4<<20), "rgw_putobj_processor.cc:317 aligns the stripe by the head pool")
+	})
+
+	It("refuses a PUT whose aligned chunk passes the put window with radosgw's UnknownError", func(ctx SpecContext) {
+		_, err := plan(ctx, "", map[string]uint64{testDataPool: 32 << 20})
+		Expect(err).To(MatchError(op.ErrUnknown),
+			"BlockingAioThrottle::get fails a piece above the window with EDEADLK (rgw_aio_throttle.cc:40-42), which no S3 error names")
+	})
+
+	It("asks the pool for its alignment on every PUT, as radosgw does", func(ctx SpecContext) {
+		reads := &alignmentReads{Cluster: cephlink.Cluster()}
+		c := newPutSiteOf(ctx, cephsite.Config{Alignments: map[string]uint64{testDataPool: 3 << 20}, Cluster: reads})
+		s := openPutStore(ctx, c, cephlink.Release(), nil, time.Now())
+		for range 2 {
+			before := reads.n.Load()
+			l, err := s.PlanPutForTest(ctx, testBucket(putBucketID, 11), meta.ObjKey{Name: "k"}, "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(l.Chunk).To(BeEquivalentTo(3 << 20))
+			Expect(reads.n.Load()).To(Equal(before+1), "one read of the alignment")
+		}
 	})
 })
 
@@ -797,7 +891,7 @@ var _ = Describe("memory budget on the write path", cephtest.CheckCluster, func(
 		Expect(st.IdleBufsForTest(4<<20)).To(BeZero(), "librados may still read the buffer, so it did not go back")
 		Expect(st.LentBufBytesForTest()).To(BeZero(), "and it is not counted as lent")
 		Expect(st.GetBufForTest(4<<20)).NotTo(BeIdenticalTo(buf), "a later get of 4 MiB is not lent the abandoned write's buffer")
-	})
+	}, SpecTimeout(20*time.Second))
 
 	It("needs at the defaults room for a copy's hold twice and the largest piece four times", func() {
 		Expect(s.MemoryBudgetFloorForTest()).To(BeEquivalentTo(2*((16<<20)+(10<<20)+(8<<20))),

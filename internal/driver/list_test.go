@@ -17,6 +17,7 @@ import (
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
+	"github.com/jhoblitt/rgw-go/internal/driver/driverfakes"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
@@ -24,6 +25,15 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
+
+// keys is the names of the listed entries, in listing order.
+func keys(entries []op.ObjectEntry) []string {
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Key.Name)
+	}
+	return names
+}
 
 var _ = Describe("ListObjects", cephtest.CheckCluster, func() {
 	const bucketID = "zone-ceph-objectstore.4157.1"
@@ -499,5 +509,28 @@ var _ = Describe("ListObjects", cephtest.CheckCluster, func() {
 				"parse_index_hash_source hashes the upload's key, rgw_rados.cc:10033-10047; shard 0 comes before it")
 			Expect(reads(0)).To(BeZero())
 		})
+	})
+})
+
+var _ = Describe("ListObjects over a store that reads no heads", cephtest.CheckCluster, func() {
+	// No store answers so any more: every one reads its heads itself.
+	It("keeps an entry and sends nothing when the object store is not implemented yet", func(ctx SpecContext) {
+		c := newIndexSite(ctx)
+		s, err := openOn(ctx, c, nil, driver.Options{})
+		Expect(err).NotTo(HaveOccurred())
+		rec := testBucket("zone-ceph-objectstore.4157.1", 2)
+		seedShards(c, rec)
+		stater := &driverfakes.FakeHeadStater{}
+		driver.SetHeadStaterForTest(s, stater)
+		shard := ".dir.zone-ceph-objectstore.4157.1." + strconv.FormatUint(uint64(shardOf(rec, "p")), 10)
+		p := entry("p", 1)
+		p.PendingMap = []rgwcls.PendingEntry{{Tag: "t", Info: rgwcls.PendingInfo{State: rgwcls.PendingModify, Timestamp: indexMtime, Op: uint8(rgwcls.OpAdd)}}}
+		seedIndexEntry(c, rookIndexPool, shard, p)
+		stater.StatObjectReturns(nil, op.ErrNotImplemented)
+		res, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(keys(res.Entries)).To(Equal([]string{"p"}))
+		Consistently(func() int { return c.Writes(rookIndexPool, "", shard) }).
+			WithTimeout(50 * time.Millisecond).WithPolling(5 * time.Millisecond).Should(BeZero())
 	})
 })

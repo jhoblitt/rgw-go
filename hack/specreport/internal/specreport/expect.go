@@ -27,6 +27,11 @@ import (
 // integrationLabel labels those that make integration runs.
 const clusterTag, integrationLabel = "integration", "integration"
 
+// measureLabel labels a measurement, which is run by hand alone, as it takes
+// minutes and proves nothing. Its file's name ends in measureFile, so that the
+// label alone hides no other spec.
+const measureLabel, measureFile = "measure", "_measure_test.go"
+
 // taggedFiles returns the test files under root, from it, that build only
 // with clusterTag, sorted.
 func taggedFiles(root string) ([]string, error) {
@@ -148,6 +153,7 @@ func list(suites []specrun.Suite, files []string) (specrun.Expected, []string, e
 			case strings.HasPrefix(s.Package, "test/"):
 			case shared && own:
 				faults = append(faults, fmt.Sprintf("%s: it has the labels %s and %s: a spec runs in one place", res, checkrun.Label, integrationLabel))
+			case !shared && !own && tagged >= 0 && slices.Contains(res.Labels, measureLabel) && strings.HasSuffix(res.Files[tagged], measureFile):
 			case !shared && !own && tagged >= 0:
 				faults = append(faults, fmt.Sprintf("%s: %s needs a cluster and the spec has neither label, %s nor %s: nothing runs it",
 					res, res.Files[tagged], checkrun.Label, integrationLabel))
