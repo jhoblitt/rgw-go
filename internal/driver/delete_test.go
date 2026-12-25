@@ -1,3 +1,5 @@
+//go:build integration
+
 package driver_test
 
 import (
@@ -9,7 +11,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -25,16 +26,19 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // deleteTag is the tag a delete prepares under, append_rand_alpha's "_" and
 // 31 characters, which the PUT fixture's random source fixes.
 const deleteTag = "_" + putPrefix
 
-var _ = Describe("DeleteObject", func() {
+var _ = Describe("DeleteObject", cephtest.CheckCluster, func() {
 	var (
-		c       *fakerados.Cluster
+		c       *site
 		s       *driver.Store
 		rec     *op.BucketRecord
 		key     meta.ObjKey
@@ -44,11 +48,11 @@ var _ = Describe("DeleteObject", func() {
 		tail    string
 		shard   string
 	)
-	// setup opens the store at rel and writes k, 6 MiB with one tail, under
+	// setup opens the store and writes k, 6 MiB with one tail, under
 	// the write tag tx-put, then forgets the ops that took.
-	setup := func(ctx context.Context, rel denc.Release) {
+	setup := func(ctx context.Context) {
 		GinkgoHelper()
-		s = openPutStore(ctx, c, rel, nil, mtime)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, mtime)
 		_, err := s.PutObject(ctx, rec, key, bytes.NewReader(body), op.PutParams{
 			Attrs: map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(attrsOwner, "Alice"))},
 			Size:  int64(len(body)), Tag: "tx-put",
@@ -57,7 +61,7 @@ var _ = Describe("DeleteObject", func() {
 		settle(s)
 		c.ResetCounters()
 	}
-	indexWrites := func() []fakerados.RecordedWrite {
+	indexWrites := func() []cephstate.Sent {
 		GinkgoHelper()
 		settle(s)
 		return c.WritesTo(rookIndexPool, "", shard)
@@ -65,12 +69,10 @@ var _ = Describe("DeleteObject", func() {
 	gcEntries := func() []rgwcls.GCObjInfo {
 		return c.GCEntries(gcPoolName, gcNS, fmt.Sprintf("gc.%d", driver.GCShardForTest(s, "tx-put\x00")))
 	}
-	BeforeEach(func() {
+	BeforeEach(func(ctx SpecContext) {
 		// A fraction of a second, which the S3 conditions drop.
 		mtime = time.Date(2026, 10, 5, 12, 0, 0, 250_000_000, time.UTC)
-		c = newPutCluster()
-		clock := mtime
-		c.SetClock(func() time.Time { return clock })
+		c = newPutSite(ctx)
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
@@ -82,7 +84,7 @@ var _ = Describe("DeleteObject", func() {
 	})
 
 	It("deletes with radosgw's stat, prepare, guarded remove, complete_del and GC enqueue", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		epoch := c.Object(testDataPool, "", headOID).Version
 		Expect(s.DeleteObject(ctx, rec, key, op.DeleteParams{})).Error().To(Succeed())
 		Expect(c.Reads(testDataPool, "", headOID)).To(Equal(1), "one get_obj_state")
@@ -105,7 +107,9 @@ var _ = Describe("DeleteObject", func() {
 		comp := execIn(writes[1], 2, "bucket_complete_op", rgwcls.DecodeCompleteOp)
 		Expect(comp.Op).To(Equal(rgwcls.OpDel))
 		Expect(comp.Tag).To(Equal(deleteTag))
-		Expect(comp.Ver).To(Equal(rgwcls.EntryVer{Pool: c.PoolID(testDataPool), Epoch: epoch + 1}), "the remove's version")
+		Expect(comp.Ver.Pool).To(Equal(c.PoolID(testDataPool)))
+		Expect(w.Op.Version).To(BeNumerically(">", epoch))
+		Expect(comp.Ver.Epoch).To(Equal(w.Op.Version), "the remove's version")
 		Expect(comp.Meta).To(Equal(rgwcls.DirEntryMeta{Category: rgwcls.CategoryNone, Mtime: mtime}), "cls_obj_complete_del: the removed object's mtime")
 		_, ok := c.Entry(rookIndexPool, "", shard, "k")
 		Expect(ok).To(BeFalse())
@@ -114,13 +118,13 @@ var _ = Describe("DeleteObject", func() {
 		entries := gcEntries()
 		Expect(entries).To(HaveLen(1))
 		Expect(entries[0].Tag).To(Equal("tx-put\x00"), "complete_atomic_modification under the tail tag")
-		Expect(entries[0].Chain).To(Equal([]rgwcls.GCObj{{Pool: testDataPool, Key: rgwcls.ObjKey{Name: tail}}}))
+		Expect(entries[0].Chain).To(Equal([]rgwcls.GCObj{{Pool: c.Place(testDataPool, "").String(), Key: rgwcls.ObjKey{Name: tail}}}))
 		Expect(c.Object(testDataPool, "", tail)).NotTo(BeNil(), "tails wait for the GC worker")
 	})
 
 	DescribeTable("takes a key naming the null version for the plain key, removing its head and its plain index entry",
-		func(ctx SpecContext, rel denc.Release) {
-			setup(ctx, rel)
+		func(ctx SpecContext) {
+			setup(ctx)
 			Expect(s.DeleteObject(ctx, rec, meta.ObjKey{Name: "k", Instance: "null"}, op.DeleteParams{})).Error().To(Succeed())
 			Expect(c.Object(testDataPool, "", headOID)).To(BeNil())
 			writes := indexWrites()
@@ -132,28 +136,28 @@ var _ = Describe("DeleteObject", func() {
 			Expect(ok).To(BeFalse())
 			Expect(c.Header(rookIndexPool, "", shard).Stats[rgwcls.CategoryMain].NumEntries).To(BeZero())
 		},
-		Entry("on Squid", denc.Squid),
-		Entry("on Tentacle", denc.Tentacle),
+		Entry("on Squid", cephtest.On(denc.Squid)),
+		Entry("on Tentacle", cephtest.On(denc.Tentacle)),
 	)
 	It("adjusts the quota cache by one object and the accounted size", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		Expect(driver.CachedBucketStatsForTest(s, rec)).To(Equal(op.Stats{Size: 6 << 20, SizeRounded: 6 << 20, NumObjects: 1}), "the PUT")
 		Expect(s.DeleteObject(ctx, rec, key, op.DeleteParams{})).Error().To(Succeed())
 		Expect(driver.CachedBucketStatsForTest(s, rec)).To(Equal(op.Stats{}), "update_stats(-1, 0, accounted_size), rgw_rados.cc:5984")
 	})
 
 	It("removes a compressed object's original size from the quota cache", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		ci := meta.NewCompressionInfo()
 		ci.Type, ci.OrigSize = "zlib", 2<<20
-		c.Object(testDataPool, "", headOID).Xattrs[meta.AttrCompression] = encode(ci)
+		c.Edit(testDataPool, "", headOID, func(o *cephstate.Object) { o.Xattrs[meta.AttrCompression] = encode(ci) })
 		Expect(s.DeleteObject(ctx, rec, key, op.DeleteParams{})).Error().To(Succeed())
 		Expect(driver.CachedBucketStatsForTest(s, rec)).To(Equal(op.Stats{Size: 4 << 20, SizeRounded: 4 << 20}),
 			"accounted_size is the compression's orig_size, not the stored size")
 	})
 
 	It("queues nothing for an object held in its head", func(ctx SpecContext) {
-		s = openPutStore(ctx, c, denc.Squid, nil, mtime)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, mtime)
 		_, err := s.PutObject(ctx, rec, key, bytes.NewReader([]byte("small")), op.PutParams{Size: 5, Tag: "tx-put"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(s.DeleteObject(ctx, rec, key, op.DeleteParams{})).Error().To(Succeed())
@@ -162,7 +166,7 @@ var _ = Describe("DeleteObject", func() {
 	})
 
 	It("answers NoSuchKey for a missing head without touching the index", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		missing := meta.ObjKey{Name: "missing"}
 		Expect(s.DeleteObject(ctx, rec, missing, op.DeleteParams{})).Error().To(MatchError(op.ErrNoSuchKey))
 		Expect(c.Reads(testDataPool, "", putBucketID+"_missing")).To(Equal(1))
@@ -170,7 +174,7 @@ var _ = Describe("DeleteObject", func() {
 	})
 
 	It("leaves a pending index entry whose head is gone to the listing", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		staleShard := indexShardOID(rec, "stale")
 		stale := entry("stale", 1)
 		// A pending op past the 120 s tag timeout, which the class drops.
@@ -188,10 +192,10 @@ var _ = Describe("DeleteObject", func() {
 	})
 
 	It("completes the delete when the head vanished between the stat and the remove", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		s.ForgetOrdersForTest()
 		var last uint64
-		c.BeforeWrite(testDataPool, "", headOID, func(o *fakerados.Object) {
+		c.BeforeWrite(testDataPool, "", headOID, func(o *cephstate.Object) {
 			last = o.Version
 			c.Remove(testDataPool, "", headOID)
 		})
@@ -201,15 +205,18 @@ var _ = Describe("DeleteObject", func() {
 		comp := execIn(writes[1], 2, "bucket_complete_op", rgwcls.DecodeCompleteOp)
 		Expect(comp.Op).To(Equal(rgwcls.OpDel))
 		Expect(last).NotTo(BeZero())
-		Expect(comp.Ver).To(Equal(rgwcls.EntryVer{Pool: c.PoolID(testDataPool), Epoch: last}), "the version the failed remove's ENOENT reply carries, the head's last")
+		Expect(comp.Ver.Pool).To(Equal(c.PoolID(testDataPool)))
+		reply := c.LastWrite(testDataPool, "", headOID).Op.Version
+		Expect(reply).To(BeNumerically(">", last), "that of the removal before it")
+		Expect(comp.Ver.Epoch).To(Equal(reply), "the version the failed remove's ENOENT reply carries")
 		Expect(gcEntries()).To(HaveLen(1), "complete_atomic_modification runs on ENOENT too")
 		Expect(driver.CachedBucketStatsForTest(s, rec).NumObjects).To(BeZero())
 	})
 
 	It("cancels with radosgw's -1:0 and reports the race when the tag changed underneath", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		s.ForgetOrdersForTest()
-		c.BeforeWrite(testDataPool, "", headOID, func(o *fakerados.Object) { o.Xattrs["user.rgw.idtag"] = []byte("tx-racer\x00") })
+		c.BeforeWrite(testDataPool, "", headOID, func(o *cephstate.Object) { o.Xattrs["user.rgw.idtag"] = []byte("tx-racer\x00") })
 		_, err := s.DeleteObject(ctx, rec, key, op.DeleteParams{})
 		Expect(err).To(MatchError(op.ErrConcurrentModification), "ECANCELED; the op answers 204 (rgw_op.cc:5302-5304)")
 		writes := indexWrites()
@@ -224,8 +231,8 @@ var _ = Describe("DeleteObject", func() {
 	})
 
 	It("keeps Squid's guard on Tentacle, so a replacement made after the read stands", func(ctx SpecContext) {
-		setup(ctx, denc.Tentacle)
-		c.BeforeWrite(testDataPool, "", headOID, func(o *fakerados.Object) {
+		setup(ctx)
+		c.BeforeWrite(testDataPool, "", headOID, func(o *cephstate.Object) {
 			o.Xattrs["user.rgw.idtag"] = []byte("tx-racer\x00")
 			o.Data = []byte("replacement")
 		})
@@ -239,10 +246,12 @@ var _ = Describe("DeleteObject", func() {
 	})
 
 	It("sends no guard for a head whose tag radosgw would fake, and queues its tails under the fake tag", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
+		c.Edit(testDataPool, "", headOID, func(head *cephstate.Object) {
+			delete(head.Xattrs, meta.AttrIDTag)
+			delete(head.Xattrs, meta.AttrTailTag)
+		})
 		head := c.Object(testDataPool, "", headOID)
-		delete(head.Xattrs, meta.AttrIDTag)
-		delete(head.Xattrs, meta.AttrTailTag)
 		sum := md5.Sum(append(slices.Clone(head.Xattrs[meta.AttrManifest]), head.Xattrs[meta.AttrETag]...))
 		fake := tail + "_" + hex.EncodeToString(sum[:]) + "\x00"
 		Expect(s.DeleteObject(ctx, rec, key, op.DeleteParams{})).Error().To(Succeed())
@@ -252,11 +261,11 @@ var _ = Describe("DeleteObject", func() {
 		entries := c.GCEntries(gcPoolName, gcNS, fmt.Sprintf("gc.%d", driver.GCShardForTest(s, fake)))
 		Expect(entries).To(HaveLen(1))
 		Expect(entries[0].Tag).To(Equal(fake), "generate_fake_tag, rgw_rados.cc:6052-6083")
-		Expect(entries[0].Chain).To(Equal([]rgwcls.GCObj{{Pool: testDataPool, Key: rgwcls.ObjKey{Name: tail}}}))
+		Expect(entries[0].Chain).To(Equal([]rgwcls.GCObj{{Pool: c.Place(testDataPool, "").String(), Key: rgwcls.ObjKey{Name: tail}}}))
 	})
 
 	It("leaves the pending entry alone when the remove times out", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		c.FailNextWrite(testDataPool, "", headOID, syscall.ETIMEDOUT)
 		_, err := s.DeleteObject(ctx, rec, key, op.DeleteParams{})
 		Expect(err).To(MatchError(op.ErrRequestTimedOut))
@@ -270,7 +279,7 @@ var _ = Describe("DeleteObject", func() {
 	})
 
 	It("refuses a delete of an object modified after x-amz-delete-if-unmodified-since, and checks it in the op otherwise", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		Expect(s.DeleteObject(ctx, rec, key, op.DeleteParams{UnmodifiedSince: mtime.Add(-time.Second)})).Error().To(MatchError(op.ErrPreconditionFailed))
 		Expect(c.Writes(rookIndexPool, "", shard)).To(BeZero(), "refused before the prepare")
 		Expect(c.Writes(testDataPool, "", headOID)).To(BeZero())
@@ -284,8 +293,8 @@ var _ = Describe("DeleteObject", func() {
 	})
 
 	It("cancels when the object changed after the stat under x-amz-delete-if-unmodified-since", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
-		c.BeforeWrite(testDataPool, "", headOID, func(o *fakerados.Object) { o.Mtime = mtime.Add(time.Hour) })
+		setup(ctx)
+		c.BeforeWrite(testDataPool, "", headOID, func(o *cephstate.Object) { o.Mtime = mtime.Add(time.Hour) })
 		_, err := s.DeleteObject(ctx, rec, key, op.DeleteParams{UnmodifiedSince: mtime})
 		Expect(err).To(MatchError(op.ErrConcurrentModification), "obj_check_mtime's ECANCELED")
 		Expect(c.Object(testDataPool, "", headOID)).NotTo(BeNil())
@@ -293,30 +302,30 @@ var _ = Describe("DeleteObject", func() {
 	})
 
 	DescribeTable("refuses a delete whose conditions fail before touching the index",
-		func(ctx SpecContext, rel denc.Release, p func() op.DeleteParams) {
-			setup(ctx, rel)
+		func(ctx SpecContext, p func() op.DeleteParams) {
+			setup(ctx)
 			Expect(s.DeleteObject(ctx, rec, key, p())).Error().To(MatchError(op.ErrPreconditionFailed))
 			Expect(c.Writes(rookIndexPool, "", shard)).To(BeZero())
 			Expect(c.Object(testDataPool, "", headOID)).NotTo(BeNil())
 		},
-		Entry("If-Match naming another ETag on Tentacle", denc.Tentacle, func() op.DeleteParams { return op.DeleteParams{IfMatch: `"nope"`} }),
-		Entry("If-Match naming another ETag on Squid, as Tentacle", denc.Squid, func() op.DeleteParams { return op.DeleteParams{IfMatch: `"nope"`} }),
-		Entry("x-amz-if-match-size on Tentacle", denc.Tentacle, func() op.DeleteParams { return op.DeleteParams{IfMatchSize: new(uint64(1))} }),
-		Entry("x-amz-if-match-size on Squid, as Tentacle", denc.Squid, func() op.DeleteParams { return op.DeleteParams{IfMatchSize: new(uint64(1))} }),
-		Entry("x-amz-if-match-last-modified-time on Tentacle", denc.Tentacle, func() op.DeleteParams {
+		Entry("If-Match naming another ETag on Tentacle", cephtest.On(denc.Tentacle), func() op.DeleteParams { return op.DeleteParams{IfMatch: `"nope"`} }),
+		Entry("If-Match naming another ETag on Squid, as Tentacle", cephtest.On(denc.Squid), func() op.DeleteParams { return op.DeleteParams{IfMatch: `"nope"`} }),
+		Entry("x-amz-if-match-size on Tentacle", cephtest.On(denc.Tentacle), func() op.DeleteParams { return op.DeleteParams{IfMatchSize: new(uint64(1))} }),
+		Entry("x-amz-if-match-size on Squid, as Tentacle", cephtest.On(denc.Squid), func() op.DeleteParams { return op.DeleteParams{IfMatchSize: new(uint64(1))} }),
+		Entry("x-amz-if-match-last-modified-time on Tentacle", cephtest.On(denc.Tentacle), func() op.DeleteParams {
 			return op.DeleteParams{IfMatchLastModified: mtime.Add(time.Second)}
 		}),
-		Entry("x-amz-if-match-last-modified-time on Squid, as Tentacle", denc.Squid, func() op.DeleteParams {
+		Entry("x-amz-if-match-last-modified-time on Squid, as Tentacle", cephtest.On(denc.Squid), func() op.DeleteParams {
 			return op.DeleteParams{IfMatchLastModified: mtime.Add(time.Second)}
 		}),
-		Entry("x-amz-delete-if-unmodified-since on Tentacle", denc.Tentacle, func() op.DeleteParams {
+		Entry("x-amz-delete-if-unmodified-since on Tentacle", cephtest.On(denc.Tentacle), func() op.DeleteParams {
 			return op.DeleteParams{UnmodifiedSince: mtime.Add(-time.Second)}
 		}),
 	)
 
 	DescribeTable("honors the three match headers with Tentacle's checks, guarded on both releases",
-		func(ctx SpecContext, rel denc.Release) {
-			setup(ctx, rel)
+		func(ctx SpecContext) {
+			setup(ctx)
 			size := uint64(len(body))
 			p := op.DeleteParams{
 				IfMatch: `"` + md5hex(body) + `"`, IfMatchSize: &size, IfMatchLastModified: mtime.Add(500 * time.Millisecond),
@@ -333,19 +342,19 @@ var _ = Describe("DeleteObject", func() {
 			execIn(w, 3, "obj_remove", rgwcls.DecodeObjRemoveOp)
 			Expect(c.Object(testDataPool, "", headOID)).To(BeNil())
 		},
-		Entry("on Squid", denc.Squid),
-		Entry("on Tentacle", denc.Tentacle),
+		Entry("on Squid", cephtest.On(denc.Squid)),
+		Entry("on Tentacle", cephtest.On(denc.Tentacle)),
 	)
 
 	It("passes If-Match: * for an existing object", func(ctx SpecContext) {
-		setup(ctx, denc.Tentacle)
+		setup(ctx)
 		Expect(s.DeleteObject(ctx, rec, key, op.DeleteParams{IfMatch: "*"})).Error().To(Succeed())
 		Expect(c.Object(testDataPool, "", headOID)).To(BeNil())
 	})
 
 	DescribeTable("takes the unversioned path on a bucket whose flags hold others but not BUCKET_VERSIONED, which radosgw never writes",
 		func(ctx SpecContext, flags uint32) {
-			setup(ctx, denc.Squid)
+			setup(ctx)
 			rec.Info.Flags |= flags
 			Expect(s.DeleteObject(ctx, rec, key, op.DeleteParams{})).To(Equal(&op.DeleteObjectResult{}),
 				"delete_obj reads BUCKET_VERSIONED alone, rgw_rados.cc:5850 at v19.2.7")
@@ -360,7 +369,7 @@ var _ = Describe("DeleteObject", func() {
 	)
 
 	It("refuses the expected state of an object that exists before it reads the head", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		Expect(s.DeleteObject(ctx, rec, key, op.DeleteParams{Expect: &op.ObjectState{Exists: true}})).Error().To(MatchError(op.ErrNotImplemented))
 		Expect(c.Reads(testDataPool, "", headOID)).To(BeZero())
 		Expect(c.Object(testDataPool, "", headOID)).NotTo(BeNil())
@@ -368,7 +377,7 @@ var _ = Describe("DeleteObject", func() {
 	})
 
 	It("refuses an object where none was expected, with nothing written, and answers a missing one NoSuchKey", func(ctx SpecContext) {
-		setup(ctx, denc.Squid)
+		setup(ctx)
 		none := op.DeleteParams{Expect: &op.ObjectState{}}
 		Expect(s.DeleteObject(ctx, rec, key, none)).Error().To(MatchError(op.ErrConcurrentModification))
 		Expect(c.Object(testDataPool, "", headOID)).NotTo(BeNil())
@@ -378,7 +387,7 @@ var _ = Describe("DeleteObject", func() {
 
 	Describe("with AssertEpoch", func() {
 		It("asserts the head's version first on the removal's op, ahead of its conditions and guard", func(ctx SpecContext) {
-			setup(ctx, denc.Squid)
+			setup(ctx)
 			st, err := s.StatObject(ctx, rec, key)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(s.DeleteObject(ctx, rec, key, op.DeleteParams{UnmodifiedSince: mtime, AssertEpoch: st.Epoch})).Error().To(Succeed())
@@ -393,7 +402,7 @@ var _ = Describe("DeleteObject", func() {
 
 		DescribeTable("fails the removal with ConcurrentModification when the head is not at that version, canceling the prepare and keeping the object, its entry and its count",
 			func(ctx SpecContext, attrWrite bool, ahead uint64) {
-				setup(ctx, denc.Squid)
+				setup(ctx)
 				st, err := s.StatObject(ctx, rec, key)
 				Expect(err).NotTo(HaveOccurred())
 				if attrWrite {
@@ -419,7 +428,7 @@ var _ = Describe("DeleteObject", func() {
 		)
 
 		It("sends an S3 delete's op unchanged when zero", func(ctx SpecContext) {
-			setup(ctx, denc.Squid)
+			setup(ctx)
 			Expect(s.DeleteObject(ctx, rec, key, op.DeleteParams{UnmodifiedSince: mtime})).Error().To(Succeed())
 			steps := c.LastWrite(testDataPool, "", headOID).Steps()
 			Expect(steps).To(HaveLen(3), "obj_check_mtime, the guard and obj_remove")
@@ -427,7 +436,7 @@ var _ = Describe("DeleteObject", func() {
 		})
 
 		It("is refused on a versioned bucket before anything is read", func(ctx SpecContext) {
-			setup(ctx, denc.Squid)
+			setup(ctx)
 			rec.Info.Flags |= meta.BucketVersioned
 			Expect(s.DeleteObject(ctx, rec, key, op.DeleteParams{AssertEpoch: 1})).Error().To(MatchError(op.ErrNotImplemented))
 			Expect(c.Reads(testDataPool, "", headOID)).To(BeZero())
@@ -436,19 +445,17 @@ var _ = Describe("DeleteObject", func() {
 	})
 })
 
-var _ = Describe("checkDiskState's multipart-part sweep", func() {
+var _ = Describe("checkDiskState's multipart-part sweep", cephtest.CheckCluster, func() {
 	var (
-		c     *fakerados.Cluster
+		c     *site
 		s     *driver.Store
 		rec   *op.BucketRecord
 		mtime time.Time
 	)
 	BeforeEach(func(ctx SpecContext) {
 		mtime = time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
-		c = newPutCluster()
-		clock := mtime
-		c.SetClock(func() time.Time { return clock })
-		s = openPutStore(ctx, c, denc.Squid, nil, mtime)
+		c = newPutSite(ctx)
+		s = openPutStore(ctx, c, cephlink.Release(), nil, mtime)
 		rec = testBucket(putBucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
@@ -464,7 +471,7 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 		}
 	}
 	// completeDels decodes the bucket_complete_op DELs among writes.
-	completeDels := func(writes []fakerados.RecordedWrite) []rgwcls.CompleteOp {
+	completeDels := func(writes []cephstate.Sent) []rgwcls.CompleteOp {
 		var out []rgwcls.CompleteOp
 		for _, w := range writes {
 			for _, st := range w.Steps() {
@@ -500,7 +507,7 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 			0:       {Loc: headObj, Size: 1 << 20},
 			1 << 20: {Loc: meta.Obj{Bucket: rec.Info.Bucket, Key: meta.ObjKey{Name: part, NS: meta.NSMultipart}}, Size: 1 << 20},
 		}
-		c.Object(testDataPool, "", putBucketID+"_"+head).Xattrs[meta.AttrManifest] = encode(m)
+		c.Edit(testDataPool, "", putBucketID+"_"+head, func(o *cephstate.Object) { o.Xattrs[meta.AttrManifest] = encode(m) })
 		st, err := s.StatObject(ctx, rec, meta.ObjKey{Name: head})
 		Expect(err).NotTo(HaveOccurred())
 		headShard := indexShardOID(rec, head)
@@ -508,8 +515,8 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 		pending.Exists = false
 		// A pending op inside the tag timeout: the listing's suggestion for
 		// the head changes nothing, so only the sweep changes the shard.
-		pending.PendingMap = []rgwcls.PendingEntry{{Tag: "tx-mp", Info: rgwcls.PendingInfo{State: rgwcls.PendingModify, Timestamp: mtime, Op: uint8(rgwcls.OpAdd)}}}
-		c.Object(rookIndexPool, "", headShard).Omap[head] = encode(pending)
+		pending.PendingMap = []rgwcls.PendingEntry{{Tag: "tx-mp", Info: rgwcls.PendingInfo{State: rgwcls.PendingModify, Timestamp: time.Now(), Op: uint8(rgwcls.OpAdd)}}}
+		c.PutEntry(rookIndexPool, "", headShard, head, pending)
 		partEntry := entry("part", 1<<20)
 		partEntry.Key.Name = meta.ObjKey{Name: part, NS: meta.NSMultipart}.IndexKeyName()
 		seedIndexEntry(c, rookIndexPool, headShard, partEntry)
@@ -539,15 +546,16 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 		m.Obj, m.ObjSize, m.Prefix = headObj, uint64(parts)*(6<<20), head+".2~u"
 		m.Rules = map[uint64]meta.ManifestRule{0: {StartPartNum: 1, PartSize: 6 << 20, StripeMaxSize: 4 << 20}}
 		m.TailPlacement = meta.BucketPlacement{Bucket: rec.Info.Bucket, PlacementRule: rec.Info.PlacementRule}
-		obj := c.Object(testDataPool, "", putBucketID+"_"+head)
-		obj.Data = nil
-		obj.Xattrs[meta.AttrManifest] = encode(m)
+		c.Edit(testDataPool, "", putBucketID+"_"+head, func(obj *cephstate.Object) {
+			obj.Data = nil
+			obj.Xattrs[meta.AttrManifest] = encode(m)
+		})
 		st, err := s.StatObject(ctx, rec, meta.ObjKey{Name: head})
 		Expect(err).NotTo(HaveOccurred())
 		pending := entry(head, uint64(parts)*(6<<20))
 		pending.Exists = false
-		pending.PendingMap = []rgwcls.PendingEntry{{Tag: "tx-mp", Info: rgwcls.PendingInfo{State: rgwcls.PendingModify, Timestamp: mtime, Op: uint8(rgwcls.OpAdd)}}}
-		c.Object(rookIndexPool, "", indexShardOID(rec, head)).Omap[head] = encode(pending)
+		pending.PendingMap = []rgwcls.PendingEntry{{Tag: "tx-mp", Info: rgwcls.PendingInfo{State: rgwcls.PendingModify, Timestamp: time.Now(), Op: uint8(rgwcls.OpAdd)}}}
+		c.PutEntry(rookIndexPool, "", indexShardOID(rec, head), head, pending)
 		c.ResetCounters()
 		names := make([]string, parts)
 		for i := range names {
@@ -591,16 +599,10 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 		}
 	})
 
-	// sweepStore opens a Store over cl as the Describe's own is opened.
-	sweepStore := func(ctx context.Context, cl radosclient.Cluster) *driver.Store {
+	// sweepStore opens another Store as the Describe's own is opened.
+	sweepStore := func(ctx context.Context) *driver.Store {
 		GinkgoHelper()
-		rel := denc.Squid
-		st, err := driver.Open(ctx, cl, conf(nil), driver.Options{Release: &rel})
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(st.Close)
-		driver.SetClock(st, func() time.Time { return mtime })
-		st.SetRandForTest(fixedRand(putPrefix))
-		return st
+		return openPutStore(ctx, c, cephlink.Release(), nil, mtime)
 	}
 	// reshardAll sets the reshard status of every shard of the bucket.
 	reshardAll := func(ctx context.Context, status uint8) {
@@ -618,7 +620,7 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 		Expect(keys(res.Entries)).To(Equal([]string{"big"}))
 	}
 	// completeOpOf decodes the bucket_complete_op w sends.
-	completeOpOf := func(w *radosclient.WriteOp) (rgwcls.CompleteOp, bool) {
+	completeOpOf := func(w cephtap.Op) (rgwcls.CompleteOp, bool) {
 		for _, st := range w.Steps() {
 			if x, ok := st.(*radosclient.ExecStep); ok && x.Method == "bucket_complete_op" {
 				return rgwcls.DecodeCompleteOp(denc.NewDecoder(x.In)), true
@@ -627,7 +629,7 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 		return rgwcls.CompleteOp{}, false
 	}
 	// sweepDel reports whether w is a sweep's unprepared part DEL.
-	sweepDel := func(w *radosclient.WriteOp) bool {
+	sweepDel := func(w cephtap.Op) bool {
 		co, ok := completeOpOf(w)
 		return ok && co.Op == rgwcls.OpDel && co.Tag == "" && strings.HasPrefix(co.Key.Name, "_"+meta.NSMultipart+"_")
 	}
@@ -644,8 +646,8 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 	It("waits a reshard out with one poller for the part completions every listing during it sends, queueing each part's once, and no goroutine more per part", func(ctx SpecContext) {
 		const parts = 100
 		seedImplicitHead(ctx, "big", parts)
-		pc := &pollCluster{Cluster: c}
-		st := sweepStore(ctx, pc)
+		polls := reshardPolls(c)
+		st := sweepStore(ctx)
 		st.SetReshardWaitForTest(time.Hour)
 		reshardAll(ctx, rgwcls.ReshardInProgress)
 		logs := gbytes.NewBuffer()
@@ -680,12 +682,12 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 		}
 		Eventually(func() []string {
 			return slices.DeleteFunc(slices.Clone(want), func(line string) bool { return bytes.Contains(logs.Contents(), []byte(line)) })
-		}).WithTimeout(5*time.Second).WithPolling(time.Millisecond).Should(BeEmpty(), "Run's workers have started")
+		}).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeEmpty(), "Run's workers have started")
 		Eventually(func() bool {
 			n := runtime.NumGoroutine()
 			time.Sleep(50 * time.Millisecond)
 			return runtime.NumGoroutine() == n
-		}).WithTimeout(5*time.Second).Should(BeTrue(), "and the goroutines they keep")
+		}).WithTimeout(soon).Should(BeTrue(), "and the goroutines they keep")
 		base := runtime.NumGoroutine()
 		for i := 1; i <= 3; i++ {
 			listBig(ctx, st)
@@ -696,12 +698,12 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 			if i > 1 {
 				queued = parts
 			}
-			Eventually(st.PendingCompletionsForTest).WithTimeout(5*time.Second).Should(Equal(queued+1), "listing %d: the sweep's DELs, refused by the reshard, each part's once", i)
-			Eventually(st.QueuedCompletionsForTest).WithTimeout(5*time.Second).Should(Equal(queued), "listing %d", i)
-			Eventually(retries).WithTimeout(5*time.Second).Should(Equal(1), "listing %d: the bucket's one retrier", i)
-			Eventually(runtime.NumGoroutine).WithTimeout(5*time.Second).Should(BeNumerically("<=", base+5), "listing %d: the first sends have ended, and no goroutine waits per part", i)
+			Eventually(st.PendingCompletionsForTest).WithTimeout(soon).Should(Equal(queued+1), "listing %d: the sweep's DELs, refused by the reshard, each part's once", i)
+			Eventually(st.QueuedCompletionsForTest).WithTimeout(soon).Should(Equal(queued), "listing %d", i)
+			Eventually(retries).WithTimeout(soon).Should(Equal(1), "listing %d: the bucket's one retrier", i)
+			Eventually(runtime.NumGoroutine).WithTimeout(soon).Should(BeNumerically("<=", base+5), "listing %d: the first sends have ended, and no goroutine waits per part", i)
 		}
-		Consistently(pc.polls.Load).WithTimeout(100*time.Millisecond).Should(BeEquivalentTo(1), "the bucket's one retry polls the reshard status, and sleeps the wait")
+		Consistently(polls).WithTimeout(100*time.Millisecond).Should(BeEquivalentTo(1), "the bucket's one retry polls the reshard status, and sleeps the wait")
 		Expect(stop()).To(Succeed())
 		Expect(st.PendingCompletionsForTest()).To(BeZero(), "Run's stop abandons the queued retries")
 	})
@@ -709,7 +711,7 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 	It("lets an OLH call to another key go once the reshard ends, while the part completions the listings during it sent still wait for their retry", func(ctx SpecContext) {
 		const parts = 100
 		seedImplicitHead(ctx, "big", parts)
-		st := sweepStore(ctx, c)
+		st := sweepStore(ctx)
 		st.SetReshardWaitForTest(time.Hour)
 		y := st.NewIndexOpForTest(rec, meta.ObjKey{Name: "zzz"}, "tag-zzz")
 		Expect(y.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
@@ -718,9 +720,9 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 		for range 3 {
 			listBig(ctx, st)
 		}
-		Eventually(st.QueuedCompletionsForTest).WithTimeout(5*time.Second).Should(BeNumerically(">=", parts-1), "the sweeps' DELs, refused and queued")
+		Eventually(st.QueuedCompletionsForTest).WithTimeout(soon).Should(BeNumerically(">=", parts-1), "the sweeps' DELs, refused and queued")
 		reshardAll(ctx, rgwcls.ReshardNone)
-		Eventually(completeSync(ctx, y)).WithTimeout(5*time.Second).Should(Receive(Succeed()), "no part's entry is zzz's")
+		Eventually(completeSync(ctx, y)).WithTimeout(soon).Should(Receive(Succeed()), "no part's entry is zzz's")
 		Expect(st.PendingCompletionsForTest()).To(BeNumerically(">=", parts), "the part DELs still wait for the bucket's retrier, asleep in its wait for the reshard")
 		Expect(stop()).To(Succeed())
 	})
@@ -729,8 +731,7 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 		func(ctx SpecContext, onFirstSend bool) {
 			const parts = 300
 			seedImplicitHead(ctx, "big", parts)
-			ac := &aroundCluster{Cluster: c}
-			st := sweepStore(ctx, ac)
+			st := sweepStore(ctx)
 			// The first part's retry polls this often, and is given up after
 			// a hundred polls, longer than the spec takes to the reshard's end.
 			st.SetReshardWaitForTest(100 * time.Millisecond)
@@ -742,31 +743,27 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 			reshardAll(ctx, rgwcls.ReshardInProgress)
 			stop := runStore(ctx, st)
 			listBig(ctx, st)
-			Eventually(st.QueuedCompletionsForTest).WithTimeout(5*time.Second).Should(Equal(parts-1), "the sweep's DELs, all but the one the retrier holds")
+			Eventually(st.QueuedCompletionsForTest).WithTimeout(soon).Should(Equal(parts-1), "the sweep's DELs, all but the one the retrier holds")
 
-			arrived, held := make(chan struct{}), make(chan struct{})
-			release := sync.OnceFunc(func() { close(held) })
-			DeferCleanup(release)
-			var holding, slow atomic.Bool
-			ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-				switch co, ok := completeOpOf(w); {
-				case ok && co.Tag == "tag-x" && onFirstSend && holding.CompareAndSwap(false, true):
-					close(arrived)
-					<-held
-				case slow.Load() && sweepDel(w):
+			var first *cephtap.Gate
+			if onFirstSend {
+				first = c.On(cephtap.Writes, func(w cephtap.Op) bool { co, ok := completeOpOf(w); return ok && co.Tag == "tag-x" }).Hold()
+			}
+			var slow atomic.Bool
+			c.Before(func(context.Context, cephtap.Op) {
+				if slow.Load() {
 					time.Sleep(10 * time.Millisecond)
 				}
-				return send()
-			})
+			}, cephtap.Writes, sweepDel)
 			x.Complete(rgwcls.EntryVer{Pool: 7, Epoch: 1}, rgwcls.DirEntryMeta{Category: rgwcls.CategoryMain})
 			var done chan error
 			if onFirstSend {
-				Eventually(arrived).WithTimeout(5 * time.Second).Should(BeClosed())
+				held := first.Next(ctx)
 				done = completeSync(ctx, y)
 				Consistently(done).WithTimeout(100*time.Millisecond).ShouldNot(Receive(), "the call waits on x's first send, held")
-				release()
+				held.Send()
 			}
-			Eventually(st.QueuedCompletionsForTest).WithTimeout(5*time.Second).Should(Equal(parts), "x's completion, refused and queued after the parts'")
+			Eventually(st.QueuedCompletionsForTest).WithTimeout(soon).Should(Equal(parts), "x's completion, refused and queued after the parts'")
 			if !onFirstSend {
 				done = completeSync(ctx, y)
 			}
@@ -774,7 +771,7 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 
 			slow.Store(true)
 			reshardAll(ctx, rgwcls.ReshardNone)
-			Eventually(done).WithTimeout(5 * time.Second).Should(Receive(Succeed()))
+			Eventually(done).WithTimeout(soon).Should(Receive(Succeed()))
 			Expect(st.PendingCompletionsForTest()).To(BeNumerically(">", parts/2), "x's retry went ahead of the part DELs queued before it, each of which now takes 10 ms")
 			Expect(stop()).To(Succeed())
 		},
@@ -784,26 +781,15 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 
 	It("holds no OLH call behind the part completions a listing's sweep sends, a call to an object named as a part included", func(ctx SpecContext) {
 		_, parts := seedImplicitHead(ctx, "big", 3)
-		ac := &aroundCluster{Cluster: c}
-		st := sweepStore(ctx, ac)
-		var inFlight atomic.Int32
-		held := make(chan struct{})
-		release := sync.OnceFunc(func() { close(held) })
-		DeferCleanup(release)
-		ac.set(func(w *radosclient.WriteOp, send sendFunc) (uint64, error) {
-			if sweepDel(w) {
-				inFlight.Add(1)
-				<-held
-			}
-			return send()
-		})
+		st := sweepStore(ctx)
+		sweep := c.On(cephtap.Writes, sweepDel).Times(len(parts)).Hold()
 		listBig(ctx, st)
-		Eventually(inFlight.Load).WithTimeout(5*time.Second).Should(BeEquivalentTo(len(parts)), "the sweep's DELs, held in flight")
+		Eventually(sweep.Held).WithTimeout(soon).Should(HaveLen(len(parts)), "the sweep's DELs, held in flight")
 		y := st.NewIndexOpForTest(rec, meta.ObjKey{Name: parts[0]}, "tag-y")
 		Expect(y.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
-		Eventually(completeSync(ctx, y)).WithTimeout(5*time.Second).Should(Receive(Succeed()),
+		Eventually(completeSync(ctx, y)).WithTimeout(soon).Should(Receive(Succeed()),
 			"the part's entry is in the multipart namespace, which no OLH call reads or writes, though its shard is found from the part's own name, the object's")
-		release()
+		sweep.Open()
 		settle(st)
 	})
 
@@ -834,12 +820,12 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 		Eventually(func() []rgwcls.CompleteOp {
 			dels = completeDels(c.WritesTo(rookIndexPool, "", partShard))
 			return dels
-		}).Should(HaveLen(1), "delete_obj_index, rgw_rados.cc:6033-6050")
+		}).WithTimeout(soon).Should(HaveLen(1), "delete_obj_index, rgw_rados.cc:6033-6050")
 		del := dels[0]
 		Expect(del.Tag).To(BeEmpty(), "an UpdateIndex never prepared: its optag is empty")
 		Expect(del.Ver).To(Equal(rgwcls.EntryVer{Pool: -1, Epoch: 0}))
 		Expect(del.Key).To(Equal(rgwcls.ObjKey{Name: partKey}))
-		Expect(del.Meta).To(Equal(rgwcls.DirEntryMeta{Category: rgwcls.CategoryNone, Mtime: headMtime}), "cls_obj_complete_del: ent.meta.mtime = astate->mtime")
+		Expect(del.Meta).To(Equal(rgwcls.DirEntryMeta{Category: rgwcls.CategoryNone, Mtime: headMtime.UTC()}), "cls_obj_complete_del: ent.meta.mtime = astate->mtime")
 		Expect(del.RemoveObjs).To(BeEmpty())
 		settle(s)
 		Expect(completeDels(c.WritesTo(rookIndexPool, "", headShard))).To(BeEmpty(), "nothing is sent to the shard that holds the entry")
@@ -859,7 +845,7 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 		Eventually(func() bool {
 			_, ok := c.Entry(rookIndexPool, "", shard, partKey)
 			return ok
-		}).Should(BeFalse())
+		}).WithTimeout(soon).Should(BeFalse())
 		settle(s)
 		Expect(c.Header(rookIndexPool, "", shard).Stats[rgwcls.CategoryMain].NumEntries).To(Equal(before-1), "unaccount_entry dropped the part; the head stays")
 		_, ok := c.Entry(rookIndexPool, "", shard, "mp")
@@ -873,8 +859,8 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 		shard := indexShardOID(rec, "plain")
 		pending := entry("plain", 6<<20)
 		pending.Exists = false
-		pending.PendingMap = []rgwcls.PendingEntry{{Tag: "t", Info: rgwcls.PendingInfo{State: rgwcls.PendingModify, Timestamp: mtime}}}
-		c.Object(rookIndexPool, "", shard).Omap["plain"] = encode(pending)
+		pending.PendingMap = []rgwcls.PendingEntry{{Tag: "t", Info: rgwcls.PendingInfo{State: rgwcls.PendingModify, Timestamp: time.Now()}}}
+		c.PutEntry(rookIndexPool, "", shard, "plain", pending)
 		c.ResetCounters()
 		res, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10})
 		Expect(err).NotTo(HaveOccurred())
@@ -889,7 +875,7 @@ var _ = Describe("checkDiskState's multipart-part sweep", func() {
 	It("sends nothing for a pending entry whose head is gone", func(ctx SpecContext) {
 		shard := indexShardOID(rec, "gone")
 		gone := entry("gone", 1)
-		gone.PendingMap = []rgwcls.PendingEntry{{Tag: "t", Info: rgwcls.PendingInfo{State: rgwcls.PendingModify, Timestamp: mtime}}}
+		gone.PendingMap = []rgwcls.PendingEntry{{Tag: "t", Info: rgwcls.PendingInfo{State: rgwcls.PendingModify, Timestamp: time.Now()}}}
 		seedIndexEntry(c, rookIndexPool, shard, gone)
 		res, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10})
 		Expect(err).NotTo(HaveOccurred())
