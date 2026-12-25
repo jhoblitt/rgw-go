@@ -6742,6 +6742,74 @@ the skew is not needed. Main has it.
   completions of the same DEL and ADD, V68, which changes what a null removal is held to, or V70, which changes the clear
   that can take X's data. V75 changes other code: either order. **PR:** one. **Brief:** about 20 lines.
 
+### Task V77: a null completion that gave way to a delete is listed again without its client
+
+Found on 2026-12-25 by T-12's schedules: seed 6435 of the family of a head write carried out twice, on a suspended bucket.
+The orders below were then held on a cluster of each release. Main has it.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/logged_removal.go` (`replayJudged`), `internal/driver/link_removal.go`
+  (`clearStaleRemovals`), `internal/driver/mp_abort.go` (`recordedCompletionHeld`);
+  `internal/driver/schedule_known_integration_test.go`, specs; `docs/differences.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **The order,** on a suspended bucket whose key has a null version:
+  1. A CompleteMultipartUpload, W, has read the key and is about to write its head.
+  2. A DELETE of the null version, D, by either gateway, logs its removal and prepares its DEL. It stalls before its index
+     completion.
+  3. W writes its head, completes its index entry, waits for D's DEL, gives way, records the null version and answers 503.
+  4. D goes on after W's last read of the entry. The class refuses its completion, it cancels its DEL and answers 204.
+- **It takes neither a write carried out twice nor a lost reply.** One landing of the head is enough. Seed 6435 has a second
+  one, and its writer is a completion too. With the reply lost, W answered 408 and nothing of it stayed.
+- **How rare:** D must stall for W's whole wait, 318 ms or more, and end within the few reads after it. When it ends sooner,
+  W links and answers 200.
+- **Why:** the record is not lost, and every pass reads it. D's removal is still in the key's OLH log, logged no earlier than
+  W's data, so the pass takes the data for the removal's. For a PUT it carries the removal out. For a completion it stops
+  (`recordedCompletionHeld`), since the upload's retry and abort need the head as it is, and leaves the record to the next
+  pass, which does the same. Only W's client, or another write or delete of the key, ends that.
+- **What a client sees,** alike on both releases. A D of either gateway leaves the same state; the later requests were run
+  after rgw-go's:
+  - A GET of the key and one of `versionId=null` answer 200 with W's whole data, through both gateways. No listing shows
+    the version. The GC takes nothing.
+  - W sent again answers 200 and the version is listed. W's abort answers 204, and the next pass removes the data.
+  - A later null PUT, a DELETE of the key, a DELETE of `versionId=null` and a PUT with the bucket enabled again, by
+    either gateway, each take W's data away. The next pass drops the record.
+  - rgw-go's DeleteBucket answers 409 BucketNotEmpty over an empty listing, but aborts the upload, and a second one answers
+    204. radosgw's answers 204 at once and leaves the head in the data pool (the registry's "radosgw's bucket delete leaves
+    the objects of a version no listing shows").
+- **No acknowledged data is lost,** and no acknowledged delete is undone: W and D overlap, so either may come last. One
+  acknowledged request is undone. A PutObjectTagging of the unlisted version answers 200 and moves its write tag, the
+  pass then no longer sees a completion's head, and it removes the version with its tags.
+- **radosgw:** by reading, it has no such wait, record or pass: its write links whatever DEL is pending. No registry entry.
+- **To settle first:** what the pass does with the data.
+  1. List it, and trim D's removal without carrying it out, as the pass does for data newer than the removal. Recommended:
+     W's client was told to send it again, and the retry stays right. Tried in a throwaway copy, with WP-60's trial, on both
+     releases: the next pass lists the version and drops the record. The retry then answers 200, the abort 204 with the
+     object kept, the tags stay, and both gateways' DeleteBucket answer 409 over a listing that shows why.
+  2. Carry the removal out, as for a PUT: one rule for every null write, and the listing of the key's uploads goes. But it
+     frees parts of an upload that still stands, and a radosgw's retry would answer 200 over them. Not tried.
+
+  Before the first is taken, show that no delete answered 204 before W began is undone by it: T-12's families with a
+  completion, 6,000 seeds each, on both releases.
+- **Behaviour:**
+  1. After the order above, the next pass lists the null version and removes the record, with no request from W's client.
+  2. W sent again afterwards answers 200 and its abort 204, with the version listed and whole after the GC.
+  3. An attribute write of the version before the pass changes neither.
+  4. A pass that finds a DEL still pending past the tag timeout, on a head a completion wrote, fences the head and cancels
+     the DEL as for a PUT's. WP-60 makes that safe, since the new tag no longer takes the upload's exits away.
+  5. A PUT's data, and a purge, are treated as today.
+- **Specs:** on both releases, for a D of each gateway, on a key whose head is plain and on one with an OLH: the order above,
+  held step by step, then the pass, both gateways' listings, the retry, the abort and a DeleteBucket; a tag write before the
+  pass; a D that stopped for good; a pass between W's head write and its give-way. Deliberate breaks: the deferral left in;
+  the removal carried out; the DEL canceled with no fence. The fix takes out T-12's excuse for seed 6435 (`knownDefects`),
+  if one is in by then.
+- **s3-tests (PP-19):** none: the order needs steps held apart.
+- **Exclusions and registry:** `docs/differences.md`, "Lifecycle and a bucket delete list again a version a replay left
+  unlisted" and "A versioned write whose version a delete removes before its link succeeds", which both say that the pass
+  waits for the upload's abort or another write.
+- **Depends on:** WP-60, for Behaviours 3 and 4; T-12's step 2, whose schedules find it. Not beside V60, V68, V70 or V76, which
+  change the same pass or what a null removal is held to. V52 deals with the empty object a double landing can leave there.
+  **PR:** one. **Brief:** about 20 lines.
+
 ## Order
 
 At most three implementers at once. A wave starts when the tasks it depends on have merged;
@@ -6791,6 +6859,7 @@ recordings land one at a time through the controller.
 | after C25 | V75, before V74; not beside V72, V73, V74 or C27 | C25 merged, which changes `setOLH` too. A key in the state refuses every write of both gateways, and radosgws alone can bring it, so it goes before V74 and V73 |
 | after C26 | V74, then V73 | C25 and C26 merged: both build on C25's second link and on the list's order that C26 settles, and change the same code, as C27 does. Each loses the read of an acknowledged write, in a state only a radosgw's failed clear brings, so they go ahead of C-unit and V-unit work that loses none |
 | after T-12's step 2 | V76, not beside V60, V68 or V70 | step 2 merged, whose schedules find it and whose excuse it takes out. The write it leaves unlisted was answered 503, and it takes a DELETE stalled for minutes, so it goes ahead of nothing |
+| after WP-60 and T-12's step 2 | V77, not beside V60, V68, V70 or V76 | WP-60 merged, which keeps an upload's exits once a pass gives its head a new tag. The write it leaves unlisted was answered 503, so it goes ahead of nothing |
 
 - V41, V38 and V37 all change the purge (`internal/driver/purge.go`) and the reference form V32
   leaves, so they merge one after the other in that order: V41 settles where the reference may be

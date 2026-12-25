@@ -3027,6 +3027,81 @@ Found by BC-32's review on 2026-12-24, on main, and numbered here (PP-12). Mecha
 - **Exclusions and registry:** none; rgw-go then answers as radosgw does.
 - **Depends on:** nothing. **PR:** one. **Brief:** about 40 lines.
 
+### Task WP-60: an upload whose completed null version got a new write tag can still be ended
+
+Found on 2026-12-25 by the review of T-12's schedules: seeds 62, 292 and 297 on Squid, a lifecycle pass beside a
+completion that stops. Held step by step on a cluster of each release, the pass is one trigger of several, and the others
+need no race. Main has it.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/mp_abort.go` (`Abort`'s round, `recordedCompleted`), `internal/driver/mp_complete.go`
+  (`replayRecorded`, `recordedLinkState`); `internal/driver/schedule_known_integration_test.go`, specs;
+  `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path: it decides what an abort frees. Adversarial review applies (PP-14).
+- **The order,** on a bucket never versioned or suspended:
+  1. A CompleteMultipartUpload writes the key's head and answers 200, and its meta object outlives it: the gateway stops
+     before it removes the object, or the removal fails, which is only logged.
+  2. The head gets a new write tag and keeps the upload's parts. Each of these does it, by either gateway unless said:
+     - PutObjectTagging, as any attribute write;
+     - a copy of the key onto itself (run through rgw-go);
+     - the first versioned PUT of the key once versioning is enabled, which makes the plain head an OLH head
+       ([rgw_rados.cc:7844-7850](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7844-L7850),
+       [rgw_rados.cc:8507-8513](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8507-L8513));
+     - rgw-go's pass, for the same reason (`internal/driver/olh_head.go:189`): it judged and fenced an earlier write's
+       head, and the completion lands before the pass's link.
+- **How rare:** step 1 takes a failure. Step 2 then needs one ordinary request at any later time.
+- **Why:** for the null version the abort and the retry ask only whether the head still carries the tag that the
+  completion recorded. When it does not, `replayRecorded` answers that the object was replaced. The abort goes on as for
+  an upload without a completion, finds that the head names the parts (`uploadVersion`) and refuses. So the same head is
+  "replaced" to the one and "standing" to the other.
+- **What a client sees,** alike on both releases and for every trigger:
+  - The object reads whole through both gateways, before and after the GC.
+  - rgw-go answers the retry and the abort 404 NoSuchUpload, each time. ListMultipartUploads shows the upload, and the
+    bucket's stats count its meta object, one entry of no size. By reading, lifecycle's
+    AbortIncompleteMultipartUpload meets the same refusal in every pass.
+  - It ends once the object is overwritten or deleted: the abort then answers 204.
+  - It does not keep the bucket. Once every version is deleted, DeleteBucket answers 204 through both gateways, and
+    through rgw-go no data object is left.
+- **No acknowledged request is undone by rgw-go. A radosgw loses the object.** It reads no record, so its abort answers 204
+  and queues the live object's parts. After the GC a GET answers 404 and the object is still listed. Its retry answers 200
+  and does the same, but for a bucket with versioning enabled, where it writes a second version over the same parts, which
+  WP-59 deals with. This is the registry's "A multipart completion whose meta object outlives its head write lets a retry
+  or an abort delete the object's data" (#80896), and the object is lost with the tag unmoved too. What WP-60's defect adds
+  is time: no request to rgw-go can take the meta object away while the object stands. By reading, a radosgw's lifecycle
+  pass is enough to lose it
+  ([rgw_lc.cc:924](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L924),
+  [rgw_lc.cc:944](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L944)).
+- **Behaviour:**
+  1. For the null version, a head whose tag moved is still this completion's when its manifest names an object of the
+     upload. The test goes by part prefixes, as `uploadVersion`'s does, since a part sent again has a prefix of its own.
+  2. The abort then ends the upload as it does with the tag unmoved: it removes the meta object and the parts' entries,
+     frees only what no version names, and answers 204.
+  3. The retry whose parts make the head's ETag ends the upload and answers 200 with that head. With other parts it
+     answers NoSuchUpload, as today.
+  4. Both take the head over under the tag they read. A write that lands between is refused or refuses them, and nothing
+     is freed.
+  5. A head that names no object of the upload is judged as today: the retry answers NoSuchUpload and the abort 204.
+- **Tried** in a throwaway copy, on both releases, for every trigger: the abort answers 204 and the retry 200, and the
+  object reads whole after the GC, but for one case. After the pass's link or the versioned PUT the retry answers 500: the
+  new tag was written to the head alone, so the index entry still carries the recorded one, and the link test takes it
+  for another write's. After an attribute write the entry carries the new tag. The test must take either.
+- **Rejected:** keeping the write tag when a plain head becomes an OLH head. It covers neither an attribute write, a copy
+  nor a radosgw.
+- **Specs:** on both releases: each trigger, by each gateway that can bring it, then the retry, the abort and the abort
+  after a refused retry; each followed by the GC, a read through both gateways and a DeleteBucket; a part sent twice, and
+  a one-part upload sent again; another write landing between the read of the head and the takeover; the object
+  overwritten and deleted first. Deliberate breaks: the manifest not asked; the upload's own prefix alone compared; the
+  takeover without its compare; the ETag not compared; the index entry held to one tag. The fix takes out T-12's excuse
+  for it, if one is in by then.
+- **s3-tests (PP-19):** none: no S3 request leaves the meta object behind.
+- **Exclusions and registry:** `docs/differences.md`, "AbortMultipartUpload leaves a completed upload's parts alone", "A
+  CompleteMultipartUpload records itself on the meta object before its head write", and the passages that say a new tag
+  leaves an upload with neither a retry nor an abort. #80896's rgw-go line follows.
+- **Depends on:** WP-59, which changes `replayRecorded` and who may withdraw a completion's data. WP-59 judges versions
+  with an id, and leaves the null version's tag test as it is. Not beside WP-47 or WP-50, which change the same abort and
+  replay: either order. WP-48 deals with a version left unlinked, which this one is not. V77 waits for it. **PR:** one.
+  **Brief:** about 25 lines.
+
 ## Order
 
 Everything starts after the index's deferred benchmark run and the shared tasks it names.
@@ -3064,6 +3139,7 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | next, before other new work | WP-57 | WP-42 merged |
 | any time | WP-58 | nothing |
 | after WP-54, before other new work | WP-59 | WP-54 and WP-57 merged |
+| after WP-59 | WP-60, not beside WP-47 or WP-50 | WP-59 merged, which changes the same replay. rgw-go loses nothing by it, so it goes ahead of nothing but V77 |
 
 - Wave 1 is wider than the subagent budget allows at once; the controller starts WP-10 (a),
   WP-1 and WP-16, which unblock the most.
