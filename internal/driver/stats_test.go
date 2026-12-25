@@ -1,10 +1,12 @@
+//go:build integration
+
 package driver_test
 
 import (
 	"bytes"
 	"context"
 	"maps"
-	"sync/atomic"
+	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -15,46 +17,14 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
 // noQuota is a disabled quota with no limits, as radosgw's default.
 var noQuota = meta.Quota{MaxSize: -1, MaxObjects: -1}
 
-// stallingCluster is a fakerados cluster whose reads of one object, once
-// stall is set, send on entered and then wait for their context to end,
-// which they fail with.
-type stallingCluster struct {
-	*fakerados.Cluster
-	pool, oid string
-	stall     atomic.Bool
-	entered   chan struct{}
-}
-
-func (c *stallingCluster) Pool(ctx context.Context, pool, namespace string) (radosclient.Pool, error) {
-	p, err := c.Cluster.Pool(ctx, pool, namespace)
-	if err != nil || pool != c.pool {
-		return p, err
-	}
-	return &stallingPool{Pool: p, c: c}, nil
-}
-
-type stallingPool struct {
-	radosclient.Pool
-	c *stallingCluster
-}
-
-func (p *stallingPool) Read(ctx context.Context, oid string, rop *radosclient.ReadOp, flags radosclient.OpFlags) (uint64, error) {
-	if oid == p.c.oid && p.c.stall.Load() {
-		p.c.entered <- struct{}{}
-		<-ctx.Done()
-		return 0, ctx.Err()
-	}
-	return p.Pool.Read(ctx, oid, rop, flags)
-}
-
-var _ = Describe("StatsStore", func() {
+var _ = Describe("StatsStore", cephtest.CheckCluster, func() {
 	const (
 		statsBucketID = "zone-ceph-objectstore.4156.1"
 		uids          = "users.uid"
@@ -62,7 +32,7 @@ var _ = Describe("StatsStore", func() {
 	)
 	var (
 		t0     time.Time
-		c      *fakerados.Cluster
+		c      *site
 		s      *driver.Store
 		rec    *op.BucketRecord
 		clock  *fakeClock
@@ -80,32 +50,24 @@ var _ = Describe("StatsStore", func() {
 			p.PeriodConfig.BucketQuota, p.PeriodConfig.UserQuota = bq, uq
 		})
 	}
-	openOver := func(ctx context.Context, cluster radosclient.Cluster, kv map[string]string) *driver.Store {
+	open := func(ctx context.Context, kv map[string]string) *driver.Store {
 		GinkgoHelper()
 		opts := map[string]string{"rgw_zone": "ceph-objectstore"}
 		maps.Copy(opts, kv)
-		st, err := driver.Open(ctx, cluster, conf(opts), driver.Options{})
+		st, err := openOn(ctx, c, opts, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(st.Close)
 		driver.SetClockForTest(st, clock)
 		return st
 	}
-	open := func(ctx context.Context, kv map[string]string) *driver.Store {
-		GinkgoHelper()
-		return openOver(ctx, c, kv)
-	}
 	shardReads := func() int { return c.Reads(rookIndexPool, "", shard0) }
 	ownerHeader := func(owner string, h user.Header) {
-		if c.Object(rookMetaPool, uids, owner+".buckets") == nil {
-			c.Put(rookMetaPool, uids, owner+".buckets", nil)
-		}
-		c.Object(rookMetaPool, uids, owner+".buckets").OmapHdr = encode(h)
+		GinkgoHelper()
+		putOwnerHeader(c, rookMetaPool, uids, owner+".buckets", h)
 	}
 	BeforeEach(func(ctx SpecContext) {
 		t0 = time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
 		clock = newFakeClock(t0)
-		c = newIndexCluster()
-		c.SetClock(clock.Now)
+		c = newIndexSite(ctx)
 		setPeriodQuotas(noQuota, noQuota)
 		seedAlice(meta.Quota{MaxObjects: 2, MaxSize: -1, Enabled: true}, meta.Quota{MaxSize: 8192, MaxObjects: -1, Enabled: true})
 		rec = testBucket(statsBucketID, 2)
@@ -177,8 +139,7 @@ var _ = Describe("StatsStore", func() {
 		It("leaves an entry whose refresh failed without a refresh time until it expires", func(ctx SpecContext) {
 			Expect(s.CheckQuota(ctx, rec, alice, 0, 0)).To(Succeed())
 			before := shardReads()
-			good := c.Object(rookIndexPool, "", shard0).OmapHdr
-			c.Object(rookIndexPool, "", shard0).OmapHdr = []byte{1}
+			c.FailNextRead(rookIndexPool, "", shard0, syscall.EIO)
 			clock.Advance(300 * time.Second)
 			Expect(s.CheckQuota(ctx, rec, alice, 0, 0)).To(Succeed(), "served from the cache")
 			driver.WaitQuotaRefreshesForTest(s)
@@ -187,7 +148,6 @@ var _ = Describe("StatsStore", func() {
 			Expect(s.CheckQuota(ctx, rec, alice, 0, 0)).To(Succeed())
 			driver.WaitQuotaRefreshesForTest(s)
 			Expect(shardReads()).To(Equal(before+1), "no refresh time to pass: async_refresh_fail only logs, rgw_quota.cc:114-118")
-			c.Object(rookIndexPool, "", shard0).OmapHdr = good
 			clock.Advance(time.Second)
 			Expect(s.CheckQuota(ctx, rec, alice, 0, 0)).To(Succeed())
 			driver.WaitQuotaRefreshesForTest(s)
@@ -195,16 +155,15 @@ var _ = Describe("StatsStore", func() {
 		})
 
 		It("cancels the refreshes under way at Close and waits for them", func(ctx SpecContext) {
-			stalling := &stallingCluster{Cluster: c, pool: rookIndexPool, oid: shard0, entered: make(chan struct{}, 1)}
-			st := openOver(ctx, stalling, nil)
+			st := open(ctx, nil)
 			Expect(st.CheckQuota(ctx, rec, alice, 0, 0)).To(Succeed())
-			stalling.stall.Store(true)
+			stalled := c.On(cephtap.Reads, c.At(rookIndexPool, "", shard0)).MayNotLand().Hold()
 			clock.Advance(300 * time.Second)
 			Expect(st.CheckQuota(ctx, rec, alice, 0, 0)).To(Succeed())
-			Eventually(stalling.entered).WithTimeout(time.Second).WithPolling(time.Millisecond).Should(Receive(), "the refresh is reading")
+			Eventually(stalled.Held).WithTimeout(soon).WithPolling(time.Millisecond).Should(HaveLen(1), "the refresh is reading")
 			closed := make(chan error, 1)
 			go func() { closed <- st.Close() }()
-			Eventually(closed).WithTimeout(time.Second).WithPolling(time.Millisecond).Should(Receive(Succeed()),
+			Eventually(closed).WithTimeout(soon).WithPolling(time.Millisecond).Should(Receive(Succeed()),
 				"no refresh outlives the pools it reads, as ~RGWQuotaCache's put_wait, rgw_quota.cc:82-84")
 			refreshed := make(chan struct{})
 			go func() {
@@ -373,7 +332,7 @@ var _ = Describe("StatsStore", func() {
 			runCtx, cancel := context.WithCancel(ctx)
 			done := make(chan error, 1)
 			go func() { done <- s.RunBucketsSyncForTest(runCtx) }()
-			Eventually(clock.Periods).WithTimeout(time.Second).WithPolling(time.Millisecond).
+			Eventually(clock.Periods).WithTimeout(soon).WithPolling(time.Millisecond).
 				Should(Equal([]time.Duration{180 * time.Second}), "rgw_quota.cc:378-381")
 			Expect(s.AdjustStats(ctx, rec, alice, 1, 1, 0)).To(Succeed())
 			clock.Advance(179 * time.Second)
@@ -385,11 +344,11 @@ var _ = Describe("StatsStore", func() {
 				Expect(err).NotTo(HaveOccurred())
 				return st
 			}
-			Eventually(readStats).WithTimeout(time.Second).WithPolling(time.Millisecond).
+			Eventually(readStats).WithTimeout(soon).WithPolling(time.Millisecond).
 				Should(Equal(op.Stats{Size: 4000, SizeRounded: 4096, NumObjects: 1}), "the index's Main stats, not the cache's guess")
 			Expect(driver.ModifiedBucketsForTest(s)).To(BeEmpty())
 			cancel()
-			Eventually(done).WithTimeout(time.Second).WithPolling(time.Millisecond).Should(Receive(Succeed()))
+			Eventually(done).WithTimeout(soon).WithPolling(time.Millisecond).Should(Receive(Succeed()))
 			Expect(clock.Periods()).To(BeEmpty())
 		})
 
@@ -404,10 +363,10 @@ var _ = Describe("StatsStore", func() {
 				st, _, _, err := driver.ReadOwnerStats(s, ctx, alice)
 				Expect(err).NotTo(HaveOccurred())
 				return st
-			}).WithTimeout(time.Second).WithPolling(time.Millisecond).
+			}).WithTimeout(soon).WithPolling(time.Millisecond).
 				Should(Equal(op.Stats{Size: 4000, SizeRounded: 4096, NumObjects: 1}), "the loop body runs before the first wait, rgw_quota.cc:361-376; no tick has come")
 			cancel()
-			Eventually(done).WithTimeout(time.Second).WithPolling(time.Millisecond).Should(Receive(Succeed()))
+			Eventually(done).WithTimeout(soon).WithPolling(time.Millisecond).Should(Receive(Succeed()))
 		})
 
 		DescribeTable("waits a second, logging an error, when an interval is not positive",
@@ -418,9 +377,9 @@ var _ = Describe("StatsStore", func() {
 				runCtx, cancel := context.WithCancel(ctx)
 				done := make(chan error, 1)
 				go func() { done <- run(st, runCtx) }()
-				Eventually(clock.Periods).WithTimeout(time.Second).WithPolling(time.Millisecond).Should(Equal([]time.Duration{time.Second}))
+				Eventually(clock.Periods).WithTimeout(soon).WithPolling(time.Millisecond).Should(Equal([]time.Duration{time.Second}))
 				cancel()
-				Eventually(done).WithTimeout(time.Second).WithPolling(time.Millisecond).Should(Receive(Succeed()))
+				Eventually(done).WithTimeout(soon).WithPolling(time.Millisecond).Should(Receive(Succeed()))
 				Expect(logs.String()).To(ContainSubstring(`"option":"` + option + `","value":` + value))
 			},
 			Entry("a zero bucket sync interval", "rgw_user_quota_bucket_sync_interval", "0", (*driver.Store).RunBucketsSyncForTest),
@@ -443,18 +402,20 @@ var _ = Describe("StatsStore", func() {
 			return synced
 		}
 		setTimes := func(owner string, synced, updated time.Time) {
-			obj := c.Object(rookMetaPool, uids, owner+".buckets")
-			if obj == nil {
-				c.Put(rookMetaPool, uids, owner+".buckets", nil)
-				obj = c.Object(rookMetaPool, uids, owner+".buckets")
-			}
-			obj.OmapHdr = encode(user.Header{LastStatsSync: synced, LastStatsUpdate: updated})
+			GinkgoHelper()
+			ownerHeader(owner, user.Header{LastStatsSync: synced, LastStatsUpdate: updated})
 		}
 		run := func(ctx context.Context, fn func(*driver.Store, context.Context) error) (context.CancelFunc, <-chan error) {
 			runCtx, cancel := context.WithCancel(ctx)
-			done := make(chan error, 1)
-			go func() { done <- fn(s, runCtx) }()
-			DeferCleanup(cancel)
+			done, ended := make(chan error, 1), make(chan struct{})
+			go func() {
+				defer close(ended)
+				done <- fn(s, runCtx)
+			}()
+			DeferCleanup(func() {
+				cancel()
+				Eventually(ended).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeClosed(), "the worker ended")
+			})
 			return cancel, done
 		}
 
@@ -468,9 +429,9 @@ var _ = Describe("StatsStore", func() {
 			setTimes("bob", t0.Add(-day), t0.Add(-2*day))
 			setTimes("carol", t0.Add(-time.Hour), t0)
 			cancel, done := run(ctx, (*driver.Store).RunUserSyncForTest)
-			Eventually(func() time.Time { return lastSync(ctx, alice) }).WithTimeout(time.Second).WithPolling(time.Millisecond).
+			Eventually(func() time.Time { return lastSync(ctx, alice) }).WithTimeout(soon).WithPolling(time.Millisecond).
 				Should(BeTemporally("==", t0), "synced: rgw_sync_all_stats then complete_flush_stats, rgw_user.cc:16-55")
-			Eventually(clock.Periods).WithTimeout(time.Second).WithPolling(time.Millisecond).Should(Equal([]time.Duration{day}))
+			Eventually(clock.Periods).WithTimeout(soon).WithPolling(time.Millisecond).Should(Equal([]time.Duration{day}))
 			Expect(s.ListUserBuckets(ctx, alice, "", 10)).To(HaveExactElements(
 				HaveField("Count", BeEquivalentTo(1))), "the bucket's entry holds its Main stats")
 			Expect(lastSync(ctx, meta.UserOwner(meta.UserID{ID: "bob"}))).To(BeTemporally("==", t0.Add(-day)), "idle, rgw_quota.cc:636-640")
@@ -479,16 +440,16 @@ var _ = Describe("StatsStore", func() {
 			setTimes("carol", t0.Add(-time.Hour), t0)
 			clock.Advance(day)
 			Eventually(func() time.Time { return lastSync(ctx, meta.UserOwner(meta.UserID{ID: "carol"})) }).
-				WithTimeout(time.Second).WithPolling(time.Millisecond).Should(BeTemporally("==", t0.Add(day)), "the next pass")
+				WithTimeout(soon).WithPolling(time.Millisecond).Should(BeTemporally("==", t0.Add(day)), "the next pass")
 			cancel()
-			Eventually(done).WithTimeout(time.Second).WithPolling(time.Millisecond).Should(Receive(Succeed()))
+			Eventually(done).WithTimeout(soon).WithPolling(time.Millisecond).Should(Receive(Succeed()))
 		})
 
 		It("syncs idle owners too under rgw_user_quota_sync_idle_users", func(ctx SpecContext) {
 			s = open(ctx, map[string]string{"rgw_user_quota_sync_idle_users": "true"})
 			setTimes("alice", t0.Add(-day-time.Second), t0.Add(-2*day))
 			_, done := run(ctx, (*driver.Store).RunUserSyncForTest)
-			Eventually(func() time.Time { return lastSync(ctx, alice) }).WithTimeout(time.Second).WithPolling(time.Millisecond).
+			Eventually(func() time.Time { return lastSync(ctx, alice) }).WithTimeout(soon).WithPolling(time.Millisecond).
 				Should(BeTemporally("==", t0))
 			Consistently(done).WithTimeout(10 * time.Millisecond).ShouldNot(Receive())
 		})
@@ -498,7 +459,7 @@ var _ = Describe("StatsStore", func() {
 			Expect(driver.LinkBucket(s, ctx, alice, gone, t0)).To(Succeed())
 			Expect(s.SyncAllStatsForTest(ctx, alice)).To(Succeed(), "rgw_user.cc:32-36")
 			Expect(lastSync(ctx, alice)).To(BeTemporally("==", t0))
-			c.Object(rookIndexPool, "", shard0).OmapHdr = []byte{1}
+			c.FailNextRead(rookIndexPool, "", shard0, syscall.EIO)
 			clock.Advance(time.Hour)
 			Expect(s.SyncAllStatsForTest(ctx, alice)).NotTo(Succeed(), "rgw_user.cc:37-41")
 			Expect(lastSync(ctx, alice)).To(BeTemporally("==", t0), "no completion")
@@ -511,7 +472,7 @@ var _ = Describe("StatsStore", func() {
 			acct.ID, acct.Name = "RGW00000000000000002", "other"
 			c.Put(rookMetaPool, "accounts", "account."+acctID, encode(acct))
 			_, done := run(ctx, (*driver.Store).RunAccountSyncForTest)
-			Eventually(clock.Periods).WithTimeout(time.Second).WithPolling(time.Millisecond).Should(Equal([]time.Duration{day}), "the pass ended")
+			Eventually(clock.Periods).WithTimeout(soon).WithPolling(time.Millisecond).Should(Equal([]time.Duration{day}), "the pass ended")
 			Expect(c.Object(rookMetaPool, "accounts", "buckets."+acctID)).To(BeNil(),
 				"no full sync and no complete_flush_stats, rgw_quota.cc:650-654")
 			Expect(logs.String()).To(ContainSubstring("owner stats sync failed"))
@@ -538,7 +499,7 @@ var _ = Describe("StatsStore", func() {
 				st, _, _, err := driver.ReadOwnerStats(s, ctx, owner)
 				Expect(err).NotTo(HaveOccurred())
 				return st
-			}).WithTimeout(time.Second).WithPolling(time.Millisecond).Should(Equal(op.Stats{Size: 7, SizeRounded: 4096, NumObjects: 1}))
+			}).WithTimeout(soon).WithPolling(time.Millisecond).Should(Equal(op.Stats{Size: 7, SizeRounded: 4096, NumObjects: 1}))
 			Expect(lastSync(ctx, alice)).To(BeZero(), "the user worker's, not this one's")
 			Consistently(done).WithTimeout(10 * time.Millisecond).ShouldNot(Receive())
 		})
@@ -548,10 +509,10 @@ var _ = Describe("StatsStore", func() {
 		runCtx, cancel := context.WithCancel(ctx)
 		done := make(chan error, 1)
 		go func() { done <- s.Run(runCtx) }()
-		Eventually(clock.Periods).WithTimeout(time.Second).WithPolling(time.Millisecond).
+		Eventually(clock.Periods).WithTimeout(soon).WithPolling(time.Millisecond).
 			Should(ConsistOf(180*time.Second, 24*time.Hour, 24*time.Hour), "rgw_quota.cc:488-495")
 		cancel()
-		Eventually(done).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(Receive(Succeed()))
+		Eventually(done).WithTimeout(soon).WithPolling(time.Millisecond).Should(Receive(Succeed()))
 
 		clock = newFakeClock(t0)
 		noThreads := open(ctx, map[string]string{"rgw_enable_quota_threads": "false"})
@@ -559,6 +520,6 @@ var _ = Describe("StatsStore", func() {
 		go func() { done <- noThreads.Run(runCtx) }()
 		Consistently(clock.Periods).WithTimeout(50 * time.Millisecond).WithPolling(5 * time.Millisecond).Should(BeEmpty())
 		cancel()
-		Eventually(done).WithTimeout(5 * time.Second).WithPolling(time.Millisecond).Should(Receive(Succeed()))
+		Eventually(done).WithTimeout(soon).WithPolling(time.Millisecond).Should(Receive(Succeed()))
 	})
 })
