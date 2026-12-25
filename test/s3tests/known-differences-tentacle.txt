@@ -374,3 +374,18 @@
 
 # A part after a gap in the part numbers, once the first part was sent again, is named where it is stored; radosgw completes the upload with 200 and cannot read the object back (differences: "A completed object names a part after a gap in the part numbers under its own prefix")
 ^s3tests\.functional\.test_s3::test_multipart_upload_resend_first_part_skipped_part_numbers$
+
+# A browser form that a suspended user signed, refused; radosgw checks the suspension before it reads who signed the form, and stores the file (differences: "A suspended user's browser form is refused")
+^s3tests\.functional\.test_s3::test_post_object_suspended_user$
+
+# A form's public acl under BlockPublicAcls, refused; radosgw checks the block for no form and stores a public object (differences: "A block of public ACLs refuses a public ACL on PutObject, CopyObject and CreateMultipartUpload")
+^s3tests\.functional\.test_s3::test_post_object_block_public_acls$
+
+# A form's encryption field in mixed case, read and refused without a key server; radosgw stores the file in the clear (differences: "A POST object's encryption fields are read in any case")
+^s3tests\.functional\.test_s3::test_post_object_encryption_field_case$
+
+# A form refused by a Deny on the bucket's tag; radosgw judges a form without the bucket's tags (differences: "A POST object is judged with the bucket's tags")
+^s3tests\.functional\.test_s3::test_post_object_bucket_policy_deny_resource_tag$
+
+# A file that holds its form's boundary inside a line, stored whole; radosgw cuts it there (differences: "A POST form part ends only at a delimiter line")
+^s3tests\.functional\.test_s3::test_post_object_boundary_inside_file_data$

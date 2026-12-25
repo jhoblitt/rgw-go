@@ -979,17 +979,17 @@ of `make s3tests` first sets the LC mode `LC` names, `off` by default (see
 `run.sh` creates the s3-tests users with `radosgw-admin`, with fixed keys so
 that every run writes the same conf: `s3tests-main` with its subuser
 `s3tests-main:read`, which holds `read` access, `s3tests-alt`,
-`s3tt$s3tests-tenant`, `s3tests-iam` with the `user-policy`, `roles` and
-`oidc-provider` caps, and `s3tests-root1` and `s3tests-root2`, the roots of
-the accounts `RGW11111111111111111` and `RGW22222222222222222`. They stay for
-later runs, and the gate fails on a zone that holds users the manifest does
-not list, so `make gate` runs before `make s3tests`, never after. Before and
-after each run `run.sh` removes the buckets the three s3 users own: s3-tests
-removes only those of its own run, and `test_list_buckets_paginated` wants
-the main user to own none. It then collects the tails of the objects the run
-deleted, several hundred megabytes, with `radosgw-admin gc process
---include-all`: radosgw's own collector waits two hours, and the parity
-settings turn it off.
+`s3tests-suspended`, which is suspended, `s3tt$s3tests-tenant`, `s3tests-iam`
+with the `user-policy`, `roles` and `oidc-provider` caps, and `s3tests-root1`
+and `s3tests-root2`, the roots of the accounts `RGW11111111111111111` and
+`RGW22222222222222222`. They stay for later runs, and the gate fails on a
+zone that holds users the manifest does not list, so `make gate` runs before
+`make s3tests`, never after. Before and after each run `run.sh` removes the
+buckets the three s3 users own: s3-tests removes only those of its own run,
+and `test_list_buckets_paginated` wants the main user to own none. It then
+collects the tails of the objects the run deleted, several hundred megabytes,
+with `radosgw-admin gc process --include-all`: radosgw's own collector waits
+two hours, and the parity settings turn it off.
 
 For `make gate` to pass again, remove the users with their buckets, then
 the accounts, then the tails the removal leaves for the collector, which
@@ -1008,7 +1008,7 @@ admin() {
 	rooket k -n rook-ceph exec deploy/rook-ceph-tools -- radosgw-admin "$@" \
 		--rgw-realm=ceph-objectstore --rgw-zonegroup=ceph-objectstore --rgw-zone=ceph-objectstore
 }
-for uid in s3tests-main s3tests-alt 's3tt$s3tests-tenant' s3tests-iam s3tests-root1 s3tests-root2; do
+for uid in s3tests-main s3tests-alt s3tests-suspended 's3tt$s3tests-tenant' s3tests-iam s3tests-root1 s3tests-root2; do
 	admin user rm --uid "${uid}" --purge-data
 done
 admin account rm --account-id RGW11111111111111111

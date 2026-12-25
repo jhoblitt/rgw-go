@@ -222,6 +222,8 @@ readonly main_read_key=S3MAINREAD0000000000
 readonly main_read_secret=s3mainread-secret-0123456789abcdefghijklmnopqr
 readonly alt_id=s3tests-alt alt_key=S3ALT0000000000000AK
 readonly alt_secret=s3alt-secret-0123456789abcdefghijklmnopqrstuv
+readonly suspended_id=s3tests-suspended suspended_key=S3SUSPENDED00000000K
+readonly suspended_secret=s3suspended-secret-0123456789abcdefghijklmnopq
 readonly tenant=s3tt tenant_uid=s3tests-tenant tenant_key=S3TENANT0000000000AK
 readonly tenant_secret=s3tenant-secret-0123456789abcdefghijklmnopqrstuv
 readonly tenant_id=${tenant}\$${tenant_uid}
@@ -260,6 +262,8 @@ admin user info --uid "${main_id}" | jq -e --arg ak "${main_read_key}" 'any(.key
 # that name it for the MFA tests.
 mfa_conf=$("${s3tests}" mfa "${s3tests_flags[@]}" --release "${release}" --rooket "${rooket}" --uid "${main_id}")
 ensure_user "${alt_id}" "${alt_key}" "${alt_secret}"
+ensure_user "${suspended_id}" "${suspended_key}" "${suspended_secret}"
+admin user suspend --uid "${suspended_id}" >/dev/null
 ensure_user "${tenant_id}" "${tenant_key}" "${tenant_secret}"
 ensure_user "${iam_id}" "${iam_key}" "${iam_secret}" --caps "user-policy=*;roles=*;oidc-provider=*"
 # At this commit only tests the markers remove act as an account root. The
@@ -290,6 +294,8 @@ access_key = ${main_key}
 secret_key = ${main_secret}
 read_subuser_access_key = ${main_read_key}
 read_subuser_secret_key = ${main_read_secret}
+suspended_access_key = ${suspended_key}
+suspended_secret_key = ${suspended_secret}
 storage_classes = ${storage_classes}
 ${mfa_conf}
 
