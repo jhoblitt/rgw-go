@@ -3661,6 +3661,9 @@ Found on 2026-12-23 by F66's second review, and run on the emulator on both rele
   still name her. `DELETE /admin/user` of alice then answers 200, with purge-data too, and the bucket and its objects
   stay. A user made again with her uid owns them. No step fails, stops or races. radosgw does the same (registry,
   "radosgw's user removal with purge-data leaves a bucket an unlink took off the user's list").
+- **The same after a chown that stopped.** radosgw's chown takes the bucket off its owner's list first. One that stops
+  before it has written both of the bucket's records leaves one that names the removed user: run on both releases by
+  the review of T-12's driver specs, 2026-12-24.
 - **Decision, the owner's, before it starts:** refuse the removal with 409 naming the bucket, purge-data or not, never
   deleting it (recommended), or answer as radosgw does. Somebody unlinked the bucket on purpose, so a purge is no
   leave to delete it.
@@ -3670,14 +3673,15 @@ Found on 2026-12-23 by F66's second review, and run on the emulator on both rele
   buckets radosgw unlinked, and the stored formats stay radosgw's.
 - **Behaviour, if it refuses:**
   1. Both routes answer 409 BucketAlreadyExists with the bucket's name, purge-data or not, before anything of the user
-     or of a listed bucket is removed. An entry point that names the user is enough, as an unlink leaves the user in
-     both records.
+     or of a listed bucket is removed. An entry point or an instance that names the user is enough: an unlink leaves the
+     user in both records, and a chown that stopped may leave it in one.
   2. A bucket that cannot be read refuses the removal with the store's error.
   3. The way out is a link of the bucket to another user, which works today.
 - **Behaviour, if it answers as radosgw does:** no code. `docs/differences.md` and the registry say that it was decided.
 - **Specs, on a cluster of each release:** the sequence above by both routes, purge-data or not, with an unlink by
-  rgw-go and one by radosgw-admin: refused, everything as it was; the link to another user, then the removal; another
-  user's unlinked bucket; a bucket that cannot be read; the reads of a removal, counted. Deliberate breaks: the walk
+  rgw-go and one by radosgw-admin: refused, everything as it was; the link to another user, then the removal; a chown by
+  radosgw-admin that stopped after its unlisting, and one that stopped between the two records; another user's unlinked
+  bucket; a bucket that cannot be read; the reads of a removal, counted. Deliberate breaks: the walk
   left out with purge-data; an unreadable bucket passed; the check after the purge.
 - **s3-tests (PP-19):** none: the unlink and the removal are an administrator's requests, and no S3 request shows
   what the removal answers.
