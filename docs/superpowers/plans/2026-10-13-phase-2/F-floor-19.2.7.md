@@ -4071,10 +4071,14 @@ Found on 2026-12-24 by the same runs, on both releases beside radosgw.
 
 ### Task F59: driver, a bucket's removal takes the OLH heads its index still names
 
+**Since this was written** (2026-12-25): 6183983141e gave the purge this pass, `finishPurge` before the
+instance goes and `removeKeptHeads` after it (`internal/driver/purge_finish.go`). What is left is the S3
+bucket delete, which runs neither (`deleteBucket`, `internal/driver/bucketops.go`).
+
 Found by V42's adversarial review on 2026-12-22, on the emulator on both releases. V42 keeps the OLH of a
 key whose last version, the null one, a DELETE removed on a bucket never versioned.
 
-- **Layer:** driver. **Cluster:** no.
+- **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `deleteBucket` and `cleanIndex` (`internal/driver/bucketops.go`); a read of the shard's OLH
   entries (`internal/driver/olh_index.go`); their specs; `docs/differences.md`;
   `docs/ceph-upstream-bugs.md`.
@@ -4098,8 +4102,10 @@ key whose last version, the null one, a DELETE removed on a bucket never version
      key whose OLH entry stands without its head is acknowledged and never listed. So a key's OLH entry
      and version marker go right after its head, and a key written since stays whole and keeps the
      bucket.
-  3. It removes a head only when it holds no null version's data, no pending modification, and the OLH
-     tag of the entry, all judged in the op that removes it. Any other head stays and is logged with its
+  3. Before the instance goes it removes a head only when it holds no null version's data, no pending
+     modification, and the OLH tag of the entry, all judged in the op that removes it. A head kept for a
+     pending attr alone goes once the instance is gone, as a purge's kept heads do (`removeKeptHeads`),
+     since no request reaches it then: a gateway that died, or an init that was cut, left the attr (V29). Any other head stays and is logged with its
      key.
   4. An entry that does not decode, and a head already gone, stop nothing.
   5. A removal that dies part way leaves the instance, and an index that still names what is left, so a
@@ -4108,7 +4114,7 @@ key whose last version, the null one, a DELETE removed on a bucket never version
      bucket without any pays at most one index read a shard, F53's own where that task already reads.
 - **Seams:** F53's pass over what the index names before `DeleteBucketPurged` drops it becomes the one
   pass of both, run by `DeleteBucket` too.
-- **Specs:** on both releases, against the emulator: a key deleted at `null`, at no instance and at both,
+- **Specs:** on both releases, on a cluster of each release, through `internal/testutil/cephsite` and `cephtap`: a key deleted at `null`, at no instance and at both,
   then each kind of removal: no data, index or bucket left; more keys than a page, over several shards;
   a head that holds data under an entry that holds no version, one with a modification pending and one
   of another tag: kept and logged; the removal ended at each write, then retried; a removal refused after
