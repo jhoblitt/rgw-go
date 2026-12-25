@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -157,6 +159,46 @@ var _ = Describe("Run", func() {
 		rec.execErr = op.ErrQuotaExceeded
 		Expect(op.Run(ctx, rec, req)).To(MatchError(op.ErrQuotaExceeded))
 		Expect(rec.calls).To(Equal([]string{"init", "verify", "execute", "complete"}))
+	})
+	It("gives a request one policy budget, however many ops it runs", func(ctx SpecContext) {
+		Expect(op.Run(ctx, rec, req)).To(Succeed())
+		b := req.PolicyBudget
+		Expect(b).NotTo(BeNil())
+		Expect(op.Run(ctx, rec, req)).To(Succeed())
+		Expect(req.PolicyBudget).To(BeIdenticalTo(b))
+	})
+	It("has every check of a DeleteObjects share its policy budget, the governance bypass's included", func(ctx SpecContext) {
+		bucket := &op.BucketRecord{}
+		bucket.Info.Bucket.Name, bucket.Info.Flags = "b", meta.BucketVersioned|meta.BucketObjLockEnabled
+		buckets, objects, authz := &opfakes.FakeBucketStore{}, &opfakes.FakeObjectStore{}, &opfakes.FakeAuthorizer{}
+		buckets.GetBucketReturns(bucket, nil)
+		objects.StatForRemovalStub = func(_ context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
+			return &op.ObjectState{
+				Bucket: rec, Key: key, Exists: true,
+				Attrs: map[string][]byte{meta.AttrObjectRetention: retentionBytes("GOVERNANCE", day(3))},
+			}, nil
+		}
+		objects.DeleteObjectReturns(&op.DeleteObjectResult{}, nil)
+		req.Env = &op.Env{Zone: zone, Buckets: buckets, Objects: objects, Authz: authz, Now: func() time.Time { return lockNow }}
+		req.Bucket, req.Body, req.ContentLength = "b", strings.NewReader("x"), 1
+		req.Header = http.Header{"Content-Length": {"1"}}
+		m := &multiDelete{}
+		o := m.op([]op.DeleteObjectsEntry{{Key: meta.ObjKey{Name: "k", Instance: "v1"}}, {Key: meta.ObjKey{Name: "l", Instance: "v1"}}}, nil)
+		o.BypassHeader = true
+		Expect(op.Run(ctx, o, req)).To(Succeed())
+		Expect(errByKey(m.results)).To(Equal(map[string]error{"k": nil, "l": nil}))
+
+		_, whole, _, _ := authz.VerifyBucketArgsForCall(0)
+		budgets := []*policy.Budget{whole.PolicyBudget}
+		Expect(authz.VerifyBucketInCallCount()).To(Equal(2), "the keys' permission")
+		Expect(authz.VerifyBucketOwnerOrPolicyCallCount()).To(Equal(2), "the keys' bypass")
+		for i := range 2 {
+			_, key, _, _, _, _ := authz.VerifyBucketInArgsForCall(i)
+			_, bypass, _, _ := authz.VerifyBucketOwnerOrPolicyArgsForCall(i)
+			budgets = append(budgets, key.PolicyBudget, bypass.PolicyBudget)
+		}
+		Expect(req.PolicyBudget).NotTo(BeNil())
+		Expect(budgets).To(HaveEach(BeIdenticalTo(req.PolicyBudget)))
 	})
 })
 

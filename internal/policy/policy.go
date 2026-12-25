@@ -48,10 +48,14 @@ type Policy struct {
 // Eval is Policy::eval
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_iam_policy.cc#L1828-L1842 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L1863-L1877 at v20.2.4):
-// Deny when any statement denies, else Allow when any allows, else Pass.
+// Deny when any statement denies, else Allow when any allows, else Pass. It is
+// also Deny when the evaluation costs more than ownSteps for each byte of the
+// policy and what env's Budget holds.
 func (p *Policy) Eval(env Env, id Identity, a Action, res *ARN, sem Semantics) Effect {
 	allowed := false
 	ctxs := newReadings(env)
+	ctxs.budget.open(len(p.Text))
+	defer ctxs.budget.close()
 	for i := range p.Statements {
 		switch p.Statements[i].eval(ctxs, id, a, res, sem) {
 		case Deny:

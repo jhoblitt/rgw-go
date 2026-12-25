@@ -114,29 +114,30 @@ func utf16Units(s string) []rune {
 }
 
 func wholeForm(op Operator) (match func(v, d string) bool, holds func(vs, ds []string, f func(v, d string) bool) bool, ok bool) {
+	var unmetered *meter
 	switch op {
 	case OpStringEquals, OpForAnyValueStringEquals:
 		return equal[string], anyPair, true
 	case OpStringEqualsIgnoreCase, OpForAnyValueStringEqualsIgnoreCase:
 		return rgwtext.EqualFold, anyPair, true
 	case OpStringLike, OpForAnyValueStringLike:
-		return stringLike, anyPair, true
+		return unmetered.stringLike, anyPair, true
 	case OpArnEquals, OpArnLike:
-		return arnLike, anyPair, true
+		return unmetered.arnLike, anyPair, true
 	case OpForAllValuesStringEquals:
 		return equal[string], allPairs, true
 	case OpForAllValuesStringEqualsIgnoreCase:
 		return rgwtext.EqualFold, allPairs, true
 	case OpForAllValuesStringLike:
-		return stringLike, allPairs, true
+		return unmetered.stringLike, allPairs, true
 	case OpStringNotEquals:
 		return equal[string], nonePair, true
 	case OpStringNotEqualsIgnoreCase:
 		return rgwtext.EqualFold, nonePair, true
 	case OpStringNotLike:
-		return stringLike, nonePair, true
+		return unmetered.stringLike, nonePair, true
 	case OpArnNotEquals, OpArnNotLike:
-		return arnLike, nonePair, true
+		return unmetered.arnLike, nonePair, true
 	}
 	return nil, nil, false
 }

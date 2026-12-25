@@ -46,6 +46,8 @@ type Env struct {
 	// denyOr are the second readings SetForDenyOr and SetForDenyOrAbsent
 	// record, by key.
 	denyOr map[string][]reading
+	// budget is what SetBudget sets.
+	budget *Budget
 }
 
 // reading is a reading of a key Amazon's texts leave open: value alone, or no
@@ -68,6 +70,11 @@ type envValues struct {
 // by std::string, which GCC 13.3 has and GCC 11.5 lacks: up to this many
 // pairs, emplace links a value after the first one of its key.
 const smallSizeThreshold = 20
+
+// SetBudget makes the evaluations of the environment share budget, that of
+// their request. Without it an evaluation costs whatever its policy makes it
+// cost.
+func (e *Env) SetBudget(budget *Budget) { e.budget = budget }
 
 // Add is emplace: it adds value to key's values, an empty value included.
 func (e *Env) Add(key, value string) {
@@ -135,9 +142,12 @@ func (e *Env) Find(key string, sem Semantics) (value string, ok bool) {
 // keysFolding returns the keys e holds whose names equal name once ASCII
 // letters are folded, name itself among them when e holds it, in no
 // particular order.
-func (e *Env) keysFolding(name string) []string {
+func (e *Env) keysFolding(name string, budget *meter) []string {
 	var keys []string
 	for k := range e.keys {
+		if len(k) == len(name) {
+			budget.spend(foldSteps(name))
+		}
 		if rgwtext.EqualFold(k, name) {
 			keys = append(keys, k)
 		}
@@ -163,7 +173,7 @@ func (e *Env) Remove(key, value string) {
 	}
 }
 
-// Clone returns a copy of e that shares no storage with it.
+// Clone returns a copy of e that shares its Budget and no other storage.
 func (e *Env) Clone() Env {
 	c := Env{
 		keys:   make(map[string]*envValues, len(e.keys)),
@@ -172,6 +182,7 @@ func (e *Env) Clone() Env {
 		also:   maps.Clone(e.also),
 		deny:   maps.Clone(e.deny),
 		denyOr: make(map[string][]reading, len(e.denyOr)),
+		budget: e.budget,
 	}
 	for key, v := range e.keys {
 		c.keys[key] = &envValues{added: slices.Clone(v.added), linked: slices.Clone(v.linked)}
@@ -249,10 +260,10 @@ func (e *Env) withoutUnsent() (Env, bool) {
 
 // onlyUnsent is whether the request sends name in no ASCII case and MarkUnsent
 // names it in some: Amazon S3 finds the key absent where e holds it.
-func (e *Env) onlyUnsent(name string) bool {
+func (e *Env) onlyUnsent(name string, budget *meter) bool {
 	folds := func(key string) bool { return rgwtext.EqualFold(key, name) }
 	return slices.ContainsFunc(e.unsent, folds) &&
-		!slices.ContainsFunc(e.keysFolding(name), func(key string) bool { return !slices.Contains(e.unsent, key) })
+		!slices.ContainsFunc(e.keysFolding(name, budget), func(key string) bool { return !slices.Contains(e.unsent, key) })
 }
 
 // otherSpellings returns the keys the request sends whose names differ from
@@ -260,18 +271,23 @@ func (e *Env) onlyUnsent(name string) bool {
 // ASCII's letters are all they differ in. A letter outside ASCII is compared by
 // Unicode's simple folding and by case mapping, either of which may be Amazon
 // S3's.
-func (e *Env) otherSpellings(name string) (keys []string, settled bool) {
+func (e *Env) otherSpellings(name string, budget *meter) (keys []string, settled bool) {
 	settled = true
 	d := plainText(name)
 	for key := range e.keys {
 		if key == name || slices.Contains(e.unsent, key) {
 			continue
 		}
-		switch {
-		case rgwtext.EqualFold(key, name):
+		same, steps := d.compareRunes(key, simpleFolded)
+		if !same {
+			var more int
+			same, more = d.compareRunes(key, caseMapped)
+			steps += more
+		}
+		budget.spend(steps)
+		if same {
 			keys = append(keys, key)
-		case strings.EqualFold(key, name) || textCaseMapped(key, &d):
-			keys, settled = append(keys, key), false
+			settled = settled && rgwtext.EqualFold(key, name)
 		}
 	}
 	return keys, settled
@@ -406,8 +422,11 @@ func (c Condition) readsAny(keys []string) bool {
 	}
 	return slices.ContainsFunc(keys, func(key string) bool { return rgwtext.EqualFold(c.Key, key) }) ||
 		slices.ContainsFunc(c.Values, func(v string) bool {
-			return (c.IsRuntime || strings.Contains(v, "$")) &&
-				slices.ContainsFunc(keys, func(key string) bool { return containsFold(v, key) })
+			if !c.IsRuntime && !strings.Contains(v, "$") {
+				return false
+			}
+			c.budget.spend(len(keys) * (valueSteps + foldSteps(v) + strings.Count(v, ":")))
+			return slices.ContainsFunc(keys, func(key string) bool { return containsFold(v, key) })
 		})
 }
 
@@ -439,10 +458,14 @@ type readings struct {
 	// bare is the readings of env without the keys MarkUnsent names, nil when
 	// it names none.
 	bare func() *readings
+	// budget is what the evaluation may cost: own, which bare shares.
+	budget *meter
+	own    meter
 }
 
 func newReadings(env Env) *readings {
-	r := &readings{env: env, setApart: env.setApart()}
+	r := &readings{env: env, setApart: env.setApart(), own: meter{budget: env.budget}}
+	r.budget = &r.own
 	r.forDeny = sync.OnceValue(r.env.forDeny)
 	r.others = sync.OnceValue(r.env.forDenyOr)
 	r.forAllow = sync.OnceValue(r.env.forAllow)
@@ -451,7 +474,9 @@ func newReadings(env Env) *readings {
 		if !ok {
 			return nil
 		}
-		return newReadings(bare)
+		b := newReadings(bare)
+		b.budget = r.budget
+		return b
 	})
 	return r
 }

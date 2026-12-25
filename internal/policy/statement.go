@@ -94,7 +94,19 @@ func (s *Statement) Eval(env Env, id Identity, a Action, res *ARN, sem Semantics
 	return s.eval(newReadings(env), id, a, res, sem)
 }
 
+// eval is Eval, and Deny where the evaluation costs more than its request's
+// Budget holds, whatever the statement's effect and whatever its matches
+// answered.
 func (s *Statement) eval(env *readings, id Identity, a Action, res *ARN, sem Semantics) Effect {
+	effect := s.judge(env, id, a, res, sem)
+	if env.budget.refuses() {
+		return Deny
+	}
+	return effect
+}
+
+func (s *Statement) judge(env *readings, id Identity, a Action, res *ARN, sem Semantics) Effect {
+	env.budget.spend(statementSteps + principalSteps*(len(s.Principals)+len(s.NotPrincipals)))
 	if s.EvalPrincipal(id) == Deny {
 		return Pass
 	}
@@ -105,11 +117,11 @@ func (s *Statement) eval(env *readings, id Identity, a Action, res *ARN, sem Sem
 			return Pass
 		}
 	case len(s.Resources) > 0:
-		if !matchesAny(s.Resources, *res, named) {
+		if !matchesAny(s.Resources, *res, named, env.budget) {
 			return Pass
 		}
 	case len(s.NotResources) > 0:
-		if matchesAny(s.NotResources, *res, excepted) {
+		if matchesAny(s.NotResources, *res, excepted, env.budget) {
 			return Pass
 		}
 	default:
@@ -236,6 +248,10 @@ func (s *Statement) evalConditions(env *readings, sem Semantics) bool {
 
 func (s *Statement) conditionsHold(env *readings, sem Semantics) bool {
 	for _, c := range s.Conditions {
+		if env.budget.refuses() {
+			return false
+		}
+		c.budget = env.budget
 		if s.Effect != Deny {
 			if !c.EvalFor(env.env, sem, s.Effect) ||
 				(c.readsAny(env.setApart) && !c.EvalFor(env.forAllow(), sem, s.Effect)) {
@@ -270,8 +286,8 @@ func (c Condition) onAmazon(sem Semantics) Semantics {
 	return sem
 }
 
-func matchesAny(patterns []ARN, res ARN, m AccountMatch) bool {
-	return slices.ContainsFunc(patterns, func(p ARN) bool { return p.Match(res, m) })
+func matchesAny(patterns []ARN, res ARN, m AccountMatch, budget *meter) bool {
+	return slices.ContainsFunc(patterns, func(p ARN) bool { return p.match(res, m, budget) })
 }
 
 // namesIdentity is is_identity
