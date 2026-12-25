@@ -140,8 +140,6 @@ type BucketAdminStore interface {
 	PurgeBypassGC(ctx context.Context, hold BucketHold) error
 }
 
-//counterfeiter:generate . RealmStore
-
 // RealmStore reads the realm and period objects of the root pool for the
 // read-only admin getters and the period config for ratelimit.
 type RealmStore interface {

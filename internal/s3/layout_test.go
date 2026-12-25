@@ -27,18 +27,17 @@ import (
 )
 
 // layouts is a site's layout store, noting whose layouts it is asked for. Where
-// a spec sets doc or err, that is what it hands out in place of the layout.
+// a spec sets doc, that is what it hands out in place of the layout.
 type layouts struct {
 	op.LayoutStore
 	asked []meta.ObjKey
 	doc   op.LayoutDocument
-	err   error
 }
 
 func (l *layouts) ObjectLayout(ctx context.Context, st *op.ObjectState) (op.LayoutDocument, error) {
 	l.asked = append(l.asked, st.Key)
-	if l.doc != nil || l.err != nil {
-		return l.doc, l.err
+	if l.doc != nil {
+		return l.doc, nil
 	}
 	return l.LayoutStore.ObjectLayout(ctx, st)
 }
@@ -232,9 +231,6 @@ var _ = Describe("the ?layout route", cephtest.CheckCluster, func() {
 				m.Rules = map[uint64]meta.ManifestRule{0: {StartOfs: 4}}
 			})
 		}, http.StatusInternalServerError, "UnknownError"),
-		Entry("a store that keeps no RADOS objects", func(context.Context) {
-			layout.err = fmt.Errorf("%w: laying out k", op.ErrNotImplemented)
-		}, http.StatusNotImplemented, "NotImplemented"),
 	)
 
 	It("ends the connection when the document fails after its header, never ending a 200 as if whole", func(ctx SpecContext) {

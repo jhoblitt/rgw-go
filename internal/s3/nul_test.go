@@ -8,33 +8,45 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 )
 
-// invoker is a counterfeiter fake, which records every call made on it.
-type invoker interface {
-	Invocations() map[string][][]any
+// bareZone is a zone that has a zonegroup and a release alone, and counts who
+// asks for one.
+type bareZone struct {
+	op.ZoneInfo
+	asked int
+}
+
+func (z *bareZone) ZoneGroup() meta.ZoneGroup {
+	z.asked++
+	return meta.ZoneGroup{}
+}
+
+func (z *bareZone) Release() denc.Release {
+	z.asked++
+	return denc.Squid
 }
 
 var _ = Describe("a NUL in a request argument that names a RADOS object", func() {
 	var (
 		h      *s3.Handler
-		fakes  map[string]invoker
+		zone   *bareZone
+		authz  *opfakes.FakeAuthorizer
 		authed int
 	)
 	BeforeEach(func() {
-		zone, users, accounts := &opfakes.FakeZoneInfo{}, &opfakes.FakeUserStore{}, &opfakes.FakeAccountStore{}
-		buckets, objects, multipart := &opfakes.FakeBucketStore{}, &opfakes.FakeObjectStore{}, &opfakes.FakeMultipartStore{}
-		stats, metadata, authz := &opfakes.FakeStatsStore{}, &opfakes.FakeMetadataStore{}, &opfakes.FakeAuthorizer{}
-		fakes = map[string]invoker{
-			"zone": zone, "users": users, "accounts": accounts, "buckets": buckets, "objects": objects,
-			"multipart": multipart, "stats": stats, "metadata": metadata, "authz": authz,
-		}
+		zone, authz = &bareZone{}, &opfakes.FakeAuthorizer{}
+		// Each store is nil inside, so that a request that asks one panics.
 		env := &op.Env{
-			Zone: zone, Users: users, Accounts: accounts, Buckets: buckets, Objects: objects, Multipart: multipart,
-			Stats: stats, Metadata: metadata, Authz: authz, Metrics: op.NopMetrics{}, HostID: "4155-z-zg",
+			Zone: zone, Users: struct{ op.UserStore }{}, Accounts: struct{ op.AccountStore }{},
+			Buckets: struct{ op.BucketStore }{}, Objects: struct{ op.ObjectStore }{}, Multipart: struct{ op.MultipartStore }{},
+			Stats: struct{ op.StatsStore }{}, Metadata: struct{ op.MetadataStore }{},
+			Authz: authz, Metrics: op.NopMetrics{}, HostID: "4155-z-zg",
 		}
 		authed = 0
 		auth := s3.AuthenticatorFunc(func(context.Context, *http.Request, op.PayloadForms) (*op.AuthResult, error) {
@@ -51,9 +63,8 @@ var _ = Describe("a NUL in a request argument that names a RADOS object", func()
 			Expect(rec.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"))
 			Expect(rec.Body.String()).NotTo(ContainSubstring("<BucketName>"), "refused before postauth_init names the bucket")
 			Expect(authed).To(BeZero(), "authentication reads the access key's index object")
-			for name, f := range fakes {
-				Expect(f.Invocations()).To(BeEmpty(), "the %s store", name)
-			}
+			Expect(authz.Invocations()).To(BeEmpty())
+			Expect(zone.asked).To(BeZero())
 		},
 		Entry("versionId, an object instance", http.MethodGet, "/plain/k?versionId=a%00b"),
 		Entry("versionId on a write", http.MethodDelete, "/plain/k?versionId=a%00b"),
