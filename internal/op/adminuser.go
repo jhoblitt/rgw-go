@@ -1197,15 +1197,14 @@ func (o *ListUsers) VerifyPermission(_ context.Context, r *Request) error {
 	return CheckCaps(r, "users", meta.CapRead)
 }
 
-// Execute lists while the lister reports more and the request has room,
-// the room measured before each call, as RGWUser::list's loop does.
+// Execute lists one page of the limit, and when the lister reports more asks
+// it for none, which tells whether a user follows.
 func (o *ListUsers) Execute(ctx context.Context, r *Request) error {
-	limit := min(o.MaxEntries, maxListUsers)
+	left := int(min(o.MaxEntries, maxListUsers))
 	marker := o.Marker
 	o.Keys = nil
 	for {
-		left := limit - uint32(len(o.Keys)) //nolint:gosec // at most maxListUsers keys are kept
-		keys, next, more, err := r.Env.Metadata.List(ctx, "user", marker, int(left))
+		keys, next, more, err := r.Env.Metadata.List(ctx, "user", marker, left)
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
 		}
@@ -1215,6 +1214,7 @@ func (o *ListUsers) Execute(ctx context.Context, r *Request) error {
 		if !more || left == 0 {
 			break
 		}
+		left = 0
 	}
 	o.Count = uint64(len(o.Keys))
 	o.NextMarker = ""
