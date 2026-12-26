@@ -1,0 +1,1 @@
+{"v":4,"task":"V69","kind":"conflicted","actor":"phase2-controller","reason":"V70, part of V69, changes the clear that can take the data V76 is about (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:5766)","parent":"6e43255fae1e7039746d58340db6435e12d04b30","conflicts":["V76"]}
