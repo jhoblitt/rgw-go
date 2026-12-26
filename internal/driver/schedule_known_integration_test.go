@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -174,6 +176,98 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 		Expect(report.Kinds()).To(BeEmpty(), "%v", report)
 		Expect(report.Known()).To(Equal(map[string]int{"WP-60 " + heldMoved: 2, "WP-60 " + uploadStuck: 2}), "%v", report)
 	})
+
+	It("is known by its steps: a tag write makes the entry again of a version that a removal took, over a cancel", func() {
+		report := runSchedules("known", 0, 1, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
+			e := &contested{schedEnv: l.open(s, 1), holds: map[string][]*request{}, writes: map[string]*request{}}
+			e.has("01")
+			p, a, k := e.sends(0, "P0"), e.sends(1, "A0"), e.sends(2, "K0")
+			past(e.schedEnv, p, "bucket_prepare_op")
+			schedReached(e.Past(a.Actor, cephsched.Sends(cephtap.Writes, e.on(schedData, e.headOID("")))), "the tag write's head")
+			whole(e.schedEnv, k)
+			whole(e.schedEnv, p)
+			whole(e.schedEnv, a)
+			return e.ends("by hand")
+		})
+		Expect(report.Kinds()).To(BeEmpty(), "%v", report)
+		Expect(report.Known()).To(Equal(map[string]int{"V26 " + entryStuck: 1}), "%v", report)
+	})
+
+	// refusedNewer has a delete of v3, the newest, that a hold written behind its
+	// unlink is to refuse.
+	refusedNewer := func(e *contested) *request {
+		e.has("123")
+		newer := e.sends(0, "E3")
+		past(e.schedEnv, newer, "bucket_unlink_instance")
+		whole(e.schedEnv, e.sends(1, "H3"))
+		return newer
+	}
+	byHand := func(order func(e *contested)) *cephsched.Report {
+		return runSchedules("known", 0, 1, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
+			e := &contested{schedEnv: l.open(s, 1), holds: map[string][]*request{}, writes: map[string]*request{}}
+			order(e)
+			return e.ends("by hand")
+		})
+	}
+
+	It("is known by its steps: a refused delete makes its version current before a newer one's refusal is recorded", func() {
+		report := byHand(func(e *contested) {
+			newer := refusedNewer(e)
+			older := e.sends(2, "E2")
+			past(e.schedEnv, older, "bucket_unlink_instance")
+			whole(e.schedEnv, e.sends(3, "A2"))
+			whole(e.schedEnv, older) // its replay keeps v3 for the hold
+			whole(e.schedEnv, newer)
+		})
+		Expect(report.Kinds()).To(BeEmpty(), "%v", report)
+		Expect(report.Known()).To(Equal(map[string]int{"documented " + olderCurrent: 1}), "%v", report)
+	})
+
+	DescribeTable("is not taken for the one that docs/differences.md states: a version made current once the newer one's refusal is recorded",
+		func(looks bool) {
+			report := byHand(func(e *contested) {
+				newer := refusedNewer(e)
+				schedReached(e.Past(newer.Actor, cephsched.Sends(cephtap.Writes, cephtap.Step(func(x *radosclient.OmapSetStep) bool {
+					return bytes.Contains(x.Values[driver.UnlistedKeyForTest(schedKey("v3"))], []byte(driver.RemovalRefused))
+				}))), "the refusal's record")
+				links := &request{}
+				e.joins(links, "relist", func(ctx context.Context) error {
+					g, v2 := e.gateways[0], schedKey("v2")
+					if err := g.UnlinkObjInstanceForTest(ctx, e.rec, v2, driver.OLHUnlink{SkipUpdate: true}); err != nil {
+						return err
+					}
+					if looks {
+						if err := g.ReadRecordsForTest(ctx, e.rec, v2); err != nil {
+							return err
+						}
+					}
+					return g.SetOLHForTest(ctx, e.rec, v2, driver.OLHLink{KeepVersion: true})
+				})
+				whole(e.schedEnv, links)
+				whole(e.schedEnv, newer)
+			})
+			Expect(report.Kinds()).To(HaveKeyWithValue(olderCurrent, 1), "%v", report)
+			Expect(report.Known()).To(BeEmpty(), "%v", report)
+		},
+		Entry("without a look for it", false),
+		Entry("after a read of that record", true),
+	)
+
+	It("is known by its steps: a transition links a version below the one that a refused delete made current", func() {
+		report := runSchedules("known", 0, 1, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
+			e := &contested{schedEnv: l.open(s, 1), holds: map[string][]*request{}, writes: map[string]*request{}}
+			e.has("12")
+			t, d := e.sends(0, "T2"), e.sends(1, "E2")
+			schedReached(e.Until(t.Actor, cephsched.Sends(cephtap.Writes, e.on(schedData, e.headOID("v2")))), "the transition's head")
+			past(e.schedEnv, d, "bucket_unlink_instance")
+			past(e.schedEnv, t, "bucket_complete_op")
+			past(e.schedEnv, d, "bucket_trim_olh_log")
+			past(e.schedEnv, t, "bucket_link_olh")
+			return e.ends("by hand")
+		})
+		Expect(report.Kinds()).To(BeEmpty(), "%v", report)
+		Expect(report.Known()).To(Equal(map[string]int{"V78 " + olderCurrent: 1}), "%v", report)
+	})
 })
 
 // defect is one that the schedules still meet, with the open task of
@@ -191,6 +285,7 @@ type defect struct {
 var wentBackKinds = []string{listedNoData, storedNotListed, storedNoEntry, entryStuck, currents, stats, entryOther, keyServes, writeHidden}
 
 var knownDefects = []defect{
+	{"V26", []string{entryStuck}, (*schedEnv).completedOverCancel},
 	{"V46", []string{listedNoData, olhMissing, keyServes, servedOther}, (*schedEnv).linkedOverNothing},
 	{"V46", []string{wrongAnswer}, (*schedEnv).refusedForDelete},
 	{"V48", []string{tailsLeft}, (*schedEnv).partOfLoser},
@@ -207,6 +302,11 @@ var knownDefects = []defect{
 	{"V71", []string{deleteKept}, (*schedEnv).refusedForRewrite},
 	{"V76", []string{refusedNotListed}, (*schedEnv).recordRemovedLate},
 	{"V77", []string{refusedNotListed, keyServes, logLeft}, (*schedEnv).heldForUpload},
+	{"V78", []string{olderCurrent}, (*schedEnv).linkedAtOldEpoch},
+	// No defect with a task: docs/differences.md states it, "What stays" of "A
+	// refused versioned removal re-links the version, unless a newer null write
+	// owns the null key".
+	{"documented", []string{olderCurrent}, (*schedEnv).linkedBeforeRefusal},
 	{"WP-60", []string{heldMoved, uploadStuck}, (*schedEnv).olhOverCompletion},
 	{"V60", []string{entryOther}, (*schedEnv).entryWentBackAwaited},
 	{"V64", []string{entryOther, listedNoData, storedNotListed, storedNoEntry}, (*schedEnv).entryWentBackInOne},
@@ -528,6 +628,138 @@ func (e *schedEnv) refusedForRewrite(f *found) bool {
 	}
 	since := slices.DeleteFunc(e.headSteps(), func(h headStep) bool { return h.At < read || h.At > at })
 	return read > 0 && len(since) > 0 && !slices.ContainsFunc(since, func(h headStep) bool { return !e.request(h.Who).rewrites })
+}
+
+// completedOverCancel: a write that had prepared the version's entry before a
+// removal of the version completed made the entry again, a cancel in between
+// having set the entry's version back.
+func (e *schedEnv) completedOverCancel(f *found) bool {
+	prepared, removed, canceled := map[string]int{}, 0, 0
+	again := false
+	for _, st := range e.did(cephsched.Sends(cephtap.Writes, e.on(schedIndex, schedShard(e.rec)))) {
+		for _, step := range st.Op.Steps() {
+			x, ok := step.(*radosclient.ExecStep)
+			if !ok {
+				continue
+			}
+			switch x.Method {
+			case "bucket_prepare_op":
+				if o := rgwcls.DecodePrepareOp(denc.NewDecoder(x.In)); o.Key.Instance == f.about {
+					prepared[o.Tag] = st.At
+				}
+			case "bucket_complete_op":
+				o := rgwcls.DecodeCompleteOp(denc.NewDecoder(x.In))
+				if o.Key.Name != "k" || o.Key.Instance != f.about {
+					continue
+				}
+				switch o.Op {
+				case rgwcls.OpDel:
+					removed, canceled, again = st.At, 0, false
+				case rgwcls.OpCancel:
+					canceled = st.At
+				case rgwcls.OpAdd:
+					again = canceled > removed && removed > 0 && prepared[o.Tag] > 0 && prepared[o.Tag] < removed
+				}
+			}
+		}
+	}
+	return again
+}
+
+// linkedAtOldEpoch: a delete of the version had taken its entries from the index
+// when a transition of the version, which stayed, linked it at the epoch it had
+// before, and nothing linked it since.
+func (e *schedEnv) linkedAtOldEpoch(f *found) bool {
+	unlinked, epoch := 0, uint64(0)
+	var last cephsched.Step
+	for _, st := range e.did(cephsched.Sends(cephtap.Writes, e.on(schedIndex, schedShard(e.rec)))) {
+		for _, step := range st.Op.Steps() {
+			x, ok := step.(*radosclient.ExecStep)
+			if !ok {
+				continue
+			}
+			switch x.Method {
+			case "bucket_unlink_instance":
+				if o := rgwcls.DecodeUnlinkInstanceOp(denc.NewDecoder(x.In)); o.Key.Instance == f.about {
+					unlinked = st.At
+				}
+			case "bucket_link_olh":
+				if o := rgwcls.DecodeLinkOLHOp(denc.NewDecoder(x.In)); o.Key.Instance == f.about {
+					last, epoch = st, o.OLHEpoch
+				}
+			}
+		}
+	}
+	return unlinked > 0 && unlinked < last.At && epoch > 0 && e.request(last.Who).transitions
+}
+
+// linkedBeforeRefusal: the relist of an older version made it current when it had
+// looked for newer ones held out of the listing, and the record of this one did
+// not yet say that its removal was refused, as it did later. A relist that did
+// not look, or that read the refusal, is no such one.
+func (e *schedEnv) linkedBeforeRefusal(f *found) bool {
+	unlinked, taken := map[string]int{}, math.MaxInt // when each version's entries went last, and this one's first
+	var linked cephsched.Step
+	older := ""
+	for _, st := range e.did(cephsched.Sends(cephtap.Writes, e.on(schedIndex, schedShard(e.rec)))) {
+		for _, step := range st.Op.Steps() {
+			x, ok := step.(*radosclient.ExecStep)
+			if !ok {
+				continue
+			}
+			switch x.Method {
+			case "bucket_unlink_instance":
+				in := rgwcls.DecodeUnlinkInstanceOp(denc.NewDecoder(x.In)).Key.Instance
+				unlinked[in] = st.At
+				if in == f.about {
+					taken = min(taken, st.At)
+				}
+			case "bucket_link_olh":
+				o := rgwcls.DecodeLinkOLHOp(denc.NewDecoder(x.In))
+				switch in := o.Key.Instance; {
+				case o.DeleteMarker:
+					unlinked[""] = st.At // the null version's place
+				case o.OLHEpoch == 0 && in != f.about && unlinked[in] > 0:
+					linked, older = st, in
+				}
+			}
+		}
+	}
+	looked := 0
+	// A replay's prune lists the same object, but not by the key.
+	ofKey := cephtap.Step(func(x *radosclient.OmapGetValsStep) bool { return x.FilterPrefix != "" })
+	for _, st := range e.did(cephsched.Sends(cephtap.Reads, e.on(schedIndex, driver.UnlistedOIDForTest(&e.rec.Info)), ofKey)) {
+		if st.Who == linked.Who && st.At > unlinked[older] && st.At < linked.At {
+			looked = st.At
+		}
+	}
+	at, refused := e.refusals(f.about)
+	read, _ := slices.BinarySearch(at, looked) // the records written before the look
+	return looked > taken && (read == 0 || !refused[read-1]) && slices.Contains(refused[read:], true)
+}
+
+// refusals are the steps that wrote a record of the version, each with whether
+// the record then said that a removal of it was refused and named none that may
+// still take it, which is when a relist lists the version before an older one.
+func (e *schedEnv) refusals(instance string) (at []int, refused []bool) {
+	key := driver.UnlistedKeyForTest(schedKey(instance))
+	for _, st := range e.did(cephsched.Sends(cephtap.Writes, e.on(schedIndex, driver.UnlistedOIDForTest(&e.rec.Info)))) {
+		for _, step := range st.Op.Steps() {
+			set, ok := step.(*radosclient.OmapSetStep)
+			if !ok || set.Values[key] == nil {
+				continue
+			}
+			var note struct {
+				Removals map[string]string `json:"removals"`
+			}
+			schedMust("the record of "+shown(instance), json.Unmarshal(set.Values[key], &note))
+			states := slices.Collect(maps.Values(note.Removals))
+			at = append(at, st.At)
+			refused = append(refused, slices.Contains(states, driver.RemovalRefused) &&
+				!slices.Contains(states, driver.RemovalPending) && !slices.Contains(states, driver.RemovalStalled))
+		}
+	}
+	return at, refused
 }
 
 // removedAgain: a replay carried out on the write's data a removal that the head

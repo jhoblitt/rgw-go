@@ -255,7 +255,7 @@ write only namespaces of its own there, and its end empties those.
 Some of these specs draw schedules: several requests for one key, whose RADOS
 operations reach the cluster in an order that a seed decides
 (`internal/testutil/cephsched`), and a look at what each schedule left. The run
-above draws 120 or 150 of each family. `make check-schedules` draws more:
+above draws 100 to 200 of each family. `make check-schedules` draws more:
 
 ```sh
 make check-schedules RELEASE=squid                         # 5000 a family
@@ -278,11 +278,14 @@ schedules met it and the first seed:
 known: V46 LISTED-NO-DATA in 5 schedules, the first seed 1527
 ```
 
+`documented` in the task's place is an outcome that `docs/differences.md` states.
+
 The families are a null write against a removal of the null version, several
 replays of one logged removal, many writes of one key, copies of a key onto
 itself, a removal that stopped after its prepare and the passes that settle it,
-alone and beside a multipart completion, and a head's write that the OSD carries
-out twice.
+alone and beside a multipart completion, a head's write that the OSD carries out
+twice, deletes of a key's versions that may be refused, beside tag writes, legal
+holds, transitions, writers and readers, and replays of a log of several pages.
 
 The defects are listed with their steps in
 `internal/driver/schedule_known_integration_test.go`. A task that mends one takes

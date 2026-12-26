@@ -3,9 +3,11 @@ package driver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 )
 
 // LinkTransitionForTest is linkTransition, the link of a version a lifecycle
@@ -61,4 +63,48 @@ func (s *Store) UnlistedOLHTagForTest(ctx context.Context, rec *op.BucketRecord,
 	}
 	n, ok := parseUnlistedNote(cur[unlistedKey(key)])
 	return n.OLHTag, ok
+}
+
+// ReadRecordsForTest is the read of key's name's records that a relist looks for
+// newer versions in, for the external specs.
+func (s *Store) ReadRecordsForTest(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) error {
+	_, err := s.recordedInstances(ctx, rec, key)
+	return err
+}
+
+// TransitionVersionForTest is a lifecycle transition of key's version into
+// class, from the read it is decided on to keepCurrent, on a bucket ever
+// versioned, for the external specs.
+func (s *Store) TransitionVersionForTest(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, class string) error {
+	st, err := s.StatObject(ctx, rec, key)
+	if err != nil {
+		return err
+	}
+	if !st.Exists {
+		return op.ErrNoSuchKey
+	}
+	en, err := s.getInstanceEntry(ctx, rec, key)
+	switch {
+	case errors.Is(err, radosclient.ErrNotFound):
+		return op.ErrNoSuchKey
+	case err != nil:
+		return err
+	}
+	b := &lcBucket{p: newLCPass(s), versioned: true}
+	epoch, olh, err := b.transitionEpoch(ctx, rec, key, st, &op.ObjectEntry{VersionedEpoch: en.VersionedEpoch})
+	if err != nil {
+		return err
+	}
+	var tag []byte
+	if olh != nil {
+		tag = []byte(olh.Tag)
+	}
+	attrs, err := transitionAttrs(st)
+	if err != nil {
+		return err
+	}
+	if _, err = s.copyData(ctx, st, rec, key, class, attrs, st.Mtime, epoch, tag, true); err != nil {
+		return err
+	}
+	return b.keepCurrent(ctx, rec, key)
 }
