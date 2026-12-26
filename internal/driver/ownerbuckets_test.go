@@ -225,6 +225,47 @@ var _ = Describe("the owner's bucket list", cephtest.CheckCluster, func() {
 			Expect(next).To(Equal("b0999"))
 		})
 
+		DescribeTable("fills a page past the class's 1000 entries, and says more only when an entry follows",
+			func(ctx SpecContext, from, maxEntries int, follows bool) {
+				entries, all := map[string][]byte{}, make([]string, 1300)
+				for i := range all {
+					all[i] = fmt.Sprintf("b%04d", i)
+					entries[all[i]] = entryOf(all[i])
+				}
+				seedEntries(entries)
+				marker := ""
+				if from > 0 {
+					marker = all[from-1]
+				}
+				ents, next, more, err := s.ListUserBuckets(ctx, alice, marker, maxEntries)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(names(ents)).To(Equal(all[from : from+maxEntries]))
+				Expect(more).To(Equal(follows))
+				if follows {
+					Expect(next).To(Equal(all[from+maxEntries-1]))
+				} else {
+					Expect(next).To(BeEmpty())
+				}
+			},
+			Entry("a page that ends in the middle of the list", 0, 1200, true),
+			Entry("a page in the middle of the list", 100, 1100, true),
+			Entry("a page that ends one entry before the list does", 0, 1299, true),
+			Entry("a page that ends exactly at the list's end", 0, 1300, false),
+			Entry("a page from the middle that ends exactly at the list's end", 200, 1100, false),
+		)
+
+		It("fills a page past entries the class cannot decode", func(ctx SpecContext) {
+			seedEntries(map[string][]byte{"a": entryOf("a"), "b": {1}, "c": entryOf("c"), "d": {1}, "e": entryOf("e")})
+			ents, next, more, err := s.ListUserBuckets(ctx, alice, "", 2)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(names(ents)).To(Equal([]string{"a", "c"}))
+			Expect(more).To(BeTrue())
+			ents, _, more, err = s.ListUserBuckets(ctx, alice, next, 1)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(names(ents)).To(Equal([]string{"e"}))
+			Expect(more).To(BeFalse())
+		})
+
 		It("skips an entry the class cannot decode, as list_buckets does", func(ctx SpecContext) {
 			seedEntries(map[string][]byte{"a": entryOf("a"), "b": {1}, "c": entryOf("c")})
 			ents, _, more, err := s.ListUserBuckets(ctx, alice, "", 10)

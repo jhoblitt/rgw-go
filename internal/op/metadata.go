@@ -32,15 +32,18 @@ type PutMetadataOptions struct {
 	IfVersion *meta.ObjVersion
 }
 
-//counterfeiter:generate . MetadataStore
-
 // MetadataStore is the admin API's metadata sections, which Sections names.
 type MetadataStore interface {
-	// Sections names the sections the store serves, in any order.
+	// Sections names the sections the store serves, sorted, each once.
 	Sections() []string
 	Get(ctx context.Context, section, key string) (MetadataEntry, error)
 	Put(ctx context.Context, section, key string, e MetadataEntry, opts PutMetadataOptions) error
 	Remove(ctx context.Context, section, key string) error
+	// List pages the keys of section from marker, maxEntries keys. A page
+	// holds fewer only when the section has ended, so more comes only with a
+	// full page. It says that the listing can go on past next, where no key
+	// need follow; a List of maxEntries 0 from there lists nothing, and its
+	// more says whether one does.
 	List(ctx context.Context, section, marker string, maxEntries int) (keys []string, next string, more bool, err error)
 }
 

@@ -13,8 +13,6 @@ type Stats struct {
 	NumObjects  uint64
 }
 
-//counterfeiter:generate . StatsStore
-
 // StatsStore serves bucket and user statistics with radosgw's cache TTLs and
 // enforces quotas from them.
 type StatsStore interface {

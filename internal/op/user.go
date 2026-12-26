@@ -100,9 +100,10 @@ type UserStore interface {
 	// index names or a stored user whose record holds the key. No holder is
 	// ErrNoSuchUser.
 	FindKeyHolder(ctx context.Context, id string) (meta.UserID, error)
-	// ListUserBuckets pages the owner's bucket list from marker, at most
-	// maxEntries entries, which must not be negative. When the page has
-	// entries, more reports whether entries remain past next. A maxEntries
+	// ListUserBuckets pages the owner's bucket list from marker, maxEntries
+	// entries, which must not be negative. A page holds fewer only when the
+	// list has ended, so more, which reports whether entries remain past
+	// next, comes only with a full page. A maxEntries
 	// of 0 lists nothing, and more need not report what remains: radosgw's
 	// listing then ends with an empty next marker
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L2604 at v19.2.6,

@@ -29,13 +29,6 @@ import (
 // which set_req_state_err finds no row for and answers UnknownError.
 var errTopLevel = &Error{Code: "UnknownError", Status: 500, Errno: int(syscall.ENOTSUP)}
 
-// metadataSections are the sections store serves, in std::set order and each
-// once, which the top-level listing lists as RGWMetadataTopHandler lists the
-// registered handlers.
-func metadataSections(store MetadataStore) []string {
-	return slices.Compact(slices.Sorted(slices.Values(store.Sections())))
-}
-
 // SyncType is RGWMDLogSyncType as update-type names it
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_metadata.cc#L221-L232):
 // APPLY_ALWAYS, APPLY_UPDATES and APPLY_NEWER.
@@ -124,31 +117,30 @@ func (o *ListMetadata) VerifyPermission(_ context.Context, r *Request) error {
 	return CheckCaps(r, "metadata", meta.CapRead)
 }
 
-// Execute lists while the lister reports more and the request has room,
-// the room measured before each call: max-entries less what is listed, or
-// a page of 1000 without it, so a listing without max-entries lists the
-// whole section.
+// Execute lists one page of max-entries, and when the lister reports more
+// asks it for none, which tells whether a key follows. Without max-entries it
+// lists the whole section, a page of 1000 at a time.
 func (o *ListMetadata) Execute(ctx context.Context, r *Request) error {
 	list := r.Env.Metadata.List
 	if o.Section == "" {
-		list = listSections(metadataSections(r.Env.Metadata))
+		list = listSections(r.Env.Metadata.Sections())
 	}
 	marker := ""
 	if b, ok := fromBase64(o.Marker); ok {
 		marker = string(b)
 	}
 	o.Keys = nil
+	left := metadataListMax
+	if o.Extended {
+		left = int(min(o.MaxEntries, maxListInt)) //nolint:gosec // bounded here
+	}
 	for {
 		// A listing without max-entries pages through the whole section,
 		// which a client that went away should not keep running.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		left := uint64(metadataListMax)
-		if o.Extended {
-			left = o.MaxEntries - min(uint64(len(o.Keys)), o.MaxEntries)
-		}
-		keys, next, more, err := list(ctx, o.Section, marker, int(min(left, uint64(maxListInt)))) //nolint:gosec // bounded above
+		keys, next, more, err := list(ctx, o.Section, marker, left)
 		if err != nil {
 			return err
 		}
@@ -157,6 +149,9 @@ func (o *ListMetadata) Execute(ctx context.Context, r *Request) error {
 		marker = next
 		if !more || left == 0 {
 			break
+		}
+		if o.Extended {
+			left = 0
 		}
 	}
 	o.Count = uint64(len(o.Keys))

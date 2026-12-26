@@ -19,8 +19,6 @@ type AccountRecord struct {
 // PutAccountOptions is store_account's exclusive flag.
 type PutAccountOptions struct{ Exclusive bool }
 
-//counterfeiter:generate . AccountStore
-
 // AccountStore is the account reads, the admin API's writes and indexes
 // (driver/rados/account.cc), and the AccountName authz.AccountLookup needs.
 type AccountStore interface {

@@ -42,6 +42,9 @@ func OpsHoldingParsesForTest() []string { return slices.Sorted(maps.Keys(parsesI
 // it more than one action.
 var DeleteMarkerVersionForTest = deleteMarkerVersion
 
+// NamesReadForTest is namesRead.
+var NamesReadForTest = namesRead
+
 // StoreErrForTest is storeErr, the mask over a user store's errors.
 var StoreErrForTest = storeErr
 
