@@ -570,6 +570,9 @@ its checks against the source at a named tag.
 | [radosgw holds about 8 KiB of librados memory for each metadata header a PUT sends](#radosgw-holds-about-8-kib-of-librados-memory-for-each-metadata-header-a-put-sends) | [#83815](https://tracker.ceph.com/issues/83815), [#83816](https://tracker.ceph.com/issues/83816) | [ceph/ceph#74621](https://github.com/ceph/ceph/pull/74621), [ceph/ceph#74622](https://github.com/ceph/ceph/pull/74622) | ✓ |
 | [librados's op budget wraps negative for a read of 2 GiB, which aborts a Squid client and leaks a Tentacle client's throttle](#libradoss-op-budget-wraps-negative-for-a-read-of-2-gib-which-aborts-a-squid-client-and-leaks-a-tentacle-clients-throttle) | [#50031](https://tracker.ceph.com/issues/50031) | none; [ceph/ceph#24984](https://github.com/ceph/ceph/pull/24984) closed unmerged |  |
 | [radosgw answers no SHA512 checksum to a write and names it outside AWS's names](#radosgw-answers-no-sha512-checksum-to-a-write-and-names-it-outside-awss-names) | pending | [ceph/ceph#71484](https://github.com/ceph/ceph/pull/71484) |  |
+| [radosgw's UploadPartCopy ignores every source condition](#radosgws-uploadpartcopy-ignores-every-source-condition) | [#83781](https://tracker.ceph.com/issues/83781) (If-Match) | [ceph/ceph#74588](https://github.com/ceph/ceph/pull/74588) (If-Match) | ✓ |
+| [radosgw's CopyObject answers 304 where a source condition fails](#radosgws-copyobject-answers-304-where-a-source-condition-fails) | [#40808](https://tracker.ceph.com/issues/40808), [#82230](https://tracker.ceph.com/issues/82230) | [ceph/ceph#73201](https://github.com/ceph/ceph/pull/73201) |  |
+| [radosgw sends a chunked body with CopyObject's 304](#radosgw-sends-a-chunked-body-with-copyobjects-304) | none | [ceph/ceph#73201](https://github.com/ceph/ceph/pull/73201) (all but `copy-if-newer`) | ✓ |
 | [radosgw's UploadPartCopy answers the copied part's checksum in headers, not in CopyPartResult](#radosgws-uploadpartcopy-answers-the-copied-parts-checksum-in-headers-not-in-copypartresult) | pending | pending | ✓ |
 | [radosgw's CreateMultipartUpload answers no x-amz-checksum-type](#radosgws-createmultipartupload-answers-no-x-amz-checksum-type) | pending | pending | ✓ |
 | [radosgw's permission override lets an admin's DeleteObject bypass GOVERNANCE retention without s3:BypassGovernanceRetention](#radosgws-permission-override-lets-an-admins-deleteobject-bypass-governance-retention-without-s3bypassgovernanceretention) | pending | pending | ✓ |
@@ -15870,9 +15873,8 @@ Every new entry adds its row to this table, in document order.
 - **Kind:** defect, unfixed at v19.2.6 and v20.2.4: a GET or HEAD answers
   RFC 9110's `*` and entity-tag lists wrongly, and takes a condition that
   only begins with the object's ETag for one naming it. Upstream reported
-  the prefix comparison first (#80924); the literal `*` is fixed on main
-  only (checked at 8aa24c51928, 2026-10-30). Reproduced on Squid 19.2.6;
-  derived from the source on Tentacle.
+  the prefix comparison first (#80924); the literal `*` is fixed in v21.0.0.
+  Reproduced on Squid 19.2.6; derived from the source on Tentacle.
 - **Evidence:** paths are under `src/rgw/`; a pair of line numbers is
   v19.2.6's then v20.2.4's.
   - The GET handler reads If-Match and If-None-Match raw
@@ -15911,14 +15913,14 @@ Every new entry adds its row to this table, in document order.
   object is refused, one that sends If-None-Match: `*` is served the object,
   a list of ETags is judged by its first, and any condition that begins
   with the current ETag counts as naming it.
-- **Releases:** v19.2.6 and v20.2.4.
-- **rgw-go:** reproduces it, so that a client gets the same answer from
-  either gateway: `(*GetObject).checkConditions`
-  (`internal/op/getobject.go`) unquotes with `Unquote`
-  (`internal/op/readconds.go`), as `rgw_string_unquote` does, and compares
-  by prefix; `make read-gate` compares both gateways' answers to each of
-  these conditions. Plan task WP-62 takes `*` as ceph/ceph#64428 does,
-  on both releases.
+- **Releases:** v19.2.6 and v20.2.4; v19.2.7 has the same code.
+- **rgw-go:** takes `*` as ceph/ceph#64428 does, on both releases, for GET, HEAD
+  and a copy's source conditions, where a failed one is 412 and not that change's
+  304 (`checkETags`, `internal/op/readconds.go`;
+  `docs/differences.md`, "`*` in If-Match and If-None-Match matches any object
+  that exists"). It reproduces the prefix comparison and the list judged by its
+  first member, so that a client gets the same answer from either gateway;
+  `make read-gate` compares both gateways' answers to each of these conditions.
 - **Upstream:** [#80924](https://tracker.ceph.com/issues/80924) (Fix Under
   Review), filed on 2026-09-27, reports the prefix comparison in both of
   its paths: the write path's `check_preconditions`, under "Squid's PUT
@@ -15929,10 +15931,10 @@ Every new entry adds its row to this table, in document order.
   on main at 8aa24c51928). Its fix,
   [ceph/ceph#72117](https://github.com/ceph/ceph/pull/72117) (open),
   compares whole entity tags, as a list, in both, so for GET, HEAD and a
-  copy's source too. The literal `*` was fixed separately, on main only,
-  by [ceph/ceph#64428](https://github.com/ceph/ceph/pull/64428) (merged
-  2025-09-17, not backported), which tests for `*` before the comparison
-  and keeps the prefix: on main at 8aa24c51928 `Read::prepare` takes `*`
+  copy's source too. The literal `*` was fixed separately, by
+  [ceph/ceph#64428](https://github.com/ceph/ceph/pull/64428) (merged
+  2025-09-17, first tagged in v21.0.0, not backported), which tests for `*`
+  before the comparison and keeps the prefix: on main at 8aa24c51928 `Read::prepare` takes `*`
   ([rgw_rados.cc:8535](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/driver/rados/rgw_rados.cc#L8535)
   and [rgw_rados.cc:8547](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/driver/rados/rgw_rados.cc#L8547))
   and still compares by prefix
@@ -37219,6 +37221,121 @@ Every new entry adds its row to this table, in document order.
   by phase 2 task WP-7, 2026-10-28, which traced the write responses.
   Phase 2 task WP-13 added rgw-go's read names, 2026-11-10. Derived from
   the source, not reproduced.
+
+## radosgw's UploadPartCopy ignores every source condition
+
+- **Kind:** defect, S3-correctness, unfixed on main at 8274733cec9. Reproduced on
+  v19.2.7 and v20.2.4.
+- **Evidence:** paths are under `src/rgw/`.
+  - Only CopyObject's `RGWCopyObj_ObjStore_S3::get_params` reads the four
+    `x-amz-copy-source-if-*` headers
+    ([rgw_rest_s3.cc:3541-3544](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3541-L3544),
+    [rgw_rest_s3.cc:3791-3794](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3791-L3794)).
+  - UploadPartCopy is `RGWPutObj`, whose `get_data` prepares its read of the
+    source without a condition
+    ([rgw_op.cc:4034-4041](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4034-L4041),
+    [rgw_op.cc:4243-4250](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4243-L4250)).
+  - Main at 8274733cec9 is the same
+    ([rgw_rest_s3.cc:4103-4106](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_rest_s3.cc#L4103-L4106),
+    [rgw_op.cc:4751-4758](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_op.cc#L4751-L4758)).
+  - The radosgw of v19.2.7 and of v20.2.4 copied a part whichever of the four
+    conditions failed, where its CopyObject answered 412 to a failed If-Match and
+    If-Unmodified-Since, and 304 to a failed If-None-Match and If-Modified-Since
+    (`internal/driver/partrange_radosgw_test.go`).
+- **Impact:** a client that copies a part only if the source still is the version
+  it knows gets the part from whatever the source holds, and 200. Amazon S3
+  answers 412 to a failed If-Match, If-None-Match and If-Unmodified-Since.
+- **Releases:** v19.2.7, v20.2.4 and main at 8274733cec9.
+- **rgw-go:** checks all four before it copies (`internal/op/uploadpart.go`;
+  `docs/differences.md`, "UploadPartCopy checks the copy-source conditions").
+- **Upstream:** [#83781](https://tracker.ceph.com/issues/83781) (New), ours, on a part assembled from two versions, says
+  that `x-amz-copy-source-if-match` is not read on this path;
+  [ceph/ceph#74588](https://github.com/ceph/ceph/pull/74588) (open), for that issue,
+  passes that header to the read and names no other. No issue or
+  pull request was found for the other three. Searched the tracker on 2026-12-26
+  for `copy-source-if`, `x-amz-copy-source-if-match` and `UploadPartCopy`, and the
+  pull requests for `copy-source-if` and `UploadPartCopy`.
+- **Found:** phase 2 task WP-62, 2026-12-26, in review. The conditions unread were
+  known since phase 1 (`docs/differences.md`), without an entry here.
+
+## radosgw's CopyObject answers 304 where a source condition fails
+
+- **Kind:** defect, S3-correctness, unfixed on main at 8274733cec9. Reported
+  upstream before we met it. Reproduced on v19.2.7 and v20.2.4; main is read from
+  the source.
+- **Evidence:** paths are under `src/rgw/`.
+  - CopyObject hands its source conditions to the read that a GET uses
+    ([rgw_rados.cc:4774-4783](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L4774-L4783),
+    [rgw_rados.cc:4996-5005](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L4996-L5005)),
+    and that read fails If-Modified-Since and If-None-Match with
+    `ERR_NOT_MODIFIED`
+    ([rgw_rados.cc:7143-7145](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7143-L7145) and
+    [rgw_rados.cc:7169-7174](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7169-L7174),
+    [rgw_rados.cc:7805-7807](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7805-L7807) and
+    [rgw_rados.cc:7832-7837](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7832-L7837)).
+  - Main at 8274733cec9 is the same, and fails `If-None-Match: *` so too
+    ([rgw_rados.cc:8660-8662](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/driver/rados/rgw_rados.cc#L8660-L8662),
+    [rgw_rados.cc:8691-8701](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/driver/rados/rgw_rados.cc#L8691-L8701)).
+  - The radosgw of v19.2.7 and of v20.2.4 answered CopyObject with 304 to an
+    If-None-Match with the source's ETag, and to an If-Modified-Since of the
+    source's own date and of one in the future
+    (`internal/driver/partrange_radosgw_test.go`).
+  - RFC 9110 sections 13.1.2 and 13.1.3 give 304 to GET and HEAD alone. Amazon S3
+    answers a copy whose If-None-Match names the ETag or is `*` with 412
+    PreconditionFailed, and copies where the If-Modified-Since is in the future
+    ([aws-emulator-evaluation-suite](https://github.com/aws/aws-emulator-evaluation-suite/tree/f50b34c641b6bf6672ece25e44e6ac269475d276),
+    recordings in `wire/s3/` and `behavioral/s3/`).
+- **Impact:** a client that waits for 412 does not learn from the status that its
+  condition refused the copy, and an SDK may take 304 for a cache's answer.
+- **Releases:** v19.2.7, v20.2.4 and main at 8274733cec9.
+- **rgw-go:** answers 304 for an ETag and a date, as radosgw does until plan task F100, and 412 for
+  `If-None-Match: *`, as Amazon S3 does (`docs/differences.md`, "A copy's other
+  failed source conditions answer 304, as radosgw and unlike Amazon S3" and "A
+  copy whose If-None-Match is a failed `*` answers 412").
+- **Upstream:** [#40808](https://tracker.ceph.com/issues/40808) (Fix Under Review), of 2019, says that
+  CopyObject with "non-ETag values" in the If-Match and If-None-Match headers of the
+  source "does not return 412"; its pull request
+  [ceph/ceph#30866](https://github.com/ceph/ceph/pull/30866) was closed unmerged, and a note
+  of 2026-10-28 calls the issue a duplicate of
+  [#82230](https://tracker.ceph.com/issues/82230) (Fix Under Review). That one reports
+  304 on main at 5ab2b0ddb70 for the ETag, `*` and a date of 2100; its fix,
+  [ceph/ceph#73201](https://github.com/ceph/ceph/pull/73201) (open), has CopyObject answer 412
+  in place of every such 304 but that of a system request with `copy-if-newer`.
+- **Found:** phase 2 task WP-62, 2026-12-26, from [#40808](https://tracker.ceph.com/issues/40808), in review.
+
+## radosgw sends a chunked body with CopyObject's 304
+
+- **Kind:** defect, HTTP framing, unfixed on main at 8274733cec9. Reproduced on
+  v19.2.7 and v20.2.4.
+- **Evidence:** paths are under `src/rgw/`.
+  - `RGWCopyObj_ObjStore_S3::send_partial_response` answers every status with a
+    chunked body
+    ([rgw_rest_s3.cc:3596-3618](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3596-L3618),
+    [rgw_rest_s3.cc:3846-3871](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3846-L3871)).
+    `end_header` replaces that body with an error document only where the status is
+    an error, and `rgw_err::is_err` takes 304 for none
+    ([rgw_rest.cc:620-628](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L620-L628),
+    [rgw_rest.cc:625-633](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L625-L633)).
+  - Main at 8274733cec9 is the same
+    ([rgw_rest_s3.cc:4196-4221](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_rest_s3.cc#L4196-L4221),
+    [rgw_rest.cc:581-589](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/rgw_rest.cc#L581-L589)).
+  - A CopyObject whose `x-amz-copy-source-if-none-match` names the source's ETag was
+    answered, on both releases, `304 Not Modified` with `Transfer-Encoding: chunked`
+    and `Connection: Keep-Alive`, then a chunk of 38 bytes that holds the XML
+    declaration, and the last chunk. RFC 9110 section 15.4.5 and RFC 9112 section
+    6.3 end a 304 at its headers.
+- **Impact:** a client that keeps the connection reads the chunk as the start of its
+  next answer. Go's net/http failed the next request on it.
+- **Releases:** v19.2.7, v20.2.4 and main at 8274733cec9.
+- **rgw-go:** unaffected: its 304 ends at its headers.
+- **Upstream:** not reported.
+  [ceph/ceph#73201](https://github.com/ceph/ceph/pull/73201) (open), which does not
+  name this, has CopyObject answer 412 in place of 304 but for a system request with
+  `copy-if-newer`, and a 412 has its error document. Searched the tracker on
+  2026-12-26 for `CopyObject 304 body`, `304 chunked`, `Not Modified chunked` and
+  `304 Transfer-Encoding`, and the pull requests for `304 body` and
+  `send_partial_response`.
+- **Found:** phase 2 task WP-62, 2026-12-26, by a spec whose next request failed.
 
 ## radosgw's UploadPartCopy answers the copied part's checksum in headers, not in CopyPartResult
 

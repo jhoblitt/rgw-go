@@ -649,6 +649,20 @@ var _ = Describe("get_obj", cephtest.CheckCluster, func() {
 			Expect(rec.Body.Len()).To(BeZero())
 		}
 	})
+	It("takes * for any object that exists, whatever its quotes, for GET and HEAD", func() {
+		for _, method := range []string{"GET", "HEAD"} {
+			for _, star := range []string{"*", `"*"`} {
+				Expect(do(method, "/plain/small", map[string]string{"If-Match": star}).Code).To(Equal(200), "%s If-Match: %s", method, star)
+				rec := do(method, "/plain/small", map[string]string{"If-None-Match": star})
+				Expect(rec.Code).To(Equal(304), "%s If-None-Match: %s", method, star)
+				Expect(rec.Body.Len()).To(BeZero())
+				Expect(exactHeader(rec.Header(), "ETag")).To(HavePrefix(`"`))
+				Expect(do(method, "/plain/small", map[string]string{"If-Match": star, "If-None-Match": star}).Code).To(Equal(304))
+				Expect(do(method, "/plain/nope", map[string]string{"If-Match": star}).Code).To(Equal(404))
+				Expect(do(method, "/plain/nope", map[string]string{"If-None-Match": star}).Code).To(Equal(404))
+			}
+		}
+	})
 
 	Describe("on Tentacle, a restored object", cephtest.On(denc.Tentacle), func() {
 		expiry := func(t time.Time) []byte {

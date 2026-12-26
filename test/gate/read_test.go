@@ -368,12 +368,10 @@ var _ = Describe("object reads through rgw-go against radosgw", Label("integrati
 		for _, h := range []map[string]string{
 			{"If-Match": etag},
 			{"If-Match": `"ABCORZ"`},
-			{"If-Match": "*"},
 			{"If-Match": prefixed},
 			{"If-Match": listed},
 			{"If-None-Match": etag},
 			{"If-None-Match": `"ABCORZ"`},
-			{"If-None-Match": "*"},
 			{"If-None-Match": prefixed},
 			{"If-None-Match": listed},
 			{"If-Modified-Since": lm},
@@ -387,6 +385,15 @@ var _ = Describe("object reads through rgw-go against radosgw", Label("integrati
 		} {
 			oracle := compare(ctx, http.MethodGet, "/plain/small.bin", h)
 			note("GET /plain/small.bin %v: radosgw answers %d", h, oracle.status)
+		}
+		// docs/differences.md, "* in If-Match and If-None-Match matches any
+		// object that exists": rgw-go answers * as the release's radosgw
+		// answers the ETag itself.
+		for _, name := range []string{"If-Match", "If-None-Match"} {
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				want := raw.do(ctx, rgw, method, "/plain/small.bin", map[string]string{name: etag})
+				compareWith(ctx, method, "/plain/small.bin", map[string]string{name: "*"}, func(r *response) { *r = want })
+			}
 		}
 	})
 

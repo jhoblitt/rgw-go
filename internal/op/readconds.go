@@ -1,6 +1,7 @@
 package op
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -168,10 +169,10 @@ func parseReadConds(ifModifiedSince, ifUnmodifiedSince, ifMatch, ifNoneMatch *st
 
 // check is Read::prepare's comparisons on st: the dates against its mtime in
 // whole seconds, If-None-Match turning If-Modified-Since off and If-Match
-// turning If-Unmodified-Since off; then an unquoted If-Match must start with
-// the stored ETag and an If-None-Match must not, "*" being no wildcard. A
-// state without the ETag attr fails get_attr with -ENODATA, which the S3
-// error table lacks.
+// turning If-Unmodified-Since off; then the ETag (checkETags). A failed "*" in
+// If-None-Match is S3's 412 and not main's 304, which every other failure of
+// If-None-Match and If-Modified-Since still is (docs/differences.md, "A copy
+// whose If-None-Match is a failed `*` answers 412").
 func (c readConds) check(st *ObjectState) error {
 	mtime := st.Mtime.Unix()
 	if c.since != nil && c.ifNoneMatch == nil && c.since.Unix() >= mtime {
@@ -180,18 +181,46 @@ func (c readConds) check(st *ObjectState) error {
 	if c.unmodSince != nil && c.ifMatch == nil && c.unmodSince.Unix() < mtime {
 		return ErrPreconditionFailed
 	}
-	if c.ifMatch == nil && c.ifNoneMatch == nil {
-		return nil
-	}
-	etag, ok := st.Attrs[meta.AttrETag]
-	if !ok {
-		return fmt.Errorf("%w: %s has no etag to compare", ErrUnknown, st.Key.Name)
-	}
-	if c.ifMatch != nil && !strings.HasPrefix(Unquote(*c.ifMatch), string(etag)) {
+	err := checkETags(st, c.ifMatch, c.ifNoneMatch)
+	if errors.Is(err, ErrNotModified) && Unquote(*c.ifNoneMatch) == "*" {
 		return ErrPreconditionFailed
 	}
-	if c.ifNoneMatch != nil && strings.HasPrefix(Unquote(*c.ifNoneMatch), string(etag)) {
-		return ErrNotModified
+	return err
+}
+
+// checkETags is Read::prepare's comparisons of If-Match and then
+// If-None-Match, nil where absent, with st, an object that exists, as main
+// makes them
+// (https://github.com/ceph/ceph/blob/beba28f2f4da12bd572325d80469709037009d98/src/rgw/driver/rados/rgw_rados.cc#L7737-L7770).
+// Without its quotes, "*" matches st whatever its ETag; any other value matches
+// when it starts with the ETag. An object without the attr matches "*" too,
+// where main's get_attr fails first, and fails any other value as there, with
+// -ENODATA, which the S3 error table lacks.
+func checkETags(st *ObjectState, ifMatch, ifNoneMatch *string) error {
+	matches := func(cond string) (bool, error) {
+		cond = Unquote(cond)
+		if cond == "*" {
+			return true, nil
+		}
+		etag, ok := st.Attrs[meta.AttrETag]
+		if !ok {
+			return false, fmt.Errorf("%w: %s has no etag to compare", ErrUnknown, st.Key.Name)
+		}
+		return strings.HasPrefix(cond, string(etag)), nil
+	}
+	if ifMatch != nil {
+		if ok, err := matches(*ifMatch); err != nil {
+			return err
+		} else if !ok {
+			return ErrPreconditionFailed
+		}
+	}
+	if ifNoneMatch != nil {
+		if ok, err := matches(*ifNoneMatch); err != nil {
+			return err
+		} else if ok {
+			return ErrNotModified
+		}
 	}
 	return nil
 }

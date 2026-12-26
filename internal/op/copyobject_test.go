@@ -446,6 +446,15 @@ var _ = Describe("CopyObject", cephtest.CheckCluster, func() {
 		Entry("If-Match naming another ETag", func(o *op.CopyObject) { o.IfMatch = new(md5Hex([]byte("other"))) }, op.ErrPreconditionFailed),
 		Entry("If-Match naming the ETag, quoted", func(o *op.CopyObject) { o.IfMatch = new(`"` + md5Hex([]byte("hello")) + `"`) }, nil),
 		Entry("If-None-Match naming the ETag", func(o *op.CopyObject) { o.IfNoneMatch = new(md5Hex([]byte("hello"))) }, op.ErrNotModified),
+		Entry("If-Match star", func(o *op.CopyObject) { o.IfMatch = new("*") }, nil),
+		Entry("If-None-Match star, quoted", func(o *op.CopyObject) { o.IfNoneMatch = new(`"*"`) }, op.ErrPreconditionFailed),
+		Entry("both star", func(o *op.CopyObject) { o.IfMatch, o.IfNoneMatch = new("*"), new("*") }, op.ErrPreconditionFailed),
+		Entry("If-None-Match star with an If-Modified-Since it turns off", func(o *op.CopyObject) {
+			o.IfModifiedSince, o.IfNoneMatch = new("Sun, 27 Sep 2026 01:02:03 GMT"), new("*")
+		}, op.ErrPreconditionFailed),
+		Entry("If-Match star, which turns If-Unmodified-Since off", func(o *op.CopyObject) {
+			o.IfUnmodifiedSince, o.IfMatch = new("Sun, 27 Sep 2026 01:02:02 GMT"), new("*")
+		}, nil),
 		Entry("If-Modified-Since the mtime's second", func(o *op.CopyObject) { o.IfModifiedSince = new("Sun, 27 Sep 2026 01:02:03 GMT") }, op.ErrNotModified),
 		Entry("If-Modified-Since the second before", func(o *op.CopyObject) { o.IfModifiedSince = new("Sun, 27 Sep 2026 01:02:02 GMT") }, nil),
 		Entry("If-Modified-Since with If-None-Match, which turns it off", func(o *op.CopyObject) {
