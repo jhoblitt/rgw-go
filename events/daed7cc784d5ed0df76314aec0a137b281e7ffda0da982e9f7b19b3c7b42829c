@@ -1,0 +1,1 @@
+{"v":5,"task":"V82","kind":"prioritized","actor":"phase2-controller","reason":"by the rule: nothing lost; a retriable 503 where radosgw deletes at once","parent":"39692d8798de8bc275c207b24e74223678d754a0","priority":30}
