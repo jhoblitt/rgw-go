@@ -1,0 +1,1 @@
+{"v":4,"task":"C21","kind":"conflicted","actor":"phase2-controller","reason":"both change olh.go and olh_index.go (docs/superpowers/plans/2026-10-13-phase-2/C-lifecycle.md:1549)","parent":"cd9504c9a8e4274a87dc81ffb4c81d34e72f7e45","conflicts":["V57"]}
