@@ -1407,6 +1407,50 @@ var _ = Describe("MetadataStore", cephtest.CheckCluster, func() {
 		})
 	})
 
+	// The pool holds ten objects that are no user for each that is, so nearly
+	// every raw read of n objects is short of n users.
+	DescribeTable("fills a page of users while a user follows, whatever else the pool holds, and tells truthfully whether one does",
+		func(ctx SpecContext, n int) {
+			want := []string{"alice", "bob"}
+			for i := range 6 {
+				want = append(want, fmt.Sprintf("u%d", i))
+				c.Put(rookMetaPool, "users.uid", want[len(want)-1], nil)
+			}
+			for i := range 80 {
+				c.Put(rookMetaPool, "users.uid", fmt.Sprintf("x%02d.buckets", i), nil)
+			}
+			var all []string
+			marker, ended := "", false
+			for page := 0; !ended; page++ {
+				Expect(page).To(BeNumerically("<=", len(want)), "the listing ends")
+				keys, next, more, err := s.List(ctx, "user", marker, n)
+				Expect(err).NotTo(HaveOccurred())
+				all = append(all, keys...)
+				if len(all) < len(want) {
+					Expect(keys).To(HaveLen(n), "page %d", page)
+					Expect(more).To(BeTrue(), "page %d", page)
+				}
+				follows := false
+				if more {
+					// What follows the page may hold no user, which a listing of none tells.
+					var none []string
+					none, _, follows, err = s.List(ctx, "user", next, 0)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(none).To(BeEmpty())
+				}
+				Expect(follows).To(Equal(len(all) < len(want)), "page %d", page)
+				marker, ended = next, !follows
+			}
+			Expect(all).To(ConsistOf(want))
+		},
+		Entry("one a page", 1),
+		Entry("three a page", 3),
+		Entry("four a page, the second ending exactly at the last user", 4),
+		Entry("seven a page, one user left over", 7),
+		Entry("every user in one page", 8),
+		Entry("more a page than there are users", 9),
+	)
+
 	It("pages listings with the seam's tokens and rejects a foreign marker", func(ctx SpecContext) {
 		for i := range 5 {
 			putUser(ctx, meta.UserID{ID: fmt.Sprintf("u%d", i)})
