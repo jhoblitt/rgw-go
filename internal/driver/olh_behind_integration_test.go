@@ -708,6 +708,12 @@ var _ = Describe("a write to a key whose OLH entry was lost and a radosgw wrote 
 				GinkgoHelper()
 				Expect(b.s.DropOLHPendingForTest(ctx, b.rec, meta.ObjKey{Name: "k"})).To(Succeed())
 			}
+			unrecord := func(ctx context.Context, id string) {
+				GinkgoHelper()
+				w := radosclient.NewWriteOp()
+				w.RmXattr(meta.AttrPrefix + "mp_completion_tag")
+				b.edit(ctx, b.extra, metaOID(b.rec, "k", id), w)
+			}
 			stopped := func(ctx context.Context) {
 				GinkgoHelper()
 				id, complete := b.upload(ctx, "k")
@@ -716,9 +722,7 @@ var _ = Describe("a write to a key whose OLH entry was lost and a radosgw wrote 
 				stop.Disarm()
 				expire(ctx)
 				if !recorded {
-					w := radosclient.NewWriteOp()
-					w.RmXattr(meta.AttrPrefix + "mp_completion_tag")
-					b.edit(ctx, b.extra, metaOID(b.rec, "k", id), w)
+					unrecord(ctx, id)
 				}
 				retry = func(context.Context) error { return complete("~~~") }
 			}
@@ -727,6 +731,19 @@ var _ = Describe("a write to a key whose OLH entry was lost and a radosgw wrote 
 				_, err := b.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(behindBucket), Key: aws.String("k"), VersionId: aws.String(instance)})
 				Expect(err).NotTo(HaveOccurred())
 			}
+			It("shows its version where the completion's replay is still to come", func(ctx SpecContext) {
+				b.behindHead(ctx, "k", deep)
+				expire(ctx)
+				id, complete := b.upload(ctx, "k")
+				b.tap.On(cephtap.Writes, cephtap.Calls("bucket_link_olh")).Skip(1).Refuse(cephtap.EIO)
+				Expect(complete("~~")).NotTo(Succeed())
+				if !recorded {
+					unrecord(ctx, id)
+				}
+				Expect(complete("~~~")).To(Succeed())
+				Expect(b.current(ctx, "k")).To(HaveEach("~~"))
+			})
+
 			// unchanged has the retry succeed, link nothing and leave the key
 			// reading as want.
 			unchanged := func(ctx context.Context, want string) {

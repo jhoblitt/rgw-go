@@ -300,7 +300,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", cephtest.CheckCluster, f
 		Expect(err).NotTo(HaveOccurred(), "check_previously_completed reads the key's current version (rgw_op.cc:6438-6445 at v19.2.7)")
 		Expect(again.Mtime).To(BeTemporally("==", first.Mtime))
 		again.Mtime = first.Mtime // the same instant, in another zone
-		Expect(again).To(Equal(&op.PutResult{ETag: first.ETag, Size: first.Size, Mtime: first.Mtime, Epoch: first.Epoch, Version: "c1", OrigSize: first.Size}))
+		Expect(again).To(Equal(&op.PutResult{ETag: first.ETag, Size: first.Size, Mtime: first.Mtime, Epoch: head("c1").Version, Version: "c1", OrigSize: first.Size}))
 		Expect(head("c2")).To(BeNil())
 	})
 
@@ -726,7 +726,8 @@ var _ = Describe("a versioned CompleteMultipartUpload", cephtest.CheckCluster, f
 		})
 
 		// A delete of the version unlinks it and its replay reads the removal;
-		// the retry's link lands before that replay removes the version. The
+		// the retry, which looked at the key's versions before, links it before that
+		// replay removes the version. The
 		// removal finds the version listed again and keeps it, so the key
 		// does not end naming a version that is gone.
 		It("keeps the version when the retry's link lands after a delete's replay read the delete's removal of it", func(ctx SpecContext) {
@@ -740,6 +741,7 @@ var _ = Describe("a versioned CompleteMultipartUpload", cephtest.CheckCluster, f
 			Expect(listed()).To(Equal([]string{"v1"}), "no link landed")
 
 			linked, resume := make(chan struct{}), make(chan struct{})
+			looked, unlisted := make(chan struct{}), make(chan struct{})
 			release := sync.OnceFunc(func() { close(resume) })
 			DeferCleanup(release)
 			retried := make(chan error, 1)
@@ -750,12 +752,17 @@ var _ = Describe("a versioned CompleteMultipartUpload", cephtest.CheckCluster, f
 				_, rerr := complete(ctx, &u, "c2", etags)
 				retried <- rerr
 			}
+			takesOver := cephtap.Step(func(st *radosclient.SetXattrStep) bool { return st.Name == meta.AttrIDTag })
+			c.On(cephtap.Writes, takesOver).Before(func(context.Context, cephtap.Op) {
+				close(looked)
+				<-unlisted
+			}).Send()
 			c.On(cephtap.Calls("bucket_unlink_instance")).After(func(_ context.Context, o cephtap.Op) {
 				Expect(o.Err).NotTo(HaveOccurred(), "the delete's unlink")
 				oid := instanceHeadOID(version("c1"))
 				c.BeforeRead(testDataPool, "", oid, func() {
 					c.BeforeRead(testDataPool, "", oid, nil)
-					go retry()
+					close(unlisted)
 					Eventually(linked).WithTimeout(soon).Should(BeClosed(), "the retry's link")
 				})
 			}).Send()
@@ -764,6 +771,8 @@ var _ = Describe("a versioned CompleteMultipartUpload", cephtest.CheckCluster, f
 				close(linked)
 				<-resume
 			}).Send()
+			go retry()
+			Eventually(looked).WithTimeout(soon).Should(BeClosed())
 			res, err := s.DeleteObject(ctx, rec, version("c1"), op.DeleteParams{})
 			Expect(err).NotTo(HaveOccurred(), "the delete, its replay having read its removal before the retry's link")
 			Expect(res).To(Equal(&op.DeleteObjectResult{VersionID: "c1"}))

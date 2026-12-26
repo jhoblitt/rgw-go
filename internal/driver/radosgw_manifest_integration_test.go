@@ -59,7 +59,7 @@ type mixedSite struct {
 	radosgw *awss3.Client
 }
 
-func newMixedSite(ctx context.Context, versioning types.BucketVersioningStatus) *mixedSite {
+func newMixedSite(ctx context.Context, versioning types.BucketVersioningStatus, edits ...func(*cephsite.Config)) *mixedSite {
 	GinkgoHelper()
 	const target = "default-placement"
 	pools := meta.NewZonePlacementInfo()
@@ -67,13 +67,17 @@ func newMixedSite(ctx context.Context, versioning types.BucketVersioningStatus) 
 		meta.StorageClassStandard: {DataPool: &meta.Pool{Name: "standard"}},
 		cold:                      {DataPool: &meta.Pool{Name: "cold"}},
 	}
-	w := &mixedSite{Store: cephsite.New(ctx, cephsite.Config{
+	cfg := cephsite.Config{
 		ZoneGroup: meta.ZoneGroup{IsMaster: true, PlacementTargets: map[string]meta.ZoneGroupPlacementTarget{
 			target: {Name: target, StorageClasses: []string{meta.StorageClassStandard, cold}},
 		}},
 		Params:  meta.ZoneParams{PlacementPools: map[string]meta.ZonePlacementInfo{target: pools}},
 		Options: map[string]string{"rgw_multipart_min_part_size": "1", "rgw_lc_debug_interval": "1", "rgw_lc_max_objs": "1"},
-	})}
+	}
+	for _, edit := range edits {
+		edit(&cfg)
+	}
+	w := &mixedSite{Store: cephsite.New(ctx, cfg)}
 	user := meta.NewUserInfo()
 	user.UserID, user.DisplayName = meta.UserID{ID: "alice"}, "Alice"
 	user.AccessKeys = map[string]meta.AccessKey{"ALICE": {ID: "ALICE", Secret: "secret", Active: true}}
@@ -100,6 +104,12 @@ func serve(s *driver.Store) *awss3.Client {
 // to Ceph go through.
 func (w *mixedSite) tapped(ctx context.Context) (*awss3.Client, *cephtap.Tap) {
 	GinkgoHelper()
+	g, tap, _ := w.tappedStore(ctx)
+	return g, tap
+}
+
+func (w *mixedSite) tappedStore(ctx context.Context) (*awss3.Client, *cephtap.Tap, *driver.Store) {
+	GinkgoHelper()
 	cfg := cephlink.Config()
 	cfg.Args = w.Args()
 	c, err := goceph.Connect(ctx, cfg)
@@ -109,7 +119,7 @@ func (w *mixedSite) tapped(ctx context.Context) (*awss3.Client, *cephtap.Tap) {
 	s, err := driver.Open(ctx, tap, cephconf.NewOptions(c), driver.Options{})
 	Expect(err).NotTo(HaveOccurred())
 	DeferCleanup(s.Close)
-	return serve(s), tap
+	return serve(s), tap, s
 }
 
 func (w *mixedSite) version(ctx context.Context, status types.BucketVersioningStatus) {
