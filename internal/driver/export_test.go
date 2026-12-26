@@ -99,8 +99,8 @@ type ZoneForTest struct {
 type ReadConfigForTest struct{ Chunk, MaxReq, Window uint64 }
 
 // NewStoreForTest builds a Squid Store over cluster that serves zone with
-// cfg, skipping Open's zone resolution and control objects, so a spec can
-// drive the data path over a counterfeiter cluster.
+// cfg, skipping Open's zone resolution and control objects, for a spec that
+// reaches no cluster.
 func NewStoreForTest(cluster radosclient.Cluster, zone ZoneForTest, cfg ReadConfigForTest) *Store {
 	s := &Store{
 		cluster: cluster,
@@ -112,7 +112,6 @@ func NewStoreForTest(cluster radosclient.Cluster, zone ZoneForTest, cfg ReadConf
 		bufs:    newBufLists(math.MaxInt64),
 		quota:   newStatsCaches(options{bucketQuotaCacheSize: 10000, bucketQuotaTTL: 600 * time.Second}, time.Now),
 	}
-	s.heads = unfollowedHeads{s}
 	s.bgAIO = semaphore.NewWeighted(1)
 	return s
 }
@@ -126,10 +125,6 @@ var RetryAfterForTest = retryAfter
 
 // ServedReleaseForTest is servedRelease.
 var ServedReleaseForTest = servedRelease
-
-// SetHeadStaterForTest makes h what s's listings check pending index entries
-// against.
-func SetHeadStaterForTest(s *Store, h HeadStater) { s.heads = h }
 
 // SetLCSleepForTest makes sleep the wait between tries of a lifecycle shard
 // another holder has locked.
@@ -886,7 +881,7 @@ func (s *Store) ReadMetaForTest(ctx context.Context, rec *op.BucketRecord, key m
 	if err != nil {
 		return nil, err
 	}
-	st, err := s.readMeta(ctx, r)
+	st, err := s.readMeta(ctx, rec, r)
 	if err != nil {
 		return nil, err
 	}

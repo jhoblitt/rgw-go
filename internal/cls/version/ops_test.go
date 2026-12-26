@@ -149,6 +149,11 @@ var _ = Describe("requests", func() {
 			_, err := res.Version()
 			Expect(errors.Is(err, denc.ErrShortBuffer)).To(BeTrue(), "%v", err)
 		})
+		It("reports a reply of a format newer than it reads", func() {
+			execStep(r.Steps(), "read").Result.Set([]byte{2, 2, 0, 0, 0, 0}, 0)
+			_, err := res.Version()
+			Expect(err).To(MatchError(denc.ErrIncompatible))
+		})
 		It("reports a read before the op ran", func() {
 			_, err := res.Version()
 			Expect(err).To(MatchError(radosclient.ErrIncomplete))

@@ -28,6 +28,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -751,6 +752,72 @@ var _ = Describe("Complete", cephtest.CheckCluster, func() {
 				Expect(c.Object(testDataPool, "", partHeadOID("k."+up.ID, n))).NotTo(BeNil(), "part %d's data", n)
 			}
 		})
+		// A part registered once the head stands refuses the meta object's
+		// removal, and the read that has to follow fails (docs/differences.md, "A
+		// version reply that does not decode fails the read").
+		DescribeTable("answers 200 and leaves the upload when its meta object cannot be read after a racing part",
+			func(ctx SpecContext, instance string, again bool) {
+				if instance != "" {
+					rec.Info.Flags |= meta.BucketVersioned
+					seedRecordInstance(c, rec)
+				}
+				up, etags := uploadWithParts(ctx, 5<<20, 5<<20)
+				up.WriteTag = "tx-first"
+				complete := func() (*op.PutResult, error) {
+					into := *up
+					into.Key.Instance = instance
+					return s.Complete(ctx, &into, completeParts(etags))
+				}
+				mOID := metaOID(rec, "k", up.ID)
+				ofMeta := c.At(extraPoolName, "", mOID)
+				var failed *cephtap.Arm
+				c.On(ofMeta, cephtap.Calls("obj_remove")).Before(func(ctx context.Context, _ cephtap.Op) {
+					_, err := s.PutPart(ctx, up, 3, bytes.NewReader(bytes.Repeat([]byte("z"), 5<<20)), op.PutParams{Attrs: partAttrs(), Size: 5 << 20})
+					Expect(err).NotTo(HaveOccurred())
+					failed = c.On(ofMeta, cephtap.Reads).Refuse(cephtap.EIO)
+				}).Send()
+				res, err := complete()
+				Expect(err).NotTo(HaveOccurred(), "the object is stored")
+				Expect(res.ETag).To(Equal(mpETag(etags...)))
+				settle(s)
+				Expect(failed.Hits()).To(Equal(1))
+				listed := func() []op.Upload {
+					GinkgoHelper()
+					l, lerr := s.ListUploads(ctx, rec, op.ListUploadsParams{MaxUploads: 10})
+					Expect(lerr).NotTo(HaveOccurred())
+					return l.Uploads
+				}
+				Expect(listed()).To(HaveLen(1))
+				Expect(c.Object(extraPoolName, "", mOID).Xattrs).To(HaveKeyWithValue("user.rgw.mp_completion_tag", []byte("tx-first\x00")))
+				Expect(allGCEntries(c)).To(BeEmpty())
+				for n := 1; n <= 3; n++ {
+					Expect(c.Object(testDataPool, "", partHeadOID("k."+up.ID, n))).NotTo(BeNil(), "part %d's data", n)
+					_, ok := c.Entry(rookIndexPool, "", shard, partEntry(up, n))
+					Expect(ok).To(Equal(n == 3), "part %d's entry: the refused removal took the object's own", n)
+				}
+
+				if again {
+					Expect(complete()).To(HaveField("ETag", res.ETag))
+				} else {
+					Expect(s.Abort(ctx, up)).To(Succeed())
+				}
+				settle(s)
+				Expect(listed()).To(BeEmpty())
+				Expect(c.Object(extraPoolName, "", mOID)).To(BeNil())
+				for n := 1; n <= 3; n++ {
+					_, ok := c.Entry(rookIndexPool, "", shard, partEntry(up, n))
+					Expect(ok).To(BeFalse(), "part %d", n)
+				}
+				Expect(chainOIDs(allGCEntries(c))).To(ConsistOf(partHeadOID("k."+up.ID, 3), partShadowOID("k."+up.ID, 3, 1)), "the racing part alone")
+				st, err := s.StatObject(ctx, rec, key)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(readBack(ctx, s, st, 0, st.Size)).To(Equal(append(bytes.Repeat([]byte("a"), 5<<20), bytes.Repeat([]byte("b"), 5<<20)...)))
+			},
+			Entry("which an abort ends", "", false),
+			Entry("which the completion sent again ends", "", true),
+			Entry("of a version, which an abort ends", "v1", false),
+			Entry("of a version, which the completion sent again ends", "v1", true),
+		)
 		It("does not rewrite or GC a completed object whose meta object a failed removal left (tracker #80896)", func(ctx SpecContext) {
 			up, etags := uploadWithParts(ctx, 5<<20, 5<<20)
 			up.WriteTag = "tx-first"

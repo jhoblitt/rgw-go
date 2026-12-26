@@ -4325,6 +4325,13 @@ admin purge has removed these heads since 6183983141e (`finishPurge` and `remove
   6. A gateway that dies in the pass leaves the heads it had not reached, as it leaves the index and as a
      purge's does.
   7. The pass costs one index read a shard for a bucket whose index holds no more than a page.
+  8. A head whose read fails once the bucket has gone is read again, a bounded number of times, by both removals. A
+     failure that outlasts them leaves the head, and the log names its pool and object, since no retry finds it.
+
+     Found on 2026-12-25 by the adversarial review of T-12's owner rows for the driver (its F2), and run again with EIO
+     on both releases. A versioned key `k` whose one version a removal cut short left in no listing; `purge-objects`;
+     the second read of `k`'s OLH head, `removeKept`'s, refused with EIO once. The purge answers success, the bucket and
+     its index are gone, and the head stays: 0 bytes and four attrs. The one line it logs names bucket and key.
 - **Seams:** `removeKeptHeads` serves both removals. The purge's also takes what the index names of versions and
   a null version's data; the S3 delete's does not.
 - **Specs,** on a cluster of each release, through `internal/testutil/cephsite` and `cephtap`:
@@ -4340,10 +4347,12 @@ admin purge has removed these heads since 6183983141e (`finishPurge` and `remove
   - more keys than a page, over several shards; a head already gone; one that does not decode;
   - a delete refused after its claim, then a write of the key by either gateway: listed and served;
   - a bucket another name loads: refused, every head left (F54);
-  - the index reads of a bucket without OLH entries: one a shard.
+  - the index reads of a bucket without OLH entries: one a shard;
+  - a read of the head that EIO refuses after the instance went, once and every time, under each removal: nothing
+    left, and the head left with its object in the log.
 
-  Deliberate breaks: the pass before the instance goes; the index dropped before the pass; a pending attr that
-  keeps the head; the guard on the head left out; a head with data removed.
+  Deliberate breaks: a failed read passed over; the pass before the instance goes; the index dropped before the
+  pass; a pending attr that keeps the head; the guard on the head left out; a head with data removed.
 - **s3-tests (PP-19):** none: no S3 request shows the data pool.
 - **Exclusions and registry:** `docs/differences.md`: "An S3 delete of the bucket leaves the empty head in the
   data pool, as radosgw's does" in V42's entry goes, and so does "A bucket delete leaves the OLH head of a key
@@ -5021,6 +5030,61 @@ S3 ListBuckets reads neither max-buckets nor continuation-token").
   main. The registry entry's rgw-go line, which leaves the question open, gets the answer.
 - **PR:** one. **Brief:** about 25 lines.
 
+### Task F95: GetObjectAttributes fails when the head of a part cannot be read
+
+Found on 2026-12-25 by the review of T-12's owner rows for the driver (#966), older than they are, and numbered here
+before that pull request merged (PP-12).
+
+- **Layer:** op. **Cluster:** yes, both releases.
+- **Files:** `listParts`, which `GetObjectAttributes.Execute` calls last (`internal/op/objectread.go`), its specs
+  (`internal/op/objectattrs_stored_test.go`), `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the request path. Adversarial review applies (PP-14).
+- **Why.** `ObjectParts` takes one read of a head for each part it lists. `listParts` logs a read that fails and ends
+  the list there, without an error. Run over HTTP on both releases, on an object of three parts with one read refused
+  by EIO:
+
+  | Refused read | Status | Parts listed | `PartsCount`, `TotalPartsCount` | `IsTruncated` |
+  |---|---|---|---|---|
+  | part 1's head | 200 | none | 3 | false |
+  | part 2's head | 200 | 1 | 3 | false |
+  | part 3's head | 200 | 1 and 2 | 3 | false |
+  | the object's own head | 500 | | | |
+
+  `IsTruncated` false tells the client that it has the whole list. One that reads the parts' sizes or checksums to fetch
+  or to verify the object gets too few, and only the count shows it.
+- **What radosgw does,** by source. v20.2.4: `list_parts` leaves its loop at a part whose state it cannot read, with
+  `truncated` as it was
+  ([rgw_sal_rados.cc:2898-2907](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L2898-L2907)),
+  and `send_response` logs the error it returns and goes on to write the counts and `IsTruncated`
+  ([rgw_rest_s3.cc:4081-4112](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4081-L4112)).
+  v19.2.7 has no GetObjectAttributes, which rgw-go serves on Squid as on Tentacle.
+- **Behaviour:**
+  1. A part's head that cannot be read fails the request with that failure's own answer, 500 for EIO, as the object's
+     own head does. No part of the document is sent.
+  2. Only a part that the page lists is read. A page that `max-parts` or `part-number-marker` keeps from the part
+     answers as today.
+  3. A part whose head is not there is no failed read, and is listed as today.
+  4. A request that does not ask for `ObjectParts` reads no part's head, and one that meets no failure costs the reads
+     it costs today.
+- **Specs,** on a cluster of each release, with `cephtap`'s EIO on the read of a part's head:
+  - the first, the second and the last part of three: 500 each, and no later part read;
+  - the same object by pages of one part: the pages before the part and after it answer, and the part's own fails;
+  - the object's own head: as before; a part whose head was removed: as before;
+  - every other attribute asked for, without `ObjectParts`: answered, and no part's head read;
+  - one over HTTP: the status, and a body that is the error document alone.
+
+  "stops at a part head it cannot read, keeping the parts listed so far" holds today's behaviour and changes with it.
+  "returns a canceled request's error rather than ending the list as a failed part head does" keeps its behaviour and
+  loses its comparison.
+
+  Deliberate breaks: the failure logged and the list ended; the failure answered with `IsTruncated` true; the part
+  listed with its extent.
+- **s3-tests (PP-19):** none: no S3 request makes a read fail.
+- **Exclusions and registry:** `docs/differences.md` gains an entry, and "A version reply that does not decode fails the
+  read" no longer names GetObjectAttributes as one that goes on. The registry gains radosgw's form, unreproduced unless
+  the task runs it.
+- **PR:** one. **Brief:** about 15 lines.
+
 ### Task F96: a metadata listing gets past objects stored under a locator
 
 Found on 2026-12-26 by the review of [#970](https://github.com/jhoblitt/rgw-go/pull/970), run on both releases, and
@@ -5190,6 +5254,7 @@ F91 was numbered on 2026-12-25 from WP-59's work, and gets adversarial review.
 F92 was numbered the same day from F78's work, and gets adversarial review.
 F93 was numbered on 2026-12-26 from the review of #967, and F94 was added the same day by the owner. Both get
 adversarial review.
+F95 was numbered the same day from the review of #966, and gets adversarial review.
 F96 was numbered the same day from the review of #970, and gets adversarial review.
 F75 was widened the same day from T-12's group 15.
 

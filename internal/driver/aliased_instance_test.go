@@ -273,7 +273,7 @@ var _ = Describe("a version id holding an underscore", cephtest.CheckCluster, fu
 				// state (.superpowers/sdd/reviews/V32-adversarial.md, F3).
 				// This entry has no head. One at such an instance whose head
 				// does exist is dropped from the listing too, and then the
-				// purge never sees it (`unfollowedHeads.StatObject`;
+				// purge never sees it (`unfollowedHead`;
 				// .superpowers/sdd/reviews/V32-rereview.md, P9).
 				rec.Info.Flags &^= meta.BucketVersioned
 				en := entry(aliasedKey.Name, 7)

@@ -1922,6 +1922,76 @@ pull requests: the gc pass first, since the space it leaves grows without bound.
 - **Depends on:** nothing. **Not beside:** C28.
   **PR:** two. **Brief:** about 25 lines.
 
+### Task C30: a noncurrent version whose head read fails while lifecycle expires it is not left stored and unlisted
+
+Found on 2026-12-25 by the adversarial review of T-12's owner rows for the driver (its F5), and numbered here before
+that pull request merged (PP-12).
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** the replay of a key's log (`applyOLHLog`, `internal/driver/olh_head.go`); lifecycle's removal
+  (`removeVersion`, `internal/driver/lc_actions.go`); the record of unlisted versions and its readers
+  (`internal/driver/unlisted.go`); their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** no request reaches lifecycle's side of it. It removes data for good, so adversarial review
+  applies all the same.
+- **Why.** Run on both releases, with one read refused by EIO:
+  1. A key is written before its bucket has versions, then once more with versioning enabled, so its null version is
+     noncurrent. A NoncurrentVersionExpiration rule falls due.
+  2. The pass unlinks the null version. That takes its list entry and logs its removal in the key's OLH log.
+  3. The replay reads the head of the version it is to remove, and that one read fails. The replay stops before its
+     head op, the pass logs "lifecycle could not remove an expired version", and the removal stays in the log.
+  4. The version is stored and answers a GET with `versionId=null`, and no listing shows it. Lifecycle finds versions
+     by the listing, so no later pass takes it: three did not, up to four hours on.
+  - It is not the null version alone, as the review had it. A named noncurrent version, the only one due of its key, is
+    left in the same way when the read of its own head fails.
+  - With two versions of a key due, the second one's replay carries out the first one's removal too. Only the last
+    removal of a key in a pass is left.
+  - A client's DELETE of the version, whose replay meets the same failed read, leaves the same state. It is answered
+    500, and sent again it removes the version.
+  - What ends it: a read of the key without a version id while the unlink's pending attr is young
+    (`rgw_olh_pending_timeout_sec`, an hour), since that replays the log; later a write of the key or a delete of any
+    version of it, but no read; and a purge of the bucket. The purge is the reviewer's run, the rest were run here.
+  - So a client that deletes the versions it sees frees the bucket too, where lifecycle left the version. Where a
+    DELETE left it and it was the key's only one, the listing is empty and an S3 delete of the bucket answers 409
+    BucketNotEmpty, with a line in the log, until the DELETE is sent again.
+  - By source radosgw does the same: its replay ends at a removal that fails
+    ([rgw_rados.cc:8530-8541](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8530-L8541),
+    [rgw_rados.cc:9275-9287](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9275-L9287)),
+    and its lifecycle finds versions by the listing too
+    ([rgw_lc.cc:365-380](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L365-L380),
+    [rgw_lc.cc:365-380](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L365-L380)). Not run.
+- **Behaviour:**
+  1. A removal that lifecycle unlinked and whose replay failed is carried out by a later pass, with no request of the
+     key: at the latest by the first one after the record of the version has settled (512 s).
+  2. The same holds for the removal of a DELETE that was answered 500 and never sent again, once the bucket has a
+     lifecycle rule or is being deleted.
+  3. The version is removed, not listed again. Only what makes a replay keep one keeps it: a lock no delete passes, a
+     write tag that is no longer the one its removal was held to, null data written since.
+  4. A gateway that dies between the unlink and its replay is no part of this: nothing is written that could tell a
+     later pass. `docs/differences.md` says so today and goes on saying so.
+  5. A removal that succeeds costs no RADOS operation more.
+- **Decision to make first:** whether the replay that fails records the version, as it records one it refuses, or the
+  pass tries the replay again and records only what still fails. The record's reader replays the log before it lists
+  anything (`settleLogged`), so it may need no change; the task shows that on a cluster before it builds on it. The
+  record is one write more on a cluster that is failing, and it can fail too.
+- **Specs,** on a cluster of each release, with `cephtap`'s EIO on the reads of the version's head, one spec a read:
+  - the null version and a named one, each the only one due: gone after the pass that follows the settle, with no
+    request between;
+  - both due in one pass, the failed read the last removal's, and the first one's;
+  - a DELETE answered 500 and not sent again;
+  - EIO at every read of the head in the first pass and in the next one, then none: gone;
+  - an object lock put on the version after its unlink, and a null write that lands between the passes: the data stays,
+    and the version is listed again;
+  - an S3 delete of the bucket whose one version such a DELETE left: 409 while the version is stored, and success once
+    the later pass, or the bucket delete's own reading of the record, has taken it;
+  - the operations of a removal that meets no failure: as many as before.
+
+  Deliberate breaks: the record left out; the version listed again in place of removed; a removal carried out over
+  null data written since; the record kept once the version is gone.
+- **s3-tests (PP-19):** none: no S3 request makes a read fail.
+- **Exclusions and registry:** `docs/differences.md`, "Lifecycle and a bucket delete list again a version a replay left
+  unlisted", gains the case. The registry gains radosgw's own form once it has been run, or as unreproduced.
+- **PR:** one. **Brief:** about 25 lines.
+
 ## Order
 
 The owner asked for lifecycle early, so C6, C9 and C10a sit in the earliest waves their

@@ -2243,6 +2243,78 @@ BC-29's and BC-32's specs.
   so a rename inside any of them would collide with the others and orphan the quotes.
   **PR:** one, docs only. **Brief:** about 40 lines.
 
+### Task BC-36: a key whose read fails is not taken for a key that is no file
+
+Found on 2026-12-25 by the review of T-12's owner rows for the driver (#966), older than they are, and numbered here
+before that pull request merged (PP-12).
+
+- **Layer:** op. **Cluster:** yes, both releases.
+- **Files:** `isFile` and its caller `retarget` (`internal/op/website_get.go`), their specs
+  (`internal/op/website_get_test.go`), `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the request path. Adversarial review applies (PP-14). By reading, nobody gets past a
+  policy today: `retarget` replaces the key before the request is authorized, so the policy judges the key that is
+  served.
+- **Why.** A website request asks first whether its key names an object. `isFile` answers no for a read that failed too,
+  so the request goes on to the index document under the key. Run over HTTP on both releases, with `docs` and
+  `docs/index.html` stored and the one read of `docs`'s head refused by EIO:
+
+  | Request | What is stored beside it | Answer, both releases |
+  |---|---|---|
+  | GET /docs | `docs/index.html` | 200 with the body of `docs/index.html`, another object's data |
+  | GET /page | no `page/index.html` | 404 NoSuchKey, though `page` exists |
+  | GET /page | no `page/index.html`, a routing rule for 404 | 301 to where the rule sends a missing key |
+
+  A client or a cache in front of the website can keep each of the three.
+- **Under a redirect** that names no error code, `retarget` matches the key it would serve: the key itself for a file,
+  the index document under it for none. The same EIO, run the same way with the key stored, GET and HEAD alike:
+
+  | Redirect | Request | Without a failure | Today | This task |
+  |---|---|---|---|---|
+  | redirect-all, as PutBucketWebsite stores it, with no index suffix | GET /page | 301 | 301, and no file test is made | the same |
+  | redirect-all stored beside an index suffix, which PutBucketWebsite never does | GET /page | 301 | 301, the same Location | the same |
+  | a rule for the prefix `docs/` alone | GET /docs/a | 301 | 301, the same Location | the same |
+  | a rule for the prefix `docs/` alone | GET /docs | 200 with the body of `docs` | 301 to where the rule sends `docs/`, though `docs` is a file | 500 |
+- **What radosgw does,** by source, on both releases the same: `web_dir` returns false when the object's state cannot
+  be read ([rgw_rest_s3.cc:5346-5370](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L5346-L5370),
+  [rgw_rest_s3.cc:5876-5896](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5876-L5896)),
+  and `retarget` gives that to `get_effective_key` as the answer to its question
+  ([rgw_rest_s3.cc:5409](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L5409),
+  [rgw_rest_s3.cc:5935](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5935)).
+- **Behaviour:**
+  1. A file test whose read fails ends the request with that failure's own answer, 500 for EIO, as a failed read of the
+     object itself does, except under 6. No other key is read, and no other object's data is sent.
+  2. The failure is a refusal before the op runs, so the website error handler gets it as it gets the others: a routing
+     rule matches it only by the status `errorStatus` gives it (`internal/s3/website_serve.go`), never as a 404. EIO is
+     an UnknownError, which matches no routing rule. An error document is served for a 4XX alone.
+  3. A key that is not there is no file, as today: the index document, the 404 and the rules for it do not change.
+  4. A key that is empty or ends in `/`, and a website without an index suffix, need no file test and make no read.
+  5. GET and HEAD answer alike, and a request that meets no failure costs the reads it costs today.
+  6. A redirect that does not depend on the file test is answered though the test failed: the one that the key and the
+     index document under it both get, from the redirect-all or from the same first rule. Its Location is built from the
+     request's key either way, so the failure hides nothing. In every other case the answer is the failure's. The error
+     handler alone does not give this: it redirects under a redirect-all, which matches every status, but never by a
+     rule that names no error code, which matches status 0 alone.
+- **Specs,** on a cluster of each release, through the website endpoint, with `cephtap`'s EIO on the read of the key's
+  head, GET and HEAD:
+  - the three rows of the table, each 500 now; the first also shows that `docs/index.html` is not read;
+  - the four rows for a redirect, and two rules of which the key gets one and the index document the other: 500;
+  - a routing rule for 404, one for 500, and an error document, each beside the failure;
+  - a key that is not there, with an index document under it and without: as before;
+  - EIO on the second read, the object's own: as before;
+  - a request canceled during the file test: its own error, and nothing read after it;
+  - the reads of a request for a file, for a directory and for a missing key, counted.
+
+  Two specs hold today's behaviour and change with it: "takes a stat that fails for no file, as web_dir does", and
+  "logs a failed stat with the bucket, the key and the error", whose line has no use once the failure is the answer.
+
+  Deliberate breaks: the failure taken for no file; the failure answered as NoSuchKey; the failure taken for a file;
+  every prefix-only redirect refused after a failure; the redirect taken from the index document's key alone.
+- **s3-tests (PP-19):** none: no S3 request makes a read fail.
+- **Exclusions and registry:** `docs/differences.md` gains an entry, and "A version reply that does not decode fails the
+  read" no longer names the website as one that goes on. The registry gains radosgw's form, unreproduced unless the
+  task runs it.
+- **PR:** one. **Brief:** about 15 lines.
+
 ## Order
 
 Prerequisites from other units: S2 for every handler task; S3 for BC-18, BC-20 and BC-28e; S5

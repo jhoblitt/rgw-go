@@ -69,6 +69,9 @@ type Store struct {
 	mem *memBudget
 	mp  mpOptions
 	lc  lcIndex
+	// versions decodes the version replies of heads, meta objects and gc
+	// shards.
+	versions versionReplies
 	// condSleep, when set, is how a conditional link waits out a backoff
 	// (waitOLHPending); sleepCtx when nil.
 	condSleep func(ctx context.Context, d time.Duration) error
@@ -94,9 +97,6 @@ type Store struct {
 	usage          usageLogger
 	// newTicker makes the tickers the workers run on.
 	newTicker func(time.Duration) Ticker
-	// heads is what a listing checks a pending index entry's head with: the
-	// Store itself, or a spec's fake.
-	heads HeadStater
 	// bgAIO bounds the index suggestions a listing sends in the background
 	// at rgw_bucket_index_max_aio.
 	bgAIO *semaphore.Weighted
@@ -188,7 +188,6 @@ func Open(ctx context.Context, cluster radosclient.Cluster, conf *cephconf.Optio
 	if o.NewTicker != nil {
 		s.newTicker = o.NewTicker
 	}
-	s.heads = unfollowedHeads{s}
 	s.bgAIO = semaphore.NewWeighted(int64(opts.bucketIndexMaxAIO))
 	s.w = newWriter(ctx, s, wopts)
 	if err := s.gcInitialize(ctx); err != nil {
@@ -222,11 +221,13 @@ func openZone(ctx context.Context, conf *cephconf.Options, pools *poolCache, nam
 func (s *Store) MaxConcurrentRequests() int64 { return s.w.opts.maxRequests }
 
 // Close cancels the stats caches' refreshes under way and waits for them,
-// stops the free list's pending trim, then closes the pools the Store
-// opened. The workers stop with Run's context, not here.
+// stops the free list's pending trim, logs the version replies still to be
+// counted, then closes the pools the Store opened. The workers stop with
+// Run's context, not here.
 func (s *Store) Close() error {
 	s.quota.close()
 	s.bufs.close()
+	s.versions.close()
 	return s.pools.closeAll()
 }
 

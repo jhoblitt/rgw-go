@@ -12084,6 +12084,57 @@ does the following.
   such an object (`docs/ceph-upstream-bugs.md`, "[Tentacle's radosgw
   terminates on a GET or HEAD of an object whose restore attr does not
   decode](ceph-upstream-bugs.md#tentacles-radosgw-terminates-on-a-get-or-head-of-an-object-whose-restore-attr-does-not-decode)").
+- **A version reply that does not decode fails the read.** Both gateways
+  read an object's version with the `version` class's `read`, in the op that
+  reads an object's head, a metadata object or an upload's meta object. When
+  the reply does not decode, radosgw's completion drops the error and leaves
+  the version at 0, or at what it was before, and the read succeeds
+  ([cls_version_client.cc:66-77](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/version/cls_version_client.cc#L66-L77),
+  [cls_version_client.cc:66-77](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/version/cls_version_client.cc#L66-L77)).
+  Its gc worker, which reads a shard's version on its own, ignores the error
+  too
+  ([rgw_gc.cc:597-598](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_gc.cc#L597-L598),
+  [rgw_gc.cc:611-612](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_gc.cc#L611-L612)).
+  rgw-go fails the read (`versionReplies.decode`,
+  `internal/driver/version_reply.go`), and its gc worker leaves the shard to a
+  later pass. The log names what was read and the decoder's error: of each gc
+  shard, and of the rest once a second at most, after which a line of its own
+  counts those left out.
+  - The client is answered 500 InternalError, but by an op that has a rule of
+    its own for a head it cannot read, whatever the read failed with.
+  - Three go on. GetObjectAttributes ends its list of the parts before the first
+    part whose head it cannot read, and answers 200 with IsTruncated false and
+    the count of all the parts (`GetObjectAttributes`,
+    `internal/op/objectread.go`), as a v20.2.4 radosgw does
+    ([rgw_sal_rados.cc:2894-2908](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L2894-L2908),
+    [rgw_rest_s3.cc:4081-4112](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4081-L4112)).
+    A website request's file test takes a key it cannot read for no file, so
+    the client gets the index document under the key, or 404, or the redirect
+    of a routing rule (`GetObject.isFile`, `internal/op/website_get.go`), as
+    radosgw's `web_dir` does
+    ([rgw_rest_s3.cc:5346-5370](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L5346-L5370),
+    [rgw_rest_s3.cc:5876-5896](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5876-L5896)).
+    CompleteMultipartUpload reads its upload's meta object once more when a
+    part arrives after the object's head was written. If it cannot, it logs
+    that, answers 200, as the object is stored, and leaves the upload listed
+    with its completion record (`Store.retireUpload`,
+    `internal/driver/mp_complete.go`), as radosgw leaves it without one
+    ([rgw_op.cc:6518-6527](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6518-L6527),
+    [rgw_op.cc:7405-7414](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7405-L7414)).
+    An abort, or the same completion sent again, then ends the upload, and
+    frees the late part and nothing of the object.
+  - A write that an existing head refused, and that then cannot read that head,
+    answers 408 RequestTimeout: it may have landed, so what it stored stays
+    (`inDoubt`, `internal/driver/headwrite.go`). A GET of one part answers 400
+    InvalidPart when that part's head cannot be read.
+
+  No client meets this today: the class encodes the reply afresh from a
+  version that it has just decoded
+  ([cls_version.cc:202-214](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/version/cls_version.cc#L202-L214),
+  [cls_version.cc:202-214](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/version/cls_version.cc#L202-L214)),
+  and refuses the whole op when the stored one is damaged. A reply that
+  rgw-go cannot read would mean a format that it does not know or a fault of
+  its own decoder, and version 0 would hide either.
 - **HEAD ?acl.** rgw-go answers a HEAD of an object's or a bucket's `?acl`
   with the headers of the GET, whose Content-Length counts the XML
   declaration, and no body. radosgw sends the ACL document, without the
@@ -13653,7 +13704,7 @@ does the following.
   lifecycle pass meets a version that does not exist and skips it, and so
   does a listing's check of a pending or absent entry at such an instance,
   which then suggests the entry away (`noVersion`;
-  `unfollowedHeads.StatObject`, `internal/driver/stat.go`). That skip has a
+  `unfollowedHead`, `internal/driver/stat.go`). That skip has a
   cost: an entry at such an instance **whose head exists** is dropped from
   the listing, so the bypass-gc purge, which lists the same way, never sees
   it, and its head and tails are reclaimed by nothing while the bucket
@@ -16009,7 +16060,11 @@ does the following.
   rgw-go removes the objects and fails the UploadPart with 500
   InternalError without registering it. The part head write is a
   non-atomic one without conditions or a create, so no reply from an OSD
-  is known to reach this path.
+  is known to reach this path. One answer of the client does: when the
+  part's pool has been deleted meanwhile, the Objecter ends the write with
+  ENOENT itself
+  ([Objecter.cc:1556-1582](https://github.com/ceph/ceph/blob/v19.2.7/src/osdc/Objecter.cc#L1556-L1582),
+  [Objecter.cc:1594-1620](https://github.com/ceph/ceph/blob/v20.2.4/src/osdc/Objecter.cc#L1594-L1620)).
 - **CompleteMultipartUpload's Location finds its domain without CNAME
   lookups.** rgw-go builds the Location as `compute_domain_uri` does, with
   no scheme under a configured name

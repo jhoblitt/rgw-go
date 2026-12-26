@@ -17,9 +17,13 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 )
 
-// The helpers here are for the specs of versions, on a real cluster, and for
-// the storeless files beside them, which a file behind the integration tag
-// cannot serve.
+// The helpers here are for the specs on a real cluster, most of them those of
+// versions, and for the storeless files beside them, which a file behind the
+// integration tag cannot serve.
+
+// testDataPool is the STANDARD data pool of seedRookZone's default-placement
+// for the store "ceph-objectstore".
+const testDataPool = "ceph-objectstore.rgw.buckets.data"
 
 // aliasedKey is the version a request names, whose instance holds an
 // underscore, and aliasedOwner the version whose head its name spells: OID

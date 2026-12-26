@@ -99,7 +99,7 @@ func (s *Store) GetUpload(ctx context.Context, rec *op.BucketRecord, key meta.Ob
 	if err != nil {
 		return nil, err
 	}
-	st, err := s.readMeta(ctx, ref)
+	st, err := s.readMeta(ctx, rec, ref)
 	if err != nil {
 		return nil, err
 	}

@@ -3948,7 +3948,7 @@ that is still pending and has its head. Radosgw removes such a bucket, so it is 
 
 - **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `finishRemovals`, `removeLeft` and what they call (`internal/driver/purge_finish.go`);
-  the comment of `unfollowedHeads.StatObject` (`internal/driver/stat.go`);
+  the comment of `unfollowedHead` (`internal/driver/stat.go`);
   `internal/driver/aliased_instance_test.go` and the specs of the purge; `docs/differences.md`.
 - **Security boundary:** yes: it removes objects, and the ids are ones whose head's name can be another key's.
   Adversarial review applies (PP-14).
@@ -4021,7 +4021,7 @@ that is still pending and has its head. Radosgw removes such a bucket, so it is 
   `radosgw-admin`. The admin parity ledger carries the cases.
 - **Exclusions and registry:** `docs/differences.md`, "A version id holding an underscore names no version": the
   passages "That skip has a cost" and "No path removes a bucket whose entry stays listed" go, and so does the
-  hazard in the comment of `unfollowedHeads.StatObject`. "The admin bucket removal with bypass-gc leaves a
+  hazard in the comment of `unfollowedHead`. "The admin bucket removal with bypass-gc leaves a
   versioned key's OLH head to the ordinary purge" is read again against the result.
   `docs/ceph-upstream-bugs.md`: nothing.
 - **Depends on:** V62. V32 is merged. **Not beside:** F59 and F77, which change the same removal. **PR:** one.
