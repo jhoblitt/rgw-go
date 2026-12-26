@@ -4660,7 +4660,11 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** reads the option once at startup, without radosgw's clamp
   (`internal/driver/options.go`), and gives a new bucket's index that many
   shards when it is set, unbounded, as `init_default_bucket_layout` does
-  (`Store.defaultLayout` in `internal/driver/bucketops.go`).
+  (`Store.defaultLayout` in `internal/driver/bucketops.go`). It clamps neither
+  count at bucket creation while no release it follows does, whatever
+  ceph/ceph#72256 proposes: a shard that `meta.ShardsMod` picks is below 65521,
+  so it always exists, and those past it stay empty
+  (`internal/driver/bucketops_storeless_test.go`).
 - **Upstream:** [#70980](https://tracker.ceph.com/issues/70980), "a bucket
   can only effectively use up to 65,521 bucket index shards", reports it. It
   was rejected on 2025-04-18 once `radosgw-admin bucket reshard` was shown to
@@ -4669,9 +4673,9 @@ Every new entry adds its row to this table, in document order.
   while the per-bucket layout never reads the clamped `RGWRados` copy. We
   commented on #70980 with a reproducer of the creation path rather than
   file a new issue. The fix,
-  [ceph/ceph#72256](https://github.com/ceph/ceph/pull/72256), a draft, clamps
-  both creation branches, the option and a count the caller passes, to
-  `rgw_shards_max()`, as resharding and `RGWRados` already do; an option
+  [ceph/ceph#72256](https://github.com/ceph/ceph/pull/72256), open and no longer
+  a draft (2026-12-26), clamps both creation branches, the option and a count
+  the caller passes, to `rgw_shards_max()`, as resharding and `RGWRados` already do; an option
   `max:` would instead reject an existing configuration on upgrade. No other
   issue or pull request reports it (searched 2026-09-30); each search method
   was first run on a known match.
