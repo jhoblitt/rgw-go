@@ -1062,7 +1062,7 @@ review and verified against the tree.
       it go. After the second write of a link neither list has the bucket, and
       both users can be removed. A chown, a rename and the adoption of a user's
       buckets into an account stop in such states too (plan task F70), and a
-      create that stops before it writes the list leaves one (plan task F68).
+      create that stops before it writes the list leaves one (plan task F72).
     - An unlink, `POST /admin/bucket`, which takes the bucket off the list and
       leaves the user in both records, as radosgw's does. A removal with
       purge-data then leaves the bucket's objects as well ([radosgw's user removal
@@ -1859,7 +1859,7 @@ review and verified against the tree.
   made. The bucket is there and in no list: ListBuckets does not show it, and others
   use it as its ACL allows, with every suspension answered 200. `radosgw-admin
   metadata list bucket` names it. Link it to its owner, `PUT /admin/bucket` with
-  `bucket` and `uid`, and send the suspension again. Plan task F68 has the create
+  `bucket` and `uid`, and send the suspension again. Plan task F72 has the create
   finish without its client.
 - **Suspending a user leaves another user's bucket alone.** `POST /admin/user`
   with `suspended` sets or clears the suspension of the buckets in the user's

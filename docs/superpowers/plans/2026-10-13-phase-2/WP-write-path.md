@@ -1593,7 +1593,7 @@ Found by the multipart and admin sweep of 2026-11-21 (F3), on main, and numbered
 - **s3-tests (PP-19):** none: a cost, on an upload of a size the suite does not make.
 - **Exclusions and registry:** a `docs/differences.md` entry for the one pass and the bound;
   `docs/memory.md`; the rgw-go line of the registry entry.
-- **Depends on:** nothing left: WP-33 is merged. **Not beside:** V36, or a task that changes
+- **Depends on:** nothing left: WP-33 is merged. **Not beside:** WP-47, or a task that changes
   `internal/driver/mp_cleanup.go`. **PR:** one. **Brief:** about 30 lines.
 
 ### Task WP-35: a completion's part checksums are compared with the parts stored
@@ -1862,6 +1862,8 @@ WP-38's review raised it as its I3. Decided by the owner on 2026-12-23: match Ce
 
 ### Task WP-40: s3 and authz, a part's repeated tag key is refused before the permission check
 
+**Part of S19** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not beside.
+
 WP-31's review found it. Cut to this one spec by the owner on 2026-12-23: the other paths that can name
 a tag key twice have been pinned since, in `internal/authz/repeatedtagkey_test.go`.
 
@@ -2071,7 +2073,7 @@ branch.
 - **Exclusions and registry:** the second of the "Four limits" under "Every part an upload registers
   is retired with it", and the first as far as it reaches; "A bucket delete refuses a bucket whose
   index counts an entry no listing shows"; rgw-go's behaviour in the two registry entries.
-- **Depends on:** nothing left: WP-33 is merged. **Not beside:** WP-47, F78 and V36 (`mp_abort.go`), F59 and F72
+- **Depends on:** nothing left: WP-33 is merged. **Not beside:** WP-47 and F78 (`mp_abort.go`), F59 and F72
   (`bucketops.go`). **PR:** one. **Brief:** about 30 lines.
 
 ### Task WP-44: an abort keeps the parts another version shares with an unlinked one
@@ -2233,6 +2235,10 @@ mixes gateways, so it goes before other new work.
 
 ### Task WP-47: an abort that cannot tell what a write names keeps the upload
 
+**With V36** (the owner, 2026-12-25), in one pull request. Commits: V36, then WP-47. Each keeps its own specs and
+deliberate breaks. One that review stops leaves the branch and becomes a task of its own before the merge. Joined,
+beyond the specs of each: V36's pending arm answers 503, and every other refusal of `removableEntry` still 500.
+
 Found on 2026-12-22 by WP-44's review.
 
 - **Layer:** driver. **Cluster:** yes, both releases.
@@ -2274,8 +2280,8 @@ Found on 2026-12-22 by WP-44's review.
 - **s3-tests (PP-19):** none: no S3 request holds a write between its prepare and its head.
 - **Exclusions and registry:** `docs/differences.md`, "AbortMultipartUpload leaves a completed
   upload's parts alone".
-- **Depends on:** WP-59's first pull request, which splits `readKeyVersions`. WP-44 is merged. **Not beside:** V36, whose 503 is
-  for another pending op, on the upload's own version, F78 and WP-43: all change `mp_abort.go`. **PR:** one. **Brief:** about 15 lines.
+- **Depends on:** WP-59's first pull request, which splits `readKeyVersions`. WP-44 is merged. **Not beside:** F78, V26,
+  WP-34, WP-43 and WP-60, or another task that changes `mp_abort.go` or `mp_cleanup.go`. **PR:** one. **Brief:** about 15 lines.
 
 ### Task WP-48: no version left unlinked holds the parts of an acknowledged one
 
@@ -2377,7 +2383,7 @@ Proposed by WP-46, 2026-12-23.
 - **Exclusions and registry:** `docs/differences.md`, "A conditional write to a versioned bucket
   commits only if its condition held when it linked".
 - **Depends on:** WP-59's first pull request, which changes `put_versioned.go`. WP-46, V42 and C20 are merged. **Not
-  beside:** WP-48 and WP-50.
+  beside:** WP-48 and WP-50, or C21, whose V58 changes `setOLH` too.
   **PR:** one. **Brief:** about 15 lines.
 
 ### Task WP-50: a retry finishes a refused completion's stopped removal
@@ -3020,6 +3026,10 @@ Numbered on 2026-12-24 from the specs T-12 moved to a real cluster.
 
 ### Task WP-58: a system user's write is not held to a quota
 
+**With F73** (the owner, 2026-12-25), in one pull request. Commits: the exemption for PutObject and UploadPart,
+which is F73's whole change, then the POST object and UploadPartCopy. Each keeps its own specs and deliberate
+breaks. One that review stops leaves the branch and becomes a task of its own before the merge.
+
 Found by BC-32's review on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
 
 - **Layer:** op and driver. **Files:** `internal/op/object.go` (`PutParams`), the ops that write a client's
@@ -3056,7 +3066,7 @@ Found by BC-32's review on 2026-12-24, on main, and numbered here (PP-12). Mecha
   exemption left out of each store check, given to every request, and given to an admin.
 - **s3-tests (PP-19):** none, unless the harness's conf names a system user by then.
 - **Exclusions and registry:** none; rgw-go then answers as radosgw does.
-- **Depends on:** nothing. **Not beside:** WP-53, or F73, which mends the same fault. **PR:** one. **Brief:** about 40 lines.
+- **Depends on:** nothing. **Not beside:** WP-53 and F79, which change the same files. **PR:** one. **Brief:** about 40 lines.
 
 ### Task WP-60: an upload whose completed null version got a new write tag can still be ended
 
@@ -3296,20 +3306,21 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | any time | WP-33, WP-35, WP-36, WP-37, WP-38 | nothing |
 | after WP-33 | WP-34 | WP-33 and WP-42 |
 | cluster, one at a time | WP-24, WP-15, WP-14 | WP-19 and WP-21; WP-8 to WP-11 and WP-13; WP-6 to WP-13, WP-22, T-1, and BC-34 or the POST line deselected |
-| late | WP-39, WP-40 | WP-37 and WP-38 merged; WP-31 merged |
+| late | WP-39 | WP-37 and WP-38 merged |
+| with S19 | WP-40 | WP-31 merged |
 | late | WP-41 | WP-36 merged |
 | late | WP-42, WP-43, WP-44 | WP-33 merged |
 | next, before other new work | WP-45, WP-46 | WP-44 merged |
 | next, before other new work | WP-54 | WP-42 merged |
 | any time | WP-56 | nothing |
-| late | WP-47 | WP-59's first pull request; not beside V36, F78 and WP-43 |
+| late | WP-47 with V36 | WP-59's first pull request; not beside F78, V26, WP-34, WP-43 and WP-60 |
 | next, after WP-59's first pull request | WP-48 | WP-59's first pull request |
 | after WP-14 (a) | WP-52 | WP-14 merged |
 | after WP-42 | WP-53 | WP-42 merged |
 | late | WP-49, WP-50 | WP-59's first pull request, one after the other; WP-50 after WP-48's design |
 | any time | WP-55 | nothing |
 | next, before other new work | WP-57 | WP-42 merged |
-| any time | WP-58 | nothing |
+| any time | WP-58 with F73 | nothing |
 | after WP-54, before other new work | WP-59 | WP-54 and WP-57 merged |
 | after WP-59 | WP-60, not beside WP-47 or WP-50 | WP-59 merged, which changes the same replay. rgw-go loses nothing by it, so it goes ahead of nothing but V77 |
 

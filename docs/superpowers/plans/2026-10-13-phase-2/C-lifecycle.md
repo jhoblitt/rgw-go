@@ -1359,6 +1359,8 @@ merged (PP-12). C17 tried a repair, which did not work on this state, and took i
 
 ### Task C19: a null version deleted during its transition's replay leaves no empty object
 
+**Part of V52** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not beside.
+
 Found by the fourth review of C17 on 2026-12-22 (M7), reproduced on the emulator on both releases,
 and numbered before C17 merged (PP-12). C17 did not cause it: main's code does the same.
 
@@ -1457,6 +1459,11 @@ code, and numbered before C18 merged (PP-12).
 
 ### Task C21: a list entry with no version behind it is removed
 
+**With V58** (the owner, 2026-12-25), in one pull request. Commits: C21, then V58, which calls its removal. Each
+keeps its own specs and deliberate breaks. One that review stops leaves the branch and becomes a task of its own
+before the merge. Joined, beyond the specs of each: one function removes the entry for both, and a write that meets
+no dead entry sends no op more.
+
 Found by C18's second review on 2026-12-22 (F1), on the emulator, and numbered before C18 merged
 (PP-12).
 
@@ -1539,9 +1546,11 @@ Found by C18's second review on 2026-12-22 (F1), on the emulator, and numbered b
   line of the registry entry.
 - **Who else needs the removal:** V58, where a link is refused for the dead entry of the current version; V62, on a bucket
   never versioned; V59, for the null version's. Give it one function that each can call.
-- **Depends on:** C18 and C20, merged. Not beside V59, V62 or V75. **PR:** one. **Brief:** about 35 lines.
+- **Depends on:** C18, C20, V42 and V45, merged. Not beside V56, V57, V59, V62, V75 or WP-49. **PR:** one. **Brief:** about 35 lines.
 
 ### Task C22: a DELETE that leaves its version stored does not answer 204
+
+**Part of V55** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not beside.
 
 Found by C18's reviews on 2026-12-22 (P4, R5), on the emulator, and numbered before C18 merged
 (PP-12).
@@ -1636,6 +1645,8 @@ merged (PP-12).
   lines.
 
 ### Task C24: a lock that times out and lands is released by the lifecycle put and the gc pass
+
+**Part of C29** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not beside.
 
 Found by the review of the lifecycle worker's own shard lock fix on 2026-12-22, and numbered
 before that fix merged (PP-12).
@@ -1856,6 +1867,10 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
 
 ### Task C29: the background workers get past what a dead worker or a removed pool left
 
+**With C24** (the owner, 2026-12-25), in C29's two pull requests: the gc pass with C24's gc lock, then the
+lifecycle worker with C24's lock of a configuration put or delete. Each keeps its own specs and deliberate breaks.
+One that review stops leaves the branch and becomes a task of its own before the merge.
+
 Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12). Two
 pull requests: the gc pass first, since the space it leaves grows without bound.
 
@@ -1904,7 +1919,7 @@ pull requests: the gc pass first, since the space it leaves grows without bound.
 - **Exclusions and registry:** `docs/differences.md`, the entry on the lifecycle worker's shard protocol,
   gains the claim's age and the longer wait. The registry's "radosgw's gc stalls a converted shard behind an
   entry it cannot free" and the entry that describes 541d13a6305: their rgw-go lines.
-- **Depends on:** nothing. **Not beside:** C24, which changes the same lock and the gc pass, and C28.
+- **Depends on:** nothing. **Not beside:** C28.
   **PR:** two. **Brief:** about 25 lines.
 
 ## Order
@@ -1925,13 +1940,13 @@ dependencies allow; none of them waits on versioning.
 | after C8 | C14, C15 | C8 |
 | next, ahead of every other lifecycle task | C17 | C13's uncached recheck merged. It loses acknowledged data with no fault and no stall |
 | sweep | C18 | C17, whose warning names the state |
-| sweep | C19 | C17; it merges apart from C18, which may change the same replay |
+| with V52 | C19 | C17, merged, and V52, whose part it is |
 | sweep | C20 | C18 |
-| sweep | C21 | C18 |
-| after V55 | C22 | V55, and V71 before it; it takes C21's answer on Tentacle's reshard log |
+| sweep | C21 with V58 | C18 |
+| with V55 | C22 | V55, whose part it is, and V71 before it; it takes C21's answer on Tentacle's reshard log |
 | sweep | C16 | C17, which changes the same file; C10b and C11 are on main. It merges apart from V27 and V28, which change it too |
 | sweep | C23 | C16, V43 and V44 |
-| sweep | C24 | nothing open |
+| sweep | C29 with C24 | nothing open |
 | sweep, ahead of C26 and other new work | C25 | C20. It loses the read of an acknowledged write |
 | sweep, beside C25 but not at once | C27 | C20 and V49. It loses the read of an acknowledged write too |
 | sweep | C26 | C20 and C25, which changes the same link |

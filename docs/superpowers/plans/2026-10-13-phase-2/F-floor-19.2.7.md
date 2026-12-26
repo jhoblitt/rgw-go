@@ -2067,6 +2067,13 @@ both releases and neither exists, and that neither is reachable from a `Cluster:
 
 ### Task F40: op, the admin bucket listing renders as it reads
 
+**With F75** (the owner, 2026-12-25), in one pull request: both listings here take their errors from `Store.List`
+and `ListUserBuckets`, two of the six methods F75 mends, and the other four lack the same mapping, so F75 is not
+split. Commits: F75 whole, which ships alone if F40 is held up, then F40. Each keeps its own specs and deliberate
+breaks. One that review stops leaves the branch and becomes a task of its own before the merge. Joined, beyond the
+specs of each: for each of the two listings a first page that fails with EIO and with ETIMEDOUT answers F75's code,
+and a later one ends the document under its 200.
+
 **Checked on 2026-12-25: the fault stands,** in `BucketInfo.listOwner` and `BucketInfo.listAll`
 (`internal/op/adminbucket.go`), which `dumpBucketInfo` (`internal/admin/bucket.go`) renders at the end. Only
 an admin with the `buckets` cap reaches it, and what it costs is memory. The usage route's `Page`
@@ -2111,7 +2118,7 @@ and numbered here (PP-12).
 - **s3-tests (PP-19):** none: no S3 request reaches an admin bucket listing.
 - **Exclusions and registry:** a `docs/differences.md` line only if this route's framing changes,
   beside F29's.
-- **Depends on:** F29 merged. **PR:** one. **Brief:** about 15 lines.
+- **Depends on:** F29, merged; T-12's group 15, whose spec F75 changes. **Not beside:** F88. **PR:** one. **Brief:** about 15 lines.
 
 ### Task F41: cli, the metrics listener bounds the reads net/http makes for it
 
@@ -2334,6 +2341,8 @@ memstore applies every request attr over the source's under metadata COPY. Dropp
 2026-12-23: task T-12 removes memstore.
 
 ### Task F47: driver, bucket creation's shard count and upstream's draft clamp
+
+**Part of F86** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not beside.
 
 **Checked on 2026-12-25: nothing is broken.** `defaultLayout` bounds neither count, as released radosgw's
 does, and `ShardsMod` (`internal/meta/bucket_layout.go`) reduces the hash by 65521 before the count, so a
@@ -3328,7 +3337,7 @@ the task's first step is to run them there.
 - **s3-tests (PP-19):** none: the state needs a second gateway whose notify is lost.
 - **Exclusions and registry:** `docs/differences.md`.
 - **Depends on:** nothing left: F63, F65 and F66 are merged, and T-12's fixture and wrapper are on main. Not beside
-  F69 and F74, which change `PutUser` too, nor F70, F76 and F68's second pull request, which change the same files. **PR:** one. **Brief:** about 25 lines.
+  F69, which changes `PutUser` too, nor F68, F70 and F76, which change the same files. **PR:** one. **Brief:** about 25 lines.
 
 ### Task F68: op, a bucket created as its user is suspended is suspended too
 
@@ -3342,12 +3351,6 @@ Found on 2026-12-23 by F65's review, and run on the emulator on both releases.
 - **Why.** A user is judged at authentication, and a CreateBucket reads its body after it. A create whose body
   ends after the suspension has answered makes a bucket that is not suspended. With a public ACL anyone writes
   and reads it, the user without a key included, until the suspension is sent again.
-- **Why, the unlisted bucket.** A client that disconnects between CreateBucket's write of the entry point and its
-  write of the owner's list leaves a live bucket in no list. No suspension reaches it, sent before or after, and
-  ListBuckets does not show it. With a public ACL an anonymous PUT still answers 200 after two suspensions that
-  answered 200. This is rgw-go's own and older than F65; F65's second review reproduced it on the emulator on both
-  releases, over a real HTTP server with the gap held open. By reading, radosgw does not stop on a disconnect,
-  only when the process dies.
 - **Other requests that outlive a suspension the same way** (run on Squid, the body held until the suspension had
   answered):
   - a PUT of an object, a PUT of an object's tags and a DeleteObjects are done, in the user's own bucket and in
@@ -3357,11 +3360,7 @@ Found on 2026-12-23 by F65's review, and run on the emulator on both releases.
     a policy written so opens that bucket to others and stays.
   - By reading: a CompleteMultipartUpload and an UploadPart as the object PUT; an admin API metadata put of a
     user with that cap, whose body is read after the same check.
-- **Behaviour, the first pull request:** from the write of the entry point on, that write included, a create runs
-  past its client's disconnect: the list's write, the look at the entry point after it and the undoing of a failed
-  link. The read of the user and the suspending write of the second pull request run so too, or a disconnect
-  would cut them off. A gateway that dies there still leaves the bucket unlisted, as radosgw does.
-- **Behaviour, the second pull request:**
+- **Behaviour:**
   1. After a create has written the owner's list, it reads its user past the cache, and suspends the new bucket
      when the user is suspended. F65 writes the user before it walks the list, so either the walk finds the
      bucket or the create finds the suspension. The order in the create binds: list first, then the user.
@@ -3371,7 +3370,8 @@ Found on 2026-12-23 by F65's review, and run on the emulator on both releases.
   4. An account's bucket is left alone, as a suspension leaves it.
   5. A change of settings judges the user again, from the cache, after its body is read. An object write does
      not: it would cost each one a look, and leaves nothing open.
-  6. A create costs one read more, of the user.
+  6. A create costs one read more, of the user. The read and the suspending write run past the client's disconnect,
+     as F72 has the rest of a create do.
   7. The suspending write can lose to the suspension's walk, which writes the same bucket. The create then reads
      the bucket again and retries, and leaves one that is already suspended, or no longer the user's, as it is.
   8. An enable that has passed the bucket's place in the list, or read the list before the create wrote it, and has
@@ -3384,11 +3384,7 @@ Found on 2026-12-23 by F65's review, and run on the emulator on both releases.
       that loads and is the owner's gets its entry back, and the unlink answers as for a bucket that is there. That
       covers a rename or a failed delete that ran meanwhile and has ended. One still running is not covered, and
       the text on it in `docs/differences.md` stays. Drop this one if it takes more than a few lines and a spec.
-- **Specs, the first pull request:** on a cluster of each release, each step held by `internal/testutil/cephtap`, the client gone at the entry point's write and at each step
-  after it, over a real HTTP server for the first: the bucket is in the owner's list, a suspension reaches it, and
-  an anonymous PUT under a public ACL is then refused. Deliberate break: the request's own context at the list's
-  write.
-- **Specs, the second:** on a cluster of each release: the create's body held over a suspension; the suspension landing at
+- **Specs:** on a cluster of each release: the create's body held over a suspension; the suspension landing at
   each read and write of the create; one of an account's user; the user's read failing; a suspended and enabled
   user; a policy of another owner's bucket held over the suspension; the read counts; the client gone at the
   user's read and at the suspending write; the suspending write losing to the walk's; an enable at each step of
@@ -3398,12 +3394,15 @@ Found on 2026-12-23 by F65's review, and run on the emulator on both releases.
 - **s3-tests (PP-19):** none: the state needs an administrator's request inside the client's.
 - **Exclusions and registry:** `docs/differences.md`, "A user is suspended whatever the user's bucket list names";
   the registry's "radosgw lets a CreateBucket under way outlive its user's suspension".
-- **Depends on:** F65 merged, whose order it rests on, and F70, which settles what follows the list's write in a
-  create; not beside F67, which adds the same read. The first pull request depends on nothing, and goes before F70.
-  Neither is beside F59 or F72, which change the same file of the driver. **PR:** two: the
-  create that outlives its client first, on its own, then the rest. **Brief:** about 30 lines.
+- **Depends on:** F70, which settles what follows the list's write in a create, and through it F72, which lets a
+  create outlive its client. F65, whose order it rests on, is merged. **Not beside:** F59, F67, which adds the same
+  read, and F86. **PR:** one. **Brief:** about 25 lines.
 
 ### Task F69: driver, a user create writes the user exclusively
+
+**With F74** (the owner, 2026-12-25), in one pull request. Commits: F69, then F74. Each keeps its own specs and
+deliberate breaks. One that review stops leaves the branch and becomes a task of its own before the merge. Joined,
+beyond the specs of each: a create refused at each of its steps, then its key claimed again.
 
 Found on 2026-12-23 by F66's review, and run on the emulator on both releases.
 
@@ -3443,8 +3442,8 @@ Found on 2026-12-23 by F66's review, and run on the emulator on both releases.
 - **s3-tests (PP-19):** none: the state needs two requests at once or a lost notify.
 - **Exclusions and registry:** `docs/differences.md`; the registry's "radosgw's admin user create writes over a user
   made since it looked".
-- **Depends on:** nothing left: F66, whose release it uses, is merged, and T-12's fixture is on main. Not beside F67
-  and F74, which change `PutUser` too, nor F70 and F76. **PR:** one. **Brief:** about 15 lines.
+- **Depends on:** nothing left: F66, whose release it uses, is merged, and T-12's fixture is on main. Not beside F67,
+  which changes `PutUser` too, nor F70 and F76. **PR:** one. **Brief:** about 15 lines.
 
 ### Task F70: driver and op, a change of a bucket's owner and the removal of that owner each see the other
 
@@ -3508,9 +3507,9 @@ Found on 2026-12-23 by F66's second review, and run on the emulator on both rele
 - **Exclusions and registry:** `docs/differences.md`, "The admin user routes answer store failures, and keep the
   account users index clean where radosgw leaves entries behind", whose list of what a removal passes loses the
   entries that name this task.
-- **Depends on:** F68's first pull request, which lets a create outlive its client. F66, whose check it completes, is
-  merged, and T-12's fixture is on main. Before F68's second, which adds to the same end of a create; not beside
-  F67, F69, F74 and F76, which change the same files. **PR:** one, or two with 4 on its own. **Brief:** about 30 lines.
+- **Depends on:** F72, which lets a create outlive its client. F66, whose check it completes, is
+  merged, and T-12's fixture is on main. Before F68, which adds to the same end of a create; not beside
+  F67, F69 and F76, which change the same files. **PR:** one, or two with 4 on its own. **Brief:** about 30 lines.
 
 ### Task F71: driver, a read under way when its record is invalidated is not cached
 
@@ -3600,6 +3599,12 @@ Squid, with the order forced; not run on a cluster.
 
 ### Task F72: driver, a bucket creation that fails leaves no index shard behind
 
+**With what was F68's first pull request** (the owner, 2026-12-25), in one pull request. Commits: the create that
+outlives its client, which ships alone if the rest is held up, then the index shards. Each keeps its own specs and
+deliberate breaks. One that review stops leaves the branch and becomes a task of its own before the merge. Joined,
+beyond the specs of each: the client gone at each step of a create from the entry point's write on, the undoing of
+a failed link included.
+
 Found on 2026-12-24 by T-12, the first time the spec of a failed creation ran on a real cluster, on both
 releases. The in-memory cluster hid it, because its write ends before its caller can give up.
 
@@ -3613,7 +3618,16 @@ releases. The in-memory cluster hid it, because its write ends before its caller
   one run each. No bucket names them, so nothing ever takes them away. The removal of the others runs under the caller's own
   context, by reading, so a client that leaves during a creation gets no removal at all; `discardInstance` has the
   same, and then the instance stays too.
-- **Behaviour:**
+- **Why, the unlisted bucket** (F68). A client that disconnects between CreateBucket's write of the entry point and its
+  write of the owner's list leaves a live bucket in no list. No suspension reaches it, sent before or after, and
+  ListBuckets does not show it. With a public ACL an anonymous PUT still answers 200 after two suspensions that
+  answered 200. This is rgw-go's own and older than F65; F65's second review reproduced it on the emulator on both
+  releases, over a real HTTP server with the gap held open. By reading, radosgw does not stop on a disconnect,
+  only when the process dies.
+- **Behaviour, the create that outlives its client:** from the write of the entry point on, that write included, a create runs
+  past its client's disconnect: the list's write, the look at the entry point after it and the undoing of a failed
+  link. A gateway that dies there still leaves the bucket unlisted, as radosgw does.
+- **Behaviour, the index shards:**
   1. After a failure no further shard is sent, and the answer of each one already sent is waited for. Then every
      shard this call made is removed, and only then does the caller get the first error.
   2. A shard that was there before the call is never removed, whatever the others answered. radosgw removes it, with
@@ -3630,7 +3644,11 @@ releases. The in-memory cluster hid it, because its write ends before its caller
   6. A creation that succeeds sends what it sends today.
 - **Look for the same shape** in the driver's other groups of writes: a write already sent whose group ended early,
   where what it did matters afterwards. `cleanIndex` is safe, since its removals may land at any time.
-- **Specs, on a cluster of each release,** with T-12's wrapper: one shard refused while others are held at the OSD's
+- **Specs, the create that outlives its client:** on a cluster of each release, each step held by `internal/testutil/cephtap`, the client gone at the entry point's write and at each step
+  after it, over a real HTTP server for the first: the bucket is in the owner's list, a suspension reaches it, and
+  an anonymous PUT under a public ACL is then refused. Deliberate break: the request's own context at the list's
+  write.
+- **Specs, the index shards,** on a cluster of each release, with T-12's wrapper: one shard refused while others are held at the OSD's
   answer; the client gone at the same moment, and gone during the removals; one timed out that landed and one that
   did not, for a new bucket and for a put over a stored one; a put over a bucket with entries, one shard refused:
   every entry stays and the listing is unchanged; the instance's write refused, and timed out. Each looks at the index
@@ -3639,12 +3657,15 @@ releases. The in-memory cluster hid it, because its write ends before its caller
   that was there removed; a timed out one removed in a put.
 - **s3-tests (PP-19):** none: the state needs a failing OSD request, and no S3 request shows the index pool.
 - **Exclusions and registry:** the registry's entry on radosgw names this task's second behaviour. An entry in
-  `docs/differences.md` for the fifth.
-- **Depends on:** nothing left: T-12's wrapper is on main. Not beside F59, which changes `cleanIndex` and `deleteBucket`
-  in the same file, nor F68 and F70, which change `CreateBucket`.
-  **PR:** one. **Brief:** about 15 lines.
+  `docs/differences.md` for the fifth, and "A user is suspended whatever the user's bucket list names" there no longer
+  has the unlisted bucket.
+- **Depends on:** nothing left: T-12's wrapper is on main. Before F70 and F68. **Not beside:** F59 and WP-43, which
+  change the same file, and F86, which changes `CreateBucket`. **PR:** one. **Brief:** about 25 lines.
 
 ### Task F73: driver, a system request's upload is held to no quota
+
+**Part of WP-58** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not
+beside.
 
 Found on 2026-12-24 by T-12, on a cluster of each release, by a spec that no longer counts the calls of a fake.
 
@@ -3670,6 +3691,8 @@ Found on 2026-12-24 by T-12, on a cluster of each release, by a spec that no lon
   two writes more, the POST object and the UploadPartCopy. **PR:** one. **Brief:** about 8 lines.
 
 ### Task F74: driver, a key named by a user write is indexed even when the stored user has it already
+
+**Part of F69** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not beside.
 
 Found on 2026-12-24 by T-12, on a cluster of each release.
 
@@ -3697,6 +3720,8 @@ Found on 2026-12-24 by T-12, on a cluster of each release.
 - **Depends on:** nothing left: F66 is merged. Not beside F67, F69, F70 and F76, which change the same file. **PR:** one. **Brief:** about 10 lines.
 
 ### Task F75: driver, a failed read of the admin API answers with the code of its error
+
+**Part of F40** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not beside.
 
 Found by T-12 on a cluster of each release: the listings on 2026-12-24, the rest on 2026-12-25 by its group
 15. Low priority: a request that should fail does fail, with the wrong code.
@@ -3882,7 +3907,7 @@ Found on 2026-12-24 by T-12, on a cluster of each release.
 - **s3-tests (PP-19):** none: the state needs 15 parts, each between two requests of one abort.
 - **Exclusions and registry:** `docs/differences.md`, "A bucket delete aborts its multipart uploads under their completion
   lock": its last item goes and the 409 is a difference; the registry entry's **rgw-go** line.
-- **Depends on:** nothing left: T-12's wrapper is on main. Not beside WP-43, WP-47 and V36, which change
+- **Depends on:** nothing left: T-12's wrapper is on main. Not beside WP-43 and WP-47, which change
   `internal/driver/mp_abort.go`. Either order with F59, which changes a later step of the removal. **PR:** one.
   **Brief:** about 5 lines.
 
@@ -4423,6 +4448,10 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
 
 ### Task F86: creating a bucket that exists says so when the request asks for another bucket
 
+**With F47** (the owner, 2026-12-25), in one pull request. Commits: F47's specs, then F86 with its pin move. Each
+keeps its own specs and deliberate breaks. One that review stops leaves the branch and becomes a task of its own
+before the merge.
+
 Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12).
 
 - **Layer:** op, s3 and driver. **Cluster:** yes, both releases.
@@ -4471,7 +4500,8 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
 - **Exclusions and registry:** `docs/differences.md` gains an entry with what a client meets. The registry
   gains an entry for each, with [ceph/ceph#65415](https://github.com/ceph/ceph/pull/65415) and
   [ceph/ceph#61269](https://github.com/ceph/ceph/pull/61269).
-- **Depends on:** nothing. **Not beside:** F47, F68, F70 and F72, which change the same functions.
+- **Depends on:** nothing. **Not beside:** F68, F70 and F72, which change the same functions, and F89, which
+  changes `internal/s3/bucket.go`.
   **PR:** one. **Brief:** about 25 lines.
 
 ### Task F87: signed requests that Amazon S3 takes are taken, and the presigned switch refuses presigned URLs alone
@@ -4592,7 +4622,7 @@ pull requests: the arguments, then the accounts.
   cap type that does not exist for get and delete" and "radosgw's account modify answers BucketAlreadyExists
   for a taken name or email": their rgw-go lines; an entry for the tenant, with
   [ceph/ceph#74088](https://github.com/ceph/ceph/pull/74088).
-- **Depends on:** nothing. **Not beside:** F67, which changes the account ops, and F75. **PR:** two.
+- **Depends on:** nothing. **Not beside:** F67, which changes the account ops, and F40. **PR:** two.
   **Brief:** about 25 lines.
 
 ### Task F89: small S3 answers that Ceph has mended
@@ -4786,8 +4816,9 @@ Found on 2026-12-25 by WP-59's spec of a bucket resharded in a zone that logs da
 | 4 | F9 | F8 |
 | cluster, one at a time | F11 | F1, F3, F4, F10; after F5 to F7 |
 | then | the deferred benchmark run (spec §9), then phase 2's S1 to S3 | every task of the waves above merged |
-| sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35, F36, F37, F38, F39, F40, F41, F43, F44 | no wave above and no phase 2 task (F22 with F23; F31 after F30; F38 after F37; F39 after F27; F40 after F29; F41 after F30; F43 and F44 after F30; F45 after WP-31) |
-| late sweep | F47, F48 | F28 merged; F27 merged |
+| sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35, F36, F37, F38, F39, F41, F43, F44 | no wave above and no phase 2 task (F22 with F23; F31 after F30; F38 after F37; F39 after F27; F41 after F30; F43 and F44 after F30; F45 after WP-31) |
+| late sweep | F48 | F27 merged |
+| with F86 | F47 | F28 merged |
 | late sweep | F49 | F41 merged |
 | after S19 | F45, then S24 | S19, whose seam both use; not beside S17 and S26 |
 | late sweep | F51 | F21 merged |
@@ -4805,24 +4836,23 @@ Found on 2026-12-25 by WP-59's spec of a bucket resharded in a zone that logs da
 | late sweep | F64 | nothing |
 | late sweep, next | F66 | nothing |
 | late sweep | F65 | F57 merged; not beside F64, which changes the same files |
-| late sweep | F67 | nothing left; not beside F69, F70, F74 and F76 |
-| late sweep | F68, two pull requests | the first nothing; the second F65 merged, whose order it rests on, and F70, and not beside F67, which adds the same read |
-| late sweep | F69 | nothing left; not beside F67, F70, F74 and F76 |
-| late sweep, between the two of F68 | F70 | F68's first pull request merged; not beside F67, F69, F74 and F76, which change the same files |
+| late sweep | F67 | nothing left; not beside F68, F69, F70 and F76 |
+| after F70 | F68 | F65 merged, whose order it rests on, and F70; not beside F59, F67, which adds the same read, and F86 |
+| late sweep | F69 with F74 | nothing left; not beside F67, F70 and F76 |
+| after F72 | F70 | F72 merged; not beside F67, F69 and F76, which change the same files, or F86 |
 | next, before other new work | F71 | nothing left |
-| late sweep | F72 | nothing left; not beside F59, F68 and F70, which change the same file |
-| late sweep | F73 | nothing left; not beside WP-58, which mends the same fault |
-| late sweep | F74 | nothing left; not beside F67, F69, F70 and F76 |
-| late sweep, once the owner has decided | F76 | the decision; not beside F67, F69, F70 and F74, which change the same file |
+| late sweep | F72, with F68's first half | nothing left; not beside F59, F86 and WP-43 |
+| with WP-58 | F73 | nothing left |
+| late sweep, once the owner has decided | F76 | the decision; not beside F67, F69 and F70, which change the same file |
 | late sweep | F77 | nothing left; not beside V37, F58 and F59, which change the same removal |
-| next, before other new work | F78 | nothing left; not beside WP-43, WP-47 and V36 |
+| next, before other new work | F78 | nothing left; not beside WP-43 and WP-47 |
 | late sweep, after the other fixes | F79 | nothing left; not beside F78 and WP-58 |
 | any time | F80 | nothing |
 | ahead of other new work | F81 | nothing |
 | after F81 | F82 | nothing |
 | late sweep | F91 | nothing left; not beside F79, which changes the same file |
 | any time, low priority | F83 | nothing |
-| any time, low priority | F75 | T-12's group 15 merged, whose spec it changes; not beside F88 |
+| any time, low priority | F40 with F75 | F29 merged; T-12's group 15, whose spec F75 changes; not beside F88 |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
