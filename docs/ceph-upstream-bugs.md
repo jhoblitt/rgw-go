@@ -32763,8 +32763,8 @@ Every new entry adds its row to this table, in document order.
   version that a CompleteMultipartUpload left unlinked removes the parts of
   the version that the client's retry is acknowledged for, whether that retry
   came before the repair or comes after it. Its input is a stopped gateway or
-  a failed index op, then an operator's command.
-  Unreproduced: derived from the source.
+  a failed index op, then an operator's command. Reproduced on both releases
+  with radosgw alone.
 - **Evidence:** paths are under `src/rgw/`.
   - A completion on a versioned bucket writes its version's head, then
     completes the version's instance entry, then links the version
@@ -32799,6 +32799,12 @@ Every new entry adds its row to this table, in document order.
     object
     ([driver/rados/rgw_sal_rados.cc:3466-3582](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3466-L3582) at v19.2.7,
     [driver/rados/rgw_sal_rados.cc:4310-4426](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4310-L4426) at v20.2.4).
+  - Run on 2026-12-25 against real gateways of both releases. A radosgw was
+    killed just before its `bucket_link_olh`, and another radosgw completed the
+    upload again. It answered 200 with the tool run after that retry, with the
+    tool run before it, and with the tool and a GC pass both before it. The
+    version was listed each time, and a read of it answered 404 NoSuchKey once
+    the GC had run (`radosgw-admin gc process --include-all`).
 - **Impact:** once the GC runs, the acknowledged version's head stands
   without its data, in either order. The first version stays until something
   removes it, so the repair is as dangerous long after the upload ended.

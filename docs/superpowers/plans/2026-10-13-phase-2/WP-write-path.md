@@ -2308,6 +2308,14 @@ Found on 2026-12-23 by WP-46's review, on the emulator at both releases, on main
     then.
   - The other order loses the same data. The tool, run while the upload still stands, queues its
     parts, and a radosgw's retry answers 200 over them.
+  - WP-59 reproduced both orders on real gateways of both releases on 2026-12-25, with radosgw alone:
+    killed before its `bucket_link_olh`, then a radosgw's retry. With the tool after the retry or
+    before it, and with a GC pass before the retry too, the retry answered 200 and its version read
+    404 after the GC. So a retry through a radosgw is not refused even once the parts are gone.
+  - An upload that stands over an unlinked version also comes of WP-59's own order: a client
+    reads the key after rgw-go removed its one version, and before a radosgw's head write. The radosgw then
+    answers 404, and leaves its version unlinked. An
+    rgw-go retry then finishes that version, and a radosgw's writes a second one.
   - An rgw-go retry links the first version, so it leaves no second one. After the tool it answers
     500, by the record. A radosgw's completion leaves no record: after the tool, an rgw-go retry then
     answers 200 over the queued parts too, until the GC has run.
@@ -2348,8 +2356,8 @@ Found on 2026-12-23 by WP-46's review, on the emulator at both releases, on main
   operations of an ordinary completion counted. Deliberate breaks: the tails queued unread; the pass
   without the compare; the pass before a link can no longer land; the record or the form dropped; the
   cure applied only once a retry has completed.
-- **Cluster check:** the tool itself against the state the task leaves, at both releases, and against
-  radosgw's own form, which moves the registry entry from "by source" to reproduced.
+- **Cluster check:** the tool itself against the state the task leaves, at both releases. Radosgw's own
+  form is reproduced (above), and the registry entry says so.
 - **s3-tests (PP-19):** none: no S3 request stops a gateway.
 - **Exclusions and registry:** `docs/differences.md`, "rgw-go removes the instance a failed versioned
   write made"; the registry's "radosgw-admin bucket check unlinked --fix can remove a completed
