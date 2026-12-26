@@ -61,11 +61,24 @@ type mixedSite struct {
 
 func newMixedSite(ctx context.Context, versioning types.BucketVersioningStatus) *mixedSite {
 	GinkgoHelper()
+	return newMixedSiteOf(ctx, versioning, "")
+}
+
+// newMixedSiteOf is newMixedSite with both classes compressing by compression,
+// unless it is "".
+func newMixedSiteOf(ctx context.Context, versioning types.BucketVersioningStatus, compression string) *mixedSite {
+	GinkgoHelper()
 	const target = "default-placement"
 	pools := meta.NewZonePlacementInfo()
 	pools.StorageClasses = meta.ZoneStorageClasses{
 		meta.StorageClassStandard: {DataPool: &meta.Pool{Name: "standard"}},
 		cold:                      {DataPool: &meta.Pool{Name: "cold"}},
+	}
+	if compression != "" {
+		for name, class := range pools.StorageClasses {
+			class.CompressionType = &compression
+			pools.StorageClasses[name] = class
+		}
 	}
 	w := &mixedSite{Store: cephsite.New(ctx, cephsite.Config{
 		ZoneGroup: meta.ZoneGroup{IsMaster: true, PlacementTargets: map[string]meta.ZoneGroupPlacementTarget{

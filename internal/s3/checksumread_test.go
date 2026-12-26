@@ -246,7 +246,7 @@ var _ = Describe("checksums on reads", cephtest.CheckCluster, func() {
 			// part's checksum bare").
 			It("sends a partNumber read's part checksum bare, typed by its flags", func() {
 				rec := read("/plain/k?partNumber=2", map[string]string{"x-amz-checksum-mode": "enabled"})
-				Expect(rec.Code).To(Equal(200))
+				Expect(rec.Code).To(Equal(206))
 				Expect(checksumHeaders(rec.Header())).To(Equal(map[string]string{"x-amz-checksum-sha256": partArmor(2), "x-amz-checksum-type": "COMPOSITE"}))
 				crc := map[int]*cksum.Cksum{2: {Type: cksum.CRC32, Digest: partDigest(2)[:4], Flags: cksum.FlagFullObject}}
 				rw.setChecksums(k, nil, crc)
