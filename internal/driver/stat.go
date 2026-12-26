@@ -317,12 +317,12 @@ func (s *Store) listEntry(ctx context.Context, rec *op.BucketRecord, key meta.Ob
 	return le, err == nil, err
 }
 
-// unfollowedHeads is the HeadStater a listing checks a pending entry's head
-// with: readOLHHead, which reads an OLH head as any other head.
-type unfollowedHeads struct{ s *Store }
-
-// StatObject implements HeadStater. An instance that names no version
-// answers noVersion, as every other read of a state does: the listing's
+// unfollowedHead is the head a listing checks a pending entry against, read
+// as get_obj_state reads it for check_disk_state, without following an OLH
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10552 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L11280 at v20.2.4),
+// so the null version's is the OLH head itself. An instance that names no
+// version answers noVersion, as every other read of a state does: the listing's
 // check of a pending or absent entry at such an instance is a reconciliation,
 // not a request, and it must find no head rather than the refusal headRef
 // would give it — an error there fails the whole listing, and with it every
@@ -338,11 +338,11 @@ type unfollowedHeads struct{ s *Store }
 // and let the purge free it; that is a numbered task, not this change
 // (docs/differences.md, "A version id holding an underscore names no
 // version").
-func (h unfollowedHeads) StatObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
+func (s *Store) unfollowedHead(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error) {
 	if st := noVersion(ctx, rec, key); st != nil {
 		return st, nil
 	}
-	return h.s.readOLHHead(ctx, rec, key)
+	return s.readOLHHead(ctx, rec, key)
 }
 
 // readHead is statHead for the driver's own reads of a head it goes on to

@@ -112,7 +112,6 @@ func NewStoreForTest(cluster radosclient.Cluster, zone ZoneForTest, cfg ReadConf
 		bufs:    newBufLists(math.MaxInt64),
 		quota:   newStatsCaches(options{bucketQuotaCacheSize: 10000, bucketQuotaTTL: 600 * time.Second}, time.Now),
 	}
-	s.heads = unfollowedHeads{s}
 	s.bgAIO = semaphore.NewWeighted(1)
 	return s
 }
@@ -126,10 +125,6 @@ var RetryAfterForTest = retryAfter
 
 // ServedReleaseForTest is servedRelease.
 var ServedReleaseForTest = servedRelease
-
-// SetHeadStaterForTest makes h what s's listings check pending index entries
-// against.
-func SetHeadStaterForTest(s *Store, h HeadStater) { s.heads = h }
 
 // SetLCSleepForTest makes sleep the wait between tries of a lifecycle shard
 // another holder has locked.

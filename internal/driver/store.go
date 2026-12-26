@@ -94,9 +94,6 @@ type Store struct {
 	usage          usageLogger
 	// newTicker makes the tickers the workers run on.
 	newTicker func(time.Duration) Ticker
-	// heads is what a listing checks a pending index entry's head with: the
-	// Store itself, or a spec's fake.
-	heads HeadStater
 	// bgAIO bounds the index suggestions a listing sends in the background
 	// at rgw_bucket_index_max_aio.
 	bgAIO *semaphore.Weighted
@@ -188,7 +185,6 @@ func Open(ctx context.Context, cluster radosclient.Cluster, conf *cephconf.Optio
 	if o.NewTicker != nil {
 		s.newTicker = o.NewTicker
 	}
-	s.heads = unfollowedHeads{s}
 	s.bgAIO = semaphore.NewWeighted(int64(opts.bucketIndexMaxAIO))
 	s.w = newWriter(ctx, s, wopts)
 	if err := s.gcInitialize(ctx); err != nil {

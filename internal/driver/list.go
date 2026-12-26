@@ -27,20 +27,6 @@ import (
 // helpers under it (driver/rados/rgw_rados.cc). v20.2.4 carries the
 // same code as the v19.2.6 rgw_rados.cc links below cite.
 
-//go:generate go tool counterfeiter -generate
-
-//counterfeiter:generate . HeadStater
-
-// HeadStater is the one object-store method the listing's disk check needs:
-// the head of the key it names as get_obj_state reads it for
-// check_disk_state, without following an OLH
-// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10552 at v19.2.7,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L11280 at v20.2.4),
-// so the null version's is the OLH head itself.
-type HeadStater interface {
-	StatObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (*op.ObjectState, error)
-}
-
 const (
 	// listAbsoluteMax is bucket_list_objects_absolute_max
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.h#L1018 at v19.2.6,
@@ -717,9 +703,8 @@ func retryAfter(oid string, start, marker rgwcls.ObjKey) (rgwcls.ObjKey, error) 
 // pool and epoch, write tag and existence, and the suggestion updates it,
 // and the multipart parts its manifest names leave the index, as sweepParts
 // says. Either way the entry leaves its pending ops behind. A head check
-// that fails fails the listing, but one the object store cannot make yet
-// keeps the entry as it is with no suggestion. A multipart upload's meta
-// entry is kept as it is too: radosgw checks it in the data-extra pool,
+// that fails fails the listing. A multipart upload's meta entry is kept as
+// it is with no suggestion: radosgw checks it in the data-extra pool,
 // which the object store does not read (docs/differences.md, "A pending
 // multipart upload's index entry is not reconciled by a listing"). radosgw
 // picks that pool for every raw name MultipartMetaFilter accepts
@@ -778,10 +763,7 @@ func (s *Store) checkDiskState(ctx context.Context, rec *op.BucketRecord, pool r
 	default:
 		held = rgwcls.BIEntry{Idx: rgwcls.OLHDataKey(ent.Key.Name)}
 	}
-	st, err := s.heads.StatObject(ctx, rec, key)
-	if errors.Is(err, op.ErrNotImplemented) {
-		return true, nil
-	}
+	st, err := s.unfollowedHead(ctx, rec, key)
 	if err != nil {
 		return false, err
 	}

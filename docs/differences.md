@@ -13653,7 +13653,7 @@ does the following.
   lifecycle pass meets a version that does not exist and skips it, and so
   does a listing's check of a pending or absent entry at such an instance,
   which then suggests the entry away (`noVersion`;
-  `unfollowedHeads.StatObject`, `internal/driver/stat.go`). That skip has a
+  `unfollowedHead`, `internal/driver/stat.go`). That skip has a
   cost: an entry at such an instance **whose head exists** is dropped from
   the listing, so the bypass-gc purge, which lists the same way, never sees
   it, and its head and tails are reclaimed by nothing while the bucket
