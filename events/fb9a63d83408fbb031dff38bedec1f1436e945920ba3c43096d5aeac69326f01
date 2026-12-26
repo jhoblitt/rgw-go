@@ -1,0 +1,1 @@
+{"v":4,"task":"S35","kind":"conflicted","actor":"phase2-controller","reason":"both change the evaluation of a policy's conditions (docs/superpowers/plans/2026-10-13-phase-2/00-index.md:2180)","parent":"505a577ec1d6d08fab3ff44a4edcf5fdd0484eac","conflicts":["S41"]}
