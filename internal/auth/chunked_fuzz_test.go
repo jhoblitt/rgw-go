@@ -40,17 +40,21 @@ type chunkedRead struct {
 // readChunked reads src to its end as class and checks what any stream may
 // deliver: no more than the decoded length, exactly that at io.EOF, an end
 // that every later Read repeats, and a refusal that is io.ErrUnexpectedEOF or
-// an *op.Error of status 400, 403 or 409.
-func readChunked(t *testing.T, src io.Reader, class payloadClass, decoded uint64, trailer string, size int) chunkedRead {
+// an *op.Error of status 400, 403 or 409. A nil decoded is a payload of
+// unknown length, which the first two do not bind.
+func readChunked(t *testing.T, src io.Reader, class payloadClass, decoded *uint64, trailer string, size int) chunkedRead {
 	t.Helper()
-	r := chunkedFor(src, class, decoded, trailer)
+	r := unsizedFor(src, class, trailer)
+	if decoded != nil {
+		r = chunkedFor(src, class, *decoded, trailer)
+	}
 	var out chunkedRead
 	buf := make([]byte, size)
 	for {
 		n, err := r.Read(buf)
 		out.data = append(out.data, buf[:n]...)
-		if uint64(len(out.data)) > decoded {
-			t.Fatalf("%d bytes delivered of a decoded length of %d", len(out.data), decoded)
+		if decoded != nil && uint64(len(out.data)) > *decoded {
+			t.Fatalf("%d bytes delivered of a decoded length of %d", len(out.data), *decoded)
 		}
 		if err == nil {
 			continue
@@ -62,8 +66,8 @@ func readChunked(t *testing.T, src io.Reader, class payloadClass, decoded uint64
 	}
 	opErr, isOp := errors.AsType[*op.Error](out.err)
 	switch {
-	case out.err == nil && uint64(len(out.data)) != decoded:
-		t.Fatalf("io.EOF after %d bytes of a decoded length of %d", len(out.data), decoded)
+	case out.err == nil && decoded != nil && uint64(len(out.data)) != *decoded:
+		t.Fatalf("io.EOF after %d bytes of a decoded length of %d", len(out.data), *decoded)
 	case out.err != nil && !errors.Is(out.err, io.ErrUnexpectedEOF) && !isOp:
 		t.Fatalf("the stream ends with %T %v", out.err, out.err)
 	case isOp && opErr.Status != 400 && opErr.Status != 403 && opErr.Status != 409:
@@ -122,7 +126,9 @@ func framedData(stream []byte) []byte {
 // body is read: in reads of the fuzzed size, a byte at a time, and from a
 // body that ends as net/http's does, its last bytes together with io.EOF. A
 // trailer it keeps must be a line of the stream, one LF before its CRLF or
-// none. go test runs the seeds; go
+// none. The same holds of the stream read as a payload of unknown length,
+// which must deliver every byte of the chunks at io.EOF, as a decoded length
+// of that many bytes does. go test runs the seeds; go
 // test -fuzz=FuzzChunkedReader explores from them.
 func FuzzChunkedReader(f *testing.F) {
 	const sig = ";chunk-signature=0000000000000000000000000000000000000000000000000000000000000000"
@@ -143,24 +149,47 @@ func FuzzChunkedReader(f *testing.F) {
 			return
 		}
 		class := chunkedClasses[int(mode)%len(chunkedClasses)]
-		bulk := readChunked(t, bytes.NewReader(stream), class, decoded, fuzzChecksum, int(size)%8192+1)
-		if !bytes.HasPrefix(framedData(stream), bulk.data) {
-			t.Fatalf("%q as %+v delivers %q, which its chunks do not hold", stream, class, bulk.data)
+		readEachWay(t, stream, class, &decoded, int(size)%8192+1)
+		whole := readEachWay(t, stream, class, nil, int(size)%8192+1)
+		if whole.err != nil {
+			return
 		}
-		line := []byte(fuzzChecksum + ":" + bulk.trailer)
-		if bulk.hasTrail && !bytes.Contains(stream, append(line, "\r\n"...)) && !bytes.Contains(stream, append(line, "\n\r\n"...)) {
-			t.Fatalf("%q as %+v keeps the trailer %q, which it does not hold", stream, class, bulk.trailer)
+		if !bytes.Equal(whole.data, framedData(stream)) {
+			t.Fatalf("%q as %+v of unknown length reads to io.EOF as %q, where its chunks hold more", stream, class, whole.data)
 		}
-		for name, other := range map[string]chunkedRead{
-			"a byte at a time":             readChunked(t, iotest.OneByteReader(bytes.NewReader(stream)), class, decoded, fuzzChecksum, 1),
-			"with io.EOF on its last read": readChunked(t, &lastWithEOF{rest: stream}, class, decoded, fuzzChecksum, 64<<10),
-		} {
-			if !bytes.Equal(other.data, bulk.data) || fmt.Sprint(other.err) != fmt.Sprint(bulk.err) || other.trailer != bulk.trailer || other.hasTrail != bulk.hasTrail {
-				t.Fatalf("%q as %+v, decoded length %d, reads as %q, %v, trailer %q in reads of %d and as %q, %v, trailer %q %s",
-					stream, class, decoded, bulk.data, bulk.err, bulk.trailer, int(size)%8192+1, other.data, other.err, other.trailer, name)
-			}
+		if sized := readEachWay(t, stream, class, new(uint64(len(whole.data))), 4096); !bytes.Equal(sized.data, whole.data) || sized.err != nil {
+			t.Fatalf("%q as %+v reads as %q of unknown length and as %q, %v of its own", stream, class, whole.data, sized.data, sized.err)
 		}
 	})
+}
+
+// readEachWay is stream as class read in reads of size bytes, checked as
+// FuzzChunkedReader says: against its chunks, and against the other ways a
+// body arrives.
+func readEachWay(t *testing.T, stream []byte, class payloadClass, decoded *uint64, size int) chunkedRead {
+	t.Helper()
+	length := "unknown"
+	if decoded != nil {
+		length = strconv.FormatUint(*decoded, 10)
+	}
+	bulk := readChunked(t, bytes.NewReader(stream), class, decoded, fuzzChecksum, size)
+	if !bytes.HasPrefix(framedData(stream), bulk.data) {
+		t.Fatalf("%q as %+v delivers %q, which its chunks do not hold", stream, class, bulk.data)
+	}
+	line := []byte(fuzzChecksum + ":" + bulk.trailer)
+	if bulk.hasTrail && !bytes.Contains(stream, append(line, "\r\n"...)) && !bytes.Contains(stream, append(line, "\n\r\n"...)) {
+		t.Fatalf("%q as %+v keeps the trailer %q, which it does not hold", stream, class, bulk.trailer)
+	}
+	for name, other := range map[string]chunkedRead{
+		"a byte at a time":             readChunked(t, iotest.OneByteReader(bytes.NewReader(stream)), class, decoded, fuzzChecksum, 1),
+		"with io.EOF on its last read": readChunked(t, &lastWithEOF{rest: stream}, class, decoded, fuzzChecksum, 64<<10),
+	} {
+		if !bytes.Equal(other.data, bulk.data) || fmt.Sprint(other.err) != fmt.Sprint(bulk.err) || other.trailer != bulk.trailer || other.hasTrail != bulk.hasTrail {
+			t.Fatalf("%q as %+v, decoded length %s, reads as %q, %v, trailer %q in reads of %d and as %q, %v, trailer %q %s",
+				stream, class, length, bulk.data, bulk.err, bulk.trailer, size, other.data, other.err, other.trailer, name)
+		}
+	}
+	return bulk
 }
 
 // FuzzChunkedSigned frames fuzzed data as an aws-chunked payload of each
@@ -236,13 +265,13 @@ func FuzzChunkedSigned(f *testing.F) {
 		stream.WriteString("\r\n")
 
 		decoded := uint64(len(data))
-		got := readChunked(t, bytes.NewReader(stream.Bytes()), class, decoded, fuzzChecksum, 4096)
+		got := readChunked(t, bytes.NewReader(stream.Bytes()), class, &decoded, fuzzChecksum, 4096)
 		if got.err != nil || !bytes.Equal(got.data, data) || got.hasTrail != sent || got.trailer != canonicalValue(sent, checksum) {
 			t.Fatalf("%q as %+v reads as %q, %v, trailer %q, where %q was framed with the trailer %q", stream.Bytes(), class, got.data, got.err, got.trailer, data, checksum)
 		}
 		if sent {
 			withLF := splice(stream.Bytes(), uint16(lineEnd), 0, []byte("\n")) //nolint:gosec // under 16 KiB
-			if lf := readChunked(t, bytes.NewReader(withLF), class, decoded, fuzzChecksum, 4096); lf.err != nil || !bytes.Equal(lf.data, data) || lf.trailer != checksum || !lf.hasTrail {
+			if lf := readChunked(t, bytes.NewReader(withLF), class, &decoded, fuzzChecksum, 4096); lf.err != nil || !bytes.Equal(lf.data, data) || lf.trailer != checksum || !lf.hasTrail {
 				t.Fatalf("%q as %+v reads as %q, %v, trailer %q, where the trailer %q was framed", withLF, class, lf.data, lf.err, lf.trailer, checksum)
 			}
 		}
@@ -250,12 +279,14 @@ func FuzzChunkedSigned(f *testing.F) {
 		if class.unsignedChunked || bytes.Equal(changed, stream.Bytes()) {
 			return
 		}
-		tampered := readChunked(t, bytes.NewReader(changed), class, decoded, fuzzChecksum, 4096)
-		if tampered.err != nil {
-			return
-		}
-		if !bytes.Equal(tampered.data, data) || class.trailerSignature && (tampered.hasTrail != sent || tampered.trailer != got.trailer) {
-			t.Fatalf("%q, signed as %+v, is changed to %q, which reads to io.EOF as %q with the trailer %q, %t", stream.Bytes(), class, changed, tampered.data, tampered.trailer, tampered.hasTrail)
+		for _, length := range []*uint64{&decoded, nil} {
+			tampered := readChunked(t, bytes.NewReader(changed), class, length, fuzzChecksum, 4096)
+			if tampered.err != nil {
+				continue
+			}
+			if !bytes.Equal(tampered.data, data) || class.trailerSignature && (tampered.hasTrail != sent || tampered.trailer != got.trailer) {
+				t.Fatalf("%q, signed as %+v, is changed to %q, which reads to io.EOF as %q with the trailer %q, %t", stream.Bytes(), class, changed, tampered.data, tampered.trailer, tampered.hasTrail)
+			}
 		}
 	})
 }

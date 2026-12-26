@@ -152,12 +152,21 @@ func (r *hashReader) Read(p []byte) (int, error) {
 // came, with the request's length, -1 for a chunked transfer encoding; a
 // single chunk is read through a hashReader. An aws-chunked payload is read
 // through a chunkedReader, which checks the chunk signatures with secret,
-// and its length is x-amz-decoded-content-length, which radosgw requires and
-// refuses with EINVAL when it is missing or parse_content_length makes it
-// negative (AWSv4ComplMulti::modify_request_state,
+// and its length is x-amz-decoded-content-length, InvalidArgument when
+// parse_content_length makes it negative (AWSv4ComplMulti::modify_request_state,
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth_s3.cc#L1532-L1548 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L1509-L1525 at v20.2.4).
 // Only a payload whose x-amz-content-sha256 ends in TRAILER has trailers.
+//
+// An aws-chunked payload without that header, which both floors refuse and
+// ceph main since v21.0.0 takes
+// (https://github.com/ceph/ceph/blob/0624dbbc3bd10f816262d5e096fa7b147231b2fb/src/rgw/rgw_auth_s3.cc#L1478-L1492 at 0624dbbc3bd),
+// is taken with a chunked Transfer-Encoding, its length unknown (-1). With a
+// Content-Length, which counts the framing too, it is InvalidArgument here,
+// where main refuses it once it has read the body (docs/differences.md). A
+// signature covers the header's absence as it does its value: the canonical
+// headers miss a signed header that is gone, and refuse one that is not
+// signed (canonicalHeadersV4).
 //
 // The trailer list is read for every SigV4 request, whatever its payload's
 // form, so that a request carrying x-amz-trailer more than once is refused
@@ -181,23 +190,26 @@ func (d *authData) completer(rv *requestView, secret string) (body io.Reader, co
 	case payloadSingle:
 		return newHashReader(rv.req.Body, d.payloadHash), rv.contentLength(), nil, nil
 	case payloadChunked:
-		v, ok := rv.header(decodedContentLengthHeader)
-		if !ok {
-			return nil, 0, nil, fmt.Errorf("%w: aws-chunked payload without %s", op.ErrInvalidArgument, decodedContentLengthHeader)
-		}
-		decoded := parseContentLength(v)
-		if decoded < 0 {
-			return nil, 0, nil, fmt.Errorf("%w: malformed %s", op.ErrInvalidArgument, decodedContentLengthHeader)
+		contentLength = -1
+		var decoded *uint64
+		if v, ok := rv.header(decodedContentLengthHeader); ok {
+			if contentLength = parseContentLength(v); contentLength < 0 {
+				return nil, 0, nil, fmt.Errorf("%w: malformed %s", op.ErrInvalidArgument, decodedContentLengthHeader)
+			}
+			decoded = new(uint64(contentLength))
+		} else if !rv.chunkedTE() {
+			return nil, 0, nil, fmt.Errorf("%w: aws-chunked payload without %s or a chunked transfer encoding",
+				op.ErrInvalidArgument, decodedContentLengthHeader)
 		}
 		r := newChunkedReader(rv.req.Body, chunkedParams{
 			date: d.v4.date, scope: d.v4.scope, seedSignature: d.signature,
 			signingKey: signingKeyV4(secret, d.v4.scope), class: d.payload, trailerNames: trailerNames,
-			decoded: uint64(decoded),
+			decoded: decoded,
 		})
 		if d.payload.trailingChecksum {
 			trailers = r
 		}
-		return r, decoded, trailers, nil
+		return r, contentLength, trailers, nil
 	default:
 		return nil, rv.contentLength(), nil, nil
 	}

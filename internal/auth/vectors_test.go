@@ -321,7 +321,7 @@ func runChunkedVector(path string) {
 
 	r := newChunkedReader(&stream, chunkedParams{
 		date: v.Date, scope: v.Scope, seedSignature: v.SeedSignature, signingKey: key,
-		class: payloadClass{kind: payloadChunked}, decoded: uint64(len(payload)),
+		class: payloadClass{kind: payloadChunked}, decoded: new(uint64(len(payload))),
 	})
 	var got bytes.Buffer
 	_, err = got.ReadFrom(r)

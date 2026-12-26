@@ -3094,6 +3094,39 @@ review and verified against the tree.
     refuses a malformed line with 400 InvalidArgument, reports an unexpected
     EOF for a body that ends inside it, and does not compare the signature
     either.
+- **An aws-chunked upload may leave its decoded length out.** PutObject and
+  UploadPart take an aws-chunked body sent with `Transfer-Encoding: chunked`
+  and no `x-amz-decoded-content-length`, on both releases. Amazon's page on
+  the form asks for that header, but aws-sdk-go-v2 sends S3 an upload without
+  it when it cannot tell the body's length. Both floors' radosgw answer it 400
+  InvalidArgument
+  ([rgw_auth_s3.cc:1532-1548](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L1532-L1548),
+  [rgw_auth_s3.cc:1509-1525](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L1509-L1525));
+  ceph v21.0.0 takes it
+  ([0624dbbc3bd](https://github.com/ceph/ceph/commit/0624dbbc3bd10f816262d5e096fa7b147231b2fb),
+  `docs/ceph-upstream-bugs.md`, "radosgw refuses an aws-chunked upload that
+  sends no x-amz-decoded-content-length"). Such an object is as long as its
+  chunks, and `rgw_max_put_size` and the quota are held on the bytes received,
+  as ceph v21.0.0 holds them. rgw-go is stricter than that release where the
+  missing length would have shown a body cut short:
+  - A body that ends before its final chunk stores nothing and is 400
+    RequestTimeout, and one whose final chunk's signature is wrong stores
+    nothing and is 403 SignatureDoesNotMatch.
+  - A body without a line for each trailer `x-amz-trailer` lists stores nothing
+    and is 400 InvalidArgument, whatever the trailer is. With the decoded
+    length sent, only a missing checksum trailer is refused, 400 BadDigest with
+    nothing stored ("A declared checksum trailer that brings no value is
+    refused"); a body that lacks any other listed trailer is stored. Both
+    floors' radosgw store the sized body in either case. The one exception is
+    `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` with its whole trailer section
+    gone, the signature included: that is 403 SignatureDoesNotMatch, with the
+    decoded length and without it, and radosgw's answer is the same with it.
+  - The same body sent with a Content-Length and no decoded length is 400
+    InvalidArgument before any of it is read, since that length counts the
+    framing too.
+  - An UploadPartCopy sent in this form copies its part and leaves the body
+    unread, whatever it holds, where both floors' radosgw answer 400
+    InvalidArgument.
 - **aws-chunked trailer sections are read line by line.** For every
   aws-chunked payload whose `x-amz-content-sha256` ends in `TRAILER`,
   rgw-go reads the trailer section as lines that end in CRLF, in any order,
@@ -16246,6 +16279,32 @@ does the following.
   source has not passed answers 304 NotModified, and a date `parse_time`
   does not read answers 400 InvalidArgument, each before anything is
   copied, where radosgw copies the part.
+- **UploadPartCopy does not look at a body it is sent.** The operation takes
+  none, and rgw-go copies the part without reading one: a request signed over
+  the hash of `hello` that sends `HELLO` is 200. radosgw reads no body either,
+  and refuses the request once it has copied the data: 400 RequestTimeout to
+  any body whose length it was told and is not 0, since it compares the bytes
+  copied with that length and those bytes together
+  ([rgw_op.cc:4393-4433](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4393-L4433),
+  [rgw_op.cc:4625-4665](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4625-L4665)).
+  That length is the Content-Length, but of an aws-chunked body the decoded
+  length, however the body is sent
+  ([rgw_auth_s3.cc:1554-1571](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L1554-L1571),
+  [rgw_auth_s3.cc:1509-1526](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L1509-L1526)):
+  `STREAMING-UNSIGNED-PAYLOAD-TRAILER` with a decoded length of 5 is 400
+  RequestTimeout with a Content-Length and with `Transfer-Encoding: chunked`,
+  and with one of 0 it is 200 with either. It answers 400
+  XAmzContentSHA256Mismatch to a body that is not aws-chunked, is sent
+  with `Transfer-Encoding: chunked` and is signed over any hash but the empty
+  body's, a right one included, since it compares that hash with the empty
+  body's
+  ([rgw_op.cc:4439-4442](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4439-L4442),
+  [rgw_op.cc:4671-4674](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4671-L4674)).
+  It copies the part for a chunked body signed over the empty hash or
+  `UNSIGNED-PAYLOAD`. Both gateways answer 400 XAmzContentSHA256Mismatch to a
+  copy that sends no body and is signed over another's hash. Found on
+  2026-12-26 and older than the aws-chunked uploads without a decoded length
+  above.
 - **A copy-source range past 2^63 answers 416.** radosgw holds
   `x-amz-copy-source-range`'s bounds in an `off_t` (`rgw_op.h:1227-1228` at
   v19.2.6, `:1297-1298` at v20.2.4), so a bound of 2^63 or more turns

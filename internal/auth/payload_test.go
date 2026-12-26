@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -253,20 +254,85 @@ var _ = Describe("completer", func() {
 		Expect(err).To(MatchError(op.ErrContentSHA256Mismatch))
 	})
 
-	DescribeTable("requires a usable x-amz-decoded-content-length for a chunked payload",
-		func(ctx SpecContext, decoded string, wantErr error) {
+	// chunkedPut is signedPut with a chunked Transfer-Encoding and no
+	// Content-Length, as net/http's server hands one over.
+	chunkedPut := func(ctx context.Context, body, hash string, extra map[string]string) *requestView {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPut, "http://s3.example.com/b/k", strings.NewReader(body))
+		req.ContentLength, req.TransferEncoding = -1, []string{"chunked"}
+		for k, v := range extra {
+			req.Header.Set(k, v)
+		}
+		sdkSign(ctx, req, hash)
+		return newRequestView(req)
+	}
+
+	DescribeTable("requires a usable x-amz-decoded-content-length for a chunked payload with a Content-Length, and none it cannot read of any",
+		func(ctx SpecContext, put func(ctx context.Context, body, hash string, extra map[string]string) *requestView, decoded string) {
 			extra := map[string]string{}
 			if decoded != absent {
 				extra["X-Amz-Decoded-Content-Length"] = decoded
 			}
-			rv := signedPut(ctx, "0;chunk-signature=x\r\n\r\n", streamingPayload, extra)
-			_, _, _, err := authDataFor(rv).completer(rv, testSecret)
-			Expect(err).To(MatchError(wantErr))
+			for _, hash := range []string{streamingPayload, streamingPayloadTrailer, streamingUnsignedTrailer} {
+				rv := put(ctx, "0;chunk-signature=x\r\n\r\n", hash, extra)
+				rv.req.Body = io.NopCloser(iotest.ErrReader(errors.New("the body is read")))
+				body, _, _, err := authDataFor(rv).completer(rv, testSecret)
+				Expect(err).To(MatchError(op.ErrInvalidArgument), hash)
+				Expect(body).To(BeNil(), hash)
+			}
 		},
-		Entry("missing", absent, op.ErrInvalidArgument),
-		Entry("negative", "-1", op.ErrInvalidArgument),
-		Entry("not a number", "abc", op.ErrInvalidArgument),
+		Entry("missing", signedPut, absent),
+		Entry("negative", signedPut, "-1"),
+		Entry("not a number", signedPut, "abc"),
+		Entry("negative, with a chunked transfer encoding", chunkedPut, "-1"),
+		Entry("not a number, with a chunked transfer encoding", chunkedPut, "abc"),
 	)
+
+	It("takes the length of a chunked transfer encoding's payload as its x-amz-decoded-content-length, or as unknown without one", func(ctx SpecContext) {
+		const stream = "5\r\nhello\r\n0\r\n\r\n"
+		rv := chunkedPut(ctx, stream, streamingUnsignedTrailer, nil)
+		body, n, _, err := authDataFor(rv).completer(rv, testSecret)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(n).To(Equal(int64(-1)))
+		Expect(io.ReadAll(body)).To(Equal([]byte("hello")))
+
+		for decoded, want := range map[string]struct {
+			n    int64
+			data string
+			err  error
+		}{
+			"5": {5, "hello", nil},
+			"3": {3, "hel", nil},
+			"":  {0, "", nil},
+			"6": {6, "hello", op.ErrInvalidArgument},
+		} {
+			rv := chunkedPut(ctx, stream, streamingUnsignedTrailer, map[string]string{"X-Amz-Decoded-Content-Length": decoded})
+			body, n, _, err := authDataFor(rv).completer(rv, testSecret)
+			Expect(err).NotTo(HaveOccurred(), "%q", decoded)
+			Expect(n).To(Equal(want.n), "%q", decoded)
+			got, err := io.ReadAll(body)
+			Expect(string(got)).To(Equal(want.data), "%q", decoded)
+			if want.err == nil {
+				Expect(err).NotTo(HaveOccurred(), "%q", decoded)
+			} else {
+				Expect(err).To(MatchError(want.err), "%q", decoded)
+			}
+		}
+	})
+
+	// Whether the length is sent is as much of the signed request as its value
+	// is, so no one but the signer chooses how a payload's end is told.
+	It("signs whether x-amz-decoded-content-length is there", func(ctx SpecContext) {
+		sized := chunkedPut(ctx, "5\r\nhello\r\n0\r\n\r\n", streamingUnsignedTrailer, map[string]string{"X-Amz-Decoded-Content-Length": "5"})
+		sized.req.Header.Del("X-Amz-Decoded-Content-Length")
+		d, err := authDataV4(sized, false, &cfg, signingTime)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(d.verify(testSecret)).To(BeFalse(), "taken away")
+
+		unsized := chunkedPut(ctx, "5\r\nhello\r\n0\r\n\r\n", streamingUnsignedTrailer, nil)
+		unsized.req.Header.Set("X-Amz-Decoded-Content-Length", "3")
+		_, err = authDataV4(unsized, false, &cfg, signingTime)
+		Expect(err).To(MatchError(op.ErrAccessDenied), "added")
+	})
 
 	// The trailers are compared by their dynamic type, which an untyped nil
 	// interface prints as <nil> and a nil *chunkedReader would not.

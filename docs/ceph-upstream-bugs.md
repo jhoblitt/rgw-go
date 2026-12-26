@@ -213,6 +213,7 @@ its checks against the source at a named tag.
 | [Tentacle cannot delete an indexless bucket it created](#tentacle-cannot-delete-an-indexless-bucket-it-created) | none | none | ✓ |
 | [radosgw takes a SigV4 request without x-amz-content-sha256 as UNSIGNED-PAYLOAD](#radosgw-takes-a-sigv4-request-without-x-amz-content-sha256-as-unsigned-payload) | pending | pending |  |
 | [rgw_s3_auth_disable_signature_url denies header-signed requests too](#rgw_s3_auth_disable_signature_url-denies-header-signed-requests-too) | [#82341](https://tracker.ceph.com/issues/82341) | [ceph/ceph#73600](https://github.com/ceph/ceph/pull/73600) | ✓ |
+| [radosgw refuses an aws-chunked upload that sends no x-amz-decoded-content-length](#radosgw-refuses-an-aws-chunked-upload-that-sends-no-x-amz-decoded-content-length) | [#71183](https://tracker.ceph.com/issues/71183) | [ceph/ceph#63326](https://github.com/ceph/ceph/pull/63326) |  |
 | [radosgw keeps repeated SigV4 query keys in arrival order](#radosgw-keeps-repeated-sigv4-query-keys-in-arrival-order) | pending | pending | ✓ |
 | [radosgw never checks a SigV4 credential scope's date, region or service](#radosgw-never-checks-a-sigv4-credential-scopes-date-region-or-service) | pending | pending |  |
 | [radosgw's ListMultipartUploads drops its common prefixes and the uploads under them](#radosgws-listmultipartuploads-drops-its-common-prefixes-and-the-uploads-under-them) | none | none | ✓ |
@@ -45549,3 +45550,28 @@ Every new entry adds its row to this table, in document order.
   found no report of the missing conversion (2026-12-25).
 - **Found:** while the owner's decision on `max_buckets` was prepared,
   2026-12-25.
+
+## radosgw refuses an aws-chunked upload that sends no x-amz-decoded-content-length
+
+- **Kind:** defect, fixed on main by 0624dbbc3bd (first in v21.0.0), unfixed at
+  v19.2.7 and v20.2.4: aws-sdk-go-v2 sends S3 the request, and radosgw answers
+  400. Not security-relevant.
+- **Evidence:** `AWSv4ComplMulti::modify_request_state` throws `-EINVAL` when
+  the request carries no `x-amz-decoded-content-length`
+  ([rgw_auth_s3.cc:1532-1548](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L1532-L1548),
+  [rgw_auth_s3.cc:1509-1525](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L1509-L1525)),
+  whatever its Transfer-Encoding.
+- **Impact:** an AWS SDK upload over TLS of a body whose length the SDK cannot
+  tell, a pipe for one, is refused: aws-sdk-go-v2 sends it as
+  `STREAMING-UNSIGNED-PAYLOAD-TRAILER` with `Transfer-Encoding: chunked` and no
+  decoded length.
+- **Releases:** v19.2.7 and v20.2.4 have it; v21.0.0 does not.
+- **rgw-go:** takes the upload on both releases (`authData.completer`,
+  `internal/auth/payload.go`; `docs/differences.md`, "An aws-chunked upload may
+  leave its decoded length out").
+- **Upstream:** [#71183](https://tracker.ceph.com/issues/71183), fixed by
+  [ceph/ceph#63326](https://github.com/ceph/ceph/pull/63326).
+- **Found:** phase 2 task F87, 2026-12-25, from the fix. Reproduced on
+  2026-12-26 on v19.2.7 and v20.2.4: both answer 400 InvalidArgument to a
+  PutObject, an UploadPart and an UploadPartCopy of this form, and store
+  nothing, and take the same PutObject with its decoded length.
