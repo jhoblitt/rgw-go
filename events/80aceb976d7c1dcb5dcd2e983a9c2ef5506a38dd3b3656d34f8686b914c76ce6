@@ -1,0 +1,1 @@
+{"v":4,"task":"V77","kind":"conflicted","actor":"phase2-controller","reason":"both change null writes (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:6572)","parent":"3d00acffc4795d3cbc04fe55459240fcf468ecdd","conflicts":["V80"]}
