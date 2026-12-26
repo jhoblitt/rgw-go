@@ -4,7 +4,7 @@ package op_test
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -17,6 +17,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	clsuser "github.com/jhoblitt/rgw-go/internal/cls/user"
 	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
@@ -959,42 +960,128 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 	})
 
 	Describe("security", func() {
-		// The error that the driver answers with holds the RADOS error, which names
-		// the object that failed: an access key or an email, for some.
-		DescribeTable("drops the store's own error from the answer to a request the cluster refuses",
-			func(ctx SpecContext, refused func() []cephtap.Match, request func() op.Op) {
-				for id, account := range map[string]string{"leseb": "", "member": acct2} {
-					u := meta.NewUserInfo()
-					u.UserID, u.DisplayName, u.AccountID = meta.UserID{ID: id}, id, account
-					store.AddUser(u)
+		const email, key, acct4 = "secret.person@acme.example", "AKIASECRETHOLDER", "RGW00000000000000004"
+		// drops has act meet a refusal on a gateway that has read nothing yet. The
+		// error that the driver answers with holds the RADOS error, which names the
+		// object that failed: an access key or an email, for some.
+		drops := func(ctx context.Context, refused func() cephtap.Pick, want error, act func() error) {
+			GinkgoHelper()
+			for id, account := range map[string]string{"leseb": "", "member": acct2, "colleague": acct2} {
+				u := meta.NewUserInfo()
+				u.UserID, u.DisplayName, u.AccountID = meta.UserID{ID: id}, id, account
+				store.AddUser(u)
+				if account != "" {
+					Expect(store.AddAccountUser(ctx, account, u)).To(Succeed())
 				}
-				store.Site.On(refused()...).Every().Refuse(cephtap.EIO)
-				err := runAs(ctx, request(), meta.Caps{"users": meta.CapAll, "accounts": meta.CapAll, "account": meta.CapAll})
-				Expect(err).To(MatchError(op.ErrUnknown))
-				raw, kept := errors.AsType[*radosclient.Error](err)
-				Expect(kept).To(BeFalse(), "the store's own error: %v", raw)
+			}
+			bucket(ctx, "b", user("admin"))
+			gw, err := store.Site.Open(ctx, nil, driver.Options{})
+			Expect(err).NotTo(HaveOccurred())
+			env.Zone, env.Users, env.Accounts, env.Buckets, env.BucketAdmin = gw, gw, gw, gw, gw
+			refused().Every().Refuse(cephtap.EIO)
+			err = act()
+			Expect(err).To(BeIdenticalTo(want), "the S3 error alone, with nothing of the store's in its text or its chain")
+		}
+		reads := func(pool, ns, oid string) cephtap.Pick {
+			return store.Site.On(cephtap.Reads, store.Site.At(pool, ns, oid))
+		}
+		writes := func(pool, ns, oid string) cephtap.Pick {
+			return store.Site.On(cephtap.Writes, store.Site.At(pool, ns, oid))
+		}
+		emailIndex := func() (pool, ns, oid string) {
+			p := store.ZoneParams().UserEmailPool
+			return p.Name, p.NS, email
+		}
+		leavesAccount := func() cephtap.Pick {
+			return store.Site.On(cephtap.Calls("account_resource_rm"), store.Site.At(store.AccountUsers(acct2)))
+		}
+		leseb := func() (pool, ns, oid string) { return store.User(meta.UserID{ID: "leseb"}) }
+		withKey := func() op.Op {
+			o := modify("leseb")
+			o.Key.AccessKey, o.Key.SecretKey = key, "s"
+			return o
+		}
+		DescribeTable("drops the store's own error from the answer to a request the cluster refuses",
+			func(ctx SpecContext, refused func() cephtap.Pick, request func() op.Op) {
+				drops(ctx, refused, op.ErrUnknown, func() error {
+					return runAs(ctx, request(), meta.Caps{"users": meta.CapAll, "accounts": meta.CapAll, "account": meta.CapAll, "buckets": meta.CapAll})
+				})
 			},
-			Entry("the write of a user", func() []cephtap.Match {
-				return []cephtap.Match{cephtap.Writes, store.Site.At(store.User(meta.UserID{ID: "new"}))}
-			}, func() op.Op { return newCreate("new", "", "", "") }),
-			Entry("a new key's lookup", func() []cephtap.Match {
-				return []cephtap.Match{cephtap.Reads, store.Site.At(store.AccessKey("AKIASECRETHOLDER"))}
-			}, func() op.Op { return newCreate("new", "", "AKIASECRETHOLDER", "s") }),
-			Entry("the list of an account's users", func() []cephtap.Match {
-				return []cephtap.Match{cephtap.Reads, store.Site.At(store.AccountUsers(acct2))}
-			}, func() op.Op { return renamed("member") }),
-			Entry("an addition to an account's users", func() []cephtap.Match {
-				return []cephtap.Match{cephtap.Writes, store.Site.At(store.AccountUsers(acct2))}
-			}, func() op.Op { return renamed("member") }),
-			Entry("the read of an account", func() []cephtap.Match {
-				return []cephtap.Match{cephtap.Reads, store.Site.At(store.Account(acct2))}
-			}, func() op.Op { return &op.GetAccountInfo{Params: op.AccountParams{ID: acct2}} }),
-			Entry("the removal of an account", func() []cephtap.Match {
-				return []cephtap.Match{cephtap.Writes, store.Site.At(store.Account(acct3))}
-			}, func() op.Op { return &op.RemoveAccount{Params: op.AccountParams{ID: acct3}} }),
-			Entry("the removal of a user", func() []cephtap.Match {
-				return []cephtap.Match{cephtap.Writes, store.Site.At(store.User(meta.UserID{ID: "leseb"}))}
-			}, func() op.Op { return removeUser("leseb") }),
+			Entry("a lookup by uid", func() cephtap.Pick { return reads(leseb()) },
+				func() op.Op { return modify("leseb") }),
+			Entry("a lookup by email", func() cephtap.Pick { return reads(emailIndex()) },
+				func() op.Op { return newCreate("new", email, "", "") }),
+			Entry("a lookup by access key", func() cephtap.Pick { return reads(store.AccessKey(key)) },
+				func() op.Op { return newCreate("new", "", key, "s") }),
+			Entry("the write of a user", func() cephtap.Pick { return writes(store.User(meta.UserID{ID: "new"})) },
+				func() op.Op { return newCreate("new", "", "", "") }),
+			Entry("a new key's lookup", func() cephtap.Pick { return reads(store.AccessKey(key)) }, withKey),
+			Entry("the scan for a key's holder", func() cephtap.Pick {
+				pool, ns, oid := store.AccessKey(key)
+				return reads(pool, ns+radosclient.KeyHolderNSSuffix, oid)
+			}, withKey),
+			Entry("a modify's lookup of its new email", func() cephtap.Pick { return reads(emailIndex()) },
+				func() op.Op {
+					o := modify("leseb")
+					o.Email = new(email)
+					return o
+				}),
+			Entry("a suspension's first write", func() cephtap.Pick { return writes(leseb()) },
+				func() op.Op {
+					o := modify("leseb")
+					o.Suspended = new(true)
+					return o
+				}),
+			Entry("the list of an account's users", func() cephtap.Pick { return reads(store.AccountUsers(acct2)) },
+				func() op.Op { return renamed("member") }),
+			Entry("the read of an account's user", func() cephtap.Pick { return reads(store.User(meta.UserID{ID: "colleague"})) },
+				func() op.Op { return renamed("member") }),
+			Entry("an addition to an account's users", func() cephtap.Pick { return writes(store.AccountUsers(acct2)) },
+				func() op.Op { return renamed("member") }),
+			Entry("the removal of an old name from an account", leavesAccount, func() op.Op { return renamed("member") }),
+			Entry("the removal of a user", func() cephtap.Pick { return writes(leseb()) },
+				func() op.Op { return removeUser("leseb") }),
+			Entry("the removal of a user from its account", leavesAccount, func() op.Op { return removeUser("member") }),
+			Entry("the read of an account", func() cephtap.Pick { return reads(store.Account(acct2)) },
+				func() op.Op { return &op.GetAccountInfo{Params: op.AccountParams{ID: acct2}} }),
+			Entry("the write of a new account", func() cephtap.Pick { return writes(store.Account(acct4)) },
+				func() op.Op { return &op.CreateAccount{Params: op.AccountParams{ID: acct4, Name: "fourth"}} }),
+			Entry("the write of a changed account", func() cephtap.Pick { return writes(store.Account(acct3)) },
+				func() op.Op { return &op.ModifyAccount{Params: op.AccountParams{ID: acct3}} }),
+			Entry("the removal of an account", func() cephtap.Pick { return writes(store.Account(acct3)) },
+				func() op.Op { return &op.RemoveAccount{Params: op.AccountParams{ID: acct3}} }),
+			Entry("the read of a bucket op's user", func() cephtap.Pick { return reads(leseb()) },
+				func() op.Op { return &op.BucketInfo{Bucket: "b", UID: meta.UserID{ID: "leseb"}} }),
+			Entry("the read of the user whose buckets are listed", func() cephtap.Pick { return reads(leseb()) },
+				func() op.Op { return &op.BucketInfo{UID: meta.UserID{ID: "leseb"}, UIDGiven: true} }),
+			Entry("the read of the account a bucket is linked to", func() cephtap.Pick { return reads(store.Account(acct3)) },
+				func() op.Op { return &op.LinkBucket{Bucket: "b", AccountID: acct3} }),
+		)
+		// put is the metadata section's put of the user "leseb" as info has it.
+		put := func(info meta.UserInfo) func(ctx context.Context) error {
+			return func(ctx context.Context) error {
+				GinkgoHelper()
+				info.UserID = meta.UserID{ID: "leseb"}
+				doc, err := json.Marshal(meta.UserCompleteInfo{Info: info})
+				Expect(err).NotTo(HaveOccurred())
+				return op.PutMetadataUser(ctx, env.Users, env.Accounts, "leseb", op.MetadataEntry{Data: doc}, op.PutMetadataOptions{})
+			}
+		}
+		remove := func(uid string) func(ctx context.Context) error {
+			return func(ctx context.Context) error { return op.RemoveMetadataUser(ctx, env.Users, env.Accounts, uid) }
+		}
+		DescribeTable("drops it from the answer of the metadata's user section",
+			func(ctx SpecContext, refused func() cephtap.Pick, act func(ctx context.Context) error, want error) {
+				drops(ctx, refused, want, func() error { return act(ctx) })
+			},
+			Entry("a put's read of the user", func() cephtap.Pick { return reads(leseb()) }, put(meta.UserInfo{}), op.ErrUnknown),
+			Entry("a put's read of the account", func() cephtap.Pick { return reads(store.Account(acct3)) }, put(meta.UserInfo{AccountID: acct3}), op.ErrUnknown),
+			Entry("a put's lookup of an account by the email", func() cephtap.Pick { return reads(emailIndex()) }, put(meta.UserInfo{Email: email}), op.ErrUnknown),
+			Entry("a put's lookup of a user by the email", func() cephtap.Pick { return reads(emailIndex()).Skip(1) }, put(meta.UserInfo{Email: email}), op.ErrUnknown),
+			Entry("a removal's read of the user", func() cephtap.Pick { return reads(leseb()) }, remove("leseb"), op.ErrUnknown),
+			Entry("a removal's list of the user's buckets", func() cephtap.Pick { return reads(store.OwnerBuckets(user("leseb"))) }, remove("leseb"), op.ErrInternalError),
+			Entry("a removal's removal of the user", func() cephtap.Pick { return writes(leseb()) }, remove("leseb"), op.ErrUnknown),
+			Entry("a removal's removal from the account", leavesAccount, remove("member"), op.ErrUnknown),
 		)
 		It("checks the caps before any user lookup, so a refused caller learns nothing", func(ctx SpecContext) {
 			asked := store.Site.Record()
@@ -1013,3 +1100,19 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 		})
 	})
 })
+
+// removeUser is the removal of the user uid.
+func removeUser(uid string) *op.RemoveUser {
+	o := op.NewRemoveUser()
+	o.UID = meta.UserID{ID: uid}
+	return o
+}
+
+// needs is the users bit an op's check_caps asks for.
+func needs(o op.Op) uint32 {
+	switch o.Name() {
+	case "get_user_info", "list_user":
+		return meta.CapRead
+	}
+	return meta.CapWrite
+}

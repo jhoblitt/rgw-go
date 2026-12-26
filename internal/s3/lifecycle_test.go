@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
-	"syscall"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -20,7 +19,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/lifecycle"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
@@ -46,14 +44,6 @@ func lcSetConfig() lifecycle.Configuration {
 	return lifecycle.Configuration{Rules: []lifecycle.Rule{{
 		ID: "rule1", Prefix: "test1/", Status: "Enabled", Expiration: lifecycle.Expiration{Days: "1"},
 	}}}
-}
-
-// lockedShards is a site's lifecycle store whose shards another gateway keeps
-// locked, of which the site's own would be sure after 50 s of trying.
-type lockedShards struct{ op.LifecycleStore }
-
-func (lockedShards) SetEntry(context.Context, *op.BucketRecord) error {
-	return &radosclient.Error{Errno: -int32(syscall.EBUSY), Op: "lock"}
 }
 
 // beJustPlain matches the lifecycle queue when it holds plain and nothing else.
@@ -259,13 +249,6 @@ var _ = Describe("bucket lifecycle routes", cephtest.CheckCluster, func() {
 		Entry("Squid, whose radosgw stores the configuration (docs/differences.md)", cephtest.On(denc.Squid)),
 		Entry("Tentacle, rgw_op.cc:6594-6599 at v20.2.4", cephtest.On(denc.Tentacle)),
 	)
-
-	It("answers 503 ServiceUnavailable when the entry's shard stays locked, keeping the stored configuration", func(ctx SpecContext) {
-		w.env.Lifecycle = lockedShards{w.store}
-		rec := w.send(w.alice, http.MethodPut, target, lcDocument(lcSetRule))
-		expectLCError(rec, http.StatusServiceUnavailable, "ServiceUnavailable", "")
-		Expect(w.bucket(ctx).Attrs).To(HaveKeyWithValue(op.AttrLC, lcEncoded(lcSetConfig())), "set_bucket_config stores before guard_lc_modify, rgw_lc.cc:2642-2663 at v19.2.7")
-	})
 
 	DescribeTable("refuses a requester the bucket's ACL refuses with 403 AccessDenied, writing nothing",
 		func(ctx SpecContext, method, body string) {

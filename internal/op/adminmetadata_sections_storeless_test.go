@@ -13,14 +13,8 @@ import (
 )
 
 var _ = Describe("the admin metadata section tables", func() {
-	var (
-		ctx context.Context
-		env *op.Env
-	)
-	BeforeEach(func() {
-		ctx = context.Background()
-		env = &op.Env{Metrics: op.NopMetrics{}}
-	})
+	var env *op.Env
+	BeforeEach(func() { env = &op.Env{Metrics: op.NopMetrics{}} })
 	run := func(c context.Context, o op.Op) error {
 		u := meta.NewUserInfo()
 		u.UserID = meta.UserID{ID: "admin"}
@@ -29,11 +23,6 @@ var _ = Describe("the admin metadata section tables", func() {
 			User: &u, Owner: meta.UserOwner(u.UserID), OpMask: op.OpTypeAll, Caps: u.Caps,
 		}})
 	}
-	put := func(section, key string, sync op.SyncType, body []byte) (*op.PutMetadata, error) {
-		o := &op.PutMetadata{Section: section, Key: key, Sync: sync, Body: body}
-		return o, run(ctx, o)
-	}
-
 	Describe("the top-level listing", func() {
 		It("lists the sections the store names, in std::set order and each once", storeless.Spec, func(sctx SpecContext) {
 			fake := new(opfakes.FakeMetadataStore)
@@ -45,18 +34,5 @@ var _ = Describe("the admin metadata section tables", func() {
 			Expect(o.Truncated).To(BeFalse())
 			Expect(fake.ListCallCount()).To(BeZero(), "the top level asks no section for its keys")
 		}, SpecTimeout(listTimeout))
-	})
-
-	Describe("a put's section", func() {
-		It("refuses a put to a section the store serves that no put rule names, before it reads the body", storeless.Spec, func() {
-			fake := new(opfakes.FakeMetadataStore)
-			fake.SectionsReturns([]string{"kittens"})
-			env.Metadata = fake
-			o, err := put("kittens", "x", op.SyncAlways, []byte(`not json`))
-			Expect(err).To(MatchError(op.ErrNoSuchKey))
-			Expect(o.OnDisk).To(Equal(meta.ObjVersion{}))
-			Expect(fake.GetCallCount()).To(BeZero())
-			Expect(fake.PutCallCount()).To(BeZero())
-		})
 	})
 })

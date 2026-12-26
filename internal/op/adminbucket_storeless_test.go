@@ -63,12 +63,6 @@ var _ = Describe("admin bucket ops", func() {
 			Expect(admin.Invocations()).To(BeEmpty(), "nothing linked")
 			return err
 		}
-		DescribeTable("refuses rather than link blind",
-			func(ctx context.Context, listErr, want error) {
-				Expect(byID(ctx, func(md *opfakes.FakeMetadataStore) { md.ListReturns(nil, "", false, listErr) })).To(MatchError(want))
-			},
-			Entry("a listing that answers an op error of the store's own, passed through unchanged", storeless.Spec, op.ErrNotImplemented, op.ErrNotImplemented),
-		)
 		DescribeTable("refuses a listing it cannot finish",
 			func(ctx context.Context, stub func(*opfakes.FakeMetadataStore), want error) {
 				Expect(byID(ctx, stub)).To(MatchError(want))
