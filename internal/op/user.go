@@ -49,8 +49,6 @@ type PutUserOptions struct {
 	SharedEmail bool
 }
 
-//counterfeiter:generate . UserStore
-
 // UserStore reads and writes users and their index objects.
 type UserStore interface {
 	GetUser(ctx context.Context, id meta.UserID) (*UserRecord, error)
