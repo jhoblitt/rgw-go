@@ -5,8 +5,6 @@ import (
 	"time"
 )
 
-//counterfeiter:generate . Cluster
-
 // Cluster is one connected RADOS client.
 type Cluster interface {
 	// Pool opens an I/O context on pool within namespace ("" for the default namespace).
@@ -60,8 +58,6 @@ type ServiceRegistrar interface {
 	// a NUL in a key or value is ErrNULName.
 	ServiceUpdateStatus(status map[string]string) error
 }
-
-//counterfeiter:generate . Pool
 
 // Pool is an I/O context: one pool and one namespace, with an optional object locator.
 //

@@ -57,10 +57,11 @@ jobs:
           release: tentacle
           gocache: checks
 
-      - name: go vet, go fix, go mod tidy, go generate leave no diff; release pins and parity options match; bench datasets fit; ledgers valid; Ceph citations in markdown and Go comments are links
+      - name: go vet, go fix, go mod tidy, go generate leave no diff; release pins and parity options match; bench datasets fit; ledgers valid; Ceph citations in markdown and Go comments are links; no stand-in for Ceph is added
         run: |
           hack/image/run.sh -- tentacle make vet fix-check tidy-check generate-check release-pins-check \
-            parity-options-check bench-plan-check ledger-check citation-form-check citation-go-check
+            parity-options-check bench-plan-check ledger-check citation-form-check citation-go-check \
+            standins-check
 
   # govulncheck at latest, as govulncheck-action installs it.
   govulncheck:

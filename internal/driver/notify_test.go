@@ -47,8 +47,7 @@ type sentNotify struct {
 	timeout time.Duration
 }
 
-// notifyLog records every Notify call before passing it on, since the fake
-// keeps only the payloads it delivered.
+// notifyLog records every Notify call before passing it on.
 type notifyLog struct {
 	radosclient.Pool
 	sent recorder[sentNotify]

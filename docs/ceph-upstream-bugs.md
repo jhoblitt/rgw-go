@@ -860,8 +860,8 @@ Every new entry adds its row to this table, in document order.
     [cls_rgw.cc:1301-1329](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1301-L1329)). For a
     version a delete removed, that is its instance entry, unlisted, and when
     the late writer is a lifecycle transition, its link then lists the
-    version with no head. Derived from the source and run on rgw-go's
-    emulator of the class, not reproduced on a cluster.
+    version with no head. Derived from the source and run on an in-memory
+    stand-in for RADOS since removed, not reproduced on a cluster.
   - On main at 8aa24c51928 the cancel leaves the removal's version on the
     entry
     ([cls_rgw.cc:1240-1245](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/cls/rgw/cls_rgw.cc#L1240-L1245)),
@@ -941,8 +941,8 @@ Every new entry adds its row to this table, in document order.
     way to librados, and, for a plain or null entry on a bucket ever versioned,
     as easily as before, as rgw-go awaits those completions and does not
     compare them. Met on 2026-12-22 in a spec of 50 writers of one key, and
-    forced step by step in `internal/driver/lost_overwrite_test.go`, on the
-    emulator.
+    forced step by step in `internal/driver/lost_overwrite_test.go`, whose
+    specs run on a cluster of each release.
   - It applies to a version's instance entry as to a plain entry:
     `bucket_complete_op` reads either through `read_key_entry`, then runs
     the same check, copy and write-back
@@ -970,8 +970,8 @@ Every new entry adds its row to this table, in document order.
     on the entry, and the other replay's late DEL applies. Or both replays
     read the data, the write's head write refuses the second one's removal,
     and its cancel leaves the entry at -1:0, over which the first one's late
-    DEL applies. Both were run on 2026-12-22 against the class as modelled in
-    rgw-go's emulator, on both releases, and the second on a v20.2.4 cluster
+    DEL applies. Both were run on 2026-12-22 on an in-memory stand-in for
+    RADOS since removed, at both releases, and the second on a v20.2.4 cluster
     (`internal/driver/null_completion_integration_test.go`), with rgw-go's ops
     in place of radosgw's; no radosgw was seen to lose a write so. rgw-go's
     replays no longer meet either: the null version's DEL completion compares
@@ -1071,8 +1071,7 @@ Every new entry adds its row to this table, in document order.
   200 with the payer-keyed records left, where radosgw's request never
   answers. A cap of 10 times ceil(n/1000)+1 rounds, n counted by the first
   read, backs the check up with a warning of its own (`docs/differences.md`,
-  "The admin usage trim is bounded"). fakerados emulates the class's keys
-  (`internal/testutil/fakerados/cls_rgw.go`).
+  "The admin usage trim is bounded").
 - **Upstream:** [#72593](https://tracker.ceph.com/issues/72593), fixed by
   [ceph/ceph#65329](https://github.com/ceph/ceph/pull/65329). Upstream decided
   not to backport the fix, because it changes how the usage log works; our
@@ -3382,8 +3381,9 @@ Every new entry adds its row to this table, in document order.
   [rgw_cache.cc:153-164](https://github.com/ceph/ceph/blob/b2f7fff4efe1eb7730842aa932156126a0268a66/src/rgw/rgw_cache.cc#L153-L164))
   in what the fix leaves.
 - **rgw-go:** the same, in its own form. It never stores what a notify carries and drops the
-  entry instead, so a late put always finds none and is always kept. Run on the emulator, on
-  Squid, with the order forced, for a notify and for the cache's coming on. Plan task F71 has
+  entry instead, so a late put always finds none and is always kept. Run on an
+  in-memory stand-in for RADOS since removed, on Squid, with the order forced,
+  for a notify and for the cache's coming on. Plan task F71 has
   a read under way when its record is invalidated answer its own request and not be kept;
   until then `docs/differences.md`, "Metadata cache invalidation, both directions", states it.
 - **Upstream:** the case of an `UPDATE_OBJ` is reported, and fixed at main b2f7fff4efe. No
@@ -3846,10 +3846,8 @@ Every new entry adds its row to this table, in document order.
   (lock, unlock, break_lock, get_info, assert_locked); it never takes an
   ephemeral lock, and the package documents that get_info and assert_locked
   must not be sent for one. Every lock rgw-go takes, `RGWCompleteMultipart`
-  and `gc_process`, is a plain exclusive lock. The fakerados lock emulator
-  removes an expired ephemeral lock's object as the class does, so a spec
-  that reads one gets EIO as from the OSD. radosgw's one ephemeral lock, the
-  bucket reshard lock (`rgw_reshard.cc:734`), is never read with either
+  and `gc_process`, is a plain exclusive lock. radosgw's one ephemeral lock,
+  the bucket reshard lock (`rgw_reshard.cc:734`), is never read with either
   method; rgw-go must do the same if it takes that lock.
   `docs/differences.md` records the failure mode.
 - **Upstream:** [#80993](https://tracker.ceph.com/issues/80993). Upstream QA
@@ -3889,14 +3887,11 @@ Every new entry adds its row to this table, in document order.
   8aa24c51928, and the development tag v22.0.0 is the first tag with the fix.
 - **rgw-go:** when it writes OTP entries it must reject a zero
   `step_size`, and it must not divide by a stored `step_size` without
-  guarding it. fakerados's otp class answers EIO where the OSD faults: a
-  check on a device of step 0 whose code verifies at liboath's 30 seconds.
-  A code liboath refuses never reaches the division, so that check is
-  recorded as a failure (`internal/testutil/fakerados/cls_otp_check.go`).
-  `(*Store).VerifyMFA` reads the device before it checks and sends no check
-  for a device of step 0, which it does not verify, so no rgw-go request
-  faults the OSD (`internal/driver/mfa.go`; spec "is not verified, the class
-  not called, for a device of step 0, where a good code faults the OSD",
+  guarding it. `(*Store).VerifyMFA` reads the device before it checks and
+  sends no check for a device of step 0, which it does not verify, so no
+  rgw-go request faults the OSD (`internal/driver/mfa.go`; spec "is not
+  verified, the class not called, for a device of step 0, where a good code
+  faults the OSD",
   `internal/driver/mfa_test.go`; `docs/differences.md`, "A stored MFA device outside the otp put's bounds does not verify"). Its otp metadata put refuses a device of
   step 0, or of a step over 3600 seconds, with 400 InvalidArgument before
   it writes, so no rgw-go write stores one (`op.DecodeOTPDocument`,
@@ -3975,9 +3970,9 @@ Every new entry adds its row to this table, in document order.
   - So a code seen in one MFA request verifies another for up to `window`
     steps after its own, against RFC 6238's one-time use (section 5.2).
   - Possibly security-relevant; sent for reproduction and disclosure. Found
-    by phase 2 task V13b, 2026-10-20, when fakerados's emulation of the
-    class accepted a reused code. Reproduced on running radosgw at v19.2.7
-    and v20.2.4, on rooket clusters of each release's own image, on
+    by phase 2 task V13b, 2026-10-20, when an in-memory stand-in for RADOS
+    since removed accepted a reused code. Reproduced on running radosgw at
+    v19.2.7 and v20.2.4, on rooket clusters of each release's own image, on
     2026-10-22 by phase 2 Task V13d's s3-test
     `test_versioning_mfa_delete_code_used_once` (jhoblitt/ceph 20ae11c8503a;
     the v20.2.4 run used its first form, 4b8dea3dfb6d, which lacked only the
@@ -4025,12 +4020,9 @@ Every new entry adds its row to this table, in document order.
     (the floors' class only on an unsigned int wrap), pinned by the rows
     "ceph/ceph#72253's index, one step late" and "two steps late" in
     `internal/driver/mfa_internal_test.go`.
-  - fakerados's otp class computes the index as the class does
-    (`internal/testutil/fakerados/cls_otp_check.go`), and its spec
-    "verifies a used code again in each later step of its window" pins the
-    replay (`internal/testutil/fakerados/cls_otp_check_test.go`); the
-    driver's spec "is not verified for a code used again in each later step
-    of its window, which the class accepts" pins rgw-go's refusal
+  - The driver's spec "is not verified for a code used again in each later
+    step of its window, which the class accepts" pins the class's replay on a
+    cluster of each release, and rgw-go's refusal of it
     (`internal/driver/mfa_test.go`).
   - Its otp metadata put writes a device's `window`, `step_size` and
     `time_ofs` as the document gives them, within its bounds of 1024 steps
@@ -6523,7 +6515,9 @@ Every new entry adds its row to this table, in document order.
 
 ## cls_user reset_user_stats2 drops the stats of every page but the last
 
-- **Kind:** defect. Unreproduced: derived from the source.
+- **Kind:** defect. The class's half is reproduced on clusters of both releases
+  by the driver's spec named below. radosgw-admin's own reset, which sends the
+  class these calls, is unreproduced: derived from the source.
 - **Evidence:** paths are under `src/`; the lines are the same at v19.2.6
   and v20.2.4. On ceph main at 8aa24c51928 (2026-10-30) the defect is
   unchanged: the class body, `acc_stats` and `update_call` are as at
@@ -6583,9 +6577,9 @@ Every new entry adds its row to this table, in document order.
     v20.2.4) cannot reach the threshold.
 - **Releases:** v19.2.6 and v20.2.4.
 - **rgw-go:** the driver does not reset an owner's stats in this phase.
-  fakerados's user class emulator (`internal/testutil/fakerados/cls_user.go`)
-  sums each page from zero as the class does, so specs see radosgw's
-  result.
+  The spec "recounts the header a page at a time and keeps only the last
+  page's sum, as reset_user_stats2 does"
+  (`internal/driver/ownerbuckets_test.go`) has the class on a cluster do so.
 - **Upstream:** none. A prior-art search on 2026-10-04 found no report and
   no fix. The defect dates from 25a82ed3795 (2020), which introduced the
   method for [#41080](https://tracker.ceph.com/issues/41080), the Feature
@@ -6598,10 +6592,12 @@ Every new entry adds its row to this table, in document order.
   feature PR [ceph/ceph#66501](https://github.com/ceph/ceph/pull/66501)
   touches the code in part: it reads the request's `acc_stats` on the final
   page only. It is unfiled while filing is paused; a report waits on a
-  cluster reproduction and must first check main against ceph/ceph#66501,
+  run of radosgw-admin's own reset on a cluster and must first check main against ceph/ceph#66501,
   which main has not merged at 8aa24c51928.
-- **Found:** phase 1 metadata plane (unit M, Task 6), 2026-10-02, writing
-  the cls_user emulator; derived from the source, not reproduced.
+- **Found:** phase 1 metadata plane (unit M, Task 6), 2026-10-02, writing the
+  user class of an in-memory stand-in for RADOS since removed; derived from
+  the source. The class's half has since been reproduced on clusters;
+  radosgw-admin's own reset has not.
 
 ## Squid's negated condition operators hold when any pair differs, and its Null ignores its values
 
@@ -9147,10 +9143,7 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** writes the same two keys through `user_usage_log_add`, as it
   must for radosgw to read them (`internal/driver/usage.go`). Its usage
   read and trim send the same class methods and inherit the defect
-  (`internal/driver/usageadmin.go`), as fakerados's emulation of them does
-  (`internal/testutil/fakerados/cls_rgw.go`). fakerados's
-  `Cluster.UsageEntries` tells the two keys apart by rebuilding each
-  record's by-time key.
+  (`internal/driver/usageadmin.go`).
 - **Upstream:** none for the prefix match and the double count.
   A prior-art search found no report or fix; the nearest are
   [#72593](https://tracker.ceph.com/issues/72593), the intermingling of ids
@@ -9163,9 +9156,9 @@ Every new entry adds its row to this table, in document order.
   user to `usage_handle_range()`, which skips records of any other user; it
   attaches with a `Fixes:` trailer to [#48208](https://tracker.ceph.com/issues/48208), an
   older issue of another reporter's, not one we filed.
-- **Found:** phase 1 unit M, Task 10b, 2026-10-04, emulating
-  `user_usage_log_add`'s keys in fakerados; derived from the source, not
-  reproduced.
+- **Found:** phase 1 unit M, Task 10b, 2026-10-04, writing
+  `user_usage_log_add`'s keys into an in-memory stand-in for RADOS since
+  removed; derived from the source, not reproduced.
 
 ## radosgw cuts X-Forwarded-For only for an rgw_remote_addr_param written in capitals
 
@@ -10997,8 +10990,8 @@ Every new entry adds its row to this table, in document order.
 - **Found:** phase 1 unit W, Task 8 review, 2026-10-05, reading
   `copy_obj`'s self-copy path with `write_meta`; derived from the source,
   not reproduced. The form that streams: V44's implementation and review,
-  2026-12-22, which ran it on rgw-go's own copy, then unguarded, on the RADOS
-  emulator; radosgw's is by reading.
+  2026-12-22, which ran it on rgw-go's own copy, then unguarded, on an
+  in-memory stand-in for RADOS since removed; radosgw's is by reading.
 
 ## radosgw fails every tail-sharing copy on a zero rgw_max_copy_obj_concurrent_io
 
@@ -12481,8 +12474,9 @@ Every new entry adds its row to this table, in document order.
     ([rgw_op.cc:6500-6533](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6500-L6533),
     [rgw_op.cc:7387-7420](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7387-L7420)).
     A completion that takes the lapsed lock before that removal lands names those
-    parts, answers 200, and loses their data to the GC. Seen between two
-    gateways on rgw-go's emulator, rgw-go having had the same order. Main's
+    parts, answers 200, and loses their data to the GC. Seen between two of
+    rgw-go's gateways on an in-memory stand-in for RADOS since removed, rgw-go
+    having had the same order. Main's
     renewal, below, makes this rarer, but its loop still queues without a look at
     the lock
     ([rgw_op.cc:8099-8132](https://github.com/ceph/ceph/blob/9ab3b6e7ee1d7120a9ef4e0473a571240624001d/src/rgw/rgw_op.cc#L8099-L8132)).
@@ -14451,8 +14445,9 @@ Every new entry adds its row to this table, in document order.
   - The removal of an empty bucket by the old name, S3's DeleteBucket included,
     takes the index alone.
   - The removals are read from the source, not reproduced on radosgw. rgw-go's
-    own purge did the same before it looked for the other name, on the emulator,
-    with the rename's writes staged in radosgw's order.
+    own purge did the same before it looked for the other name, on an
+    in-memory stand-in for RADOS since removed, with the rename's writes
+    staged in radosgw's order.
 - **Impact:** a cross-user data-access window, which can cross tenants,
   after a failed rename. It is transient: a retry of the same rename heals
   it, because the exclusive -EEXIST is turned into 0
@@ -16711,8 +16706,8 @@ Every new entry adds its row to this table, in document order.
   to the account, or takes its name from it. Below the bar for a security
   report: triage, 2026-10-12, rated the suspension and the adoption a
   NOTE. Unreproduced on a running cluster: derived from the source; the
-  adoption of a listed instance another owner holds is reproduced only on
-  rgw-go's fake RADOS.
+  adoption of a listed instance another owner holds was reproduced only on an
+  in-memory stand-in for RADOS since removed.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is v19.2.6's,
   then v20.2.4's.
   - A list entry names a bucket by tenant, name and instance id
@@ -16773,8 +16768,8 @@ Every new entry adds its row to this table, in document order.
     [rgw_sal_rados.cc:952-974](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/driver/rados/rgw_sal_rados.cc#L952-L974);
     `link_bucket`,
     [rgw_bucket.cc:3668-3726](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/driver/rados/rgw_bucket.cc#L3668-L3726)).
-  - On rgw-go's fake RADOS, a review probe of rgw-go's adoption, which on
-    the id path then followed radosgw, gave user B's bucket `data` to the
+  - On that stand-in, a review probe of rgw-go's adoption, which on the id
+    path then followed radosgw, gave user B's bucket `data` to the
     account: user A's list held an entry naming `data`'s instance, and
     moving A into the account succeeded. jhoblitt/rgw-go#251 then changed
     rgw-go's adoption (below).
@@ -16861,8 +16856,8 @@ Every new entry adds its row to this table, in document order.
   (2026-12-22): one entry of a user's bucket list that loads nothing fails the
   user's suspension, and the user goes on being served. Possibly
   security-relevant, as a user's own requests can leave such an entry (below).
-  Unreproduced on radosgw: derived from the source. rgw-go's own form was run on
-  the emulator.
+  Unreproduced on radosgw: derived from the source. rgw-go's own form was run
+  on an in-memory stand-in for RADOS since removed.
 - **Evidence:**
   - `RGWUser::execute_modify` gives every bucket the list names to
     `set_buckets_enabled`, and returns its error before it stores the user
@@ -16914,7 +16909,8 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** possible security defect, unfixed at v19.2.7 and v20.2.4: a suspended
   user gets a new bucket that is not suspended. Unreproduced on radosgw: derived from
-  the source. rgw-go has it too, run on the emulator.
+  the source. rgw-go has it too, run on an in-memory stand-in for RADOS since
+  removed.
 - **Evidence:**
   - The user's suspension is checked once, after authentication and before the op
     runs
@@ -16948,7 +16944,8 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect, unfixed at v19.2.7 and v20.2.4: an unlink can leave a bucket
   linked to a user whose list no longer has it. Unreproduced on radosgw: derived
-  from the source. rgw-go's own form, fixed since, was run on the emulator.
+  from the source. rgw-go's own form, fixed since, was run on an in-memory
+  stand-in for RADOS since removed.
 - **Evidence:**
   - `do_unlink_bucket` on Squid, `unlink_bucket` on Tentacle, removes the bucket
     from the user's list, and only then reads the entry point. An entry point that
@@ -16985,8 +16982,8 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** possible security defect, unfixed at v19.2.7 and v20.2.4: a former
   owner's DeleteBucket can remove the new owner's empty bucket. Unreproduced on
-  radosgw: derived from the source. rgw-go's own form, fixed since, was run on the
-  emulator.
+  radosgw: derived from the source. rgw-go's own form, fixed since, was run on
+  an in-memory stand-in for RADOS since removed.
 - **Evidence:**
   - `RGWDeleteBucket` checks the requester's permission on the record the request
     loaded, and `execute` calls `RadosBucket::remove`
@@ -17801,8 +17798,7 @@ Every new entry adds its row to this table, in document order.
   own key, logs that version's removal and then drops the log, so radosgw
   never removes the version. Not security-relevant. Fixed on main (checked
   at 8aa24c51928, 2026-10-30), not in squid or tentacle. Unreproduced:
-  derived from the source and from
-  fakerados's emulation of the class.
+  derived from the source.
 - **Evidence:** paths are under `src/` unless named.
   - `rgw_bucket_link_olh` sets `removing` for a delete marker that replaces a
     version under its own key: the null version's data for an empty
@@ -17871,10 +17867,7 @@ Every new entry adds its row to this table, in document order.
   deletes that version's data: "[radosgw from v21.0.0 deletes the current
   null version's data for a stale synced null delete
   marker](#radosgw-from-v2100-deletes-the-current-null-versions-data-for-a-stale-synced-null-delete-marker)".
-- **rgw-go:** reproduces it in fakerados, whose `RGWClass` emulates the class
-  (`rgwBucketLinkOLH`, `internal/testutil/fakerados/cls_rgw_olh.go`;
-  pinned in `internal/testutil/fakerados/cls_rgw_olh_test.go`). The gateway
-  links versions through the same class op (`setOLH`,
+- **rgw-go:** links versions through the same class op (`setOLH`,
   `internal/driver/olh.go`), so the defect, which is the OSD class's, is
   within its reach. Whether it meets it on a cluster as radosgw does was
   not run.
@@ -17884,9 +17877,9 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#67661](https://github.com/ceph/ceph/pull/67661), which merged
   75c7b8ece79; in v21.0.1 and later. Neither is backported to squid or
   tentacle.
-- **Found:** phase 2 Task V3b, 2026-10-15, emulating the class in fakerados;
-  split from a joint entry in its review the same day. Derived from the
-  source, not reproduced.
+- **Found:** phase 2 Task V3b, 2026-10-15, emulating the class in an in-memory
+  stand-in for RADOS since removed; split from a joint entry in its review the
+  same day. Derived from the source, not reproduced.
 
 ## cls_rgw's bucket_link_olh unlinks the null version's list entry before it checks the epoch
 
@@ -17898,9 +17891,8 @@ Every new entry adds its row to this table, in document order.
   current; a null write so removes a newer null delete marker's list and
   instance entries while the OLH still names the marker. Not
   security-relevant. Still on main at 8aa24c51928 (2026-10-30). The marker
-  case is derived from the source and from fakerados's emulation of the
-  class; triage reproduced the null-write case on v21.1.2 and filed it as
-  [#82572](https://tracker.ceph.com/issues/82572).
+  case is derived from the source; triage reproduced the null-write case on
+  v21.1.2 and filed it as [#82572](https://tracker.ceph.com/issues/82572).
 - **Evidence:** paths are under `src/` unless named.
   - For an empty instance the link reads the other null entry and, when one
     is the data and the other a marker, unlinks the other's list entry
@@ -17958,10 +17950,7 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** Squid and Tentacle, checked at v19.2.7 and v20.2.4, and
   v21.1.2, where the null-write case was reproduced; main at 8aa24c51928 is
   still affected.
-- **rgw-go:** reproduces it in fakerados, whose `RGWClass` emulates the class
-  (`rgwBucketLinkOLH`, `internal/testutil/fakerados/cls_rgw_olh.go`;
-  pinned in `internal/testutil/fakerados/cls_rgw_olh_test.go`). The gateway
-  links versions through the same class op (`setOLH`,
+- **rgw-go:** links versions through the same class op (`setOLH`,
   `internal/driver/olh.go`), so the defect, which is the OSD class's, is
   within its reach. Whether it meets it on a cluster as radosgw does was
   not run.
@@ -17973,17 +17962,17 @@ Every new entry adds its row to this table, in document order.
   stale log entry when the op's key is the OLH's current key at an older
   epoch, which stops the case where the OLH names the other null entry and
   not the one where it names a numbered version.
-- **Found:** phase 2 Task V3b, 2026-10-15, emulating the class in fakerados;
-  split from a joint entry in its review the same day, which also raised the
-  main-side lead. Derived from the source; the null-write case reproduced on
-  v21.1.2, 2026-11-02.
+- **Found:** phase 2 Task V3b, 2026-10-15, emulating the class in an in-memory
+  stand-in for RADOS since removed; split from a joint entry in its review the
+  same day, which also raised the main-side lead. Derived from the source; the
+  null-write case reproduced on v21.1.2, 2026-11-02.
 
 ## cls_rgw's bucket_unlink_instance at an older epoch leaves a delete marker's instance entry
 
 - **Kind:** defect, cosmetic: unlinking a delete marker at an epoch below
   the OLH entry's removes its list entry and leaves its instance entry, which
   nothing removes later. Multisite only. Not security-relevant. Unreproduced:
-  derived from the source and from fakerados's emulation of the class.
+  derived from the source.
 - **Evidence:** paths are under `src/` unless named.
   - At any other epoch the class removes a delete marker's instance entry
     itself, a marker having no object for radosgw's REMOVE_INSTANCE to
@@ -18011,10 +18000,7 @@ Every new entry adds its row to this table, in document order.
   again finds an entry where it would meet ENOENT.
 - **Releases:** Squid and Tentacle, checked at v19.2.7 and v20.2.4; main at
   8aa24c51928 (2026-10-30) also leaves the entry.
-- **rgw-go:** reproduces it in fakerados, whose `RGWClass` emulates the class
-  (`rgwBucketUnlinkInstance`, `internal/testutil/fakerados/cls_rgw_olh.go`;
-  pinned in `internal/testutil/fakerados/cls_rgw_olh_test.go`). The gateway
-  unlinks versions through the same class op (`unlinkVersion`,
+- **rgw-go:** unlinks versions through the same class op (`unlinkVersion`,
   `internal/driver/olh.go`), so the defect, which is the OSD class's, is
   within its reach. Whether it meets it on a cluster as radosgw does was
   not run. A reader that takes a delete marker's instance
@@ -18025,8 +18011,8 @@ Every new entry adds its row to this table, in document order.
   spec "takes a delete marker whose list entry is gone for a missing
   version" in `internal/driver/stat_olh_test.go`).
 - **Upstream:** pending: sent for reproduction and disclosure.
-- **Found:** phase 2 Task V3b, 2026-10-15, emulating the class in fakerados;
-  derived from the source, not reproduced.
+- **Found:** phase 2 Task V3b, 2026-10-15, emulating the class in an in-memory
+  stand-in for RADOS since removed; derived from the source, not reproduced.
 
 ## radosgw's zstd compress leaks its compression stream when libzstd fails
 
@@ -19179,8 +19165,9 @@ Every new entry adds its row to this table, in document order.
   Not security-relevant: of the two ways below that leave such an entry, one
   takes an OSD failure, which no client can cause, and the other a change of
   the bucket's versioning by someone allowed it, and both stay within the
-  bucket. Unreproduced on a radosgw: run on the emulator's class alone, with
-  radosgw's delete and its null write sent step by step.
+  bucket. Unreproduced on a radosgw: derived from the source, and run on an
+  in-memory stand-in for RADOS since removed, with radosgw's delete and its
+  null write sent step by step.
 - **Evidence:** paths are under `src/`.
   - `rgw_bucket_unlink_instance` of the version the OLH entry names takes the
     next list entry of the key (`find_next_key`) and makes it current. That
@@ -19243,8 +19230,8 @@ Every new entry adds its row to this table, in document order.
   `radosgw-admin bucket check orphan` neither release has, and
   [#82247](https://tracker.ceph.com/issues/82247) with
   [ceph/ceph#73216](https://github.com/ceph/ceph/pull/73216), open.
-- **Found:** phase 2 Task C18's second review, 2026-12-22, on the emulator,
-  both releases (`internal/driver/olh_heal_test.go`).
+- **Found:** phase 2 Task C18's second review, 2026-12-22, on that stand-in,
+  at both releases.
 
 ## radosgw's versioned PUT reads 404 after a failed removal of the key's OLH head
 
@@ -19308,8 +19295,9 @@ Every new entry adds its row to this table, in document order.
   matches of the entry above. The spurious 404 of
   [#80653](https://tracker.ceph.com/issues/80653) is a read racing a replay,
   and passes.
-- **Found:** phase 2 Task C18, 2026-12-22, and its second review, on the
-  emulator, both releases; on a radosgw by phase 2 Task C25, 2026-12-24.
+- **Found:** phase 2 Task C18, 2026-12-22, and its second review, on an
+  in-memory stand-in for RADOS since removed, at both releases; on a radosgw
+  by phase 2 Task C25, 2026-12-24.
 
 ## radosgw's versioned write fails when the key's OLH head goes between its read and its init
 
@@ -19594,8 +19582,7 @@ Every new entry adds its row to this table, in document order.
   (`internal/cls/otp/ops_check.go:143-145`,
   `internal/cls/otp/ops_check.go:159-161`). The package defines no
   `cls_otp_get_result_op`, so that no one "fixes" `LookupCheck` to send it:
-  the class answers it EINVAL, and every MFA check would fail. The class
-  emulation must decode the check op for both methods.
+  the class answers it EINVAL, and every MFA check would fail.
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 Task WP-16, 2026-10-16, verifying the otp client's
   calls at both tags; derived from the source, not reproduced.
@@ -22175,10 +22162,9 @@ Every new entry adds its row to this table, in document order.
   listed, and a remaining device keeps its replay state, as in radosgw's
   put. The driver's spec "keeps a remaining device's replay state, and
   leaves the header exactly the document's ids"
-  (`internal/driver/metadata_otp_test.go`) pins it, and fakerados's spec
-  above still pins radosgw's own op. An object radosgw left listing a
-  dropped id still fails rgw-go's metadata get and removal, as `get_all`
-  fails on the OSD, and an rgw-go put of the entry mends it.
+  (`internal/driver/metadata_otp_test.go`) pins it. An object radosgw left
+  listing a dropped id still fails rgw-go's metadata get and removal, as
+  `get_all` fails on the OSD, and an rgw-go put of the entry mends it.
 - **Upstream:** pending: sent for reproduction and disclosure. Prior
   art not searched.
 - **Found:** phase 2 Task WP-17, 2026-10-19, while emulating `otp_set`'s
@@ -23310,8 +23296,7 @@ Every new entry adds its row to this table, in document order.
 - **Kind:** defect, S3-correctness, latent: an ignored error. A listing whose
   start key names a version whose instance entry the class cannot read
   starts from the beginning of the range it lists rather than after that
-  version. Not security-relevant. Unreproduced: derived from the source and
-  from fakerados's emulation of the class.
+  version. Not security-relevant. Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/cls/rgw/`.
   - `rgw_bucket_list` declares its start key empty and fills it through
     `encode_list_index_key`, whose return it discards
@@ -23355,10 +23340,7 @@ Every new entry adds its row to this table, in document order.
   entry the class cannot read, which radosgw's own writes do not leave.
 - **Releases:** checked at v19.2.7, v20.2.4 and main 8aa24c51928
   (2026-10-30).
-- **rgw-go:** reproduces it in fakerados, whose `RGWClass` emulates the class
-  (`rgwListStart`, `internal/testutil/fakerados/cls_rgw.go`; pinned in
-  `internal/testutil/fakerados/cls_rgw_versioned_test.go`). The gateway
-  lists versions through the class's list op (`ListObjects` with
+- **rgw-go:** lists versions through the class's list op (`ListObjects` with
   `ListVersions`, `internal/driver/list.go`), so the defect, which is the
   OSD class's, is within its reach. Whether it meets it on a cluster as
   radosgw does was not run.
@@ -23366,8 +23348,9 @@ Every new entry adds its row to this table, in document order.
   logged it as V3A-1 and verified the discarded return at the three call
   sites cited above, at v19.2.7, v20.2.4 and main, where they still stand
   at 8aa24c51928.
-- **Found:** phase 2 Task V3a, 2026-10-19, emulating the class's start key
-  in fakerados; derived from the source, not reproduced.
+- **Found:** phase 2 Task V3a, 2026-10-19, emulating the class's start key in
+  an in-memory stand-in for RADOS since removed; derived from the source, not
+  reproduced.
 
 ## Squid's radosgw serves a request with no Host as S3 when s3website outranks s3
 
@@ -26668,7 +26651,7 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** pending; prior art not searched.
 - **Found:** the review of rgw-go's own late shard lock, 2026-12-23. Derived
   from the source, not reproduced; the review reproduced rgw-go's form of it
-  on the emulator.
+  on an in-memory stand-in for RADOS since removed.
 
 ## radosgw's set_olh passes log_data_change as its replay's null_verid
 
@@ -26941,8 +26924,8 @@ Every new entry adds its row to this table, in document order.
   past every version of the key when it finds none (`markerStart`,
   `internal/driver/list.go`; `docs/differences.md`, "A versions listing
   resumes after the null delete marker its version-id-marker names").
-  Before that change its listing, on fakerados's emulation of the class,
-  lost the key's older versions in both cases
+  Before that change its listing, on an in-memory stand-in for RADOS since
+  removed, lost the key's older versions in both cases
   (`internal/driver/list_versions_test.go`).
 - **Upstream:** [#82181](https://tracker.ceph.com/issues/82181), whose
   description names this case beside its lifecycle one. Fixed on main by
@@ -26965,8 +26948,7 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect, S3-correctness. A ListObjectVersions page can hold a
   key's versions up to its null version twice. No stored data is damaged.
-  Not security-relevant. Unreproduced: derived from the source and from
-  fakerados's emulation of the class.
+  Not security-relevant. Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/`.
   - `list_objects_ordered` lists in rounds, each from `cur_marker`
     ([rgw_rados.cc:1874-1906](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L1874-L1906), [rgw_rados.cc:1964-1996](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L1964-L1996)),
@@ -27004,8 +26986,9 @@ Every new entry adds its row to this table, in document order.
   `docs/differences.md`, "A versions listing resumes after the null version
   it last visited"). Its listing, which
   resumed as radosgw's does before that change, repeated a key's sixteen
-  newest versions on fakerados (`internal/driver/list_versions_test.go`,
-  "resumes a round that ended on the null version after it").
+  newest versions on an in-memory stand-in for RADOS since removed (now pinned
+  on a cluster in `internal/driver/list_versions_test.go`, "resumes a round
+  that ended on the null version after it").
 - **Upstream:** [#83208](https://tracker.ceph.com/issues/83208), "rgw:
   bucket listings replay versions when a page ends on a null version",
   with backports to tentacle and umbrella requested. Its
@@ -27017,8 +27000,8 @@ Every new entry adds its row to this table, in document order.
   (`rgw_list_resume_marker`). Read from the tracker and the pull request on
   2026-11-19.
 - **Found:** phase 2 task V9, 2026-10-20, pinning a listing's paging
-  boundaries. Derived from the source and seen on fakerados, not reproduced
-  on a cluster.
+  boundaries. Derived from the source and seen on that stand-in, not
+  reproduced on a cluster.
 
 ## radosgw's unordered listing fails on a shard that answers advance-and-retry
 
@@ -27478,8 +27461,7 @@ Every new entry adds its row to this table, in document order.
   at a `version-id-marker` of `null` under a delimiter that ends the null
   version's list key, such as `i`, leaves out the key's versions that share
   the null version's epoch. No stored data is damaged. Not
-  security-relevant. Unreproduced: derived from the source and from
-  fakerados's emulation of the class.
+  security-relevant. Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/`.
   - `encode_list_index_key` resolves an instance of `null` it finds to the
     null version's list key ([cls_rgw.cc:366-387](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L366-L387), [cls_rgw.cc:416-437](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L416-L437)),
@@ -27511,8 +27493,8 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 task V9's review, 2026-10-20, of rgw-go's own resume
   after the null version; traced at v19.2.7 and v20.2.4 by its fix round.
-  Derived from the source and seen on fakerados, not reproduced on a
-  cluster.
+  Derived from the source and seen on an in-memory stand-in for RADOS since
+  removed, not reproduced on a cluster.
 
 ## radosgw's bucket removal with purge leaves a key's older versions behind when a page ends on one of its versions
 
@@ -27601,10 +27583,7 @@ Every new entry adds its row to this table, in document order.
   bucket with MFA delete enabled. Nothing is affected before then.
 - **Releases:** v19.2.7 and v20.2.4.
 - **rgw-go:** affected as radosgw is: the class runs in the OSD, and rgw-go
-  calls it as radosgw does. fakerados's otp class reproduces the cast
-  (`internal/testutil/fakerados/cls_otp_check.go`; spec "verifies the code
-  of the low 32 bits of the clock's seconds, as verify casts the time to
-  uint32_t", `internal/testutil/fakerados/cls_otp_check_test.go`).
+  calls it as radosgw does.
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 task V13b, 2026-10-20, emulating `otp_check`; checked
   at v19.2.7 and v20.2.4, derived from the source, not reproduced.
@@ -30128,8 +30107,7 @@ Every new entry adds its row to this table, in document order.
 - **Kind:** defect, cosmetic: the epoch `write` is given for the promoted
   version is lost, so the version keeps its old list epoch. No S3-visible
   effect found in a single zone; a cost on the key afterwards. Not
-  security-relevant. Unreproduced: derived from the source and from
-  fakerados's emulation of the class.
+  security-relevant. Unreproduced: derived from the source.
 - **Evidence:** paths are under `src/` unless named.
   - Unlinking the current version promotes the next one with
     `BIVerObjEntry next(hctx, next_key); next.write(olh.get_epoch(), true)`,
@@ -30167,18 +30145,17 @@ Every new entry adds its row to this table, in document order.
   [rgw_rados.cc:9730-9742](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9730-L9742)),
   and the attr refuses the key's OLH clear meanwhile.
 - **Releases:** Squid and Tentacle, checked at v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it in fakerados (`rgwBucketUnlinkInstance`,
-  `internal/testutil/fakerados/cls_rgw_olh.go`). The check after a
-  conditional link relies on it: an unlink of the current version leaves no
-  entry above the epoch the writer read, so the check requires the version
-  the condition matched, and a current delete marker, still listed
-  (`checkOLHLink`, `prepareOLHAttempt`, `internal/driver/olh_cond.go`). A
-  conditional link does not wait on the attr a transition leaves once it is
-  older than the wait's floor (`olhCondStale`).
+- **rgw-go:** unlinks versions through the same class op (`unlinkVersion`,
+  `internal/driver/olh.go`). The check after a conditional link relies on it:
+  an unlink of the current version leaves no entry above the epoch the writer
+  read, so the check requires the version the condition matched, and a current
+  delete marker, still listed (`checkOLHLink`, `prepareOLHAttempt`,
+  `internal/driver/olh_cond.go`). A conditional link does not wait on the attr
+  a transition leaves once it is older than the wait's floor (`olhCondStale`).
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 Task V5c fix round 2, 2026-10-22, recording what fix
-  round 1 met when a mutation did not bite; derived from the source and the
-  emulator, not reproduced.
+  round 1 met when a mutation did not bite; derived from the source and seen
+  on an in-memory stand-in for RADOS since removed, not reproduced.
 
 ## cls_otp verifies a code of any length from 6 to 8 digits against any device
 
@@ -30186,9 +30163,9 @@ Every new entry adds its row to this table, in document order.
   `otp_instance::verify` hands the code to `oath_totp_validate2`, which takes
   the digit count from `strlen(otp)`, and `otp_info_t` stores no digit count,
   so a device whose authenticator shows 8 or 7 digits also verifies a code
-  of 6. Unfixed at v19.2.7 and v20.2.4. Unreproduced: derived from
-  the source and shown on rgw-go's emulator of the class; a reproduction
-  needs a cluster.
+  of 6. Unfixed at v19.2.7 and v20.2.4. Unreproduced on radosgw: derived from
+  the source; in the driver's spec named below the class verifies such a code
+  on a cluster.
 - **Evidence:**
   - `otp_instance::verify` hands liboath the code as `val.c_str()`
     ([cls_otp.cc:129-136](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/otp/cls_otp.cc#L129-L136),
@@ -30221,8 +30198,7 @@ Every new entry adds its row to this table, in document order.
   walk over the seed takes the digit count from the code as liboath does
   (`internal/driver/mfa.go`), pinned by the spec "verifies a code by its last
   six digits, as the class takes the digit count from the code"
-  (`internal/driver/mfa_test.go`). fakerados's otp class counts the digits
-  as the class does (`internal/testutil/fakerados/cls_otp_check.go`).
+  (`internal/driver/mfa_test.go`).
 - **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 Task V13c's review, 2026-10-22, reading `verify` beside
   liboath's walk; checked at both tags in V13c's fix round.
@@ -32426,10 +32402,8 @@ Every new entry adds its row to this table, in document order.
     distance after the counter and, past distance 0, the one before it,
     until one matches or the walk passes the window
     ([totp.c:524-598](https://github.com/jas4711/oath-toolkit/blob/oath-toolkit-2.6.9/liboath/totp.c#L524-L598)
-    at oath-toolkit 2.6.9, which `oathTOTPValidate2` in
-    `internal/testutil/fakerados/cls_otp_check.go` transcribes). A wrong
-    code costs 2·window+1 HOTP codes, each an HMAC-SHA1 with its
-    truncation.
+    at oath-toolkit 2.6.9). A wrong code costs 2·window+1 HOTP codes, each an
+    HMAC-SHA1 with its truncation.
   - Nothing bounds the window. `otp_info_t::decode_json` reads any
     unsigned int
     ([cls_otp_types.cc:52-71](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/otp/cls_otp_types.cc#L52-L71),
@@ -32526,10 +32500,9 @@ Every new entry adds its row to this table, in document order.
     byte, so an empty seed, or one led by a NUL, makes a key of no bytes and
     answers OATH_OK
     ([coding.c:33-146](https://github.com/jas4711/oath-toolkit/blob/oath-toolkit-2.6.9/liboath/coding.c#L33-L146)
-    at oath-toolkit 2.6.9, which fakerados's `oathHex2Bin` transcribes; with
-    rgw-go's refusal taken out, the driver's spec "refuses with
-    InvalidArgument before any write" saw the emulated class store such a
-    device).
+    at oath-toolkit 2.6.9; with rgw-go's refusal taken out, the driver's spec
+    "refuses with InvalidArgument before any write" saw an in-memory stand-in
+    for RADOS since removed store such a device).
   - `oath_base32_decode` drops every space, pads what is left and hands it
     to gnulib's `base32_decode_alloc`
     ([coding.c:208-265](https://github.com/jas4711/oath-toolkit/blob/oath-toolkit-2.6.9/liboath/coding.c#L208-L265)).
@@ -32675,11 +32648,6 @@ Every new entry adds its row to this table, in document order.
   A device radosgw wrote with such a step still reads back, and
   `(*Store).VerifyMFA` answers it not verified without calling the class
   (`uncheckedOTPDevice`, `internal/driver/mfa.go`; `docs/differences.md`, "A stored MFA device outside the otp put's bounds does not verify").
-  fakerados's otp class wraps the trim as the class does
-  (`otpTrimExpired`, `internal/testutil/fakerados/cls_otp_check.go`; spec
-  "keeps no attempt limit for a step longer than the clock's seconds, and
-  its lookup finds no check of it",
-  `internal/testutil/fakerados/cls_otp_check_test.go`).
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 task WP-19's fix round 1, 2026-10-23, checking at both
   tags its review's claim that the step's wrap removes the attempt limit.
@@ -32892,9 +32860,10 @@ Every new entry adds its row to this table, in document order.
   rgw-go retry answers 500 while the first completion's record stands. A
   radosgw's completion leaves no record, and the rgw-go retry then answers 200
   over the queued parts as a radosgw's does, until the GC has taken them, when
-  it answers 400 InvalidPart. On the emulator, at both releases, a versioned
-  delete of the first version stood in for the tool's: in either order the GC
-  removed every object of the second. Plan task WP-48 is to close it.
+  it answers 400 InvalidPart. On an in-memory stand-in for RADOS since
+  removed, at both releases, a versioned delete of the first version stood in
+  for the tool's: in either order the GC removed every object of the second.
+  Plan task WP-48 is to close it.
 - **Upstream:** none for the tool. A prior-art search on 2026-12-23 of the
   tracker and of ceph/ceph's issues and pull requests, for
   `check_index_unlinked`, "bucket check unlinked", "unlinked instance
@@ -33182,9 +33151,9 @@ Every new entry adds its row to this table, in document order.
   Pinned in `internal/driver/copy_versioned_test.go` and
   `internal/driver/delete_versioned_test.go`.
 - **Upstream:** pending; prior art not searched.
-- **Found:** phase 2 task V7b review, 2026-10-23, reproduced on the
-  emulator by the review's spec; radosgw's half derived from the source,
-  not reproduced.
+- **Found:** phase 2 task V7b review, 2026-10-23, reproduced on an in-memory
+  stand-in for RADOS since removed by the review's spec; radosgw's half
+  derived from the source, not reproduced.
 
 ## radosgw's PutObjectRetention reads no document for an admin its permission check refuses
 
@@ -33593,7 +33562,7 @@ Every new entry adds its row to this table, in document order.
   write's time: the null version's mtime as its head reports it moves to the
   time of another operation on the key, and parts from the mtime its index
   entry lists. Unreproduced on a running radosgw: derived from the source and
-  seen on fakerados.
+  seen on an in-memory stand-in for RADOS since removed.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `olh_cancel_modification` removes a modification's pending attr with an
     op that sets no mtime
@@ -33700,10 +33669,10 @@ Every new entry adds its row to this table, in document order.
   through [ceph/ceph#72605](https://github.com/ceph/ceph/pull/72605) (merge
   9e49f5cb896, 2026-10-29), in no tag at 8aa24c51928, read from the ceph git
   history on 2026-10-30. The tracker's own state is not checked.
-- **Found:** phase 2 task C10b, 2026-10-23, on fakerados: a lifecycle pass
-  that removed a key's noncurrent delete marker found the key's null
-  version's head at the pass's time; widened to the routine removal by its
-  review.
+- **Found:** phase 2 task C10b, 2026-10-23, on an in-memory stand-in for RADOS
+  since removed: a lifecycle pass that removed a key's noncurrent delete
+  marker found the key's null version's head at the pass's time; widened to
+  the routine removal by its review.
 
 ## radosgw's lifecycle writes a delete marker over a version put after its listing
 
@@ -33839,7 +33808,7 @@ Every new entry adds its row to this table, in document order.
   refuses it (`lcBucket.orderHolds`, `internal/driver/lc_order.go`;
   `docs/differences.md`, "Lifecycle removes an object only as it was listed").
   Both the version made current and the NewerNoncurrentVersions count were
-  reproduced on rgw-go's emulator before that.
+  reproduced on an in-memory stand-in for RADOS since removed before that.
 - **Upstream:** none found on 2026-12-21, in the tracker or in ceph/ceph's
   pull requests, by "noncurrent lifecycle", "noncurrent expiration",
   "NewerNoncurrentVersions", "NoncurrentVersionExpiration", "num_noncurrent",
@@ -33853,7 +33822,7 @@ Every new entry adds its row to this table, in document order.
   case has the noncurrent expiration remove a null version that a write,
   not a delete, made current after the listing.
 - **Found:** the review of rgw-go's uncached lifecycle recheck, 2026-12-21,
-  on rgw-go's emulator, then read at both tags. Not reproduced on a running
+  on that stand-in, then read at both tags. Not reproduced on a running
   radosgw.
 
 ## radosgw's lifecycle lister lists a key's versions again after a page that ends on its null version
@@ -34471,7 +34440,7 @@ Every new entry adds its row to this table, in document order.
   link of a write naming `versionId=null` does so with no other request beside it:
   it sends the mtime of the head as read before that write. That one is
   reproduced on a running radosgw of each release; the race is derived from
-  the source and seen on fakerados.
+  the source and seen on an in-memory stand-in for RADOS since removed.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `olh_init_modification_impl` asserts an existing head and sends the
     head's mtime as read with `mtime2`
@@ -35206,11 +35175,11 @@ Every new entry adds its row to this table, in document order.
   attrs it read, so a link landing during the rewrite stands"
   (`internal/driver/lc_transition_test.go`) pins.
 - **Upstream:** pending: sent for reproduction and disclosure.
-- **Found:** phase 2 task C11, 2026-10-27, on fakerados: a mutation that
-  kept the read's OLH attrs made the key serve the version its OLH named
-  before a version put during the null version's transition.
-  Triage reproduced it at v20.2.4 on a disposable cluster the same day,
-  and found the precondition that the head already be an OLH.
+- **Found:** phase 2 task C11, 2026-10-27, on an in-memory stand-in for RADOS
+  since removed: a mutation that kept the read's OLH attrs made the key serve
+  the version its OLH named before a version put during the null version's
+  transition. Triage reproduced it at v20.2.4 on a disposable cluster the same
+  day, and found the precondition that the head already be an OLH.
 
 ## radosgw's lifecycle transition hides the current version once another version of its key has been removed
 
@@ -35358,10 +35327,10 @@ Every new entry adds its row to this table, in document order.
   ea612be2289, 2026-04-13), not as a fix for this defect.
 - **Found:** phase 2 task C11's review, 2026-10-27, from the source; the
   fix round's fail-first run showed rgw-go's earlier transition hiding the
-  version the same way on fakerados, which emulates the class's steps.
+  version the same way on an in-memory stand-in for RADOS since removed.
   Triage reproduced it at v20.2.4 on a disposable cluster the same day.
   C11's re-review found the version made current during its copy the same
-  day, on fakerados.
+  day, on that stand-in.
 
 ## radosgw's lifecycle transition makes an older version current over a client's newer write
 
@@ -35414,10 +35383,10 @@ Every new entry adds its row to this table, in document order.
   that entry and makes no version current over another
   (`bucketOLHIndex.transitionLinkEpoch`, `internal/driver/lc_order.go`),
   pinned in `internal/driver/lc_policy_test.go`. Before that it
-  made the older version current in both forms on the emulator, and in the
-  second its next pass expired the client's.
+  made the older version current in both forms on an in-memory stand-in for
+  RADOS since removed, and in the second its next pass expired the client's.
 - **Upstream:** pending; prior art not searched.
-- **Found:** phase 2 task C17's third review, 2026-12-21, on the emulator,
+- **Found:** phase 2 task C17's third review, 2026-12-21, on that stand-in,
   for a key whose OLH entry was lost; the first form while fixing it.
 
 ## radosgw's lifecycle transition locks a version the bucket's default retention never covered
@@ -37610,7 +37579,7 @@ Every new entry adds its row to this table, in document order.
   the write linked races the write. A versioned delete in the same race
   succeeds but loses its version: DeleteObject sends no
   `x-amz-version-id`. Not security-relevant. Unreproduced on radosgw:
-  derived from the source; rgw-go's emulator specs stage the interleaving.
+  derived from the source; the driver's specs stage the interleaving.
 - **Evidence:** paths are under `src/rgw/`.
   - `apply_olh_log` removes the pending attr of every entry it applies,
     and clears the OLH when the log ends with an unlink, after its head op
@@ -37785,11 +37754,11 @@ Every new entry adds its row to this table, in document order.
   a delete that took the version first (`versionTaken`,
   `internal/driver/olh.go`); `docs/differences.md`, "A versioned write
   whose version a delete removes before its link succeeds". It answered
-  404 NoSuchKey before: emulator runs through the op layer of a suspended
-  bucket's PutObject with a DeleteObject of the key, and with one of
-  `versionId=null`, run between its index completion and its link,
-  answered "NoSuchKey: linking b/k version "": ... no such file or
-  directory" (`internal/driver/put_versioned_op_test.go`).
+  404 NoSuchKey before: runs on an in-memory stand-in for RADOS since removed,
+  through the op layer, of a suspended bucket's PutObject with a DeleteObject
+  of the key, and with one of `versionId=null`, run between its index
+  completion and its link, answered "NoSuchKey: linking b/k version "": ... no
+  such file or directory" (`internal/driver/put_versioned_op_test.go`).
 - **Upstream:** none found. Searches of tracker.ceph.com's full text for
   `link_olh ENOENT`, `bucket_index_link_olh ENOENT`, `versioned put
   NoSuchKey concurrent delete` and `put 404 versioned concurrent`, and of
@@ -37800,8 +37769,8 @@ Every new entry adds its row to this table, in document order.
   requests' `apply_olh_log` finds
   [ceph/ceph#72130](https://github.com/ceph/ceph/pull/72130).
 - **Found:** phase 2 Task V16, 2026-11-12, exploring concurrent versioned
-  writes and deletes on the emulator; derived from the source, not
-  reproduced on radosgw.
+  writes and deletes on that stand-in; derived from the source, not reproduced
+  on radosgw.
 
 ## cls_rgw's bucket_clear_olh drops a pending log no replay read
 
@@ -38557,8 +38526,8 @@ Every new entry adds its row to this table, in document order.
     debugger was not measured.
 - **Impact:** acknowledged data that no listing names, until a later write or
   delete of the key. In random schedules of a GET replaying a stopped delete
-  beside one PutObject, before rgw-go's fix, about 1 in 10 ended so on the
-  emulator.
+  beside one PutObject, before rgw-go's fix, about 1 in 10 ended so on an
+  in-memory stand-in for RADOS since removed.
 - **Releases:** v20.2.6, run; Squid and Tentacle by the source, at v19.2.7 and
   v20.2.4.
 - **rgw-go:** does not reproduce it. Its clear moves the write's entry to the
@@ -38641,10 +38610,11 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** its own clear is two ops as well and can leave the same entry. On
   a bucket whose versioning was set, its next write of the key clears the entry
   first and is listed (`clearStrandedOLH`, `internal/driver/olh_stranded.go`).
-  On a bucket never versioned it reproduces the hidden write, seen on its
-  emulator on both releases: plan task V63. An object a radosgw's write hid
-  stays unlisted when rgw-go overwrites it on a Suspended bucket, until V63.
-  rgw-go's DeleteBucket refuses a bucket that holds one, 409 BucketNotEmpty.
+  On a bucket never versioned it reproduces the hidden write, seen on an
+  in-memory stand-in for RADOS since removed, at both releases: plan task V63.
+  An object a radosgw's write hid stays unlisted when rgw-go overwrites it on
+  a Suspended bucket, until V63. rgw-go's DeleteBucket refuses a bucket that
+  holds one, 409 BucketNotEmpty.
 - **Upstream:** none found. Searches of tracker.ceph.com for `clear_olh`,
   `bucket_index_clear_olh`, `leftover olh`, `olh entries left behind`, `bucket
   check olh`, `version marker olh object not listed` and `suspended object not
@@ -38784,15 +38754,15 @@ Every new entry adds its row to this table, in document order.
   when a delete of its version lands before its
   link](#radosgws-versioned-putobject-answers-404-when-a-delete-of-its-version-lands-before-its-link)"),
   and the state is radosgw's: `setOLH`'s cancel removes the head its init
-  created (`olhCancelModification`, `internal/driver/olh_head.go`). An
-  emulator run on a Suspended bucket, a driver PutObject of `k` version
-  `X` with a DeleteObject of `X` between its index completion and its link,
-  left the key a version marker and an OLH entry, not existing and marked
-  for removal, with no OLH head; a PutObject of `k` without a version then
-  answered 200, read back, and raised the bucket's stats to one object of
-  5 bytes, while ListObjects and ListObjectVersions both listed nothing.
-  rgw-go's write of the key without a version, over its own state or
-  radosgw's, clears it first: `clearStrandedOLH`
+  created (`olhCancelModification`, `internal/driver/olh_head.go`). On an
+  in-memory stand-in for RADOS since removed, with a Suspended bucket, a
+  driver PutObject of `k` version `X` with a DeleteObject of `X` between its
+  index completion and its link, left the key a version marker and an OLH
+  entry, not existing and marked for removal, with no OLH head; a PutObject of
+  `k` without a version then answered 200, read back, and raised the bucket's
+  stats to one object of 5 bytes, while ListObjects and ListObjectVersions
+  both listed nothing. rgw-go's write of the key without a version, over its
+  own state or radosgw's, clears it first: `clearStrandedOLH`
   (`internal/driver/olh_stranded.go`) sends the class's `bucket_clear_olh`
   with the OLH entry's tag before the write's prepare, which removes the
   entry and the version marker, so the write's entry lands at the plain key
@@ -38807,8 +38777,8 @@ Every new entry adds its row to this table, in document order.
   a version that still has an index entry, and an entry that does not
   decode.
 - **Upstream:** pending: sent for reproduction and disclosure.
-- **Found:** phase 2 task V18, 2026-11-14, in an emulator run of a delete
-  between a key's first versioned write and its link; its consequence
+- **Found:** phase 2 task V18, 2026-11-14, in a run on that stand-in of a
+  delete between a key's first versioned write and its link; its consequence
   traced in V18's review; derived from the source, not reproduced on
   radosgw.
 
@@ -38888,16 +38858,15 @@ Every new entry adds its row to this table, in document order.
   holding an UNLINK_OLH before its last link ends on that link
   (`internal/driver/olh_head.go`;
   `docs/differences.md`, "A replay compares each link with the epoch of
-  the last link it took"). Before that fix rgw-go's emulator showed the
-  older version current three ways: DeleteObjects' update after a name's
-  last delete that finds its version gone, a DeleteObject of a noncurrent
-  version, and two concurrent PUTs of the key. The third is rgw-go's own:
-  `replayOLH` answers a head op another replay refused by reading the head
-  again and replaying from marker 0 (`internal/driver/olh.go`), which can
-  read inside that replay's window, where radosgw's `set_olh` replays once
-  from the state it read before its init and takes the ECANCELED for
-  success
-  ([rgw_rados.cc:8752-8755](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8752-L8755),
+  the last link it took"). Before that fix rgw-go's runs on an in-memory
+  stand-in for RADOS since removed showed the older version current three
+  ways: DeleteObjects' update after a name's last delete that finds its
+  version gone, a DeleteObject of a noncurrent version, and two concurrent
+  PUTs of the key. The third is rgw-go's own: `replayOLH` answers a head op
+  another replay refused by reading the head again and replaying from marker 0
+  (`internal/driver/olh.go`), which can read inside that replay's window,
+  where radosgw's `set_olh` replays once from the state it read before its
+  init and takes the ECANCELED for success ([rgw_rados.cc:8752-8755](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8752-L8755),
   [rgw_rados.cc:9498-9501](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9498-L9501)).
   The specs "a replay that reads the head between another replay's head op
   and its trim" (`internal/driver/deleteobjects_op_test.go`) and "compares
@@ -38914,7 +38883,7 @@ Every new entry adds its row to this table, in document order.
   disclosure.
 - **Found:** phase 2 task V17, 2026-11-14, as the case a failed trim
   leaves; widened to the replay window by V17's adversarial review the same
-  day, which reproduced it in rgw-go's emulator.
+  day, which reproduced it on that stand-in.
 
 ## radosgw's DeleteObjects leaves an OLH head with no version when a skipped delete's pending attr refuses another replay's clear
 
@@ -38930,9 +38899,9 @@ Every new entry adds its row to this table, in document order.
   in the bucket index, its log untrimmed and its removal pending, and no
   read replays them. Not security-relevant: the trigger needs delete
   permission on the key, and what stays is one head and one index entry
-  for the name. Derived from the source; reproduced in rgw-go's RADOS
-  emulator, whose class is Squid's, on rgw-go before it adopted the fix
-  below; not reproduced on radosgw.
+  for the name. Derived from the source; reproduced on an in-memory stand-in
+  for RADOS since removed, whose class was Squid's, on rgw-go before it
+  adopted the fix below; not reproduced on radosgw.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `clear_olh` removes the head only while no pending attr is on it, and
     answers ECANCELED before it clears the index entry
@@ -38984,7 +38953,7 @@ Every new entry adds its row to this table, in document order.
   without a pending attr it leaves as main's update at 90b50e9b879 leaves
   it.
 - **Upstream:** pending; prior art not searched.
-- **Found:** phase 2 task V16's emulator exploration, 2026-11-12;
+- **Found:** phase 2 task V16's exploration on that stand-in, 2026-11-12;
   recorded by phase 2 task V17, 2026-11-14.
 
 ## radosgw's x-amz-abort-date counts from 1970
@@ -40339,7 +40308,7 @@ Every new entry adds its row to this table, in document order.
   `internal/driver/olh.go`), whether or not the replay takes that link, and
   keeps a removal that only a delete marker's link at the same instance
   follows (`docs/differences.md`, "A replay keeps a named version that a
-  later link in the same log names"). The emulator specs build both shapes
+  later link in the same log names"). The driver's specs build both shapes
   through the driver's own unlink and link, and the version stays listed
   and readable, with its head and its instance entry. A link that lands
   after a replay has read the log is not in it. There the removal's first
@@ -40369,7 +40338,7 @@ Every new entry adds its row to this table, in document order.
   prepare landing
   after the read refuses the link with nothing linked (`linkEntry`,
   `internal/driver/link_removal.go`; `docs/differences.md`, "A replay keeps a
-  version a link lists again after it read the log"). The emulator specs park
+  version a link lists again after it read the log"). The driver's specs park
   a replay's removal after its prepare and before its index completion under
   the relist, the retry and the transition, and the version ends removed,
   or, its remover stopped, stored, unlisted and recorded for lifecycle and a
@@ -41025,7 +40994,7 @@ Every new entry adds its row to this table, in document order.
   marker's removal uncounts nothing, so after a recount, a reshard or the
   admin index fix the stored header stays one entry above the shard once
   the marker is gone. Unreproduced on radosgw: derived from the source, and
-  reproduced in rgw-go's emulator of the class, which models these steps.
+  reproduced on an in-memory stand-in for RADOS since removed.
 - **Evidence:** paths are under `src/cls/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - `rgw_bucket_link_olh` reads the target entry with `obj.init(op.delete_marker)`
@@ -41061,11 +41030,10 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** writes the same index through the class, so its stored
   headers drift the same way. Its DeleteBucket does not read the stored
   header: it decides on each shard's recount, which no removed marker
-  holds (`Store.checkIndexCount`, `internal/driver/bucketops.go`). The
-  emulator models the class's steps (`internal/testutil/fakerados/cls_rgw_olh.go`).
+  holds (`Store.checkIndexCount`, `internal/driver/bucketops.go`).
 - **Upstream:** pending.
 - **Found:** V24's task review, 2026-11-20, reading the class's accounting
-  against the null delete marker's link; reproduced in the emulator on both
+  against the null delete marker's link; reproduced on that stand-in at both
   releases.
 
 ## radosgw's bucket delete leaves the OLH head of a key whose last delete could not clear it
@@ -41073,8 +41041,8 @@ Every new entry adds its row to this table, in document order.
 - **Kind:** defect, cosmetic: a RADOS object with no data, the key's OLH
   head with its OLH attrs, left in the data pool once its bucket is gone.
   Not security-relevant: no stats count the head and it holds no data.
-  Unreproduced on radosgw: derived from the source, and reproduced on rgw-go
-  in its RADOS emulator.
+  Unreproduced on radosgw: derived from the source, and reproduced on rgw-go,
+  on an in-memory stand-in for RADOS since removed.
 - **Evidence:** paths are under `src/`; each pair of links is v19.2.7's,
   then v20.2.4's.
   - The delete of a key's last version clears its OLH through `clear_olh`,
@@ -41112,7 +41080,7 @@ Every new entry adds its row to this table, in document order.
   expires (`docs/differences.md`, "A replay keeps a named version that a
   later link in the same log names"); a delete of the key's last version
   inside that hour cannot clear the OLH, and a bucket delete then leaves the
-  head, in the emulator after the relist's version was listed again and
+  head, on that stand-in after the relist's version was listed again and
   removed by its id. Tracked by F59.
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 task V24's lifecycle-and-listing work, 2026-11-21, in
@@ -41823,8 +41791,9 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of the RADOS formats, 2026-11-21,
   reading how a request's key becomes a head name; seen on rgw-go over
-  its emulator on both releases. Reproduced on radosgw on 2026-12-26, in the
-  review of a change to rgw-go's policy checks on an object's tags.
+  an in-memory stand-in for RADOS since removed, at both releases. Reproduced
+  on radosgw on 2026-12-26, in the review of a change to rgw-go's policy checks
+  on an object's tags.
 
 ## radosgw registers a part numbered below 1, which no completion or abort lists
 
@@ -41832,7 +41801,7 @@ Every new entry adds its row to this table, in document order.
   frees). v20.2.5, and main as at 9ab3b6e7ee1, refuse the number; a part
   stored before is still retired by nothing. A running radosgw stores such a part; that nothing
   retires it is derived from the source, and was seen on rgw-go, which
-  mirrored it, over its RADOS emulator.
+  mirrored it, over an in-memory stand-in for RADOS since removed.
 - **Evidence:** paths are under `src/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - UploadPart reads `partNumber` with `strict_strtol` and checks no more
@@ -41894,7 +41863,7 @@ Every new entry adds its row to this table, in document order.
   ([ceph/ceph#71238](https://github.com/ceph/ceph/pull/71238), merge
   e92c306b108), first in v20.2.5. The retirement: pending.
 - **Found:** the adversarial sweep of multipart and the admin API,
-  2026-11-21; seen on rgw-go over its emulator on both releases. On
+  2026-11-21; seen on rgw-go over that stand-in at both releases. On
   2026-12-22 (plan task WP-33) radosgw v19.2.7 and v20.2.4, each on a
   disposable cluster, answered 200 to an UploadPart numbered 0, -1, 10001
   and 2147483647.
@@ -41972,8 +41941,8 @@ Every new entry adds its row to this table, in document order.
   written. The two cover every case above. The objects and entries an earlier
   abort left stay.
 - **Found:** plan task WP-33, 2026-12-22, reading how an abort walks a
-  part's manifest; seen on rgw-go, which mirrored it, over its RADOS
-  emulator, and then reproduced on radosgw.
+  part's manifest; seen on rgw-go, which mirrored it, over an in-memory
+  stand-in for RADOS since removed, and then reproduced on radosgw.
 
 ## radosgw retires a part's earlier uploads by the stripes of its last one
 
@@ -42053,8 +42022,8 @@ Every new entry adds its row to this table, in document order.
   which neither names. Both leave out the gateway's quota cache, which an
   abort still leaves counting the earlier uploads. Stripes already left stay.
 - **Found:** plan task WP-33, 2026-12-22, reading what a part's history is
-  retired by; seen on rgw-go over its emulator on both releases, and then
-  reproduced on radosgw.
+  retired by; seen on rgw-go over an in-memory stand-in for RADOS since
+  removed, at both releases, and then reproduced on radosgw.
 
 ## radosgw's refused completion leaves a part that can never be sent again
 
@@ -42337,7 +42306,8 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect, possibly security-relevant (resource use).
   Unreproduced on radosgw: derived from the source; the read counts were
-  measured on rgw-go, which mirrors it, over its RADOS emulator.
+  measured on rgw-go, which mirrors it, over an in-memory stand-in for RADOS
+  since removed.
 - **Evidence:** paths are under `src/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - `list_parts` reads one page of the sorted omap. At the first part
@@ -42372,7 +42342,7 @@ Every new entry adds its row to this table, in document order.
   radosgw's only takes long. A numbered plan task will change it.
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of multipart and the admin API,
-  2026-11-21; measured on rgw-go over its emulator, and derived from the
+  2026-11-21; measured on rgw-go over that stand-in, and derived from the
   source for radosgw, not reproduced.
 
 ## radosgw's CompleteMultipartUpload loses a part after a gap in the part numbers when the first part was sent again
@@ -42665,7 +42635,7 @@ Every new entry adds its row to this table, in document order.
   versioning is suspended, or whose flags lack `BUCKET_VERSIONED`, a write
   replaces a version a retention or legal hold protects, the hold with it.
   Unreproduced on radosgw: derived from the source, and seen on rgw-go,
-  which mirrors it, over its RADOS emulator.
+  which mirrors it, over an in-memory stand-in for RADOS since removed.
 - **Evidence:** paths are under `src/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - `RGWPutObj::execute` gives its object a new instance only when the
@@ -42717,8 +42687,8 @@ Every new entry adds its row to this table, in document order.
   request is cited.
 - **Found:** met by the adversarial sweep of versioning and lifecycle,
   2026-11-21, on the write path the deletes' entry leaves out; seen on
-  rgw-go over its emulator on both releases, and derived from the source
-  for radosgw, not reproduced.
+  rgw-go over that stand-in at both releases, and derived from the source for
+  radosgw, not reproduced.
 
 ## radosgw decides a write's version on bucket info loaded before versioning and object lock were enabled
 
@@ -42726,8 +42696,8 @@ Every new entry adds its row to this table, in document order.
   chooses between a new version and the key's existing head on the bucket
   info its request holds, and that info can predate an enable of
   versioning and of object lock on the bucket. Unreproduced on radosgw:
-  derived from the source, and seen on rgw-go, which mirrors it, over its
-  RADOS emulator.
+  derived from the source, and seen on rgw-go, which mirrors it, over an
+  in-memory stand-in for RADOS since removed.
 - **Evidence:** paths are under `src/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - PutObjectLockConfiguration enables object lock on an existing bucket
@@ -42759,9 +42729,9 @@ Every new entry adds its row to this table, in document order.
   task will cover the writes.
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of versioning and lifecycle,
-  2026-11-21; seen on rgw-go over its emulator on both releases, with a
-  write held in flight across the enable and with a stale record, and
-  derived from the source for radosgw, not reproduced.
+  2026-11-21; seen on rgw-go over that stand-in at both releases, with a write
+  held in flight across the enable and with a stale record, and derived from
+  the source for radosgw, not reproduced.
 
 ## radosgw's lifecycle never transitions a version whose attrs were written after its link
 
@@ -43540,8 +43510,9 @@ Every new entry adds its row to this table, in document order.
   2026-11-10, in no Squid release yet. Tentacle:
   [#74539](https://tracker.ceph.com/issues/74539), with no PR as of
   2026-12-21.
-- **Found:** porting the class's paging to the emulator for V32's integration
-  specs, 2026-12-21; the prior-art search then found #74207.
+- **Found:** porting the class's paging to an in-memory stand-in for RADOS
+  since removed, for V32's integration specs, 2026-12-21; the prior-art search
+  then found #74207.
 
 ## radosgw's bucket purge on a record from before versioning leaves the OLH heads behind
 
@@ -43552,7 +43523,7 @@ Every new entry adds its row to this table, in document order.
   pool with nothing that names it. Not security-relevant: only an
   admin request reaches it, and the data it was asked to delete is gone.
   Unreproduced: derived from the source. rgw-go's own form was reproduced on
-  its fake RADOS.
+  an in-memory stand-in for RADOS since removed.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `RadosBucket::remove` loads the bucket again before it lists it
     ([rgw_sal_rados.cc:356-360](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L356-L360),
@@ -43664,11 +43635,11 @@ Every new entry adds its row to this table, in document order.
   parts left in the data pool under no name ("A CompleteMultipartUpload that
   loses its head write's race leaks its parts").
 - **Releases:** reproduced on v20.2.6; v19.2.7 and v20.2.4 from the source.
-- **rgw-go:** had the same defect, shown on its RADOS emulator, and does not
-  reproduce it: a refused head write is sent again unless another write's data
-  or a new object lock is there (`writeMeta`, `internal/driver/headwrite.go`;
-  `docs/differences.md`, "An overwrite is not lost to a change that leaves the
-  old object's data").
+- **rgw-go:** had the same defect, shown on an in-memory stand-in for RADOS
+  since removed, and does not reproduce it: a refused head write is sent again
+  unless another write's data or a new object lock is there (`writeMeta`,
+  `internal/driver/headwrite.go`; `docs/differences.md`, "An overwrite is not
+  lost to a change that leaves the old object's data").
 - **Upstream:** [#83523](https://tracker.ceph.com/issues/83523) (Fix Under
   Review) reports it for a lifecycle transition and `radosgw-admin object
   rewrite`. Its fix, [ceph/ceph#74317](https://github.com/ceph/ceph/pull/74317),
@@ -43730,7 +43701,8 @@ Every new entry adds its row to this table, in document order.
   no list entry, and a bucket removal with purge that follows deletes the
   bucket over them. Not security-relevant: only an admin request drops the
   index, and what it leaves no request reaches. Unreproduced: derived from the
-  source. rgw-go's own form was reproduced on its fake RADOS.
+  source. rgw-go's own form was reproduced on an in-memory stand-in for RADOS
+  since removed.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `unlink_obj_instance` marks the OLH head with a pending attr and unlinks the
     version in the index, which takes its list entry and logs its removal
@@ -43778,10 +43750,11 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect, data corruption (the bucket index): a deleted key is listed
   again, with no data. Not security-relevant: only the entries of the key's null
-  version are changed, and the update removes no data. Seen on rgw-go's emulator. On clusters of both
-  releases the class put an update encoded as radosgw's, sent by hand, over the
-  marker: rgw-go's listing then named the key, and `radosgw-admin bucket stats`
-  counted it. A radosgw's own update landing late was not seen.
+  version are changed, and the update removes no data. Seen on an in-memory
+  stand-in for RADOS since removed. On clusters of both releases the class put
+  an update encoded as radosgw's, sent by hand, over the marker: rgw-go's
+  listing then named the key, and `radosgw-admin bucket stats` counted it. A
+  radosgw's own update landing late was not seen.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - A listing that finds a plain entry with a pending op reads the key's head
     and, when it is there, encodes an update that lists the key
@@ -43831,7 +43804,7 @@ Every new entry adds its row to this table, in document order.
   removal suggested before the PUT wrote its head removes it: both by reading.
   On a bucket never versioned, a write naming a `versionId` gives a key that is
   there its first version, and with it the marker, over which an update made
-  before that lands the same way: seen on the emulator and on both clusters.
+  before that lands the same way: seen on that stand-in and on both clusters.
 
   A PUT of a version is a second trigger. The first version of a key that is there
   as a plain object moves the plain entry behind the marker, and an update a
@@ -43842,18 +43815,18 @@ Every new entry adds its row to this table, in document order.
   the write's completion or its cancel EINVAL
   ([cls_rgw.cc:1066-1073](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1066-L1073),
   [cls_rgw.cc:1201-1208](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1201-L1208)).
-  Seen on the emulator.
+  Seen on that stand-in.
 - **Impact:** ListObjects and ListObjectVersions show the key, its version
   `null`, with the size and ETag of the object that was deleted, and a GET
   answers 404. The bucket's stats count it, and a bucket delete that checks for
   emptiness refuses the bucket. What a later request makes of the entry was seen
-  on the emulator with rgw-go's own requests, the update sent as radosgw sends
-  it. Once the key's OLH is cleared, the entry is a plain one, and a PUT or a
-  DELETE sets it right. While the OLH is there, over the marker of a DELETE
-  without a version, a PUT or another DELETE without a version takes the entry
-  for the null version and leaves no version marker. The older null delete
-  marker then stays listed, and after a PUT a DELETE of the version `null` finds
-  nothing to delete, with the new data still listed and served.
+  on that stand-in with rgw-go's own requests, the update sent as radosgw
+  sends it. Once the key's OLH is cleared, the entry is a plain one, and a PUT
+  or a DELETE sets it right. While the OLH is there, over the marker of a
+  DELETE without a version, a PUT or another DELETE without a version takes
+  the entry for the null version and leaves no version marker. The older null
+  delete marker then stays listed, and after a PUT a DELETE of the version
+  `null` finds nothing to delete, with the new data still listed and served.
 
   After a PUT of a version, a DELETE of the version `null` through rgw-go takes the
   late entry and the data and answers 204. The null version stays listed and
@@ -43914,9 +43887,10 @@ Every new entry adds its row to this table, in document order.
   v19.2.7 and everybody, that user included, on v20.2.4. There an Allow on
   `StringNotEquals` grants whatever the tag holds.
 - **Releases:** v19.2.7 and v20.2.4; older releases not checked.
-- **rgw-go:** reproduces it (`needsTags`, `internal/authz/load.go`): on its
-  emulator, bob's GetObject of an object tagged `owner=bob` is served under the
-  `StringEquals` Deny on both releases. Plan task S33 loads the tags for a Deny.
+- **rgw-go:** reproduces it (`needsTags`, `internal/authz/load.go`): on an
+  in-memory stand-in for RADOS since removed, bob's GetObject of an object
+  tagged `owner=bob` is served under the `StringEquals` Deny on both releases.
+  Plan task S33 loads the tags for a Deny.
 - **Upstream:** none found on 2026-12-23, by a search of the tracker's full
   text and of ceph/ceph's pull requests for `ExistingObjectTag` and
   `rgw_check_policy_condition`. [#83760](https://tracker.ceph.com/issues/83760)
@@ -44116,11 +44090,11 @@ Every new entry adds its row to this table, in document order.
   the key clears what radosgw's left (`nullRemoval`,
   `internal/driver/delete_null.go`; `docs/differences.md`, "A DELETE of a key
   with versions on a bucket never versioned removes the null version"). It
-  does reproduce the part of a version named by its id, on its emulator on both
-  releases, 2026-12-23, though it makes no such version itself, as it ignores a
-  write's `versionId`. Its admin purge then answers BucketNotEmpty, where
-  radosgw's removes the bucket. Plan task V62 ends both and clears what either
-  gateway left.
+  does reproduce the part of a version named by its id, on an in-memory
+  stand-in for RADOS since removed, at both releases, 2026-12-23, though it
+  makes no such version itself, as it ignores a write's `versionId`. Its admin
+  purge then answers BucketNotEmpty, where radosgw's removes the bucket. Plan
+  task V62 ends both and clears what either gateway left.
 - **Upstream:** no report of the DELETE was found on 2026-12-22. How a key
   comes to have versions on such a bucket is
   [#83184](https://tracker.ceph.com/issues/83184), whose fix,
@@ -44149,7 +44123,7 @@ Every new entry adds its row to this table, in document order.
   admin command that writes a current version's lost instance entry back.
 - **Found:** plan task V42, 2026-12-22, reading what radosgw's 204 leaves
   behind. The version named by its id: plan task V53's adversarial review,
-  2026-12-23, on rgw-go's emulator, then read in radosgw.
+  2026-12-23, on that stand-in, then read in radosgw.
 
 ## radosgw answers 404 to a write naming versionId=null over a key with no null version
 
@@ -44221,10 +44195,11 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v19.2.7 and v20.2.4. v21.2.0 sets the key for a local user: to
   the account id for an account's root user, and to the user's id for any other,
   and so to `anonymous` here.
-- **rgw-go:** reproduces it (`baseKeys`, `internal/authz/env.go`): on its
-  emulator, on both releases, an anonymous request is served under that Deny. A
-  Deny on a negated operator or `Null` `true` refuses it, as the key is absent.
-  Plan task S36 has a Deny read the key.
+- **rgw-go:** reproduces it (`baseKeys`, `internal/authz/env.go`): on an
+  in-memory stand-in for RADOS since removed, at both releases, an anonymous
+  request is served under that Deny. A Deny on a negated operator or `Null`
+  `true` refuses it, as the key is absent. Plan task S36 has a Deny read the
+  key.
 - **Upstream:** [ceph/ceph#63672](https://github.com/ceph/ceph/pull/63672),
   merged on 2025-07-19 for `GetCallerIdentity`, sets the key and names no defect.
   A search of the tracker's full text and of ceph/ceph's pull requests for
@@ -44280,8 +44255,8 @@ Every new entry adds its row to this table, in document order.
 
 - **Kind:** defect, unfixed at v19.2.7 and v20.2.4: a version that was never
   written is listed and served empty. Derived from the source for radosgw;
-  rgw-go, which sends the same class calls, reaches the state on its emulator
-  at both releases.
+  rgw-go, which sends the same class calls, reaches the state on an in-memory
+  stand-in for RADOS since removed, at both releases.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - A write of a key without versions prepares its index entry before its head
     write, and cancels it when that write fails
@@ -44670,11 +44645,12 @@ Every new entry adds its row to this table, in document order.
   have the same removal, and an unlink that does the same. ceph main at
   b2f7fff4efe (2026-12-23) adds a purge of the user's vector buckets, and leaves
   the rest as it is.
-- **rgw-go:** the same, with purge-data and without. Run on the emulator on both
-  releases, 2026-12-23: the removal answers 200, and the bucket, its index and its
-  object stay. `docs/differences.md`, "The admin user routes answer store
-  failures, and keep the account users index clean where radosgw leaves entries
-  behind", names it, and plan task F76 is to settle whether the removal refuses.
+- **rgw-go:** the same, with purge-data and without. Run on an in-memory
+  stand-in for RADOS since removed, at both releases, 2026-12-23: the removal
+  answers 200, and the bucket, its index and its object stay.
+  `docs/differences.md`, "The admin user routes answer store failures, and
+  keep the account users index clean where radosgw leaves entries behind",
+  names it, and plan task F76 is to settle whether the removal refuses.
 - **Upstream:** none. On 2026-12-23 searches of the tracker's full text for
   `unlink_bucket`, `execute_remove`, `purge-data`, `purge-data unlinked bucket`,
   `user rm purge-data bucket` and `bucket unlink user rm`, and of ceph/ceph's pull
@@ -44709,9 +44685,10 @@ Every new entry adds its row to this table, in document order.
   email stay, naming the user, whose record no longer lists them.
 - **Releases:** v19.2.7 and v20.2.4, and ceph main at b2f7fff4efe (2026-12-23);
   older releases not checked.
-- **rgw-go:** reproduces it on the emulator on both releases (`writeUser`,
-  `internal/op/adminuser.go`), and the first record's access key ids then stay
-  claimed for the user. Plan task F69 makes the create exclusive.
+- **rgw-go:** reproduces it on an in-memory stand-in for RADOS since removed,
+  at both releases (`writeUser`, `internal/op/adminuser.go`), and the first
+  record's access key ids then stay claimed for the user. Plan task F69 makes
+  the create exclusive.
 - **Upstream:** none. On 2026-12-23 searches of the tracker's full text for
   `store_user exclusive`, `execute_add`, `RGWUser::update` and `concurrent user
   create`, and of ceph/ceph's pull requests for `store_user exclusive` and

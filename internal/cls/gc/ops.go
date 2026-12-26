@@ -22,9 +22,6 @@ const (
 // XattrUrgentData is the xattr deferred tags spill to when the queue head is full.
 const XattrUrgentData = "cls_queue_urgent_data"
 
-// ListDefaultMax is the count the class substitutes for a list or remove count of 0.
-const ListDefaultMax = 128
-
 // ShardOID returns the name of GC shard i, as RGWGC::initialize builds it.
 func ShardOID(i int) string { return fmt.Sprintf("gc.%d", i) }
 

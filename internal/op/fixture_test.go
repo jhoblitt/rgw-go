@@ -141,7 +141,7 @@ func (f *writeFixture) setBucketAttrs(ctx context.Context, set map[string][]byte
 // setBucketFlags sets plain's flags, which what f stores afterwards heeds.
 func (f *writeFixture) setBucketFlags(ctx context.Context, flags uint32) {
 	GinkgoHelper()
-	if f.store == nil { // on fakes, whose bucket is f.rec: a request keeps the one it loaded
+	if f.store == nil { // a storeless spec's bucket is f.rec: a request keeps the one it loaded
 		rec := *f.rec
 		rec.Info.Flags |= flags
 		f.rec = &rec

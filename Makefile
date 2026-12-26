@@ -268,8 +268,12 @@ citecheck-go-fix: ## Rewrite the plain Ceph citations in the Go comments under t
 	@test -n "$(PKGS)" || { echo "set PKGS to the directories whose Go comments to rewrite" >&2; exit 1; }
 	go run ./hack/citecheck --fix $(CITECHECK_GO_FILES)
 
+.PHONY: standins-check
+standins-check: ## Fail when a deleted stand-in for Ceph is back or imported, or a generated fake is not listed, or a listed one is gone (hack/standins)
+	@go run ./hack/standins
+
 .PHONY: check
-check: generate-check fmt-check vet integration-dry-run lint fix-check tidy-check release-pins-check parity-options-check bench-plan-check ledger-check citation-form-check citation-go-check citecheck-files-check test ## The local gate
+check: generate-check fmt-check vet integration-dry-run lint fix-check tidy-check release-pins-check parity-options-check bench-plan-check ledger-check citation-form-check citation-go-check citecheck-files-check standins-check test ## The local gate
 	@go run ./hack/specreport remind --expected $(EXPECTED_SPECS)
 
 # Disposable one-worker Rook clusters on kind, one per release, driven by

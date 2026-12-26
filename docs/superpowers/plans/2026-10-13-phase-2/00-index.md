@@ -6,7 +6,6 @@
 
 **Architecture:** Each phase 2 feature is built bottom up in rgw-go's existing layers:
 - the class client (`internal/cls/...`);
-- the emulator (`internal/testutil/fakerados`);
 - the metadata types (`internal/meta`);
 - the driver (`internal/driver`);
 - the op (`internal/op`);
@@ -15,7 +14,7 @@
 
 Every on-RADOS form is radosgw's at Squid v19.2.7 and Tentacle v20.2.4. The S3 behaviour above those forms is the correct S3 behaviour, with each difference from radosgw recorded as an exclusion.
 
-**Tech Stack:** Go 1.27, go-ceph through the jhoblitt/go-ceph fork (`ceph_preview`), Ginkgo v2 and Gomega, counterfeiter fakes, fakerados, disposable rooket clusters.
+**Tech Stack:** Go 1.27, go-ceph through the jhoblitt/go-ceph fork (`ceph_preview`), Ginkgo v2 and Gomega, the generated fakes of the design spec's section 10, disposable rooket clusters.
 
 **Spec:** `docs/superpowers/specs/2026-09-25-rgw-go-design.md`. §8's compatibility rule and §9's phase 2 paragraph bind every task.
 
