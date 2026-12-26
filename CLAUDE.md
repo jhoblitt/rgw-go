@@ -63,6 +63,9 @@ before writing Go here.
 - Any test may write RADOS directly for its setup, and read RADOS directly for its results (owner,
   2026-12-23): whole states, damaged ones, and those a dead or a running radosgw leaves half done,
   before rgw-go acts or while it is held in the middle of a request.
+- Specs labeled `cephtest.CheckCluster` run with `make check-cluster RELEASE=squid|tentacle` on
+  `rgw-go-<release>-shared`, which `make cluster-shared` attaches a checkout to; never take one
+  down by hand.
 - Implementation tasks go to Opus 5.5 code-workers in worktrees; judgment stays on the
   session model.
 - `docs/exclusions.md` and `docs/differences.md` are canonical for rgw-rs too: announce every
@@ -98,6 +101,9 @@ before writing Go here.
   jhoblitt/ceph's `rgw-go-s3tests` branch as part of the task. A task that changes s3-tests also
   moves the s3-tests pin itself, with the known-differences and deselect lines the move needs; no
   note defers the move to a later bump (PP-19).
+- Where a spec on a real cluster holds the driver to a promise, the layers above do not handle its
+  breach. An answer rgw-go does not expect or cannot read fails the request; it is never read as
+  empty or as success.
 - A citation of Ceph source is a GitHub link pinned to the tag or commit it was written against:
   in Markdown a link such as
   [rgw_op.cc:6902-6904](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6902-L6904),
