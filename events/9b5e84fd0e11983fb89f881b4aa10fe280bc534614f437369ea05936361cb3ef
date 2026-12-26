@@ -1,0 +1,1 @@
+{"v":2,"task":"F70","kind":"undepended","actor":"phase2-controller","reason":"F68's first pull request moved to F72; owner approved the coalescence plan on 2026-12-25","dependencies":["F68"],"parent":"5d5b8aae9ff0339736c4c6540f65109cb9745de7"}
