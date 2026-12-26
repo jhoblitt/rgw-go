@@ -682,6 +682,7 @@ its checks against the source at a named tag.
 | [radosgw reads the line feed minio-go writes before a trailer's CRLF as part of its value](#radosgw-reads-the-line-feed-minio-go-writes-before-a-trailers-crlf-as-part-of-its-value) | none | none | ✓ |
 | [radosgw lets a suspended user upload through a browser form](#radosgw-lets-a-suspended-user-upload-through-a-browser-form) | [#83784](https://tracker.ceph.com/issues/83784) | [ceph/ceph#74591](https://github.com/ceph/ceph/pull/74591) | ✓ |
 | [radosgw judges a POST object without the bucket's tags](#radosgw-judges-a-post-object-without-the-buckets-tags) | [#82944](https://tracker.ceph.com/issues/82944), [#84123](https://tracker.ceph.com/issues/84123) and [#83411](https://tracker.ceph.com/issues/83411) are related | none | ✓ |
+| [radosgw judges a multipart upload by the tags of the version its versionId names](#radosgw-judges-a-multipart-upload-by-the-tags-of-the-version-its-versionid-names) | none | [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901) (partial) | ✓ |
 | [radosgw matches a bucket policy's patterns however long that takes](#radosgw-matches-a-bucket-policys-patterns-however-long-that-takes) | none | none | ✓ |
 | [radosgw reads the body of a request as the next request unless its Transfer-Encoding holds chunked once, and last](#radosgw-reads-the-body-of-a-request-as-the-next-request-unless-its-transfer-encoding-holds-chunked-once-and-last) | none | [boostorg/beast#3098](https://github.com/boostorg/beast/pull/3098), [boostorg/beast#3100](https://github.com/boostorg/beast/pull/3100) |  |
 | [radosgw's cancelled link removes an OLH head the index still names, and every later PUT of the key is 404](#radosgws-cancelled-link-removes-an-olh-head-the-index-still-names-and-every-later-put-of-the-key-is-404) | none | none | ✓ |
@@ -44827,6 +44828,82 @@ Every new entry adds its row to this table, in document order.
   two sets apart. The three pull requests are open.
 - **Found:** an automated security review of phase 2 task BC-32, 2026-12-23,
   setting the form's tag rule against PutObject's.
+
+## radosgw judges a multipart upload by the tags of the version its versionId names
+
+- **Kind:** defect, possibly security-relevant (authorization). Reproduced on
+  v19.2.7, v20.2.4 and v20.2.6. A policy on the tags of an existing object is
+  evaluated on a version the request does not act on, and the client chooses it.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - The S3 handler keys every request's object with the query's `versionId`
+    ([rgw_rest_s3.cc:4976-4985](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L4976-L4985),
+    [rgw_rest_s3.cc:5506-5515](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5506-L5515)).
+  - Where a policy names `s3:ExistingObjectTag` or `s3:ResourceTag`, the checks of
+    CreateMultipartUpload
+    ([rgw_op.cc:6274-6289](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6274-L6289),
+    [rgw_op.cc:6941-6956](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6941-L6956)),
+    CompleteMultipartUpload
+    ([rgw_op.cc:6348-6363](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6348-L6363),
+    [rgw_op.cc:7021-7036](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7021-L7036)),
+    AbortMultipartUpload
+    ([rgw_op.cc:6601-6613](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6601-L6613),
+    [rgw_op.cc:7519-7531](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7519-L7531))
+    and ListParts
+    ([rgw_op.cc:6658-6668](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6658-L6668),
+    [rgw_op.cc:7576-7586](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7576-L7586))
+    read the tags of that object
+    ([rgw_op.cc:727-745](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L727-L745),
+    [rgw_op.cc:757-775](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L757-L775)),
+    and drop the error of a version that does not exist, which then has no tags.
+  - On a bucket with versioning the completion writes a new version, whatever the
+    request names
+    ([rgw_op.cc:6462-6469](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6462-L6469),
+    [rgw_op.cc:7284-7291](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7284-L7291)),
+    and the other three act on the upload.
+  - Run on v20.2.6, 2026-12-25, on a versioned bucket whose key has a version
+    tagged `k=1` and a current one tagged `k=9`, with `s3:ExistingObjectTag/k` and
+    with `s3:ResourceTag/k`. Under an Allow of s3:PutObject and a Deny of it where
+    the tag is `9`, the creation and the completion answered 403, and with the old
+    version's `versionId` 200; the upload became the current version. Under an
+    Allow only where the tag is `1`, the creation answered 403, and with that
+    `versionId` 200; the completion 403, and with it 400 InvalidPart, past the
+    check, since no part could be put.
+  - Run on v19.2.7 and v20.2.4, 2026-12-25, by s3-tests'
+    `test_bucket_policy_existing_tag_multipart_version_id`, with
+    `s3:ExistingObjectTag` and both policies extended to ListParts and
+    AbortMultipartUpload. Without a `versionId` all four requests answered 403
+    under each policy. With the old version's all four were served under each, the
+    completion of a part put before the policy included. With one of no version
+    all four were served under the Deny, and refused under the Allow.
+- **Trigger:** a requester the policy covers adds `versionId` to the query.
+- **Impact:** a Deny on the current version's tag does not hold for the four
+  requests, and an Allow on an older version's tag grants them. The Deny does not
+  protect the object from a write by itself: a PutObject and an UploadPart read no
+  tag of the object they replace, and answered 200 under it. Under the Allow they
+  answered 403, so the requester completes only an upload whose parts were put by
+  another, or under an earlier policy.
+- **Releases:** v19.2.7, v20.2.4, v20.2.6 and v21.2.2, and main at 077e21be1b8
+  (2026-12-25) for all but the completion
+  ([rgw_op.cc:7683-7687](https://github.com/ceph/ceph/blob/077e21be1b8c3a0f681c9e78971f2fb8698e6ce0/src/rgw/rgw_op.cc#L7683-L7687),
+  [rgw_op.cc:8298-8302](https://github.com/ceph/ceph/blob/077e21be1b8c3a0f681c9e78971f2fb8698e6ce0/src/rgw/rgw_op.cc#L8298-L8302),
+  [rgw_op.cc:8355-8359](https://github.com/ceph/ceph/blob/077e21be1b8c3a0f681c9e78971f2fb8698e6ce0/src/rgw/rgw_op.cc#L8355-L8359)).
+- **rgw-go:** does not reproduce it: it reads the current version's tags
+  (`objectFor`, `internal/authz/tagrule.go`; `docs/differences.md`, "A versionId
+  does not choose the tags a multipart upload is judged by").
+- **Upstream:** sent for reproduction and disclosure; reproduced. No report of it
+  was found on 2026-12-25, in the tracker's full text for `rgw_iam_add_objtags`,
+  `versionId multipart tag policy`, `CreateMultipartUpload versionId`,
+  `ExistingObjectTag versionId` and `ResourceTag`, or among ceph/ceph's pull
+  requests for the first and `versionId multipart`. The searches find the known
+  [#83184](https://tracker.ceph.com/issues/83184), a write that overwrites the
+  version it names, whose fix,
+  [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901), merged to main on
+  2026-12-24 (c163de7e6c1), clears the `versionId` of a CompleteMultipartUpload
+  before its check, and so ends this defect for it alone. Its backports,
+  [ceph/ceph#75864](https://github.com/ceph/ceph/pull/75864) for Tentacle and
+  [ceph/ceph#75865](https://github.com/ceph/ceph/pull/75865) for Umbrella, are
+  open.
+- **Found:** the review of phase 2 task S39, 2026-12-25.
 
 ## radosgw matches a bucket policy's patterns however long that takes
 

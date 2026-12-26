@@ -15711,6 +15711,27 @@ does the following.
   request"). `s3:ExistingObjectTag` stays the object's, and an
   AbortMultipartUpload reads the object's tags alone, as in radosgw. The s3-tests
   test is `test_bucket_policy_deny_resource_tag_multipart`.
+- **A versionId does not choose the tags a multipart upload is judged by.** Where a
+  policy names `s3:ExistingObjectTag` or `s3:ResourceTag`, radosgw judges
+  CreateMultipartUpload, CompleteMultipartUpload, AbortMultipartUpload and
+  ListParts by the tags of the object the request is keyed with
+  ([rgw_op.cc:740-745](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L740-L745),
+  [rgw_op.cc:770-775](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L770-L775)),
+  which a `versionId` in the query names the version of
+  ([rgw_rest_s3.cc:4976-4985](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L4976-L4985),
+  [rgw_rest_s3.cc:5506-5515](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5506-L5515)).
+  None of the four acts on that version. So on a bucket with versioning a Deny on
+  the current version's tag is passed by naming an older version, or one that does
+  not exist, and an Allow on an older version's tag grants the request
+  (`docs/ceph-upstream-bugs.md`, "[radosgw judges a multipart upload by the tags of
+  the version its versionId
+  names](ceph-upstream-bugs.md#radosgw-judges-a-multipart-upload-by-the-tags-of-the-version-its-versionid-names)").
+  S3 defines no `versionId` for them. rgw-go reads the current version's tags
+  whatever the request names (`objectFor`, `internal/authz/tagrule.go`), on both
+  releases, as its writes ignore a `versionId` (entry "A write's versionId is
+  ignored"). A PutObject, a CopyObject's destination, an UploadPart and a POST
+  object are judged by no tag of the object they replace, as in radosgw. The
+  s3-tests test is `test_bucket_policy_existing_tag_multipart_version_id`.
 - **A tag set that names a key twice is refused.** radosgw takes a tag set
   that names a key twice on every write that takes one: `check_and_add_tag`
   refuses only a full set, an empty key and an overlong key or value, and

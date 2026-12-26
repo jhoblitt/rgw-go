@@ -318,7 +318,8 @@ func withObjectForDeny(obj, bucket *tags.Set, existing bool) envTags {
 // op loaded, except for ListParts, whose loaded head is the upload's meta
 // object and which reads the object under the upload's key; for a delete that
 // sets r.StatForTags, the version that reads; for any other bucket check,
-// r.ObjState when it is the key's, and otherwise a stat of the key.
+// r.ObjState when it is the key's, and otherwise a stat of the key, of its
+// current version for a multipart upload's op.
 // A missing object, whether the stat reports it or fails with NoSuchKey, is a
 // state that does not exist; any other failure is an error.
 func (e *Evaluator) objectFor(ctx context.Context, r *op.Request, a policy.Action, rec *op.BucketRecord,
@@ -329,6 +330,15 @@ func (e *Evaluator) objectFor(ctx context.Context, r *op.Request, a policy.Actio
 	}
 	if key.Name == "" {
 		return nil, nil
+	}
+	switch a {
+	case policy.S3PutObject, policy.S3PutObjectAcl, policy.S3PutObjectTagging,
+		policy.S3AbortMultipartUpload, policy.S3ListMultipartUploadParts:
+		// A multipart upload's ops act on no version the request names, so
+		// its versionId must not choose the tags they are judged by, where
+		// radosgw's does (docs/differences.md, "A versionId does not choose
+		// the tags a multipart upload is judged by").
+		key.Instance = ""
 	}
 	stat := r.StatForTags
 	switch {

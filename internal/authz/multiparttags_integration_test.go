@@ -92,6 +92,21 @@ var _ = Describe("a multipart upload under a policy on s3:ResourceTag", cephtest
 				}
 				f.object(bucket, key, aclAttr(ownerACL(userOwner("", "alice"))), b)
 			}
+			// versioned adds alice's versioned bucket without tags, and to it each
+			// of keys with two versions: v1, whose tag k is 1, and v2, the current
+			// one, whose tag k is 9.
+			versioned := func(bucket string, keys ...string) {
+				GinkgoHelper()
+				tagged(bucket)
+				f.update("", bucket, func(i *meta.BucketInfo) { i.Flags |= meta.BucketVersioned })
+				for _, key := range keys {
+					for _, v := range []struct{ id, value string }{{"v1", "1"}, {"v2", "9"}} {
+						f.site().AddObject(f.record("", bucket), meta.ObjKey{Name: key, Instance: v.id}, "x", op.PutParams{Attrs: map[string][]byte{
+							meta.AttrACL: aclAttr(ownerACL(userOwner("", "alice"))), tags.Attr: encodeTags("k", v.value),
+						}})
+					}
+				}
+			}
 			// under is rec with statement as its policy.
 			under := func(rec *op.BucketRecord, statement string) *op.BucketRecord {
 				r := *rec
@@ -388,6 +403,95 @@ var _ = Describe("a multipart upload under a policy on s3:ResourceTag", cephtest
 				h := writeHandler(f, func() *op.AuthResult { return &op.AuthResult{Identity: alice()} })
 				Expect(serveRec(ctx, h, http.MethodDelete, "/versions/o", "").Code).To(Equal(http.StatusNoContent))
 				judged(Succeed(), "a delete marker is current")
+			})
+
+			// upload, other and write are whether the policy serves the creation and
+			// the completion of an upload, its list and its abort, and a write that
+			// reads no tag of the object it replaces.
+			DescribeTable("judges a request by the current version's tags, whatever version it names",
+				func(ctx SpecContext, effect, condition string, upload, other, write bool) {
+					versions := []string{"", "&versionId=v1", "&versionId=v2", "&versionId=null", "&versionId=nosuch"}
+					var keys []string
+					for i := range versions {
+						keys = append(keys, fmt.Sprintf("o%d", i))
+					}
+					versioned("named", keys...)
+					bobs := awsPrincipal("arn:aws:iam:::user/bob")
+					var statements []string
+					for _, action := range []string{"s3:PutObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"} {
+						if effect == "Deny" {
+							statements = append(statements, stmt("Allow", bobs, action, "*", ""))
+						}
+						statements = append(statements, stmt(effect, bobs, action, "*", condition))
+					}
+					f.setPolicy("named", doc(statements...))
+					who := alice()
+					h := writeHandler(f, func() *op.AuthResult { return &op.AuthResult{Identity: who} })
+					etag := md5.Sum([]byte("x"))
+					completion := "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>" + hex.EncodeToString(etag[:]) + "</ETag></Part></CompleteMultipartUpload>"
+					for i, version := range versions {
+						key := keys[i]
+						// Two uploads of the owner's, who the policy does not name: one
+						// to end and one to abort.
+						who = alice()
+						var ids []string
+						for range 2 {
+							rec := serveRec(ctx, h, http.MethodPost, "/named/"+key+"?uploads", "")
+							Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
+							_, after, _ := strings.Cut(rec.Body.String(), "<UploadId>")
+							id, _, _ := strings.Cut(after, "</UploadId>")
+							ids = append(ids, id)
+						}
+						Expect(serveRec(ctx, h, http.MethodPut, "/named/"+key+"?partNumber=1&uploadId="+ids[0], "x").Code).To(Equal(http.StatusOK))
+
+						who = bob()
+						for _, r := range []struct {
+							name, method, query, body string
+							served                    bool
+						}{
+							{"CreateMultipartUpload", http.MethodPost, "uploads", "", upload},
+							{"ListParts", http.MethodGet, "uploadId=" + ids[0], "", other},
+							{"UploadPart", http.MethodPut, "partNumber=1&uploadId=" + ids[1], "x", write},
+							{"AbortMultipartUpload", http.MethodDelete, "uploadId=" + ids[1], "", other},
+							{"CompleteMultipartUpload", http.MethodPost, "uploadId=" + ids[0], completion, upload},
+							{"PutObject", http.MethodPut, "x-id=PutObject", "x", write},
+						} {
+							want := BeElementOf(http.StatusOK, http.StatusNoContent)
+							if !r.served {
+								want = Equal(http.StatusForbidden)
+							}
+							Expect(serveRec(ctx, h, r.method, "/named/"+key+"?"+r.query+version, r.body).Code).To(want, "%s%s", r.name, version)
+						}
+						current := Equal("v2")
+						if upload || write {
+							current = Not(BeElementOf("v1", "v2"))
+						}
+						Expect(f.state(f.record("", "named"), key).Key.Instance).To(current, "the version a write leaves current%s", version)
+					}
+				},
+				Entry("under a Deny of the current version's s3:ExistingObjectTag", "Deny", `{"StringEquals": {"s3:ExistingObjectTag/k": "9"}}`, false, false, true),
+				Entry("under a Deny of an old version's s3:ExistingObjectTag", "Deny", `{"StringEquals": {"s3:ExistingObjectTag/k": "1"}}`, true, true, true),
+				Entry("under an Allow of the current version's s3:ExistingObjectTag", "Allow", `{"StringEquals": {"s3:ExistingObjectTag/k": "9"}}`, true, true, false),
+				Entry("under an Allow of an old version's s3:ExistingObjectTag", "Allow", `{"StringEquals": {"s3:ExistingObjectTag/k": "1"}}`, false, false, false),
+				Entry("under a Deny of the current version's s3:ResourceTag", "Deny", `{"StringEquals": {"s3:ResourceTag/k": "9"}}`, false, false, true),
+				Entry("under a Deny of an old version's s3:ResourceTag", "Deny", `{"StringEquals": {"s3:ResourceTag/k": "1"}}`, true, true, true),
+				Entry("under an Allow of the current version's s3:ResourceTag, which is the bucket's to an upload's start and end", "Allow",
+					`{"StringEquals": {"s3:ResourceTag/k": "9"}}`, false, true, false),
+				Entry("under an Allow of an old version's s3:ResourceTag", "Allow", `{"StringEquals": {"s3:ResourceTag/k": "1"}}`, false, false, false),
+				Entry("under an Allow of a key without the tag", "Allow", `{"Null": {"s3:ExistingObjectTag/k": "true"}}`, false, false, true),
+			)
+
+			It("judges what a creation's headers need by the current version's tags, whatever version it names", func(ctx SpecContext) {
+				versioned("headers", "o")
+				h := writeHandler(f, func() *op.AuthResult { return &op.AuthResult{Identity: alice()} })
+				for action, header := range map[string][]string{"s3:PutObjectAcl": {"X-Amz-Acl", "public-read"}, "s3:PutObjectTagging": {"X-Amz-Tagging", "a=b"}} {
+					for value, want := range map[string]int{"9": http.StatusForbidden, "1": http.StatusOK} {
+						f.setPolicy("headers", doc(stmt("Deny", `"*"`, action, "*", `{"StringEquals": {"s3:ResourceTag/k": "`+value+`"}}`)))
+						for _, version := range []string{"", "&versionId=v1", "&versionId=v2", "&versionId=nosuch"} {
+							Expect(serveRec(ctx, h, http.MethodPost, "/headers/o?uploads"+version, "", header...).Code).To(Equal(want), "%s on %s%s", action, value, version)
+						}
+					}
+				}
 			})
 
 			It("compares the object's tag with a tag the request sets", func(ctx SpecContext) {
