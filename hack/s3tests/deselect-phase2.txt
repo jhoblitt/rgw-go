@@ -6,6 +6,3 @@
 # name. The PR that lands a feature deletes its lines and records the tests
 # they free in the radosgw ledgers with make s3tests-record-tests.
 # Format: a pytest node id, then "#" and the calls that need the feature.
-
-# defects of rgw-go that a numbered task mends, whose PR deletes the line and records the test
-s3tests/functional/test_s3.py::test_object_delete_beside_put_object_tagging # DeleteObject beside PutObjectTagging: V71
