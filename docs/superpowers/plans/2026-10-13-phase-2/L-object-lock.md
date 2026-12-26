@@ -79,12 +79,12 @@ Versioning's ids are V-versioning.md's.
   version's own epoch, or at 0 when it was current, and answers `op.ErrConcurrentModification`.
 - **V10:** PutBucketVersioning's refusal on a lock bucket.
 - **V11:** the object-lock gate it narrows phase 1's write refusal to (VD-6), which L5b lifts.
-- **V12a:** the versioned DeleteObject and DeleteObjects ops, whose files L4 edits after it,
-  with their lock-bucket 501 (VD-6), which L4 lifts.
-- **V14a:** the versioned reads in `internal/s3/getobject.go`, before L5b (b).
-- **WP-5:** owns `internal/op/multipart.go` first; L5a adds two line-local fields after it.
-- **WP-13:** writepath's last header task on the S3 handlers (checksum rendering on reads,
-  after WP-7's on writes), before L5b.
+- **V12a:** the versioned DeleteObject and DeleteObjects ops, whose files L4 edits, with their
+  lock-bucket 501 (VD-6), which L4 lifts.
+- **V14a:** the versioned reads in `internal/s3/getobject.go`.
+- **WP-5:** owns `internal/op/multipart.go`; L5a adds two line-local fields.
+- **WP-13:** writepath's last header task on the S3 handlers (checksum rendering on reads; WP-7's is
+  on writes).
 - **Existing:** `op.ReadParamBody` (`internal/op/parambody.go`), `op.RetryRacedBucketWrite`
   and `retryBucketWrite` (`internal/op/bucketsubres.go:40-87`), `op.VerifyBucketPermissionIn`
   (`internal/op/deleteobjects.go:237`), `meta.ObjectRetention` and `meta.ObjectLegalHold`
@@ -125,16 +125,19 @@ Versioning's ids are V-versioning.md's.
 |---|---|---|
 | `internal/meta/objectlock.go` | L1 | L1; C2 and L4 only call it |
 | `internal/meta/bucket_info.go` | none here | not edited (L-D5) |
-| `internal/s3/putobject.go` | V11, WP-7, WP-13, L1 (a), L5b | L1 (a) swaps `fromISO8601` for `iso8601.Parse`, one call line, early; L5b after WP-13, adding a helper with one call line per site |
-| `internal/s3/getobject.go`, `copyobject.go`, `multipart.go`, `internal/op/getobject.go` | V11, V14a, WP-7, WP-13, L5b, C8 | order: versioning, then writepath's header tasks, then L5b, then C8; each adds its headers in its own helper |
-| `internal/driver/headwrite.go` | V7a, L5a | L5a after V7a: it fills V7a's attrs-finalizing call |
-| `internal/op/multipart.go` (`UploadParams`), `internal/driver/mp_upload.go` | WP-5, L5a | WP-5 first; L5a adds two fields and copies them into the upload info |
-| the object-lock route-set file | S2, L2, L3 | S2 stubs it; L2 then L3 add line-local entries |
-| `internal/op/deleteobject.go`, `deleteobjects.go`, `internal/s3/deleteobject.go`, `deleteobjects.go` | V12a, L4 | V12a first; L4 then adds the check between its state read and its delete |
+| `internal/s3/putobject.go` | V11, WP-7, WP-13, L1 (a), L5b | L1 (a) swaps `fromISO8601` for `iso8601.Parse`, one call line; L5b adds a helper with one call line per site |
+| `internal/s3/getobject.go`, `copyobject.go`, `multipart.go`, `internal/op/getobject.go` | V11, V14a, WP-7, WP-13, L5b, C8 | each adds its headers in its own helper |
+| `internal/driver/headwrite.go` | V7a, L5a | L5a fills V7a's attrs-finalizing call |
+| `internal/op/multipart.go` (`UploadParams`), `internal/driver/mp_upload.go` | WP-5, L5a | L5a adds two fields and copies them into the upload info |
+| the object-lock route-set file | S2, L2, L3 | S2 stubs it; L2 and L3 add line-local entries |
+| `internal/op/deleteobject.go`, `deleteobjects.go`, `internal/s3/deleteobject.go`, `deleteobjects.go` | V12a, L4 | L4 adds the check between V12a's state read and its delete |
 | `internal/op/bucketops.go`, `internal/s3/bucket.go` (CreateBucket) | L2 (b), BC tasks | L2 (b) edits only the object-lock branch |
 | `docs/differences.md`, `docs/ceph-upstream-bugs.md` | every task | each PR edits only its own entries |
 
 ## Tasks
+
+No task in this unit needs a cluster. The object-lock s3-tests recording is C12's PR (a), and the
+cross-gateway lock cases are C13's PR (a).
 
 ### Task L1: object-lock types, XML, dates and evaluation
 
@@ -224,9 +227,8 @@ Versioning's ids are V-versioning.md's.
   L5a's clamp. The registry entry for defect LL-4, class security, unreproduced; the
   reproduction is budgeted in C13 (a), and the entry goes to the rgw-bug-reproduction
   session (index, Global Constraints).
-- **Depends on:** nothing. **PR split:** (a) `iso8601` and the `s3.fromISO8601` swap;
-  (b) the meta encodings and goldens; (c) `objectlock`'s XML and evaluation. **Brief:**
-  about 220 lines.
+- **PR split:** (a) `iso8601` and the `s3.fromISO8601` swap; (b) the meta encodings and goldens; (c)
+  `objectlock`'s XML and evaluation. **Brief:** about 220 lines.
 
 ### Task L2: bucket object-lock configuration, and CreateBucket with lock
 
@@ -276,15 +278,14 @@ Versioning's ids are V-versioning.md's.
   - once V10 has landed: PutBucketVersioning Suspended on a bucket L2 just locked is 409.
 - **Exclusions and registry:** retires "CreateBucket with object lock answers 501 until phase
   2". L-D1's exclusion is L1's.
-- **Depends on:** L1, S2, V2 and V10; L1's parts (b, c), and V10 for the last spec.
-  **PR split:** (a) the configuration ops; (b) CreateBucket with lock. **Brief:** about 170
-  lines.
+- The last spec uses V10's op. **PR split:** (a) the configuration ops; (b) CreateBucket with lock.
+  **Brief:** about 170 lines.
 
 ### Task L3: object retention and legal hold
 
 - **Layer:** op and S3 handler. **Cluster:** no.
-- **Files:** create `internal/op/objectretention.go`, `internal/s3/objectretention.go` and
-  their specs; modify the object-lock route-set file (after L2).
+- **Files:** create `internal/op/objectretention.go`, `internal/s3/objectretention.go` and their
+  specs; modify the object-lock route-set file.
 - **Consumes:** L1, its strict `DecodeRetention` for PutObjectRetention's existing retention,
   and its lenient `DecodeRetentionLenient` and `DecodeLegalHoldLenient`, which
   GetObjectRetention and GetObjectLegalHold use; V6's `StatObject` and `SetObjectAttrs` on the
@@ -353,15 +354,14 @@ Versioning's ids are V-versioning.md's.
   GetObjectRetention and GetObjectLegalHold, which read it leniently; and the exclusion "A
   retain-until second is compared with the clock exactly", to name the site it wires,
   PutObjectRetention's check that the body's date is not before the clock.
-- **Depends on:** L1, L2, S2 and V6 (L2 for the route-set file). **PR:** one. **Brief:** about
-  200 lines.
+- **PR:** one. **Brief:** about 200 lines.
 
 ### Task L4: delete enforcement
 
 - **Layer:** op and S3 handler. **Cluster:** no.
-- **Files:** create `internal/op/objectlock.go` and its spec; modify
-  `internal/op/deleteobject.go`, `deleteobjects.go`, `internal/s3/deleteobject.go` and
-  `deleteobjects.go`, after V12a (one helper call and one field each).
+- **Files:** create `internal/op/objectlock.go` and its spec; modify `internal/op/deleteobject.go`,
+  `deleteobjects.go`, `internal/s3/deleteobject.go` and `deleteobjects.go` (one helper call and one
+  field each).
 - **Consumes:** L1 (c)'s `VerifyDelete`; L3's `BypassGovernanceHeader`;
   `op.VerifyBucketPermissionIn`; V12a's ops and their state read; `DeleteParams.Expect`, which
   V8a defines and V8c implements.
@@ -427,8 +427,7 @@ Versioning's ids are V-versioning.md's.
   class security, unreproduced (reproduction in C13 (a); to the rgw-bug-reproduction
   session), with a sentence for L-D11's re-check; retires the delete half of VD-6's
   object-lock 501.
-- **Depends on:** L1, L3, V8c and V12a; of L1 it is part (c). **PR:** one. **Brief:** about 190
-  lines.
+- **PR:** one. **Brief:** about 190 lines.
 
 ### Task L5a: the lock on the write path, driver
 
@@ -482,8 +481,7 @@ Versioning's ids are V-versioning.md's.
     `Years` 600 clamps to `meta.MaxRealTime`;
   - `multipart_upload_info` bytes with and without the lock fields, against P's encoder.
 - **Exclusions and registry:** none of its own; L-D1's clamp is L1's exclusion.
-- **Depends on:** L1, V7a, V7b and WP-5; of L1 it is parts (b) and (c). **PR:** one.
-  **Brief:** about 150 lines.
+- **PR:** one. **Brief:** about 150 lines.
 
 ### Task L5b: the lock headers, op and S3
 
@@ -533,9 +531,8 @@ Versioning's ids are V-versioning.md's.
   501". It extends L1 (c)'s exclusion "A retain-until second is compared with the clock
   exactly" to the sites it wires, the CopyObject and CreateMultipartUpload headers whose date
   it stores.
-- **Depends on:** L5a, V11, V14a, WP-13 (hot-file order). **PR split:** (a) the write
-  headers and the retired refusals; (b) the GET and HEAD headers. **Brief:** about 170
-  lines.
+- **PR split:** (a) the write headers and the retired refusals; (b) the GET and HEAD headers.
+  **Brief:** about 170 lines.
 
 ### Task L6: the retention and legal-hold ops authorize as the lock headers do
 
@@ -568,8 +565,7 @@ is what lets a writer create, through rgw-go alone, the version it then locks.
   refused; the two-request lock, the GOVERNANCE shortening and the lifted hold, each refused.
 - **Exclusions and registry:** a `docs/differences.md` entry, since rgw-go refuses where radosgw
   serves; the registry entry for radosgw's lock-header writes names the dedicated ops' fallback.
-- **Depends on:** L5a. **PR:** L5b (a)'s, as its own commit, so it waits as L5b does.
-  **Brief:** L5b's fix round.
+- **PR:** L5b (a)'s, as its own commit. **Brief:** L5b's fix round.
 
 ### Task L7: a policy's object-lock condition keys constrain the lock a request sets
 
@@ -593,28 +589,7 @@ Found by L5b's adversarial review, and numbered here before L5b (a) merged (PP-1
   conditioned on a key passes only a matching value; a request without lock values is unaffected.
 - **Exclusions and registry:** a `docs/differences.md` entry, since rgw-go evaluates conditions
   radosgw ignores; the registry entry's rgw-go line.
-- **Depends on:** L5b (a). **PR:** one. **Brief:** about 40 lines.
-
-## Order
-
-No task in this unit needs a cluster. The object-lock s3-tests recording is C12's PR (a), and
-the cross-gateway lock cases are C13's PR (a); both follow L5b.
-
-| Wave | Tasks, in parallel | Waits for |
-|---|---|---|
-| 1 | L1 (a), L1 (b) | nothing |
-| 2 | L1 (c) | L1 (a), L1 (b) |
-| 3 | L2 (a), L2 (b) | L1, S2, V2 |
-| 4 | L3 | L2, V6 (V's wave 6) |
-| 5 | L5a | V7a, V7b, WP-5 (V's wave 8) |
-| 6 | L4; L5b (a) with L6, then L5b (b) | L3, V8c and V12a for L4 (V's waves 8 and 10); L5a, V11, V14a and WP-13 for L5b |
-| 7 | L7 | L5b (a) |
-
-Cross-unit order:
-- Versioning keeps a lock bucket's S3 writes and deletes at 501 until L5b and L4 lift them
-  (VD-6, L-D7, L-D10), so no V task waits on this unit.
-- C10a consumes `objectlock.VerifyDelete` from L1 (c); C11's rewrite gets L5a's default
-  retention.
+- **PR:** one. **Brief:** about 40 lines.
 
 ## Defects
 

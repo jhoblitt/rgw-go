@@ -25,8 +25,7 @@ The owner's rule, which settles PP-1: the plan carries behaviour and seams, not 
 - its decisions and their reasons;
 - the behaviour it must produce, with the radosgw lines it reproduces, cited at both tags;
 - the interfaces at its seams;
-- the specs that pin it;
-- its order.
+- the specs that pin it.
 
 No fenced block runs past 8 lines, and every Ceph citation in the set is a link to its lines at the tag or commit it was read at, `[<basename>:<from>-<to>](https://github.com/ceph/ceph/blob/<ref>/<path>#L<from>-L<to>)` (CL-D1), which `hack/citecheck` resolves (PP-2, PP-17). Where a task's text and an implementer's compiler disagree, the stated behaviour and the seams bind; the implementer records the ruling.
 
@@ -45,7 +44,8 @@ The set's files:
 | `CL-citation-links.md` | Ceph citations as clickable links, in the docs and in Go comments | CL1-CL6 |
 | `SM-service-map.md` | rgw-go's registration in the manager's service map: the go-ceph binding, the harness's radosgw readers, the gateway's metadata and status | SM1-SM6 |
 
-`pitmaster graph` draws the dependencies between the tasks.
+`pitmaster graph` draws the dependencies between the tasks, which the board holds ("Where
+relationships live").
 
 Task ids are the research reports' (`research/research-*.md` beside this index), so every task traces to its verified research. The research cites v19.2.6, where it was done; the plan's units cite v19.2.7.
 
@@ -91,7 +91,13 @@ Every task's requirements include these. Values are copied from the spec and the
     - in both files, under "A PutPublicAccessBlock document is held to S3's schema", `^s3tests\.functional\.test_s3::test_public_block_misspelled_setting_refused$`: rgw-go refuses the misspelled `BlockPublicACLs` with 400 MalformedXML, and "radosgw answers 200", storing the setting false (BC-17's report);
     - under "A bucket policy is public as Amazon S3 judges it", the judgment GetBucketPolicyStatus reports: in both files, `^s3tests\.functional\.test_s3::test_get_fixed_source_ip_bucket_policy_status$`, where rgw-go reports a grant to everyone from 1.1.1.1/32 alone not public, and radosgw reports "IsPublic true for 1.1.1.1/32" on both releases; and in Squid's file, `^s3tests\.functional\.test_s3::test_get_nonpublicpolicy_principal_bucket_policy_status$`, where rgw-go reports a grant to one fixed account not public, and Squid's radosgw reports it public (S3's report). Before writing these policy-status lines, BC-22 captures Amazon S3's own GetBucketPolicyStatus answers, which no AWS source available to the sessions settles (BC-20's task review): the answer for a bucket with no policy, which the reviewer recalls, unverified, as 404 NoSuchBucketPolicy, and whether S3 counts the bucket ACL in IsPublic. Where AWS differs from the lines listed, the exclusion "A bucket policy is public as Amazon S3 judges it" decides, and BC-22 records it.
 - **Go conventions:** go-conventions (Ginkgo v2 and Gomega specs, errors wrapped, slog). Every build, test and lint passes `ceph_preview`; cgo builds use the project CLAUDE.md's `CGO_CFLAGS` and `CGO_LDFLAGS`. No task ids in code.
-- **Clusters:** only disposable rooket clusters (`make cluster-up RELEASE=squid|tentacle`), reached through `ROOKET_NAME=rgw-go-<release> rooket k`; never the ambient kubectl. A task marked "Cluster: yes" runs one at a time.
+- **Clusters:** only disposable rooket clusters (`make cluster-up RELEASE=squid|tentacle`), reached through
+  `ROOKET_NAME=rgw-go-<release> rooket k`; never the ambient kubectl. A task marked "Cluster: yes" needs one.
+  - Its specs labeled `cephtest.CheckCluster` run beside other tasks' on the shared clusters, with
+    `make check-cluster RELEASE=squid|tentacle`. `make cluster-shared` attaches a checkout, and nobody takes a shared
+    cluster down by hand.
+  - What needs gateways of its own, a full, broken or restarted OSD, or the s3-tests takes a disposable cluster of its
+    own (`make cluster-up`).
 - **rgw-rs:** every material change to `docs/exclusions.md` or `docs/differences.md` is announced to the rgw-rs session.
 - **Before phase 2's tasks start:** unit F moves the Squid floor to v19.2.7, and then spec §9 has the deferred benchmark run (the seam microbenchmark's final form, the pipeline baseline and the first gateway comparison) run on a quiet host.
 
@@ -135,7 +141,8 @@ These are the five input classes the spec implies, no single task's own specs wo
   - **Short pages:** where a spec on a real cluster holds the driver to a promise, the layers above do not handle its breach, and an answer rgw-go does not expect or cannot read fails the request. The driver is held to full pages, so T-12 removes what coped with short ones: the second page in the count of an owner's buckets, the admin user list and the metadata list asking again for what is missing, and the guard against an empty page in the loops of ListBuckets, of the walk over an owner's buckets and of the admin bucket list.
   - **One board for every phase:** each task on it is tagged with its phase.
   - **Priorities:** a task has an integer priority on the board, and the next task to start comes from the board, not from the plan. "A task's priority" below gives the number. The rule that half of the free slots go to feature tasks ends once the board holds the numbers.
-  - **Task relationships** (what waits for what, what must not run beside what, the order) move to the board in one migration and then leave the plan files. Until that migration the existing lines stay, and new sections state none.
+  - **Task relationships** (what waits for what, what must not run beside what, the order) are on the board alone. They
+    moved there in one migration the same day and left the plan files ("Where relationships live").
 
 ## A task's priority
 
@@ -194,6 +201,23 @@ No share is set. Features stand on three levels, and defects stand between them:
 - **New defects while the work goes on:** with seven new ones for every seven starts, at the levels of the 41 newest that are still open, every feature still starts, in round 13 at the latest (round 6 without new ones). If ties are mixed instead of oldest first, it is round 15.
 - **Pitmaster's order inside a level is not known yet.** Oldest first is the better choice: with mixed ties and that same stream, the last of today's defects of 50 and above starts in round 21 on average, against round 12.
 
+## Where relationships live
+
+The board holds what waits for what, what must not run beside what, and each task's priority (the owner, 2026-12-26).
+`pitmaster show ID` gives them for one task, and `pitmaster next` lists what to start. The plan states none of them: a
+task's section names the functions and files it changes, and what it uses of another task's.
+
+What makes a conflict (PP-5): two tasks that change the same function body do not run beside each other. Where each only
+adds a field, a helper or a call line to a shared file they may, and whichever lands first, the later rebases.
+
+Three rules are not about a pair of tasks, so the board cannot hold them:
+- **The s3-tests pin moves one task at a time,** and so does what goes with it, the ledgers' new records. `PIN` names one
+  commit, and a ledger's chain of records ends at it.
+- **CL5b takes a quiet hour.** It edits `docs/ceph-upstream-bugs.md` and `docs/differences.md` throughout, and most
+  branches add to one of them.
+- **S28 stays apart from any task that changes `internal/acl` or authz's ACL checks,** one numbered later included, since
+  it changes two fields that every ACL reader touches.
+
 ## Decisions
 
 The controller's rulings on the research's open questions, under the owner's rules. Unit files refer to them by id.
@@ -246,7 +270,7 @@ The controller's rulings on the research's open questions, under the owner's rul
   - the derived write list equals the list at the base commit;
   - a duplicate name panics.
 - **Why first:** PP-5. Versioning, lifecycle and the otp class all add class methods, and each adds a table file instead of editing one switch.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 80 lines.
+- **PR:** one. **Brief:** about 80 lines.
 
 ### Task S2: route sets per feature and the Env slots
 
@@ -265,7 +289,7 @@ The controller's rulings on the research's open questions, under the owner's rul
   - a set naming a route its scope never dispatches panics;
   - every phase 1 route still dispatches as before (the existing handler suites pass).
 - **Why first:** PP-5. Every handler task in V, L, C, B and WP otherwise edits `bucket.go` and `handler.go`.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 80 lines.
+- **PR:** one. **Brief:** about 80 lines.
 
 ### Task S3: one AWS-correct IsPublic
 
@@ -282,7 +306,7 @@ The controller's rulings on the research's open questions, under the owner's rul
   - a table over AWS's documented public and non-public policy examples, each answered the same under both releases' `Semantics`;
   - the phase 1 BlockPublicPolicy and RestrictPublicBuckets specs, updated where their expectation was a floor defect, each change citing its registry entry.
 - **Consumers:** BC-18 (the block ops) and BC-20 (policy status); `internal/authz`'s public-bucket checks.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 120 lines.
+- **PR:** one. **Brief:** about 120 lines.
 
 ### Task S4: fakerados refuses an unregistered class method at op setup
 
@@ -300,7 +324,7 @@ The controller's rulings on the research's open questions, under the owner's rul
   - a `RegisterClass` class still reaches its function for any name;
   - `RGWMethods` holds exactly the merged tables' names.
 - **Consumers:** WP-17's otp class registers its method set from the start.
-- **Depends on:** S1. **PR:** one. **Brief:** about 70 lines.
+- **PR:** one. **Brief:** about 70 lines.
 
 ### Task S5: IgnorePublicAcls ignores Swift's public container grants
 
@@ -321,7 +345,7 @@ The controller's rulings on the research's open questions, under the owner's rul
   - a referer grant to one domain is ignored under IgnorePublicAcls;
   - IsPublic is true for an ACL with only Swift flags or only a referer grant;
   - if the clusters' radosgw serves Swift, one cluster spec: radosgw's Swift API sets `X-Container-Read: .r:*`, S3 sets all four block settings, and rgw-go refuses the anonymous read. If they do not, the implementer records why, and the stored ACL's bytes from such a container pin the specs instead.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 90 lines.
+- **PR:** one. **Brief:** about 90 lines.
 
 ### Task S6: one choose_from
 
@@ -332,7 +356,7 @@ The controller's rulings on the research's open questions, under the owner's rul
   1. The helper reads each byte as radosgw's cast does on x86-64, sign-extended, for every table.
   2. Each caller keeps its table and length, as its current specs pin.
 - **Specs:** a byte table over the three table sizes, sign-extended reads included; the callers' existing specs pass unchanged.
-- **Depends on:** V2. **PR:** one. **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task S7: one schema scanner for S3 XML request bodies
 
@@ -347,7 +371,7 @@ The controller's rulings on the research's open questions, under the owner's rul
      - BC-10's `internal/website/scan.go:76` cuts with `%.64q=%.64q`, and its bound is `maxRefusalText = 512` (`internal/website/fuzz_test.go:122`, and `internal/website/xml_test.go:328`); the probe gives 712 bytes for an xmlns of 64 × U+E0001.
   4. The PutPublicAccessBlock and PutBucketEncryption exclusions lose "so under the default the parser's limit is never reached" (`docs/exclusions.md:2556-2567` and `:2636-2647` at c02a9f8). Both ops ask for no chunked body, but `RGWOp::read_all_input` drops that argument and reads one ([rgw_op.cc:8629](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L8629) and [rgw_op.cc:8760](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L8760), [rgw_op.h:216-228](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.h#L216-L228) at v19.2.7; [rgw_op.cc:9597](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L9597) and [rgw_op.cc:9728](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L9728), [rgw_op.h:229-241](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.h#L229-L241) at v20.2.4; docs/ceph-upstream-bugs.md, "RGWOp::read_all_input ignores its allow_chunked argument"), and `read_all_chunked_input` checks the option only after a read fills its buffer ([rgw_rest.cc:1506-1540](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1506-L1540), [rgw_rest.cc:1506-1540](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1506-L1540)). So under the 1 MiB default radosgw reads and parses a chunked body of up to 1,175,551 bytes, and rgw-go, which reads it as radosgw does (`op.ReadParamBody`), refuses one over 1 MiB. Each entry says so, as BC-28a's "A PutBucketOwnershipControls document is held to S3's schema" does.
 - **Specs:** each document's existing specs and fuzz targets pass unchanged; the scanner's own table over the shared refusals, once per leniency; and, in each document's short-refusal table, the probe inputs: 64 × U+E0001 in an xmlns, and a 64-byte attribute name with such a value.
-- **Depends on:** V10, BC-17, BC-23, BC-10, BC-28a. **PR:** one. **Brief:** about 130 lines.
+- **PR:** one. **Brief:** about 130 lines.
 
 ### Task S8: a Deny that names NotAction refuses every action it does not name
 
@@ -382,7 +406,7 @@ Found by WP-25's adversarial review (M1), and numbered here before WP-25 merged 
   serves; a `docs/ceph-upstream-bugs.md` entry whose Upstream line cites
   [#73983](https://tracker.ceph.com/issues/73983), Fix Under Review, and
   [ceph/ceph#66099](https://github.com/ceph/ceph/pull/66099), closed unmerged on 2026-10-22.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 45 lines.
+- **PR:** one. **Brief:** about 45 lines.
 
 ### Task S9: a Deny's condition holds where Amazon S3's or radosgw's evaluation holds
 
@@ -412,7 +436,7 @@ Found by L7's adversarial review (F2, F4), and numbered here before L7 merged (P
   IfExists forms unchanged.
 - **Exclusions and registry:** a `docs/differences.md` entry; the rgw-go lines of the registry
   entries L7 adds for the absent-key rule.
-- **Depends on:** L7. **PR:** one. **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task S10: a Deny's condition key names match without regard to case
 
@@ -437,7 +461,7 @@ Found by L7's adversarial review (F3), and numbered here before L7 merged (PP-12
   Allow statement; the exact spelling unchanged.
 - **Exclusions and registry:** a `docs/differences.md` entry; the rgw-go line of the registry
   entry L7 adds for the key names.
-- **Depends on:** L7. **PR:** one. **Brief:** about 30 lines.
+- **PR:** one. **Brief:** about 30 lines.
 
 ### Task S11: a bound on an XML request body's elements and depth
 
@@ -463,7 +487,7 @@ Found by L7's adversarial review (F5), and numbered here before L7 merged (PP-12
 - **Specs:** a document at each bound parses and one past it is refused, its allocation bounded
   (shown by an allocation count); each op's largest honest document parses.
 - **Exclusions and registry:** a `docs/differences.md` entry.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 35 lines.
+- **PR:** one. **Brief:** about 35 lines.
 
 ### Task S12: the object writes authorize the ACL and tags they set as Amazon S3 does
 
@@ -494,7 +518,7 @@ Found by S8's adversarial review (B-I1), and numbered here before S8 merged (PP-
 - **Exclusions and registry:** a `docs/differences.md` entry; the rgw-go line of the registry
   entry S8 adds ("radosgw's PutObject sets the object ACL and tags its headers name under
   s3:PutObject alone").
-- **Depends on:** S8. **PR:** one. **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task S13: CopyObject and CreateMultipartUpload evaluate s3:PutObject with the ACL and tag condition keys
 
@@ -523,7 +547,7 @@ Found by S12's adversarial review (Important 1), and numbered here before S12 me
 - **Specs:** per release, a bucket policy conditioning s3:PutObject on `s3:x-amz-acl`
   (StringEquals, and StringNotEquals `bucket-owner-full-control`) and on a request tag: PutObject,
   CopyObject and CreateMultipartUpload carrying the same headers give the same answer.
-- **Depends on:** S12. **PR:** one. **Brief:** about 35 lines.
+- **PR:** one. **Brief:** about 35 lines.
 
 ### Task S14: a Deny reads the request context Amazon S3 builds
 
@@ -564,7 +588,7 @@ Found by S9's implementation and task review, and numbered here before S9 merged
   - every Allow answer unchanged.
 - **Exclusions and registry:** a `docs/differences.md` entry; the rgw-go lines of S9's two
   registry entries and of the time-swap entry.
-- **Depends on:** S9. **PR:** one. **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task S15: CompleteMultipartUpload under a Deny on `s3:x-amz-acl`
 
@@ -658,7 +682,7 @@ merged (PP-12).
 - **Exclusions and registry:** a `docs/differences.md` entry, or the lines above, for each
   answer that differs from radosgw's; the rgw-go line of the registry's "radosgw's negated
   condition operators are false on an absent key" names the completion's answer.
-- **Depends on:** S13. **PR:** one. **Brief:** about 60 lines.
+- **PR:** one. **Brief:** about 60 lines.
 
 ### Task S16: a Deny's typed operator over a repeated tag key
 
@@ -755,7 +779,7 @@ merged (PP-12).
   `docs/ceph-upstream-bugs.md` entry for the typed read of a repeated key, mechanism only,
   possibly security-relevant and sent to rgw-bug-reproduction (PP-4); the rgw-go line of the
   repeated-key entry above.
-- **Depends on:** S13. **PR:** one. **Brief:** about 55 lines.
+- **PR:** one. **Brief:** about 55 lines.
 
 ### Task S17: a Deny reads s3:signatureAge, s3:TlsVersion and s3:LocationConstraint
 
@@ -948,9 +972,8 @@ Found by S14's task review (Important 2), and numbered here before S14 merged (P
   absent; (a)'s value for a future signing time and (c)'s error precedence are recorded there.
   The rgw-go line of the registry's "radosgw sets few of the condition keys Amazon S3 sets on S3
   requests" names the keys set.
-- **Depends on:** S14. **PR split:** (a), (b) and (c), each with its specs, its s3-test and pin
-  move, and its differences and registry edits: (a) first, (c) last. **Not beside:** another task that
-  changes `internal/authz/env.go` (S18, S19, S24, S26, S42, F45). **Brief:** about 110 lines.
+- **PR split:** (a), (b) and (c), each with its specs, its s3-test and pin move, and its differences
+  and registry edits: (a) first, (c) last. **Brief:** about 110 lines.
 
 ### Task S18: a Date Deny reads every W3C time form
 
@@ -1053,10 +1076,8 @@ merged (PP-12).
   added: radosgw reads the offset forms as `policy.AsDate` does, which "radosgw's date
   conditions read no UTC offset" records at both tags, and that entry's rgw-go line says a Deny
   reads them for a key held as written too.
-- **Depends on:** S14, which changes the same Deny evaluation (`policy.Statement`'s conditions
-  and `policy.Condition.EvalFor`). **Not beside:** S41 to S44, which change the same
-  evaluation, and S17, which changes `internal/authz/env.go`.
-  **PR:** one. **Brief:** about 50 lines.
+- S14 changed the same Deny evaluation (`policy.Statement`'s conditions and
+  `policy.Condition.EvalFor`). **PR:** one. **Brief:** about 50 lines.
 
 ### Task S19: a write's s3:PutObjectTagging check carries its tags whatever its query holds
 
@@ -1126,9 +1147,7 @@ keys missing from radosgw's s3:PutObject check, the gap S13 closed on rgw-go.
 - **Exclusions and registry:** `docs/differences.md`, "A write's ACL and tag headers need
   s3:PutObjectAcl and s3:PutObjectTagging", already promises the keys and needs no change beyond
   a sentence that the query plays no part. No registry entry: the check is not radosgw's.
-- **Depends on:** nothing left: WP-31 is merged. **Order:** first of the three that change this check: F45 uses
-  its seam to judge the tags a copy keeps, and S24 follows F45. **Not beside:** those two, S17 and S26.
-  **PR:** one. **Brief:** about 35 lines.
+- F45 uses this task's seam to judge the tags a copy keeps. **PR:** one. **Brief:** about 35 lines.
 
 ### Task S20: DeleteObjects judges each key with the key's tags
 
@@ -1186,17 +1205,17 @@ Found by the authorization sweep of 2026-11-21 (F-B and R-2), on main, and numbe
 - **Exclusions and registry:** a `docs/differences.md` entry beside "DeleteObjects checks
   s3:BypassGovernanceRetention for each key, on the key's ARN"; the rgw-go line of the registry
   entry.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 35 lines.
+- **PR:** one. **Brief:** about 35 lines.
 
 ### Task S21: a request decodes its bucket's ACL and public-access block once
 
-**Part of S28** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not beside.
+**Part of S28** (the owner, 2026-12-25), whose section binds the group.
 
-**Low priority.** What is left of this task is the bucket's ACL and its public-access block. Every check of a
-request still decodes both, so a DeleteObjects decodes them once a key. It is worth doing because one small
-request chooses how often the gateway does that work, up to 1000 times, and because the policies beside them
-are already read once, which leaves two rules for one set of inputs. The part that cost most is done:
-2ee6f7967d8 (S40) parses the bucket's and the identity's policies once a request.
+What is left of this task is the bucket's ACL and its public-access block. Every check of a request still
+decodes both, so a DeleteObjects decodes them once a key. It is worth doing because one small request chooses
+how often the gateway does that work, up to 1000 times, and because the policies beside them are already read
+once, which leaves two rules for one set of inputs. The part that cost most is done: 2ee6f7967d8 (S40) parses
+the bucket's and the identity's policies once a request.
 
 Found by the authorization sweep of 2026-11-21 (F-C), on main, and numbered here (PP-12).
 
@@ -1245,8 +1264,7 @@ Found by the authorization sweep of 2026-11-21 (F-C), on main, and numbered here
   at the second check.
 - **s3-tests (PP-19):** none: the cost is not something an S3 response shows.
 - **Exclusions and registry:** none: radosgw reads them once, and so does rgw-go after this task.
-- **Depends on:** nothing left: S40 is merged. **Not beside:** S28, or a task that changes
-  `internal/authz/evaluator.go`. **PR:** one. **Brief:** about 20 lines.
+- **PR:** one. **Brief:** about 20 lines.
 
 ### Task S22: a policy parse costs time linear in its document
 
@@ -1295,11 +1313,11 @@ Found by the authorization sweep of 2026-11-21 (F-E), on main, and numbered here
   - a bound on the comparisons a parse makes as its document doubles, counted, not timed.
 - **s3-tests (PP-19):** none: a cost.
 - **Exclusions and registry:** none.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 20 lines.
+- **PR:** one. **Brief:** about 20 lines.
 
 ### Task S23: a Deny reads aws:SourceIp as an address
 
-**Part of S18** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not beside.
+**Part of S18** (the owner, 2026-12-25), whose section binds the group.
 
 **Checked on 2026-12-25: the fault stands** (`sourceIP` and `cgiVar`, `internal/authz/env.go`). It takes a
 client that connects from a link-local IPv6 address, or an `rgw_remote_addr_param` whose header holds more
@@ -1367,16 +1385,15 @@ Found by the authorization sweep of 2026-11-21 (F-D), on main, and numbered here
   nor set the gateway's `rgw_remote_addr_param`. The report says so.
 - **Exclusions and registry:** `docs/differences.md`, "A Deny reads the condition keys Amazon S3
   sets", takes `aws:SourceIp`'s value and Behaviour 2; the rgw-go line of the registry entry.
-- **Depends on:** S14, which is on main. **Not beside:** S18, which changes the same evaluation.
-  **PR:** one. **Brief:** about 35 lines.
+- **PR:** one. **Brief:** about 35 lines.
 
 ### Task S24: PutObjectTagging's check carries the tags its body sets
 
 **Checked on 2026-12-25: the fault stands** (`PutObjectTagging`, `internal/op/objectattrs.go`): the check runs
 before the body is read, so a Deny on a request tag does not hold for the op the key is documented for, and
-Amazon's own Allow example grants nothing. radosgw is the same. S16 is merged; S19 goes first, then F45. `Execute`
-refuses a missing object before it reads the body, and Behaviour 4 keeps that order. Line numbers below are
-those of the day the section was written; go by the function's name.
+Amazon's own Allow example grants nothing. radosgw is the same. `Execute` refuses a missing object before it reads
+the body, and Behaviour 4 keeps that order. Line numbers below are those of the day the section was written; go by
+the function's name.
 
 **Deliberate breaks:** the body's tags left out of the check; a body that does not parse answered before the
 permission; a repeated key let through.
@@ -1440,8 +1457,7 @@ from other checks.
   known-differences lines.
 - **Exclusions and registry:** a `docs/differences.md` entry; the rgw-go line of the registry
   entry.
-- **Depends on:** S19, which changes the same case of `opKeys`, and F45, which uses it next. S16, which decides
-  the repeated key, is merged. **Not beside:** S17 and S26. **PR:** one. **Brief:** about 40 lines.
+- S16 decided the repeated key. **PR:** one. **Brief:** about 40 lines.
 
 ### Task S25: a statement matches an ARN's account by the comparison that grants less
 
@@ -1491,7 +1507,7 @@ Found by the authorization sweep of 2026-11-21 (R-3), on main, and numbered here
   S17's third test does.
 - **Exclusions and registry:** a `docs/differences.md` entry, mechanism only; the rgw-go line of
   the registry entry.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task S26: a Deny reads s3:x-amz-copy-source in the form the copy reads its source by
 
@@ -1562,8 +1578,7 @@ it does not wait on Amazon's exact form.
   keys Amazon S3 sets"; a `docs/ceph-upstream-bugs.md` entry for radosgw's side, mechanism only,
   possibly security-relevant and sent to rgw-bug-reproduction (PP-4), unless the registry sweep
   has added it.
-- **Depends on:** S14, which is on main. **Not beside:** S17, S19, S24, S42 and F45, which change the same file.
-  **PR:** one. **Brief:** about 35 lines.
+- **PR:** one. **Brief:** about 35 lines.
 
 ### Task S27: UploadPart and UploadPartCopy take no ACL header
 
@@ -1621,7 +1636,7 @@ Found by S15's work (its report's concern 2), and numbered here before S15 merge
   `fails_on_aws`. The task moves the pin with the known-differences lines.
 - **Exclusions and registry:** a `docs/differences.md` entry; a `docs/ceph-upstream-bugs.md`
   entry for radosgw taking an ACL header on a part, S3-correctness.
-- **Depends on:** S15, for its ruling and the record of an upload's keys.
+- It uses S15's ruling, and S15's record of an upload's keys.
 - **PRs:** two (PP-13). S27's review found that on Squid, whose `Null` ignores its value, an
   Allow on `"Null": {"s3:x-amz-acl": "false"}` holds on the absent key a part's check now
   has, and so grants a whole upload that names no ACL. The first PR, merged first, has an
@@ -1710,10 +1725,7 @@ here (PP-12). Mechanism only.
   naming another user for an id whose string form does not parse back, mechanism only,
   reproduced with ceph-dencoder alone; its rgw-go line. It is possibly security-relevant, so it
   goes to the rgw-bug-reproduction session too.
-- **Depends on:** nothing. **Merge order:** it changes two fields every ACL reader touches, so
-  it merges apart from any open task that changes `internal/acl` or authz's ACL checks, S5
-  among them, one after the other. **Not beside:** F89, S43 and S44, or another
-  task that changes `internal/authz/evaluator.go`. **PR:** one. **Brief:** about 40 lines.
+- It changes two fields that every ACL reader touches. **PR:** one. **Brief:** about 40 lines.
 
 ### Task S29: a delete on a suspended bucket reads the tags of the null version it removes
 
@@ -1768,8 +1780,7 @@ Found by S20's review on 2026-12-22, on main, and numbered here (PP-12).
   answer, from the run, decides its known-differences line.
 - **Exclusions and registry:** a `docs/differences.md` entry, and a `docs/ceph-upstream-bugs.md`
   entry, its evidence what the radosgw run shows.
-- **Depends on:** S20 merged, V42 merged, which changes the same delete. **PR:** one.
-  **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task S30: a policy parse costs little for each byte of its document
 
@@ -1809,7 +1820,7 @@ Found by S22's measurements on 2026-12-22, on main, and numbered here (PP-12).
 - **s3-tests (PP-19):** none: a cost.
 - **Exclusions and registry:** a `docs/differences.md` line if the bounded log differs from what
   radosgw logs.
-- **Depends on:** S22. **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task S31: an Allow reads a key's presence and its spelling as Amazon S3 does too
 
@@ -1853,7 +1864,7 @@ Found by S27's review on 2026-12-22, on main, and numbered here (PP-12). Mechani
   `public-read` (both serve it). The runs decide the known-differences lines.
 - **Exclusions and registry:** `docs/differences.md`, the entries on a Deny's condition and on key
   case; `docs/ceph-upstream-bugs.md`, the Allow's side of the empty-key and case entries.
-- **Depends on:** S27. **PRs:** two. **Brief:** about 45 lines.
+- **PRs:** two. **Brief:** about 45 lines.
 
 ### Task S32: evaluating a policy costs little for each byte of it and of the request
 
@@ -2046,7 +2057,7 @@ Found by the reviews of S30 and S31 on 2026-12-22, on main, and numbered here (P
 - **Exclusions and registry:** the `docs/differences.md` entries on the cost of a parse and on the limit;
   `docs/ceph-upstream-bugs.md`, "radosgw matches a bucket policy's patterns however long that takes". The
   registry already says that radosgw does not replace a variable inside a value.
-- **Depends on:** S30, and S31 for the last PR. **Brief:** about 75 lines.
+- **Brief:** about 75 lines.
 
 ### Task S33: a Deny reads the object tags its policy variables name
 
@@ -2099,7 +2110,7 @@ Found by S31's review on 2026-12-23, on main, and numbered here (PP-12). Mechani
 - **Exclusions and registry:** `docs/differences.md`, the entry on an Allow's key in another case,
   whose exception for this variable stays, and a new entry for the Deny; `docs/ceph-upstream-bugs.md`,
   the entry named above.
-- **Depends on:** nothing left: S31 is merged. **Not beside:** S39, which changes `tagrule.go` too, and S41. **PR:** one. **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task S34: an anonymous request holds no aws:username
 
@@ -2146,12 +2157,11 @@ Found by S31's review on 2026-12-23, on main, and numbered here (PP-12). Mechani
 - **Exclusions and registry:** `docs/differences.md`, a new entry, and the one on the condition keys
   Amazon S3 sets; `docs/ceph-upstream-bugs.md`, "radosgw gives an anonymous request the aws:username
   anonymous and the aws:PrincipalType User".
-- **Depends on:** S31. **PR:** one. **Brief:** about 45 lines.
+- **PR:** one. **Brief:** about 45 lines.
 
 ### Task S35: an Allow does not take a key the request did not send for one it sent
 
-Found by S31's review on 2026-12-23, on main, and numbered here (PP-12). Mechanism only. Lower priority
-than S33 and S34.
+Found by S31's review on 2026-12-23, on main, and numbered here (PP-12). Mechanism only.
 
 - **Layer:** authz and policy. **Files:** the marks of keys not sent (`internal/authz/env.go`), an
   Allow's second reading (`internal/policy/condition.go`); their specs. **Cluster:** yes, for the specs on both
@@ -2186,8 +2196,7 @@ than S33 and S34.
   plain HTTP. The runs decide the known-differences lines.
 - **Exclusions and registry:** `docs/differences.md`, the entries on an Allow's condition;
   `docs/ceph-upstream-bugs.md`, an entry for each key the task shows radosgw to grant by.
-- **Depends on:** nothing left: S31 and S34 are merged. **Not beside:** S36 and S42, which change `env.go` too, and S41. **PRs:** two, the keys not sent and
-  `aws:SecureTransport` (PP-13). **Brief:** about 45 lines.
+- **PRs:** two, the keys not sent and `aws:SecureTransport` (PP-13). **Brief:** about 45 lines.
 
 ### Task S36: a request holds the aws:userid of its user
 
@@ -2234,8 +2243,7 @@ Found by S34's review on 2026-12-23, on main, and numbered here (PP-12). Mechani
   on the condition keys Amazon S3 sets, and what the public access blocks say of `aws:UserId`; a new entry
   for the key, which Squid and Tentacle do not set; `docs/ceph-upstream-bugs.md`, "radosgw gives an
   anonymous request no aws:userid".
-- **Depends on:** nothing left: S34 is merged. **Not beside:** S35 and S42, which change `env.go` too. **PR:** one.
-  **Brief:** about 45 lines.
+- **PR:** one. **Brief:** about 45 lines.
 
 ### Task S38: a subuser's access level limits what ownership decides
 
@@ -2271,7 +2279,7 @@ where an ACL is evaluated".
 - **Exclusions and registry:** a `docs/differences.md` entry, with what an operator does about a key it
   refuses; the registry entry's **rgw-go impact** line, which says "Not yet decided". If the pull request
   changes before it merges, a numbered task follows it. rgw-rs is told.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 35 lines.
+- **PR:** one. **Brief:** about 35 lines.
 
 ### Task S39: a multipart upload is created and completed under the bucket's tags
 
@@ -2329,8 +2337,7 @@ reproduced on v20.2.6.
   known-differences lines.
 - **Exclusions and registry:** a `docs/differences.md` entry beside "A POST object is judged with the bucket's
   tags", with what becomes of the object's tags; the registry entry's **rgw-go** line. rgw-rs is told.
-- **Depends on:** nothing left: BC-32's first pull request and T-12's fixture are on main. **Not beside:** S33. **PR:** one.
-  **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task S40: a request parses each policy once
 
@@ -2391,7 +2398,7 @@ Found by S32 on 2026-12-24, on main, and numbered here (PP-12). Mechanism only.
   A PutBucketTagging whose client does not send its body holds 0 MiB of parsed policy, by a measurement of
   40 at once.
 - **s3-tests (PP-19):** none; no answer changes.
-- **Depends on:** S32, which changes the same file. **PR:** one. **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task S41: on Squid a negated condition with several values holds only when none matches
 
@@ -2441,8 +2448,7 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
   The passages of the Deny's entries that give each release its own negated rule change. The registry's
   "Squid's negated condition operators hold when any pair differs, and its Null ignores its values": its
   rgw-go line.
-- **Depends on:** nothing. **Not beside:** S18, S33 and S35, which change the same evaluation. **PR:**
-  one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task S42: an Allow reads the request's time as Amazon S3 defines it, and a copy's encryption headers
 
@@ -2497,9 +2503,7 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
   speaks of both effects for these keys and says what a client meets. The registry's "radosgw swaps
   aws:CurrentTime and aws:EpochTime" and "radosgw's CopyObject ignores the destination's default encryption,
   and Squid's every encryption header": their rgw-go lines.
-- **Depends on:** S24, the last of S19, F45 and S24, which change the same functions one after the other.
-  **Not beside:** S17, S18, S26, S35 and S36, which change `internal/authz/env.go`. **PR:** one.
-  **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task S43: a policy that allows the account still needs an identity policy that allows
 
@@ -2570,8 +2574,7 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
   where on main it does. The registry gains an entry for the defect,
   [#74471](https://tracker.ceph.com/issues/74471), which names main's last matching statement too; the two
   that name ceph/ceph#66999 stay.
-- **Depends on:** nothing left. **Not beside:** S18, S28 and S44, which change the same functions.
-  **PR:** one. **Brief:** about 30 lines.
+- **PR:** one. **Brief:** about 30 lines.
 
 ### Task S44: on Squid a policy may not allow everyone but those it names
 
@@ -2621,89 +2624,7 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
 - **Exclusions and registry:** `docs/differences.md` gains an entry for Squid, with what a client meets and
   how an administrator finds and mends a bucket that holds the pair.
   The registry gains an entry for the defect, with [ceph/ceph#58686](https://github.com/ceph/ceph/pull/58686).
-- **Depends on:** nothing left. **Not beside:** S18, S28 and S43. **PR:** one. **Brief:** about 20
-  lines.
-
-## Order
-
-1. **Before any phase 2 task:** unit F, the floor bump, then the deferred benchmark run on v19.2.7 and v20.2.4 (spec §9), then S1, S2 and S3 in parallel, S4 once S1 lands, S5 at once, S6 once V2 lands, S7 once V10, BC-17, BC-23, BC-10 and BC-28a land, S8 and S11 at once, S9 and S10 once L7 lands, S12 once S8 lands, S13 once S12 lands, S14 once S9 lands, S15 and S16 once S13 lands, S17, and S18 with S23, once S14 lands, S19 with WP-40 once WP-31 lands, S20, S22, S25 and S26 at once, S24 once S16, S19 and F45 land, S27 once S15 lands, and S28 with S21 at once, apart from any open task that changes `internal/acl`.
-2. **Then the units in parallel**, each in its own file's waves. V's foundation (V0 to V3b) comes first among the units, because L and C consume its OLH seams. B and WP start with S2, and the T and SM units start at once. Within the waves:
-   - The cluster tasks of every unit run one at a time.
-   - The recording tasks, which append to the parity ledgers, land one at a time through the controller.
-   - The tasks numbered on 2026-11-28 from the sweeps of 2026-11-21 and 2026-11-28 wait for no wave. F21, F24, F26, F27, F28, F29, F30, F32, V32, C16, WP-33, WP-35, WP-36 and WP-37 start at once, and so does F22. F22 ships with F23, F25 waits for nothing, F31 for F30, and WP-34 for WP-33. The write side added to V28 follows V28's delete side. V28 does not wait for V26. C16 merges apart from V27 and V28, which change the same file.
-   - V33 and V35, numbered on 2026-11-28 from V25's task review and its adversarial review, start once V25 lands. The transition's link is done, by ee3b3883dc8.
-   - F33, F34, F35, S28 and WP-38, numbered on 2026-11-28 from the fuzz runs of 2026-11-21 to 2026-11-28, wait for no wave and start at once; S28 merges apart from any open task that changes `internal/acl`. The same runs added three forms to F21 and a measurement to S22.
-   - F61, numbered on 2026-12-22 from F33's adversarial review, waits for F33.
-   - F71, numbered on 2026-12-23 from T-12's work on a flaky spec, waits for nothing, and goes before other new work. Until it lands a gateway can serve a user for 15 minutes after the suspension.
-   - F72, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for nothing, and goes before F70, which goes before F68. Until it lands a bucket creation that fails at one index shard can leave empty shards that no bucket names, and one whose client leaves can leave a live bucket in no list, which no suspension reaches.
-   - F74 and F75, numbered on 2026-12-24 from specs that T-12 moved to a real cluster. F69 with F74 waits for nothing. F40 with F75, which was widened on 2026-12-25, waits for T-12's group 15 and is low priority. Until it lands a failed read in the admin API's usage, listings, bucket stats or stats sync is answered 500 InternalError whatever the error.
-   - F76, numbered on 2026-12-24 from F66's review, waits for nothing: the owner decided on 2026-12-26 that the removal of a user is refused with 409 while a bucket that was unlinked still names the user. Until it lands a user made again with the uid owns that bucket.
-   - F77, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for nothing. Until it lands a bypass-gc purge whose delete fails goes on with every delete that was waiting for room, up to a page of 1000 keys.
-   - F78, numbered on 2026-12-24 from T-12's work on the op's specs, waits for nothing, and goes before other new work. Until it lands an S3 DeleteBucket that parts of an upload overtake 15 times answers 204 and leaves the bucket.
-   - F79, numbered on 2026-12-24 from WP-56's review and widened by the owner the same day, waits for nothing. It removes what only multisite uses, so it goes after other fixes.
-   - F80, numbered on 2026-12-24, waits for nothing. Until it lands the Ceph dashboard, by reading, fails to show any bucket served by rgw-go.
-   - F83, numbered on 2026-12-25 from F38's audit, waits for nothing and is low priority: nothing is known to store the record it is about.
-   - S29, numbered on 2026-12-22 from S20's review, waits for S20 and V42.
-   - S30, numbered on 2026-12-22 from S22's measurements, waits for S22.
-   - S31, numbered on 2026-12-22 from S27's review, waits for S27.
-   - S32, numbered on 2026-12-23 from S30's and S31's reviews, ships as five PRs: the first waits for S30, the last for S31 too.
-   - S33, S34 and S35, numbered on 2026-12-23 from S31's review, wait for nothing. S33 is not beside S39, nor S35 beside S36.
-   - S36, numbered on 2026-12-23 from S34's review, waits for nothing. It gives every request the `aws:userid` that Ceph's main gives it, by the rule on merged fixes.
-   - S38, WP-52 and T-12, added by the owner on 2026-12-23. S38 waits for nothing, WP-52 for WP-14, and T-12's moves for the owner's look at its plan.
-   - S39, numbered on 2026-12-23 from BC-32's security review, waits for nothing, and goes before other new work. Until it lands a Deny on a bucket's tag does not refuse CreateMultipartUpload and CompleteMultipartUpload.
-   - WP-45, WP-46 and WP-47, numbered on 2026-12-22 from WP-44's review, wait for WP-44, and WP-47 for WP-59 too. WP-45 and WP-46 lose acknowledged data, so they go before other new work.
-   - WP-48, WP-49 and WP-50, numbered on 2026-12-23 from WP-46 and its review, wait for WP-59, and WP-50 for WP-48's design too. An operator's command can lose acknowledged data until WP-48, so it goes before the other two.
-   - WP-53, numbered on 2026-12-23 from WP-42, a defect, waits for nothing. It is not beside WP-58.
-   - WP-54, numbered on 2026-12-23 from WP-42's review, waits for WP-42. A client is told its data is stored and cannot read it back, so it goes before other new work.
-   - WP-55, numbered on 2026-12-23 from WP-52's run of minio-go, waits for nothing. On Squid it lets in an upload that radosgw stores and rgw-go refuses.
-   - WP-57, numbered on 2026-12-24 from T-12's upload specs, waits for WP-42. It mends the loss of an object a radosgw answered 200 for, and V48 and T-12's upload specs wait for it, so it goes before other new work.
-   - WP-59, numbered on 2026-12-24 from WP-57's review, waits for WP-54 and WP-57. On a versioned bucket a radosgw and an rgw-go can each answer 200 for one upload, and one version then loses its data, so it goes right after WP-54, before other new work.
-   - WP-56, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for nothing. T-12's moved spec of the upload's owners fails until it lands.
-   - WP-58, numbered on 2026-12-24 from BC-32's review, waits for nothing. Until it lands a system user's PutObject, POST object or part into a bucket whose quota is full is refused.
-   - WP-60, numbered on 2026-12-25 from the review of T-12's schedules, waits for WP-59, not beside WP-47 or WP-50. Until it lands an upload whose meta object outlived its completion can be ended by neither a retry nor an abort through rgw-go, once a tag write or a first versioned PUT moved the head's tag. rgw-go loses nothing by it, so it goes ahead of nothing but V77.
-   - WP-63, numbered on 2026-12-25 from S39's work, waits for S39, not beside WP-53 or WP-58. Until it lands an UploadPart that names a `versionId` leaves a bucket that no S3 request can delete, and can leave an object that was answered 200 and breaks off when it is read. The harm is serious, from a request few clients send; the fix is small, so it goes before other new work.
-   - C25, C26 and C27, numbered on 2026-12-23 from C20's review, wait for C20 and V49, merged. C27 follows V75, which acts at the same point of a replay. C25 and C27 each lose the read of an acknowledged write, so they go before other new work, one after the other, since both change the same code. C26 follows C25, whose link it changes too, and V75 and C27, which lose more.
-   - V62, numbered on 2026-12-23 from V53's review, waits for C21, whose removal of a dead list entry it calls. V37 waits for V62.
-   - V63, numbered on 2026-12-23 from V49, waits for nothing open. Its two states each hide acknowledged writes, and V62 makes the first ordinary, so it goes before V62 or beside it.
-   - V60 and V64, numbered on 2026-12-23 from V54's reviews, wait for V54, merged. The orders both give need a cancel that lowers an entry, which V26 ends, so each begins by running its own again: V60 in V26's pull request, V64 after it.
-   - C21, with V58, goes before V59 and V62, which use its removal of a dead list entry; V59, with V61, can do without it. V57 waits for V56, whose rule it uses, and V48 for WP-59.
-   - V56, then V55 with C22, whose fault takes a radosgw's listing or DELETE beside rgw-go, go after V71, V68, V51 and the other faults that clients alone can cause. V56 waits for nothing, and V55 for V56 and V71. Until both land a `DELETE versionId=null` can answer 204 and remove nothing, with the key still reading as the data, on a key where a listing's late repair met the version marker, and every PUT of such a key answers 404 once the bucket's versioning is enabled again. A radosgw's DELETE leaves that state too, so V56 alone does not end it.
-   - V65, numbered on 2026-12-23 from V49's review, waits for V68, whose test it uses. An acknowledged DELETE of a null version can be undone until it lands, so it goes right behind V68, and before V46.
-   - V68, and V69 with V70, numbered on 2026-12-24 from T-12's schedules, wait for nothing open. V68 mends the loss of an acknowledged write, which takes no failure, only requests that overlap. So it goes before other new work and before V69, which mends leaks.
-   - V71, numbered on 2026-12-24 from T-12's schedules, waits for nothing open. A DELETE answered 204 can leave its object, for good, when a tag write overlaps it. So it goes before other new work, beside V68.
-   - V72, numbered on 2026-12-24 from T-12's group 8, waits for nothing open, and is not beside V74 or V75. It mends a DELETE answered 204 that leaves a null version listed. Only a lost OLH head is known to bring it, so it goes ahead of nothing.
-   - V73 and V74, numbered on 2026-12-24 from C25 and its review, wait for C26 and run one after the other, V74 first, not beside C27 or V75. Each loses the read of an acknowledged write, and V73 an update under `If-Match`, on a key a radosgw's failed clear left behind its OLH head.
-   - V75, numbered on 2026-12-25 from C25's third review, waits for C25, not beside V72, V73, V74 or C27. A key whose OLH head is gone while its entry stands refuses every PUT of either gateway, and radosgws alone can bring that, so it goes before V74.
-   - V76, numbered on 2026-12-25 from T-12's schedules, waits for T-12's step 2, not beside V26, V68 or V69. Until it lands a null PUT answered 503 can stay stored and in no listing for good, and rgw-go then refuses to delete the bucket. No acknowledged write is lost, so it goes ahead of nothing.
-   - V77, numbered on 2026-12-25 from T-12's schedules, waits for WP-60 and T-12's step 2, not beside V26, V68, V69 or V76. Until it lands a null CompleteMultipartUpload answered 503 can stay readable and in no listing until its client, or another write or delete of the key, ends that. No acknowledged data is lost, so it goes ahead of nothing.
-   - V78, numbered on 2026-12-25 from T-12's schedules, waits for V71 and T-12's step 3, not beside V28, V35, V62 or V65. Until it lands a lifecycle transition of a key's newest version that meets a refused delete of it can leave an older version current until the key's next write. No data is lost, but the read of an acknowledged write is, so it goes before V76 and V77.
-   - V79 and V80, numbered on 2026-12-25 from the reviews of V75 and V68, run one after the other, V79 first, once V68, V71 and V75 have merged. Neither is beside V72, V73, V74 or C27, V79 not beside V65 or V69, and V80 not beside V28's write side, V76 or V77. Both concern a key whose OLH head is lost, which radosgws alone can bring, and V79 also a removal whose head op comes late, which V68 leaves open. Until V79 lands a GET beside a null write can remove that write's data though it is answered 200, with no failure and a head op some 30 ms late. So V79 goes before other new work, and before the faults that need a gateway to stop. Until V80 lands such an object reads 404 once another version is deleted by id, and rgw-go then refuses to delete the bucket.
-   - Tasks of different units that change the same functions run one after the other: F58, F59 and F77 with V37; F78 with WP-43 and WP-47; WP-43 with F72; WP-48, WP-50 and WP-59 with V48; WP-59 with V51; WP-49 with C21, whose V58 changes `setOLH` too; WP-61 with V51 and WP-49; F90 with WP-61, C28 and V26; F85 with V56 and V57; WP-62 with V39 and V52; F84 with S24; F87 with WP-41; and F89 with S28. Within a unit, S41 is not beside S18, S33 or S35; S42 not beside S17, S18, S26, S35 or S36; S43 and S44 not beside each other, S18 or S28; C28 not beside C21, C23, C27 or C29; F86 not beside F68, F70, F72 or F89; and F88 not beside F40 or F67.
-   - S40, numbered on 2026-12-24 from S32, waits for S32, whose limit does not count a parse.
-   - S41 to S44, C28, C29, F84 to F90, WP-61 and WP-62, numbered on 2026-12-25, are fixes Ceph has merged that rgw-go lacks. The owner's rule takes a merged fix on both releases; what it left open in S43 and S44 the owner settled on 2026-12-26.
-   - S41 waits for nothing. Until it lands a policy on Squid serves requesters it means to leave out. F84 waits for nothing: until it lands a misspelt tagging body clears an object's tags with 200, and a part with an empty copy source loses its data. WP-61 waits for nothing, not beside V51, WP-49 or F90: a copy of an object that a radosgw appends to shares what each extends, and an append to one that streamed or that lifecycle moved loses its data. F90 waits for nothing, not beside WP-61, C28 or V26: a tag put on an object that a radosgw moved to a cloud lets lifecycle overwrite it later. C28 waits for C26: lifecycle can remove the newest version of a key whose index entries contradict each other. These five go before other new work.
-   - F85 to F89, C29 and WP-62 wait for nothing, and S42 for S24. They go ahead of nothing.
-   - C30 was numbered on 2026-12-25 from the review of T-12's owner rows for the driver. What it waits for is on the board alone. Until it lands, a version whose expiry met one failed read stays stored and in no listing until the key's next write or delete. No acknowledged write is lost.
-   - F91, numbered on 2026-12-25 from WP-59's work, waits for nothing, not beside F79. Until it lands a write that read its bucket before a reshard, in a zone that logs data, waits 450 s and is answered 500.
-   - S43 and S44 no longer wait for the owner. Each decides whom a bucket's policy lets in: until S43 lands a grant to an account lets in all its users, and until S44 lands a policy on Squid can let in everyone but those it names.
-   - F92, numbered on 2026-12-25 from F78's work, F93, F94, F96, WP-64 and T-15, numbered on 2026-12-26: what they wait for is on the board alone.
-     - F92: until it lands, two deletes of one empty bucket can both answer 409 and leave it, and a third delete, or an admin purge beside one delete, can leave a name that no CreateBucket takes until an administrator removes it.
-     - F93: until it lands, creations of buckets that overlap can take an owner over the limit an administrator set.
-     - F94: until it lands, a client that asks ListBuckets for a page gets every bucket.
-     - F96: until it lands, an object that someone stored by hand under a locator in a metadata pool can make a listing of users or buckets leave some out or never end.
-     - WP-64: until it lands, a copy that a client sends with a condition on its destination replaces the object whatever the condition says, and is answered 200.
-     - T-15: until it lands, a fix Ceph has merged with an S3 test since 2026-10-12 can be missing from rgw-go without a test that shows it.
-   - BC-36 and F95 were numbered on 2026-12-26 from the review of T-12's owner rows for the driver. What they wait for is on the board alone.
-     - BC-36: until it lands, a website request whose first read fails can be answered 200 with the index document under its key, or 404, or a redirect.
-     - F95: until it lands, a GetObjectAttributes that cannot read a part's head answers 200 with the parts before it, as if they were all.
-   - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix. It is done: it fixed a part checksum kept at the version it was read at, and recorded a sync policy's user, kept the same way, in `docs/differences.md`.
-3. **The hot-file rule** (PP-5, settled after the whole-plan review). Where two tasks only add a field, a helper or one call line to a shared file, no order is fixed: whichever lands first, the later rebases. A fixed order stays only where two tasks change the same function body: WP-6, V11 and BC-26 on the write-path op files, and V7b and WP-9 on `mp_complete.go`.
-4. **The cross-unit dependencies,** stated in each unit's Seams:
-   - L and C consume V's versioned delete and delete-marker writers.
-   - C's in-cluster transition (C11) consumes WP-11's raw copy; its placement lookup is phase 1's.
-   - V13a (MFA) consumes WP-16's otp class client, and V13b WP-17's emulator.
-   - BC-26 changes write-path ops after WP's tasks on the same files, never in parallel with them.
-5. **The phase 2 gate** (T unit) runs last.
+- **PR:** one. **Brief:** about 20 lines.
 
 ## The phase 2 gate
 

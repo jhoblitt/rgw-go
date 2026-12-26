@@ -97,7 +97,7 @@ type ServiceRegistrar interface {
 | `hack/rooket/lib.sh` | SM2 (`wait_rgw`) | none open | single owner here |
 | `hack/rooket/lib_test.go` | SM2 (`wait_rgw`'s specs), SM4 (the serve-line spec) | none open | separate specs; whichever lands first, the later rebases |
 | `hack/rooket/rgw-go-up.sh` (the serve line) | SM4 | none open | single owner here |
-| `internal/cli/serve.go` | SM4 | any task wiring serve | SM4 adds a flag, a call and a goroutine; the index's hot-file rule |
+| `internal/cli/serve.go` | SM4 | any task wiring serve | SM4 adds a flag, a call and a goroutine; whichever lands first, the later rebases |
 | `Makefile` | SM4 (one target-specific export) | any task adding a cluster target | a target that runs a host rgw-go joins the export's list in the same change |
 | `docs/differences.md` | SM4 | most tasks | SM4 edits only "Manager differences" and its Command-line bullet; announced to rgw-rs |
 | `docs/cgo-limitations.md` | SM1 | any binding task | SM1 edits only its Binding row |
@@ -145,7 +145,7 @@ type ServiceRegistrar interface {
 - **PRs:** the fork's, merged on green fork CI; then rgw-go's, which bumps `replace` to the merge
   and marks the Binding row fixed.
 - **Exclusions and registry:** the Binding row above.
-- **Depends on:** nothing. **Brief:** about 90 lines.
+- **Brief:** about 90 lines.
 
 ### Task SM2: harness, the radosgw readers skip any rgw-go
 
@@ -173,7 +173,7 @@ type ServiceRegistrar interface {
     entry, and populate.sh's reload filter is not satisfied by the rgw-go entry;
   - every existing fixture's radosgw entry gains a `pod_name`, so each spec passes unchanged.
 - **Exclusions and registry:** none.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 70 lines.
+- **PR:** one. **Brief:** about 70 lines.
 
 ### Task SM3: radosclient, the service-map capability
 
@@ -196,7 +196,7 @@ type ServiceRegistrar interface {
   versions` lists the host's librados build (SM-D2), so the spec closes the connection in a
   `DeferCleanup`.
 - **Exclusions and registry:** none.
-- **Depends on:** SM1, whose bump it needs. **PR:** one. **Brief:** about 60 lines.
+- It uses the pin that SM1's bump sets. **PR:** one. **Brief:** about 60 lines.
 
 ### Task SM4: cli, the gateway registers and reports its status
 
@@ -348,11 +348,10 @@ type ServiceRegistrar interface {
   radosgw's registration off", Scope's appmain links), and "The manager gets none of radosgw's
   rgw perf counters from rgw-go" says that the report now carries librados's own counters.
   Announced to rgw-rs.
-- **Depends on:** SM2, SM3. **PRs:** two. (a) The harness's off-switch, behaviour 4's three
-  layers and the start sites' move, with their specs; it changes nothing until (b) reads the
-  variable, so it lands first and no harness rgw-go can register in between. (b) The flag, the
-  metadata, the registration and the status loop, with their specs and the exclusions edits.
-  **Brief:** about 250 lines across the two.
+- **PRs:** two. (a) The harness's off-switch, behaviour 4's three layers and the start sites' move,
+  with their specs; it changes nothing until (b) reads the variable, so it lands first and no
+  harness rgw-go can register in between. (b) The flag, the metadata, the registration and the
+  status loop, with their specs and the exclusions edits. **Brief:** about 250 lines across the two.
 
 ### Task SM5: integration, rgw-go's entry against radosgw's, on both releases
 
@@ -424,7 +423,7 @@ type ServiceRegistrar interface {
 - **Cost:** while the spec runs, `ceph versions` lists the host's librados build too (SM-D2). It
   runs under `make integration`, which CI runs before `make gate` and never beside it.
 - **Exclusions and registry:** none.
-- **Depends on:** SM4. **PR:** one. **Brief:** about 80 lines.
+- **PR:** one. **Brief:** about 80 lines.
 
 ### Task SM6: radosclient, goceph's service map spec survives librados's shutdown race
 
@@ -464,20 +463,7 @@ Found by SM5's implementer and confirmed by its re-review, and numbered here bef
   `Close` timed into that window should force it. A cluster-wide `mgr_stats_period` change reaches
   every client of the shared cluster, so a spec that makes one restores it in a `DeferCleanup`.
 - **Exclusions and registry:** none; the race is SM5's registry entry.
-- **Depends on:** SM5. **PR:** one. **Brief:** about 25 lines.
-
-## Order
-
-| Wave | Tasks | Waits for |
-|---|---|---|
-| 1, in parallel | SM1 (the fork's PR, then the bump), SM2 | nothing |
-| 2 | SM3 | SM1's bump |
-| 3 | SM4 | SM2, SM3 |
-| 4 | SM5 | SM4 |
-| 5 | SM6 | SM5 |
-
-The unit runs beside phase 2's units and waits for none of them. Its cluster tasks, SM3, SM5 and
-SM6, run one at a time with every other unit's.
+- **PR:** one. **Brief:** about 25 lines.
 
 ## Defects
 

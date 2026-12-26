@@ -59,8 +59,7 @@ are TD-1 to TD-12.
 
 **Consumed**
 
-- Each unit's recording task edits only its own lines of the lists below, and the controller
-  lands recordings one at a time, since the ledgers are append-only: V's recording, C12, BC-8,
+- Each unit's recording task edits only its own lines of the lists below: V's recording, C12, BC-8,
   BC-22, BC-27b, BC-28f, BC-34, WP-14.
 - C12 fills `gate-only.txt` with the time-driven lifecycle tests and records them in the
   `radosgw` LC mode.
@@ -94,15 +93,15 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
 
 | File | Tasks | Other units | Rule |
 |---|---|---|---|
-| `hack/s3tests/run.sh` | WP-22, WP-23, T-1, T-2 (b) | none | in that order; each leaves it glue |
-| the `Makefile`'s s3-tests targets | WP-22, T-1, T-2 (b) | none | in that order |
-| `hack/s3tests/{excluded-markers,deselect-phase2,deselect-phase3,include-phase2,gate-only}.txt` | WP-22, WP-23, T-1 create or move them; T-3 adds lines | every recording task | each task edits only its own lines; recordings land one at a time through the controller |
-| `test/s3tests/baseline/*.json`, `test/s3tests/known-differences-*.txt` | T-3 | every recording task | appended through the controller, one recording at a time |
+| `hack/s3tests/run.sh` | WP-22, WP-23, T-1, T-2 (b) | none | each leaves it glue |
+| the `Makefile`'s s3-tests targets | WP-22, T-1, T-2 (b) | none | each its own targets |
+| `hack/s3tests/{excluded-markers,deselect-phase2,deselect-phase3,include-phase2,gate-only}.txt` | WP-22, WP-23, T-1 create or move them; T-3 adds lines | every recording task | each task edits only its own lines |
+| `test/s3tests/baseline/*.json`, `test/s3tests/known-differences-*.txt` | T-3 | every recording task | append-only, through the controller |
 | `hack/parity/internal/parity/` (diff), `hack/parity/main.go` (its doc) | T-1 | none | single owner |
 | `hack/rooket/lib.sh`, `hack/rooket/{squid,tentacle}/values/rook-ceph-cluster.yaml` | T-2 (b) | none | single owner |
-| `hack/rooket/README.md` | WP-22, WP-23, T-1, T-2 (b) | none | in that order; each describes what it changes |
-| `hack/bench/internal/harness` | T-2 (a) moves it | T-4 | T-2 (a) before T-4 |
-| `hack/admin/deselect-phase2.txt`, `hack/admin/run.sh` | T-gate (a) | V's and C12's recordings delete the lines | T-gate (a) last, once the file is empty |
+| `hack/rooket/README.md` | WP-22, WP-23, T-1, T-2 (b) | none | each describes what it changes |
+| `hack/bench/internal/harness` | T-2 (a) moves it | T-4 | T-4 uses it where T-2 (a) puts it |
+| `hack/admin/deselect-phase2.txt`, `hack/admin/run.sh` | T-gate (a) | V's and C12's recordings delete the lines | T-gate (a) removes the file once it is empty |
 
 ## Tasks
 
@@ -144,7 +143,7 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
   - the pull request's own s3tests check, which its paths trigger, passes on Squid with no
     difference.
 - **Exclusions and registry:** none.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 150 lines.
+- **PR:** one. **Brief:** about 150 lines.
 
 ### Task WP-23: the include list
 
@@ -176,7 +175,7 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
   the hash with an empty list equal to WP-22's; the pull request's s3tests check unchanged with
   the empty list.
 - **Exclusions and registry:** none.
-- **Depends on:** WP-22. **PR:** one. **Brief:** about 100 lines.
+- **PR:** one. **Brief:** about 100 lines.
 
 ### Task T-1: the per-PR and gate sets
 
@@ -214,7 +213,7 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
   failing; the known-differences rule; a full record of the gate set retiring no gate-only
   test; the hash unchanged by gate-only lines.
 - **Exclusions and registry:** none.
-- **Depends on:** WP-23. **PR:** one. **Brief:** about 140 lines.
+- **PR:** one. **Brief:** about 140 lines.
 
 ### Task T-2: the lifecycle runs' cluster configuration
 
@@ -254,8 +253,8 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
 - **Specs:** the mode decisions on the harness package's fake execer; the proof runs above,
   written into the task's notes with their run ids.
 - **Exclusions and registry:** none; the README records the modes as harness configuration.
-- **Depends on:** WP-22 and T-1; WP-22 for (a) and (b), T-1 for (b). **PR split:** (a) the
-  harness move; (b) the options, modes, classes and conf. **Brief:** about 200 lines.
+- **PR split:** (a) the harness move; (b) the options, modes, classes and conf. **Brief:** about 200
+  lines.
 
 ### Task T-3: storage-class copies on the include list
 
@@ -274,8 +273,7 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
      (PP-12).
 - **Specs:** the ledger checks; `make s3tests-parity` clean on both releases.
 - **Exclusions and registry:** none expected.
-- **Depends on:** WP-23, T-2. **PR:** one, landed by the controller with the other recordings.
-  **Brief:** about 60 lines.
+- **PR:** one, landed by the controller with the other recordings. **Brief:** about 60 lines.
 
 ### Task T-4: benchmark profiles for the phase 2 paths
 
@@ -296,8 +294,7 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
 - **Specs:** the profile plans as goldens, as phase 1's plan testdata are; a smoke run per
   gateway on Squid.
 - **Exclusions and registry:** none.
-- **Depends on:** V7a, V11, WP-7, WP-8, WP-10 and T-2; V7a and V11 are V's versioned writes,
-  and of the last two it is WP-10 (b) and T-2 (a). **PR:** one. **Brief:** about 150 lines.
+- **PR:** one. **Brief:** about 150 lines.
 
 ### Task T-gate: the phase 2 gate
 
@@ -352,9 +349,8 @@ and gate-only lines, an optional TESTS subset, and the set, `pr` or `gate`.
      workflow run or a log path).
 - **Specs:** the checks above.
 - **Exclusions and registry:** none of its own.
-- **Depends on:** * (every task of every unit). **PR split:** (a) the empty lists' removal and
-  the static website markers' deletion; (b) the gate record; (c) the benchmark results.
-  **Brief:** about 120 lines.
+- **PR split:** (a) the empty lists' removal and the static website markers' deletion; (b) the gate
+  record; (c) the benchmark results. **Brief:** about 120 lines.
 
 ### Task T-5: s3-tests, `_has_target_object_key_format` reports what it probes
 
@@ -376,8 +372,8 @@ Found by F5's task review (Minor 2), and numbered here before F5 merged (PP-12).
   `--collect-only`).
 - **Exclusions and registry:** a new registry entry for the helper. It is not security-relevant, and
   its Upstream line is pending. rgw-go's pin does not move here.
-- **Depends on:** nothing. **PR:** the s3-tests PR into `rgw-go-s3tests`, and the registry entry
-  in its own rgw-go PR. **Brief:** about 25 lines.
+- **PR:** the s3-tests PR into `rgw-go-s3tests`, and the registry entry in its own rgw-go PR.
+  **Brief:** about 25 lines.
 
 ### Task T-6: the combined s3-tests pin bump
 
@@ -438,8 +434,8 @@ before L4 merged (PP-12).
   pytest `--collect-only`), and `make s3tests-parity` passes on both releases at the new pin.
 - **Exclusions and registry:** nothing new. The MFA timing defect is in #31's tests, which are
   rgw-go's own, so it gets no registry entry.
-- **Depends on:** BC-8, WP-7, L4 and V12a. **PR:** the four s3-tests PRs into `rgw-go-s3tests`,
-  then one rgw-go PR with the pin and both ledgers. **Brief:** about 60 lines.
+- **PR:** the four s3-tests PRs into `rgw-go-s3tests`, then one rgw-go PR with the pin and both
+  ledgers. **Brief:** about 60 lines.
 
 ### Task T-7: the s3-tests venv pinned and its freeze compared
 
@@ -465,7 +461,7 @@ Found by T-6's task review (I-1), and numbered here before T-6 merged (PP-12).
 - **Specs:** a fresh venv's freeze equals the ledger head's; a candidate with another freeze is
   refused with a message naming both; the constraints file and PIN move together in the pin
   tooling's specs.
-- **Depends on:** T-6. **PR:** one. **Brief:** about 50 lines.
+- **PR:** one. **Brief:** about 50 lines.
 
 ### Task T-8: the venv freeze compared on its packages and Python's minor version
 
@@ -495,7 +491,7 @@ Found by T-7's task review (Concern 1), and numbered here before T-7 merged (PP-
   - One that differs in Python's minor version fails.
   - Without the constraints input, the comparison is T-7's.
   - The ledgers at this task's head equal main's.
-- **Depends on:** T-7. **PR:** one. **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task T-9: the schedule harness's parts-retired check, made real or withdrawn
 
@@ -587,8 +583,8 @@ coverage is true.
 - **Exclusions and registry:** nothing in `docs/differences.md`. `docs/porting-process.md` gains an
   entry: a measurement column that no verdict reads was cited as coverage by three reviews, which
   is a planning cost rather than a code defect.
-- **Depends on:** nothing; the schedule harness is on main, so the files above are there
-  to change. **PR:** one. **Brief:** about 30 lines.
+- The schedule harness is on main, so the files above are there to change. **PR:** one. **Brief:**
+  about 30 lines.
 
 ### Task T-10: a schedule family for the recorded-completion fence
 
@@ -697,8 +693,8 @@ provide (PP-12).
 - **Exclusions and registry:** nothing in `docs/differences.md`. `docs/porting-process.md` gains an
   entry: a finding's fix shipped with no schedule family reaching it, while an existing family was
   cited as its coverage.
-- **Depends on:** V33. **PR:** one. **Brief:** about 45 lines. The family measures across V33's
-  second fix round, and the schedule harness is on main, so it has a harness to join.
+- **PR:** one. **Brief:** about 45 lines. The family measures across V33's second fix round, and the
+  schedule harness is on main, so it has a harness to join.
 
 ### Task T-11: the integration helpers send a query in the order the case writes it
 
@@ -762,7 +758,7 @@ here (PP-12).
 - **s3-tests (PP-19):** none: this is test tooling and reaches no gateway behaviour.
 - **Exclusions and registry:** nothing in `docs/differences.md`. `docs/porting-process.md` gains an
   entry if #759 left none: a gate case that never sent what it was written to send.
-- **Depends on:** F24. **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task T-12: the in-memory stand-ins for Ceph are removed
 
@@ -810,7 +806,7 @@ yes, and the two it has go.
 - **s3-tests (PP-19):** none: no answer changes.
 - **Exclusions and registry:** `docs/porting-process.md`: the stand-ins were built without the owner's
   yes. Registry entries that rest on a run on a stand-in alone are run on a radosgw, or say so.
-- **Depends on:** nothing to plan it. **PRs:** several, by the plan. **Brief:** about 60 lines.
+- **PRs:** several, by the plan. **Brief:** about 60 lines.
 
 ### Task T-13: the benchmark watchdog's specs do not race their own grace
 
@@ -832,7 +828,7 @@ and nowhere else, on a loaded host.
   above each fail one.
 - **s3-tests (PP-19):** none: this is test tooling.
 - **Exclusions and registry:** nothing.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 10 lines.
+- **PR:** one. **Brief:** about 10 lines.
 
 ### Task T-15: upstream's new S3 tests, and both gateways measured on them
 
@@ -846,8 +842,7 @@ Added on 2026-12-26 by the owner.
   functions that the branch has not, on object lock, lifecycle, the public access block, policies and copies among
   others. Each comes with a fix or a feature that Ceph has merged, so one that rgw-go fails is a fix that rgw-go may
   lack, and nothing shows it today.
-- **When:** late in the phase and before the gate, so that the merge brings what Ceph has added until then and the gate
-  runs on it.
+- **Why late in the phase:** the merge brings what Ceph has added until then, and the gate runs on it.
 - **Behaviour:**
   1. Main's S3 tests are merged into the branch by a pull request into it. The branch's own tests stay, and a test that
      both sides changed keeps what each change was for.
@@ -865,35 +860,6 @@ Added on 2026-12-26 by the owner.
 - **s3-tests (PP-19):** this is the task.
 - **Exclusions and registry:** what the runs find: an entry in the registry for each defect of radosgw that has none.
 - **PR:** two: the merge into the branch, then the pin with the ledgers. **Brief:** about 15 lines.
-
-## Order
-
-The unit starts at once (index, Order 2).
-
-| Wave | Tasks | Waits for |
-|---|---|---|
-| 1, in parallel | WP-22, T-2 (a) | nothing |
-| 2 | WP-23 | WP-22 |
-| 3 | T-1 | WP-23 |
-| cluster, one at a time | T-2 (b), then T-3 | T-1; T-2 (b) and WP-23 |
-| any time after its inputs | T-4 (its smoke run is a cluster slot) | V7a, V11, WP-7, WP-8, WP-10 (b), T-2 (a) |
-| any time | T-5 | nothing |
-| after its inputs (a cluster slot) | T-6 | BC-8, WP-7, L4, V12a |
-| after its input | T-7 | T-6 |
-| after its input | T-8 | T-7 |
-| its plan at once, its moves once the owner has seen the plan | T-12, which T-9 and T-10 are folded into | nothing |
-| after its input | T-11 | F24, merged as #759 |
-| any time | T-13 | nothing |
-| last | T-gate (a), (b), (c) | every task of every unit |
-
-The cluster tasks share the plan's one-at-a-time slot with every unit's.
-
-Cross-unit order this unit imposes:
-- Every recording task lands after WP-22, so that it edits the lists in their new home: V's
-  recording, C12, BC-8, BC-22, BC-28f, BC-34 and WP-14.
-- BC-27b and T-3 land after WP-23.
-- WP-14 and C12's lifecycle lines land after T-1; C12's worker recording after T-2 (b).
-- C13's mixed-worker cases use T-2 (b)'s `both` mode.
 
 ## Defects
 

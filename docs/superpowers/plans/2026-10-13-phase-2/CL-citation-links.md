@@ -27,7 +27,7 @@ stay as v19.2.6 citations".
   refuses (reports, leaves alone) a span across a line break, in a link's text, after `!`, or with
   a `/` in its ref; `--form-only` checks form without a clone. Targets `citecheck-fix` and
   `citecheck-links`; nothing in CI.
-- **PR:** its own. **Depends on:** nothing.
+- **PR:** its own.
 
 ### Task CL2: the Markdown sweep
 
@@ -45,7 +45,7 @@ stay as v19.2.6 citations".
   4. Each unmerged task branch runs `make citecheck-fix` over the docs it touches before it merges.
 - **Gate:** the default check over every tracked `.md` reports 0 failed, and a byte diff shows only
   citations and the named prose changed.
-- **PR:** one, with the owner's LGTM (it touches plans, specs and process docs). **Depends on:** CL1.
+- **PR:** one, with the owner's LGTM (it touches plans, specs and process docs).
 
 ### Task CL3: hack/citecheck, Ceph citations in Go comments
 
@@ -60,7 +60,7 @@ stay as v19.2.6 citations".
   docs-era resolver, `.superpowers/tools/linkify.py`, and adds no notation. Targets `citecheck-go-fix`
   and `citecheck-go`; nothing in CI.
 - **Scale at 093c963:** 288 of 838 Go files; 2,551 named citations and 1,988 continuations.
-- **PR:** its own. **Depends on:** CL1.
+- **PR:** its own.
 
 ### Task CL4: the Go-comment sweep
 
@@ -72,7 +72,7 @@ stay as v19.2.6 citations".
   same way CL5 does.
 - **Window:** after unit F's last code task merges and before the post-unit-F benchmark run, since
   it touches most packages and would conflict with every open branch.
-- **PR:** one per package group. **Depends on:** CL3; unit F's code tasks merged.
+- **PR:** one per package group.
 
 ### Task CL5: hack/citecheck, plain Ceph citations in Markdown
 
@@ -91,7 +91,7 @@ Found in CL2's work (its report's concern 2), and numbered here before CL2 merge
      citation in Markdown fails "not a link". Telling a Ceph basename from rgw-go's needs the file
      list at the ref, so the task states how CI gets it (a ceph clone step, or a checked-in list of
      ceph paths at each pinned ref) and pins that choice with a spec.
-- **PR:** the tool, then the sweep with the owner's LGTM, as CL2's. **Depends on:** CL2, CL3.
+- **PR:** the tool, then the sweep with the owner's LGTM, as CL2's.
 
 ### Task CL5b: CL5's Markdown sweep, and the plain-citation check on by default
 
@@ -118,10 +118,9 @@ get in unseen.
 - **Specs:** a plain Ceph citation in Markdown fails the form check with no flag; one of rgw-go's own does not;
   one in a fenced block does not. **Deliberate break:** the default put back.
 - **s3-tests (PP-19):** none. **Exclusions and registry:** no entry; the registries' citations change form.
-- **Not beside:** any branch that edits `docs/ceph-upstream-bugs.md` or `docs/differences.md`, which most do. It
-  takes a quiet hour: the tool's run is repeated on the main of that hour, the hand fixes are rebased, and it
-  merges at once.
-- **Depends on:** CL5's tool, merged. **PR:** one, with the owner's LGTM, as CL2's. **Brief:** about 20 lines.
+- It takes a quiet hour (index, "Where relationships live"): the tool's run is repeated on the main of that
+  hour, the hand fixes are rebased, and it merges at once.
+- **PR:** one, with the owner's LGTM, as CL2's. **Brief:** about 20 lines.
 
 ### Task CL6: hack/citecheck, an existing link's lines hold what its text names
 
@@ -150,15 +149,4 @@ Found in CL5's work (its report's second round), and numbered here before CL5 me
      - one whose ref is wrong moves to the ref its text names.
   4. Whether CI runs the content check is the task's call, and it states the reason: the check needs
      a ceph clone, which CI's form check does not have.
-- **PR:** the tool, then the fixes. **Depends on:** CL5; its sweep included, since the fixes
-  edit the Markdown the sweep rewrites.
-
-## Order
-
-| Wave | Tasks | Waits for |
-|---|---|---|
-| 1 | CL1 | nothing |
-| 2, in parallel | CL2, CL3 | CL1 |
-| 3, in parallel | CL4, CL5 | CL3; CL4 also unit F's code tasks, CL5 also CL2 |
-| 4 | CL5b, in a quiet hour | CL5's tool, merged |
-| 5 | CL6 | CL5 and its sweep, CL5b |
+- **PR:** the tool, then the fixes. The fixes edit the Markdown that CL5's sweep rewrites.

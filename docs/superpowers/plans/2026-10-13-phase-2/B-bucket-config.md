@@ -106,23 +106,23 @@ and BC-34.
 
 | File | Tasks here | Other units | Rule |
 |---|---|---|---|
-| `internal/s3/handler.go` | BC-15 (website-mode error path), BC-33 (the byte counter's condition) | S2 (binding) | merge S2, then BC-15, then BC-33 |
-| `internal/s3/dispatch.go` | BC-15 (one call line at the top of `Dispatch`; the website dispatch lives in `website_serve.go`), BC-28b (`ownershipControls` rows) | versioning | line-local; never in parallel |
+| `internal/s3/handler.go` | BC-15 (website-mode error path), BC-33 (the byte counter's condition) | S2 (binding) | each task its own part |
+| `internal/s3/dispatch.go` | BC-15 (one call line at the top of `Dispatch`; the website dispatch lives in `website_serve.go`), BC-28b (`ownershipControls` rows) | versioning | line-local |
 | `internal/s3/headers.go`, `internal/s3/errors.go` | BC-7 (`SetCommonHeaders`, `SetPreflightHeaders`), BC-15 (the HTML error variant) | - | one owner each |
 | `internal/op/op.go` | BC-4 (one call into `corsmatch.go`) | - | single owner |
 | `internal/op/request.go` | BC-13 (`Website`, `Redirect`), BC-26 (`CryptAttrs`) | versioning | additive fields, each task's in its own PR |
 | `internal/op/getobject.go` | BC-14 (one hook field, one call; the body in `website_get.go`) | versioning, WP-12 | line-local |
-| `internal/op/{putobject,initmultipart,uploadpart}.go` | BC-26 | WP-6, V11, L5b | BC-26 after WP-6 (index Order 3) |
-| `internal/op/copyobject.go` | BC-26 (b) | V11 | never in parallel |
-| `internal/s3/{putobject,copyobject}.go`, `internal/s3/multipart.go` | BC-26 | WP-7, WP-13, versioning, L5b, C8 | One call line per site, so whichever lands first, the later rebases; BC-26's op-file changes keep their order after WP-6 and V11, which share function bodies (index Order) |
-| `internal/authz/{env,load,write,evaluator}.go` | BC-18 (the block ops' check in `evaluator.go`), BC-26 (`cryptKeys` in `env.go`), BC-28e | S3 (the `IsPublic` callers), S5 (the ACL checks) | BC-18 and BC-28e after S3; BC-18 after S5 |
-| `internal/op/bucketsubres.go`, `objectattrs.go`, `bucketops.go` | BC-28c | C6 (moves GetBucketLifecycle out of `bucketsubres.go`), L2 (b) (CreateBucket) | BC-28c (b) after L2 (b); line-local otherwise |
-| `internal/s3/bucket.go` (the CreateBucket handler) | BC-28d (one header read) | L2 (b) | BC-28d after L2 (b). S2 moves no existing binding; each feature task moves its own into its route set |
-| `internal/op/postobject.go` | BC-32 (owner) | V11 (`VersionForWrite`) | BC-32 after BC-28e (b), whose `acl.CannedFor` it calls; whichever of V11 and BC-32 lands second switches the versioned-bucket refusal to `VersionForWrite` |
+| `internal/op/{putobject,initmultipart,uploadpart}.go` | BC-26 | WP-6, V11, L5b | the tasks share function bodies |
+| `internal/op/copyobject.go` | BC-26 (b) | V11 | the tasks share function bodies |
+| `internal/s3/{putobject,copyobject}.go`, `internal/s3/multipart.go` | BC-26 | WP-7, WP-13, versioning, L5b, C8 | One call line per site, so whichever lands first, the later rebases; BC-26's op-file changes share function bodies with WP-6's and V11's |
+| `internal/authz/{env,load,write,evaluator}.go` | BC-18 (the block ops' check in `evaluator.go`), BC-26 (`cryptKeys` in `env.go`), BC-28e | S3 (the `IsPublic` callers), S5 (the ACL checks) | each task its own part |
+| `internal/op/bucketsubres.go`, `objectattrs.go`, `bucketops.go` | BC-28c | C6 (moves GetBucketLifecycle out of `bucketsubres.go`), L2 (b) (CreateBucket) | line-local, but for CreateBucket, which BC-28c (b) and L2 (b) both change |
+| `internal/s3/bucket.go` (the CreateBucket handler) | BC-28d (one header read) | L2 (b) | S2 moves no existing binding; each feature task moves its own into its route set |
+| `internal/op/postobject.go` | BC-32 (owner) | V11 (`VersionForWrite`) | BC-32 calls BC-28e (b)'s `acl.CannedFor`; whichever of V11 and BC-32 lands second switches the versioned-bucket refusal to `VersionForWrite` |
 | `internal/meta/{bucket_info,bucket_json,dump_bucket}.go` | BC-9 | L1 leaves them unedited | single owner |
-| `internal/auth/{sigv4,sigv2,verifier}.go`; `internal/s3/auth.go` | BC-5; BC-13c (`sigv2.go`'s canonical resource); BC-31 (the interface, and a new `browserupload.go`) | WP-3 (`chunked.go`, `payload.go`) | one owner each at a time; `sigv2.go` has two owners in order, BC-5 (merged), then BC-13c |
-| `hack/s3tests` lists, ledgers, known-differences files | BC-8, BC-22, BC-27b, BC-28f, BC-34 | every unit's recording; WP-22, WP-23 | one at a time through the controller; after WP-22 each edits only its own lines in the Go selection's lists |
-| `docs/differences.md`, `docs/ceph-upstream-bugs.md` | nearly every task | every unit | the controller's merge order |
+| `internal/auth/{sigv4,sigv2,verifier}.go`; `internal/s3/auth.go` | BC-5; BC-13c (`sigv2.go`'s canonical resource); BC-31 (the interface, and a new `browserupload.go`) | WP-3 (`chunked.go`, `payload.go`) | one owner each, but for `sigv2.go`, which has BC-5 and BC-13c |
+| `hack/s3tests` lists, ledgers, known-differences files | BC-8, BC-22, BC-27b, BC-28f, BC-34 | every unit's recording; WP-22, WP-23 | each edits only its own lines in the Go selection's lists |
+| `docs/differences.md`, `docs/ceph-upstream-bugs.md` | nearly every task | every unit | each PR edits only its own entries |
 
 ## Tasks
 
@@ -203,7 +203,7 @@ relies on fakerados behaviour beyond what it serves today.
 - **Exclusions and registry:** new exclusion "CORS rules are matched as Amazon S3 matches
   them" (defect 2); new registry entry for defect 2 (S3-correctness, unreproduced, fixed on
   main by cc1dcecee08, PR #69190).
-- **Depends on:** nothing. **PR:** one. **Brief:** about 200 lines.
+- **PR:** one. **Brief:** about 200 lines.
 
 ### Task BC-3: CORS ops
 
@@ -304,7 +304,7 @@ relies on fakerados behaviour beyond what it serves today.
   [rgw_op.cc:6133-6152](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6133-L6152),
   [rgw_op.cc:6770-6774](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6770-L6774),
   [rgw_op.cc:6800-6819](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6800-L6819)).
-- **Depends on:** BC-2, BC-5 (the preflight marker). **PR:** one. **Brief:** about 180 lines.
+- The preflight marker is BC-5's. **PR:** one. **Brief:** about 180 lines.
 
 ### Task BC-4: The non-preflight CORS refusal
 
@@ -328,7 +328,7 @@ relies on fakerados behaviour beyond what it serves today.
 - **Exclusions and registry:** new exclusion "A request whose Origin no CORS rule allows is
   refused" (defect 1); new registry entry for defect 1 (S3-correctness, unreproduced, fixed on
   main by 4e056f98e78, 8d652cd24c1 and 7f147f02058, in no tag).
-- **Depends on:** BC-2, BC-3. **PR:** one. **Brief:** about 100 lines.
+- **PR:** one. **Brief:** about 100 lines.
 
 ### Task BC-5: Preflight signing
 
@@ -353,7 +353,7 @@ relies on fakerados behaviour beyond what it serves today.
   answered 501 until CORS lands"; new exclusion for the SigV2 rule on Squid (B14); updates the
   registry entry "radosgw grants a signed CORS preflight without comparing its signature" with
   rgw-go's choice and the phase 3 rate-limit constraint (B4).
-- **Depends on:** nothing. **PR:** one. **Brief:** about 120 lines.
+- **PR:** one. **Brief:** about 120 lines.
 
 ### Task BC-6: CORS routes
 
@@ -432,8 +432,8 @@ relies on fakerados behaviour beyond what it serves today.
   present tense; and does the same in the registry entry "radosgw grants a signed CORS
   preflight without comparing its signature", whose rgw-go paragraph still says the preflight
   is answered 501.
-- **Depends on:** S2, BC-3, BC-5 and BC-7 (the presigned preflight specs from BC-3 and BC-5;
-  BC-7 is the preflight seam). **PR:** one. **Brief:** about 170 lines.
+- The presigned preflight specs come from BC-3 and BC-5, and the preflight seam from BC-7. **PR:**
+  one. **Brief:** about 170 lines.
 
 ### Task BC-7: CORS headers on responses
 
@@ -483,7 +483,7 @@ relies on fakerados behaviour beyond what it serves today.
   `SetPreflightHeaders` on a rule that allows `*` sends the Origin as sent.
 - **Exclusions and registry:** new exclusion "Every S3 response carries CORS headers once its
   bucket is loaded", listing radosgw's omissions, and that a preflight's carries only its own.
-- **Depends on:** BC-2, BC-3. **PR:** one. **Brief:** about 150 lines.
+- **PR:** one. **Brief:** about 150 lines.
 
 ### Task BC-8: CORS recording and gate
 
@@ -515,8 +515,8 @@ relies on fakerados behaviour beyond what it serves today.
      brings them in is its own change.
 - **Specs:** the gate cases above, labelled `integration, rgw-go, phase2, cors`, and the
   s3-tests tests of behaviour 5.
-- **Depends on:** BC-3 to BC-7. **PR:** one per release's recording, landed one at a time by
-  the controller. **Brief:** about 80 lines.
+- **PR:** one per release's recording, landed one at a time by the controller. **Brief:** about 80
+  lines.
 
 **Static website: BC-9 to BC-16, with BC-13c.** The ceph files `rgw_website.h` and `rgw_website.cc` are
 byte-identical at the two tags, and `rgw_rest_s3website.h` differs only by a later
@@ -552,7 +552,7 @@ byte-identical at the two tags, and `rgw_rest_s3website.h` differs only by a lat
   the JSON of a redirect-all and of an index-and-rules configuration; a v1 input re-encoded as v2.
 - **Exclusions and registry:** retires the website half of "Some bucket sub-records are
   carried opaque in phase 0." and the metadata API's 501 for a website configuration.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 200 lines.
+- **PR:** one. **Brief:** about 200 lines.
 
 ### Task BC-10: Website semantics and XML
 
@@ -609,7 +609,7 @@ byte-identical at the two tags, and `rgw_rest_s3website.h` differs only by a lat
   Location's encoded key and one for the declined host and protocol; new registry entry for
   defect 15 (S3-correctness, minor, unreproduced) and one for the Location's raw key, host and
   protocol.
-- **Depends on:** BC-9. **PR:** one. **Brief:** about 200 lines.
+- **PR:** one. **Brief:** about 200 lines.
 
 ### Task BC-11: Website configuration ops
 
@@ -634,7 +634,7 @@ byte-identical at the two tags, and `rgw_rest_s3website.h` differs only by a lat
   written back as v2 by Set.
 - **Exclusions and registry:** extends "A PutBucketAcl that loses a race is retried, and every
   retried bucket write is authorized again" with the website writes.
-- **Depends on:** BC-9. **PR:** one. **Brief:** about 120 lines.
+- **PR:** one. **Brief:** about 120 lines.
 
 ### Task BC-12: Website configuration routes
 
@@ -660,7 +660,7 @@ byte-identical at the two tags, and `rgw_rest_s3website.h` differs only by a lat
 - **Specs:** each route's status, headers and body; the 405 with the option off; the routing
   rule limit read from the option.
 - **Exclusions and registry:** none.
-- **Depends on:** S2, BC-10, BC-11. **PR:** one. **Brief:** about 110 lines.
+- **PR:** one. **Brief:** about 110 lines.
 
 ### Task BC-13: Website requests
 
@@ -728,9 +728,8 @@ byte-identical at the two tags, and `rgw_rest_s3website.h` differs only by a lat
   registry entry for Squid's missing no-Host website flag, tracker #66748, fixed by ceph
   5913f584cba in v20.0.0 and not on squid. BC-13c makes the other exclusion changes in the
   change that makes them true.
-- **Depends on:** nothing. **PR split:** (a) the list fix, `cephconf` and `vhost`; (b) the
-  request flag, then the Location entry's correction, then the registry entry.
-  **Brief:** about 200 lines.
+- **PR split:** (a) the list fix, `cephconf` and `vhost`; (b) the request flag, then the Location
+  entry's correction, then the registry entry. **Brief:** about 200 lines.
 
 ### Task BC-14: Website retarget
 
@@ -772,7 +771,7 @@ byte-identical at the two tags, and `rgw_rest_s3website.h` differs only by a lat
   and without a code; an object with a redirect attr; the original key kept for BC-15; the
   empty-host choice.
 - **Exclusions and registry:** a new exclusion if the empty-host choice departs from radosgw.
-- **Depends on:** BC-10, BC-13. **PR:** one. **Brief:** about 180 lines.
+- **PR:** one. **Brief:** about 180 lines.
 
 ### Task BC-15: Website serving and errors
 
@@ -826,8 +825,8 @@ byte-identical at the two tags, and `rgw_rest_s3website.h` differs only by a lat
   a stored HostName holding CR and LF answered 500 on both paths.
 - **Exclusions and registry:** a new exclusion line: a stored redirect code in 100-199, or
   outside 100-999, is answered 301, where radosgw writes it as given.
-- **Depends on:** S2, BC-12, BC-14. **PR split:** (a) the HTML renderer and website-mode
-  refusals; (b) serving and the error handler. **Brief:** about 230 lines.
+- **PR split:** (a) the HTML renderer and website-mode refusals; (b) serving and the error handler.
+  **Brief:** about 230 lines.
 
 ### Task BC-13c: Website wiring
 
@@ -868,8 +867,7 @@ byte-identical at the two tags, and `rgw_rest_s3website.h` differs only by a lat
   website Host's path as the router does; the startup log's ignored names.
 - **Exclusions and registry:** the four in behaviour 4.
 - **Review:** adversarial, since SigV2's canonical resource is an authentication seam (PP-14).
-- **Depends on:** BC-13 and BC-15. **Why:** so that no website request is ever served as S3.
-  **PR:** one. **Brief:** about 120 lines.
+- No website request is ever served as S3. **PR:** one. **Brief:** about 120 lines.
 
 ### Task BC-16: Website gate
 
@@ -882,8 +880,7 @@ byte-identical at the two tags, and `rgw_rest_s3website.h` differs only by a lat
   bucket.instance` equal to rgw-go's admin get. It also captures the RGWBucketInfo vectors BC-9's
   specs then pin. No s3-test at the pin carries the website markers.
 - **Specs:** the gate cases above, labelled `integration, rgw-go, phase2, website`.
-- **Depends on:** BC-9, BC-10, BC-11, BC-12, BC-13, BC-13c, BC-14 and BC-15. **PR:** one.
-  **Brief:** about 70 lines.
+- **PR:** one. **Brief:** about 70 lines.
 
 **Public access block and policy status: BC-17 to BC-22.** Enforcement of a stored block is
 phase 1's and unchanged: `authz.publicAccess` decodes the attr and refuses an undecodable one
@@ -908,7 +905,7 @@ removing `user.rgw.public-access`. `rgw_public_access.cc` is byte-identical at t
 - **Specs:** each boolean present and absent; a non-boolean value; the rendered bytes.
 - **Exclusions and registry:** new registry entry for defect 16 (cosmetic, from the source;
   rgw-go keeps radosgw's form under D16), covering BC-21's booleans too.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 70 lines.
+- **PR:** one. **Brief:** about 70 lines.
 
 ### Task BC-18: Block ops
 
@@ -989,8 +986,8 @@ removing `user.rgw.public-access`. `rgw_public_access.cc` is byte-identical at t
   rgw-go's Get answer to the registry entry for defect 7; new exclusion "No ACL grant authorizes the
   public access block's ops"; writes the rgw-go line of the registry entry "radosgw lets an ACL
   grant change a bucket's public access block", which S5's PR adds.
-- **Depends on:** BC-17, S3 and S5 (the enforcement specs, and S5's registry entry).
-  **PR:** one. **Brief:** about 120 lines.
+- The enforcement specs use S3's judgment, and the registry entry is S5's. **PR:** one. **Brief:**
+  about 120 lines.
 
 ### Task BC-19: Block routes
 
@@ -1011,7 +1008,7 @@ removing `user.rgw.public-access`. `rgw_public_access.cc` is byte-identical at t
 - **Specs:** each status, header and body; the 404's bytes end at its Content-Length.
 - **Exclusions and registry:** new exclusion for the 404 (defect 6); new registry entry for
   defect 6 (S3-correctness: it can desynchronize a keep-alive connection; unreproduced).
-- **Depends on:** S2, BC-18. **PR:** one. **Brief:** about 90 lines.
+- **PR:** one. **Brief:** about 90 lines.
 
 ### Task BC-20: Policy status op
 
@@ -1030,7 +1027,7 @@ removing `user.rgw.public-access`. `rgw_public_access.cc` is byte-identical at t
   a block still reports true.
 - **Exclusions and registry:** adds GetBucketPolicyStatus to S3's exclusion and to the registry
   entries for defects 13 and 14 as a consumer of S3's choice.
-- **Depends on:** S3. **PR:** one. **Brief:** about 70 lines.
+- **PR:** one. **Brief:** about 70 lines.
 
 ### Task BC-21: Policy status route
 
@@ -1041,7 +1038,7 @@ removing `user.rgw.public-access`. `rgw_public_access.cc` is byte-identical at t
   [rgw_rest_s3.cc:5095-5113](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5095-L5113)).
 - **Specs:** both values' bytes; an error document.
 - **Exclusions and registry:** none (BC-17's entry covers the booleans).
-- **Depends on:** S2, BC-20. **PR:** one. **Brief:** about 60 lines.
+- **PR:** one. **Brief:** about 60 lines.
 
 ### Task BC-22: Block and policy-status recording and gate
 
@@ -1082,8 +1079,7 @@ removing `user.rgw.public-access`. `rgw_public_access.cc` is byte-identical at t
        GetPublicAccessBlock's error document, past its Content-Length", with the bytes recorded
        and the rating that follows.
 - **Specs:** the gate cases above, labelled `integration, rgw-go, phase2, publicaccess`.
-- **Depends on:** BC-17 to BC-21. **PR:** one, landed by the controller. **Brief:** about 70
-  lines.
+- **PR:** one, landed by the controller. **Brief:** about 70 lines.
 
 **Encryption configuration: BC-23 to BC-26, BC-27a and BC-27b.** "As an unconfigured radosgw"
 means the three configuration ops, which need no key server, plus the answer such a radosgw
@@ -1116,7 +1112,7 @@ gives a write the default asks to encrypt. `rgw_bucket_encryption.h` and
 - **Exclusions and registry:** rewrites item 2 of "Key management: SSE-KMS and SSE-S3 with
   every backend", which says the configuration round-trips; new registry entry for defect 12
   (S3-correctness, unreproduced).
-- **Depends on:** nothing. **PR:** one. **Brief:** about 150 lines.
+- **PR:** one. **Brief:** about 150 lines.
 
 ### Task BC-24: Encryption configuration ops
 
@@ -1176,7 +1172,7 @@ gives a write the default asks to encrypt. `rgw_bucket_encryption.h` and
   [rgw_op.cc:8860-8866](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L8860-L8866),
   [rgw_op.cc:9775-9779](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L9775-L9779),
   [rgw_op.cc:9828-9834](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L9828-L9834)).
-- **Depends on:** BC-23. **PR:** one. **Brief:** about 130 lines.
+- **PR:** one. **Brief:** about 130 lines.
 
 ### Task BC-25: Encryption configuration routes
 
@@ -1208,7 +1204,7 @@ gives a write the default asks to encrypt. `rgw_bucket_encryption.h` and
 - **Specs:** each status, header and body, from the six configuration s3-tests and the three
   above.
 - **Exclusions and registry:** none.
-- **Depends on:** S2, BC-24. **PR:** one, with the s3-tests commit. **Brief:** about 100 lines.
+- **PR:** one, with the s3-tests commit. **Brief:** about 100 lines.
 
 ### Task BC-26: The default on writes
 
@@ -1471,10 +1467,7 @@ gives a write the default asks to encrypt. `rgw_bucket_encryption.h` and
   - "A default with a KMS key id and no algorithm is taken for aws:kms": from both;
   - "Encryption named in the query of a write whose query radosgw ignores is refused": from both,
     for a CreateMultipartUpload and a CopyObject; BC-32 adds POST object.
-- **Depends on:** BC-23, BC-27a, WP-6, WP-7, WP-13 and WP-32; the no-backend specs pin the
-  statuses that recording holds, and the write-path unit is on the same files, PR (a) after
-  WP-6, WP-7 and WP-32, PR (b) after WP-6, WP-7 and WP-13 (index Order 3).
-- **Merge order:** never in parallel with V11, L5b or C8 on a file they share.
+- The no-backend specs pin the statuses that BC-27a's recording holds.
 - **PR split:** (a) the helper, `CryptAttrs` and `cryptKeys`, with PutObject and
   CreateMultipartUpload, and item 5's completion specs, since PR (a) is the one that changes
   the shared refusal; (b) CopyObject and UploadPart. Each PR reads its own ops' queries.
@@ -1495,10 +1488,8 @@ gives a write the default asks to encrypt. `rgw_bucket_encryption.h` and
      field names and headers, and the query on each auth route. This task needs nothing from
      rgw-go.
 - **Specs:** none of rgw-go's: the task runs radosgw and records what it answers.
-- **Depends on:** nothing; it records radosgw alone, so no task of this unit gates it.
-- **Merge order:** first of the encryption tasks: BC-26 (a)'s no-backend specs pin the statuses
-  it records, which is why BC-26 declares the wait.
-  **PR:** one, landed by the controller. **Brief:** about 30 lines.
+- It records radosgw alone. BC-26 (a)'s no-backend specs pin the statuses it records.
+- **PR:** one, landed by the controller. **Brief:** about 30 lines.
 
 ### Task BC-27b: Encryption include lines, ledgers and gate
 
@@ -1540,9 +1531,8 @@ gives a write the default asks to encrypt. `rgw_bucket_encryption.h` and
      stay out under the `encryption` marker: both floors fail them, and rgw-go refuses their
      PutBucketEncryption with 400.
 - **Specs:** the gate cases above, labelled `integration, rgw-go, phase2, encryption`.
-- **Depends on:** BC-23, BC-24, BC-25, BC-26, BC-27a and WP-23; the unit's four encryption
-  tasks, the recording whose table gate case 4 compares against, and WP-23's include list.
-  **PR:** one, landed by the controller. **Brief:** about 70 lines.
+- Gate case 4 compares against the table BC-27a records, and the include list is WP-23's. **PR:**
+  one, landed by the controller. **Brief:** about 70 lines.
 
 **Ownership controls: BC-28a to BC-28f (B7, P4 the owner, 2026-10-13).** Neither floor has the
 feature. Its only traces there are the IAM action names
@@ -1574,7 +1564,7 @@ first release line to carry it (b3733296c8e), cited at that tag.
 - **Specs:** the three values' bytes; a truncated attr read as ObjectWriter; each XML refusal.
 - **Exclusions and registry:** new exclusion "A PutBucketOwnershipControls document is held to S3's
   schema" (the strict parse's departures from v21.1.2); no registry entry.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 90 lines.
+- **PR:** one. **Brief:** about 90 lines.
 
 ### Task BC-28b: Ownership dispatch
 
@@ -1597,7 +1587,7 @@ first release line to carry it (b3733296c8e), cited at that tag.
   unreproduced; the feature lands in v21.0.0); new exclusion "ownershipControls requests are
   served as v21 serves them", but for the PUT body's parse, which BC-28a's exclusion "A
   PutBucketOwnershipControls document is held to S3's schema" records and this one points to.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 60 lines.
+- **PR:** one. **Brief:** about 60 lines.
 
 ### Task BC-28c: Ownership ops
 
@@ -1634,8 +1624,8 @@ first release line to carry it (b3733296c8e), cited at that tag.
   serve no ownership ops, so they cite v21.1.2's retries, which re-read the bucket by name and
   authorize nothing ([rgw_op.cc:10277-10304](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L10277-L10304),
   [rgw_op.cc:10353-10357](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L10353-L10357)).
-- **Depends on:** BC-28a. **PR split:** (a) the three ops; (b) the ACL refusals and
-  CreateBucket, after L2's PR (b) on `bucketops.go`. **Brief:** about 200 lines.
+- **PR split:** (a) the three ops; (b) the ACL refusals and CreateBucket. **Brief:** about 200
+  lines.
 
 ### Task BC-28d: Ownership routes
 
@@ -1659,8 +1649,7 @@ first release line to carry it (b3733296c8e), cited at that tag.
      maps it (`internal/authz/errors.go:52-53`).
 - **Specs:** each route's status, headers and body, from the eight `object_ownership` s3-tests.
 - **Exclusions and registry:** none.
-- **Depends on:** S2, BC-28b, BC-28c, BC-28e. **PR:** one, after L2's PR (b) on `internal/s3/bucket.go`.
-  **Brief:** about 80 lines.
+- **PR:** one. **Brief:** about 80 lines.
 
 ### Task BC-28e: Ownership enforcement
 
@@ -1698,8 +1687,7 @@ first release line to carry it (b3733296c8e), cited at that tag.
   under ObjectWriter; each canned ACL under each setting; the object owner for each; a
   grant header under BucketOwnerEnforced per the quoted page.
 - **Exclusions and registry:** the exclusions of item 3, if any.
-- **Depends on:** BC-28a and S3 (on the same authz files). **PR split:** (a) evaluation; (b) the
-  write ACLs. **Brief:** about 180 lines.
+- **PR split:** (a) evaluation; (b) the write ACLs. **Brief:** about 180 lines.
 
 ### Task BC-28f: Ownership recording
 
@@ -1719,8 +1707,7 @@ first release line to carry it (b3733296c8e), cited at that tag.
      read back by rgw-go.
   3. Reproduce defect 11 on both floors (DELETE `?ownershipControls` on an empty bucket).
 - **Specs:** gate case 7 and defect 11, labelled `cephtest.CheckCluster`.
-- **Depends on:** BC-28a, BC-28b, BC-28c, BC-28d and BC-28e. **PR:** one, landed by the
-  controller. **Brief:** about 60 lines.
+- **PR:** one, landed by the controller. **Brief:** about 60 lines.
 
 **POST object: BC-29 to BC-34.** POST object has no Authorization header, so radosgw makes it
 anonymous and its suspended-user check passes it
@@ -1798,8 +1785,7 @@ BC-29's and BC-32's specs.
 - **Exclusions and registry:** new exclusion for the delimiter rule; new exclusion for the
   refused part names; new registry entry for defect 18 (S3-correctness: an upload cut at the
   string, stored truncated or refused; unreproduced, from the source).
-- **Depends on:** BC-30, whose `postpolicy.Env` item 2's name rule matches. **PR:** one.
-  **Brief:** about 215 lines.
+- Item 2's name rule matches BC-30's `postpolicy.Env`. **PR:** one. **Brief:** about 215 lines.
 
 ### Task BC-30: POST policy document
 
@@ -1832,7 +1818,7 @@ BC-29's and BC-32's specs.
 - **Specs:** every s3-test policy shape; every message; the expiry boundary; a duplicate key
   and an exponent number as ceph's parser reads them; a checksum field on each release.
 - **Exclusions and registry:** new exclusion for the checksum exception on Squid (B13).
-- **Depends on:** WP-1. **PR:** one. **Brief:** about 180 lines.
+- **PR:** one. **Brief:** about 180 lines.
 
 ### Task BC-30b: One parse_iso8601 and one json_spirit reader
 
@@ -1894,7 +1880,7 @@ BC-29's and BC-32's specs.
   followed by white space, which it refuses and `Parse` takes.
 - **Exclusions and registry:** shrink "A POST policy is read as RFC 8259 JSON" to what remains,
   retitled to match; no registry change.
-- **Depends on:** BC-30, L1. **PR:** one. **Brief:** about 130 lines.
+- **PR:** one. **Brief:** about 130 lines.
 
 ### Task BC-31: Browser-upload credentials
 
@@ -1918,7 +1904,7 @@ BC-29's and BC-32's specs.
 - **Specs:** SigV2 vectors; AWS's published SigV4 POST policy example; a bad key, a bad
   signature, an inactive key; an s3-tests addition for a SigV4 POST, which the pin lacks.
 - **Exclusions and registry:** none.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 150 lines.
+- **PR:** one. **Brief:** about 150 lines.
 
 ### Task BC-32: POST object op
 
@@ -2149,10 +2135,8 @@ BC-29's and BC-32's specs.
   named in the query of a write whose query radosgw ignores is refused", names both in item 2 of
   `docs/exclusions.md`'s "Key management: SSE-KMS and SSE-S3 with every backend", and updates the
   rgw-go line of the registry entry item 2 cites.
-- **Depends on:** BC-26, BC-28e, BC-30, BC-31, WP-5 and WP-6; of BC-26 it is PR (a) that it
-  needs, and of BC-28e PR (b).
-  **PR split:** (a) Init and VerifyPermission; (b) Execute. **Brief:** about 285 lines, past
-  PP-6's 250 with BC-30's and BC-27a's reviews' carries, so one brief per PR if it runs long.
+- **PR split:** (a) Init and VerifyPermission; (b) Execute. **Brief:** about 285 lines, past PP-6's
+  250 with BC-30's and BC-27a's reviews' carries, so one brief per PR if it runs long.
 
 ### Task BC-33: POST object routes
 
@@ -2197,8 +2181,7 @@ BC-29's and BC-32's specs.
 - **Exclusions and registry:** new exclusion and registry entry for defect 10 (S3-correctness;
   reported upstream as tracker #76157; fixed on main by 7d2484c45b4); adds POST object to the
   registry entry defect 17 names.
-- **Depends on:** S2, BC-29, BC-32. **PR:** one, after BC-15 on `handler.go`. **Brief:** about
-  220 lines.
+- **PR:** one. **Brief:** about 220 lines.
 
 ### Task BC-34: POST recording and gate
 
@@ -2216,8 +2199,7 @@ BC-29's and BC-32's specs.
   3. Reproduce defects 8, 9, 10 and 18 on both releases, set their registry status, and run
      each entry's prior-art search.
 - **Specs:** the gate cases above, labelled `integration, rgw-go, phase2, postobject`.
-- **Depends on:** BC-29, BC-30, BC-30b, BC-31, BC-32 and BC-33. **PR:** one, landed by the
-  controller. **Brief:** about 70 lines.
+- **PR:** one, landed by the controller. **Brief:** about 70 lines.
 
 ### Task BC-35: Retitle the re-authorized-retries exclusion
 
@@ -2239,9 +2221,8 @@ BC-29's and BC-32's specs.
 - **Specs:** none. `make citecheck` on the changed files; a search for the old title finds it
   only in plan and research text that records history.
 - **Exclusions and registry:** the retitle and the quotes above; no behaviour changes.
-- **Depends on:** BC-3, BC-11, BC-18, BC-24, BC-28c, which each extend the exclusion's body,
-  so a rename inside any of them would collide with the others and orphan the quotes.
-  **PR:** one, docs only. **Brief:** about 40 lines.
+- BC-3, BC-11, BC-18, BC-24 and BC-28c each extend the exclusion's body. **PR:** one, docs only.
+  **Brief:** about 40 lines.
 
 ### Task BC-36: a key whose read fails is not taken for a key that is no file
 
@@ -2314,25 +2295,6 @@ before that pull request merged (PP-12).
   read" no longer names the website as one that goes on. The registry gains radosgw's form, unreproduced unless the
   task runs it.
 - **PR:** one. **Brief:** about 15 lines.
-
-## Order
-
-Prerequisites from other units: S2 for every handler task; S3 for BC-18, BC-20 and BC-28e; S5
-for BC-18; WP-1 for BC-30; WP-5 and WP-6 for BC-32; WP-6, WP-7 and WP-13 for BC-26 (Hot files);
-WP-23 for BC-27b; L2's PR (b) for BC-28c (b) and BC-28d. Within the unit:
-
-| Wave | Tasks, in parallel | Each waits for |
-|---|---|---|
-| 1 | BC-2, BC-5, BC-9, BC-13, BC-17, BC-23, BC-28a, BC-28b, BC-29, BC-31; BC-20; BC-30 | nothing in the unit; BC-20 S3; BC-30 WP-1 |
-| 2 | BC-3, BC-10, BC-11, BC-18, BC-21, BC-24, BC-28c (a), BC-28e, BC-30b | BC-2 and BC-5; BC-9; BC-9; BC-17, S3 and S5; BC-20; BC-23; BC-28a; BC-28a and S3; BC-30 |
-| 3 | BC-4, BC-7, BC-12, BC-14, BC-19, BC-25, BC-26 (a), BC-28c (b) | BC-3; BC-3; BC-10 and BC-11; BC-10 and BC-13; BC-18; BC-24; BC-23, BC-27a, WP-6 and WP-7; BC-28c (a) and L2 (b) |
-| 4 | BC-6, BC-15, BC-32, BC-26 (b), BC-28d, BC-35 | BC-3, BC-5 and BC-7; BC-12 and BC-14; BC-26 (a), BC-28e (b), BC-30, BC-31, WP-5 and WP-6; WP-13; BC-28b, BC-28c (b) and BC-28e; BC-3, BC-11, BC-18, BC-24 and BC-28c |
-| 5 | BC-33, BC-13c | BC-29, BC-32 and BC-15; BC-13 and BC-15 |
-
-The cluster tasks run one at a time, and the recording ones land through the controller, as
-the ledgers are append-only. BC-27a records radosgw alone and goes first, since BC-26 (a)
-waits for it. Then, each once its dependencies have merged: BC-8, BC-16, BC-22, BC-27b,
-BC-28f, BC-34.
 
 ## Defects
 

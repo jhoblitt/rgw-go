@@ -99,8 +99,6 @@ from radosgw below is an exclusion, written by the task named in the last column
 - **V6:** `StatObject` follows the OLH when no instance is named, and after a follow
   `ObjectState.Key` is the resolved version's key (`Key.Instance` the version id). `?layout`
   reads that version's head (D25).
-- **V11, V14a:** the hot-file order on the S3 write and read handlers (Hot files). WP-7 lands
-  after V11 and V14a, and WP-13 after WP-7.
 - **Phase 1, unchanged:**
   - `op.ZoneInfo.Placement(rule meta.PlacementRule) (Placement, error)` and
     `op.Placement.Compression` (`internal/op/zone.go:18-19`, `internal/op/zone.go:39`);
@@ -142,18 +140,18 @@ func SuppliedForComplete(in ChecksumInput) (*ChecksumRequest, error)
 | File | Tasks here | Other units | Rule |
 |---|---|---|---|
 | `internal/op/{object,multipart,objectread}.go`, `internal/memstore/{object,multipart}.go`, the fakes | WP-5 | V6, V8a, L5a | WP-5 adds every field this unit needs, in one PR, early. Other units' fields are line-local. The task that changes an interface regenerates the fakes and updates memstore. |
-| `internal/driver/put.go`, `stripe.go` (`putStream`, the tail writer) | WP-10 (a), WP-10 (b), WP-8 | V7a works in `headwrite.go` | in that order: WP-10 (a) splits the body into a plaintext stage and a stored stage; WP-10 (b) and then WP-8 each add one stage |
-| `internal/driver/headwrite.go` | WP-10 (a) (the head's hint) | V7a, L5a | one line-local hint argument; merged apart from V7a, never in parallel |
-| `internal/driver/mp_part.go`, `mp_upload.go`, `mp_complete.go` | WP-10 (b), WP-8, WP-9 | V7b (versioned completion), L5a (the upload's lock fields) | WP-10 (b), then WP-8, then WP-9 on `mp_part.go`. `CreateUpload`'s info literal is line-local. The combination lives in a new `mp_cksum.go`, called once after completion's assembly loop has matched every named part, never inside it. |
-| `internal/driver/copy.go` | WP-11 | V7b | merged one after the other |
-| `internal/op/{putobject,uploadpart,initmultipart,completemultipart}.go` | WP-6 (one call each; the parsing in `internal/op/checksumreq.go`) | V11, BC-26 | the controller merges WP-6, V11 and BC-26 one after the other, never in parallel on one op |
-| `internal/op/getobject.go`, `objectread.go`, `listparts.go` | WP-12 | V6, V14a, BC-14 | line-local; never in parallel |
-| `internal/s3/putobject.go`, `multipart.go`, `getobject.go`, `getobjattrs.go` | WP-7, WP-13 | V11, V14a, L5b, C8, BC-26 | Each task adds its headers in its own helper (WP's in `internal/s3/checksum.go`), one call line per site; whichever lands first, the later rebases (index Order, hot-file rule). |
+| `internal/driver/put.go`, `stripe.go` (`putStream`, the tail writer) | WP-10 (a), WP-10 (b), WP-8 | V7a works in `headwrite.go` | WP-10 (a) splits the body into a plaintext stage and a stored stage; WP-10 (b) and WP-8 each add one stage |
+| `internal/driver/headwrite.go` | WP-10 (a) (the head's hint) | V7a, L5a | one line-local hint argument |
+| `internal/driver/mp_part.go`, `mp_upload.go`, `mp_complete.go` | WP-10 (b), WP-8, WP-9 | V7b (versioned completion), L5a (the upload's lock fields) | WP-10 (b), WP-8 and WP-9 share `mp_part.go`. `CreateUpload`'s info literal is line-local. The combination lives in a new `mp_cksum.go`, called once after completion's assembly loop has matched every named part, never inside it. |
+| `internal/driver/copy.go` | WP-11 | V7b | each its own part |
+| `internal/op/{putobject,uploadpart,initmultipart,completemultipart}.go` | WP-6 (one call each; the parsing in `internal/op/checksumreq.go`) | V11, BC-26 | WP-6, V11 and BC-26 share function bodies |
+| `internal/op/getobject.go`, `objectread.go`, `listparts.go` | WP-12 | V6, V14a, BC-14 | line-local |
+| `internal/s3/putobject.go`, `multipart.go`, `getobject.go`, `getobjattrs.go` | WP-7, WP-13 | V11, V14a, L5b, C8, BC-26 | Each task adds its headers in its own helper (WP's in `internal/s3/checksum.go`), one call line per site; whichever lands first, the later rebases (index, "Where relationships live"). |
 | `internal/driver/metadata.go`, `internal/op/adminmetadata.go` | WP-18, WP-19 | phase 3's roles, user_policy, group and topic sections | WP-18 turns the switches into tables, one file per section; WP-19 and phase 3 each add a file and a row |
 | `internal/cls/otp/` | WP-16, WP-19 | V13a | WP-16 owns the package and its types; WP-19 adds `otp_header`'s encoding to `types.go`; V13a adds `ops_check.go` |
 | `internal/testutil/fakerados/cls_otp*.go` | WP-17 | V13b | WP-17 owns `cls_otp.go`; V13b writes only `cls_otp_check.go` |
 | `internal/auth/chunked.go`, `payload.go`, `internal/op/identity.go` | WP-3 | BC-31 adds a new file and edits none of these | single owner |
-| the T unit's s3-tests lists, the ledgers and known-differences files | WP-14 | every unit's recording | after WP-22, WP-14 edits only its own lines; recordings land one at a time through the controller |
+| the T unit's s3-tests lists, the ledgers and known-differences files | WP-14 | every unit's recording | WP-14 edits only its own lines |
 | `docs/differences.md`, `docs/ceph-upstream-bugs.md`, `docs/cgo-limitations.md` | most tasks | every unit | append-only per PP-5; each PR edits only its own entries |
 
 ## Tasks
@@ -227,7 +225,7 @@ client's `otp_check`.
 - **Exclusions and registry:** the registry entry for defect 9 (security, privileged: a RADOS
   writer of the attr or a newer radosgw; unreproduced), also sent to the rgw-bug-reproduction
   session. No exclusion: rgw-go writes nothing radosgw would not.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 150 lines.
+- **PR:** one. **Brief:** about 150 lines.
 
 ### Task WP-2: digests and combiners
 
@@ -269,7 +267,7 @@ client's `otp_check`.
   - a COMPOSITE CRC32 upload, and a single-part CRC32 upload stored FULL_OBJECT with V2.
 - **Exclusions and registry:** WD-1's exclusion, naming defects 2 and 3; their registry
   entries (S3-correctness, unreproduced; WP-14 reproduces them).
-- **Depends on:** WP-1. **PR:** one. **Brief:** about 180 lines.
+- **PR:** one. **Brief:** about 180 lines.
 
 ### Task WP-3: trailer values
 
@@ -295,7 +293,7 @@ client's `otp_check`.
 - **Exclusions and registry:** rewrites the checksum sub-bullet of "aws-chunked framing is read
   strictly" (`docs/exclusions.md:1798`): values are now kept.
 - **Review:** adversarial (an authentication parser).
-- **Depends on:** nothing. **PR:** one. **Brief:** about 120 lines.
+- **PR:** one. **Brief:** about 120 lines.
 
 ### Task WP-4: block encoders
 
@@ -322,7 +320,7 @@ client's `otp_check`.
   the registry's "compressor_zlib_winsize 8" entry names, written as 15; an empty input; an
   unknown codec.
 - **Exclusions and registry:** none (the zlib message choice is WP-10's exclusion).
-- **Depends on:** nothing. **PR:** one. **Brief:** about 140 lines.
+- **PR:** one. **Brief:** about 140 lines.
 
 ### Task WP-5: the checksum contract on the op and store seams
 
@@ -353,7 +351,7 @@ client's `otp_check`.
 - **Specs:** the four conformance cases on memstore; the fakes regenerate cleanly; every phase 1
   suite passes unchanged.
 - **Exclusions and registry:** none.
-- **Depends on:** WP-1, WP-2. **PR:** one. **Brief:** about 200 lines.
+- **PR:** one. **Brief:** about 200 lines.
 
 ### Task WP-6: checksum requests
 
@@ -460,7 +458,7 @@ client's `otp_check`.
   - the registry entries for defects 4 (the part half) and 6: S3-correctness, unreproduced;
     WP-14 reproduces them.
 - **Review:** adversarial (a client-facing parser).
-- **Depends on:** WP-3, WP-5. **PR:** one. **Brief:** about 200 lines.
+- **PR:** one. **Brief:** about 200 lines.
 
 ### Task WP-7: checksum headers on writes
 
@@ -482,8 +480,7 @@ client's `otp_check`.
   checksum sends neither header; SHA512's `x-amz-checksum-sha512`.
 - **Exclusions and registry:** WD-8's naming, which differs from a v20.2.4 radosgw's
   `x-rgw-checksum-sha512`.
-- **Depends on:** WP-6, V11 and V14a; the last two by the hot-file order. **PR:** one.
-  **Brief:** about 140 lines.
+- **PR:** one. **Brief:** about 140 lines.
 
 ### Task WP-8: PUT and part checksums
 
@@ -532,7 +529,7 @@ client's `otp_check`.
   updates the rgw-go line of the registry entry "radosgw aborts on a checksum-mode GET of an
   object whose checksum attr has bytes past its record", which says rgw-go reads no checksum
   attr, to say how `StatObject` reads a record with bytes past it (rule 6).
-- **Depends on:** WP-2, WP-5, WP-10 (b). **PR:** one. **Brief:** about 180 lines.
+- **PR:** one. **Brief:** about 180 lines.
 
 ### Task WP-9: multipart checksums
 
@@ -589,7 +586,7 @@ client's `otp_check`.
     unreproduced; WP-14 reproduces them. Defect 1's entry states its reachable form (Defects):
     error precedence on a completion naming fewer or other parts than were uploaded, and a
     wrong stored checksum only under a part upload racing the completion.
-- **Depends on:** WP-2, WP-5, WP-8. **PR:** one. **Brief:** about 200 lines.
+- **PR:** one. **Brief:** about 200 lines.
 
 ### Task WP-10: compression on PUT and parts
 
@@ -656,8 +653,8 @@ client's `otp_check`.
   parts from both gateways cannot complete under a `compressor_zlib_winsize` narrower than 15
   (the default -15 is unaffected); WD-10's `random`. Phase 1's undocumented difference, a PUT
   into a compressing class stored raw, closes.
-- **Depends on:** WP-4; PR (a) needs nothing, PR (b) needs WP-4 and PR (a). **PR split:** (a)
-  the stage split and the hint plumbing; (b) compression. **Brief:** about 230 lines.
+- **PR split:** (a) the stage split and the hint plumbing; (b) compression. **Brief:** about 230
+  lines.
 
 ### Task WP-11: copies
 
@@ -683,7 +680,7 @@ client's `otp_check`.
   recompressed by `PutPart`.
 - **Exclusions and registry:** rewrites "A copy that streams its data copies the stored bytes"
   (`docs/exclusions.md:2207`) for D23 and decision 4's remaining half; WD-6's composite drop.
-- **Depends on:** WP-8, WP-10 (b). **PR:** one. **Brief:** about 130 lines.
+- **PR:** one. **Brief:** about 130 lines.
 
 ### Task WP-12: checksum rules on reads
 
@@ -716,7 +713,7 @@ client's `otp_check`.
   WD-5, WD-6 and WD-7, and Squid's checksums; the registry entries for defects 5 and 8
   (S3-correctness, unreproduced; WP-14 reproduces them), and the rgw-go line of the
   ObjectParts entry.
-- **Depends on:** WP-5, WP-8, WP-9. **PR:** one. **Brief:** about 150 lines.
+- **PR:** one. **Brief:** about 150 lines.
 
 ### Task WP-13: checksum rendering on reads
 
@@ -734,8 +731,7 @@ client's `otp_check`.
   3. ListParts' elements ([rgw_rest_s3.cc:4695-4713](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4695-L4713)), with WD-7's two.
 - **Specs:** bodies byte-compared with xmltext; each header set, per release.
 - **Exclusions and registry:** none beyond WP-12's.
-- **Depends on:** WP-12, WP-7 and V14a; the last by the hot-file order. **PR:** one.
-  **Brief:** about 120 lines.
+- **PR:** one. **Brief:** about 120 lines.
 
 ### Task WP-14: checksum parity
 
@@ -783,11 +779,10 @@ client's `otp_check`.
      unless the race is staged.
 - **Specs:** the ledger checks pass; `make s3tests-parity` on each release has no unexpected
   difference; WP-1's suite passes with the captured goldens.
-- **Depends on:** WP-6 to WP-13, WP-22 and T-1; WP-22 and T-1 for the lists and the sets.
-  **BC-34:** it lands, or the POST line is deselected.
-- **PR split:** (a) the lists, ledgers and known differences, landed by the controller with
-  the other recordings, one at a time; (b) the goldens into WP-1's suite; (c) the registry's
-  reproductions. **Brief:** about 120 lines.
+- **BC-34:** it lands, or the POST line is deselected.
+- **PR split:** (a) the lists, ledgers and known differences, landed by the controller with the
+  other recordings; (b) the goldens into WP-1's suite; (c) the registry's reproductions. **Brief:**
+  about 120 lines.
 
 ### Task WP-15: compression and checksum gate
 
@@ -849,7 +844,7 @@ client's `otp_check`.
      ([overrides.yaml:20](https://github.com/ceph/ceph/blob/v20.2.4/qa/suites/rgw/verify/overrides.yaml#L20),
      [rgw.py:374-384](https://github.com/ceph/ceph/blob/v20.2.4/qa/tasks/rgw.py#L374-L384)). That QA
      sets `random`, which rgw-go stores uncompressed (WD-10), so the run names a codec instead.
-- **Depends on:** WP-8 to WP-11, WP-13. **PR:** one. **Brief:** about 160 lines.
+- **PR:** one. **Brief:** about 160 lines.
 
 ### Task WP-16: the otp class client
 
@@ -882,7 +877,7 @@ client's `otp_check`.
   the type and hand-built from the encoders otherwise; reply decoding; the JSON round trip,
   `seed_bin` never shown; `OTPObject` for a plain and a tenant user.
 - **Exclusions and registry:** none.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 120 lines.
+- **PR:** one. **Brief:** about 120 lines.
 
 ### Task WP-17: the otp class emulator
 
@@ -911,7 +906,7 @@ client's `otp_check`.
 - **Specs:** each method; a set that preserves a device's replay state; `get_all` against named
   ids; each EINVAL; the write list; a duplicate name panicking.
 - **Exclusions and registry:** none.
-- **Depends on:** WP-16, S1, S4. **PR:** one. **Brief:** about 140 lines.
+- **PR:** one. **Brief:** about 140 lines.
 
 ### Task WP-18: metadata sections as tables
 
@@ -933,8 +928,7 @@ client's `otp_check`.
 - **Specs:** every phase 1 metadata spec passes unchanged; an unknown section stays ErrNoSuchKey
   before the body is parsed; the derived list equals today's.
 - **Exclusions and registry:** none.
-- **Depends on:** nothing. **PR split:** (a) the driver's table; (b) the op's. **Brief:** about
-  100 lines.
+- **PR split:** (a) the driver's table; (b) the op's. **Brief:** about 100 lines.
 
 ### Task WP-19: the otp metadata section
 
@@ -1010,7 +1004,7 @@ client's `otp_check`.
   - updates the rgw-go line of the registry's "radosgw's otp replay state stays in the zone
     that recorded it" (defect 12) to say the section's document carries only the devices, as
     radosgw's does.
-- **Depends on:** WP-16, WP-17, WP-18. **PR:** one. **Brief:** about 190 lines.
+- **PR:** one. **Brief:** about 190 lines.
 
 ### Task WP-20: object layout
 
@@ -1043,7 +1037,7 @@ client's `otp_check`.
   secret to any holder of admin=read" (Defects row 15), the layout walk added to the
   manifest-stall entry, and the period entry "radosgw hands a cloud tier's secret key to any holder
   of zone=read", whose rgw-go line points to the new entry.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 140 lines.
+- **PR:** one. **Brief:** about 140 lines.
 
 ### Task WP-20b: mask the tier secret on the period path
 
@@ -1085,7 +1079,7 @@ client's `otp_check`.
   until WP-20b masks the period path; WP-20b replaces that line with one saying rgw-go masks the
   secret, with spec §8 as the reason.
 - **Review:** an ordinary task review.
-- **Depends on:** WP-20. **PR:** one. **Brief:** about 60 lines.
+- **PR:** one. **Brief:** about 60 lines.
 
 ### Task WP-21: GET `?layout`
 
@@ -1122,7 +1116,7 @@ client's `otp_check`.
   false, or absent, on a missing object" (`docs/exclusions.md:4127-4132`); WD-12's exclusion; the
   registry entry for defect 10 (cosmetic, unreproduced; WP-24 attempts it).
 - **Review:** adversarial (an authorization check).
-- **Depends on:** WP-20, S2, V6. **PR:** one. **Brief:** about 110 lines.
+- **PR:** one. **Brief:** about 110 lines.
 
 ### Task WP-24: `?layout` and otp gate
 
@@ -1162,8 +1156,8 @@ client's `otp_check`.
        [rgw_lc.cc:1423-1424](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L1423-L1424)), then radosgw's
        `?layout` for it carries the tier's secret, and rgw-go's carries it masked.
      Each result goes into the registry with its release.
-- **Depends on:** WP-19, WP-21. **PR split:** (a) the gate cases and goldens; (b) the registry's
-  reproductions. **Brief:** about 120 lines.
+- **PR split:** (a) the gate cases and goldens; (b) the registry's reproductions. **Brief:** about
+  120 lines.
 
 ### Task WP-25: GetObjectAttributes requires both of its permissions
 
@@ -1193,7 +1187,7 @@ Found by WP-13's adversarial review (L2), and numbered here before WP-13 merged 
   READ grant with no policy.
 - **Exclusions and registry:** a `docs/differences.md` entry, since rgw-go refuses where radosgw
   serves; the registry entry's rgw-go line says rgw-go requires both.
-- **Depends on:** WP-13. **PR:** one. **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task WP-26: CompleteMultipartUpload treats an encrypted upload as radosgw does
 
@@ -1244,12 +1238,12 @@ before WP-13 merged (PP-12).
 - **Exclusions and registry:** `docs/differences.md` entries where rgw-go's answer differs from
   v20.2.4's; WP-13's sentences about rgw-go's weaker completion retire; the registry entry's
   rgw-go line says what rgw-go does.
-- **Depends on:** WP-13. **PR:** one. **Brief:** about 55 lines.
+- **PR:** one. **Brief:** about 55 lines.
 
 ### Task WP-27: UploadPart and UploadPartCopy refuse a part of an encrypted upload
 
-Found by WP-13's second scoped re-review (N8), and numbered here before WP-13 merged (PP-12).
-On a zone radosgw shares it corrupts data today, so it goes first among this unit's open tasks.
+Found by WP-13's second scoped re-review (N8), and numbered here before WP-13 merged (PP-12). On a
+zone radosgw shares it corrupts data today.
 
 - **Layer:** op. **Files:** `internal/op/uploadpart.go` (the upload read and the part write),
   UploadPartCopy's op, their specs; `docs/differences.md`. **Cluster:** no.
@@ -1271,7 +1265,7 @@ On a zone radosgw shares it corrupts data today, so it goes first among this uni
 - **Exclusions and registry:** a `docs/differences.md` entry for the SSE-C refusal, where a
   radosgw encrypts with the client's key; none for the key-server modes, which match a radosgw
   without a key server.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task WP-28: a stored metadata value never puts a NUL into a response header
 
@@ -1293,7 +1287,7 @@ Found while implementing L5b, and numbered here before L5b (a) merged (PP-12).
   each header site; a clean value, unchanged.
 - **Exclusions and registry:** a `docs/differences.md` entry where rgw-go's bytes differ from
   radosgw's.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 35 lines.
+- **PR:** one. **Brief:** about 35 lines.
 
 ### Task WP-29: an empty SSE-C algorithm header answers as radosgw does on every SSE-C path
 
@@ -1323,7 +1317,7 @@ Found by WP-26's task review (I1), and numbered here before WP-26 merged (PP-12)
   value, with and without the key headers; the copy-source form for UploadPartCopy.
 - **Exclusions and registry:** a `docs/differences.md` entry where rgw-go's answer differs; the
   op entries whose text describes the old answer are corrected.
-- **Depends on:** WP-26. **PR:** one. **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task WP-30: a copy within one placement shares the source's tails, comparing the canonical class
 
@@ -1343,7 +1337,7 @@ Found by T-3 (its copy tests over T-2's classes), and numbered here before T-3 m
 - **Specs:** a copy between the empty class and STANDARD on one rule shares the tails (each tail
   holds a reference), in both directions; a copy to another class or rule still copies. T-3's
   report carries a reproduction spec to start from.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task WP-31: CopyObject honours x-amz-tagging-directive
 
@@ -1401,7 +1395,7 @@ and the mixed-directive specs were added by S13's task review (Important 3), bef
     judged.
   - The three s3-tests pass on rgw-go. Each gains a known-differences line in both files, in this
     task's PR (PP-19).
-- **Depends on:** S12. **PR:** one. **Brief:** about 50 lines.
+- **PR:** one. **Brief:** about 50 lines.
 
 ### Task WP-32: a CompleteMultipartUpload that asks for encryption answers as the writes do
 
@@ -1434,7 +1428,7 @@ Found by WP-29's scoped re-review (O1), and numbered here before WP-29 merged (P
     query parameter on the routes that read query encryption.
   - A completion with no encryption name still succeeds.
   - An s3-test where reasonable (PP-19), with its pin move in this task's PR.
-- **Depends on:** WP-29. **PR:** one. **Brief:** about 35 lines.
+- **PR:** one. **Brief:** about 35 lines.
 
 ### Task WP-33: a part is numbered from 1, and every stored part is retired
 
@@ -1504,8 +1498,8 @@ Found by the multipart and admin sweep of 2026-11-21 (F1), on main, and numbered
   4. ListParts is unchanged: a part below 1 that another gateway stored is not listed, as on
      radosgw.
 - **Seams:** the listing has two readers: the assembly's, the parts numbered from 1 as
-  `listAllParts` returns them today, and the retirement's, every registered part. WP-34 changes
-  how the omap is read, so the two tasks merge one after the other.
+  `listAllParts` returns them today, and the retirement's, every registered part. WP-34 changes how
+  the omap is read.
 - **Specs:** per release, on the emulator:
   - UploadPart and UploadPartCopy with part numbers 0, -1, the limit, the limit plus one and a
     number past 32 bits: 400 for all but the limit, nothing registered and nothing stored;
@@ -1520,7 +1514,7 @@ Found by the multipart and admin sweep of 2026-11-21 (F1), on main, and numbered
   pin with the known-differences lines.
 - **Exclusions and registry:** a `docs/differences.md` entry for the refusal and for the
   retirement; the rgw-go line of the registry entry.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 35 lines.
+- **PR:** one. **Brief:** about 35 lines.
 
 ### Task WP-34: Complete and Abort read an upload's parts once
 
@@ -1593,8 +1587,7 @@ Found by the multipart and admin sweep of 2026-11-21 (F3), on main, and numbered
 - **s3-tests (PP-19):** none: a cost, on an upload of a size the suite does not make.
 - **Exclusions and registry:** a `docs/differences.md` entry for the one pass and the bound;
   `docs/memory.md`; the rgw-go line of the registry entry.
-- **Depends on:** nothing left: WP-33 is merged. **Not beside:** WP-47, or a task that changes
-  `internal/driver/mp_cleanup.go`. **PR:** one. **Brief:** about 30 lines.
+- **PR:** one. **Brief:** about 30 lines.
 
 ### Task WP-35: a completion's part checksums are compared with the parts stored
 
@@ -1667,7 +1660,7 @@ Found by the encryption and integrity sweep of 2026-11-21 (F1), on main, and num
   task moves the pin with the known-differences lines.
 - **Exclusions and registry:** a `docs/differences.md` entry; the rgw-go line of the registry
   entry.
-- **Depends on:** WP-9 and WP-12, which are on main. **PR:** one. **Brief:** about 35 lines.
+- **PR:** one. **Brief:** about 35 lines.
 
 ### Task WP-36: every checksum trailer x-amz-trailer lists is compared
 
@@ -1731,7 +1724,7 @@ Found by the encryption and integrity sweep of 2026-11-21 (F2), on main, and num
 - **Exclusions and registry:** `docs/differences.md`: "aws-chunked trailer sections are read
   line by line" says how the list is read, and a new line for the repeated header; the rgw-go
   line of the registry entry.
-- **Depends on:** WP-3 and WP-6, which are on main. **PR:** one. **Brief:** about 30 lines.
+- **PR:** one. **Brief:** about 30 lines.
 
 ### Task WP-37: ListParts over an ACL whose grants do not decode: the comment and a spec
 
@@ -1777,8 +1770,8 @@ Found by the registry sweep of 2026-11-28, which read the code against
   unchanged.
 - **s3-tests (PP-19):** none: no S3 op writes such an ACL.
 - **Exclusions and registry:** `docs/differences.md`, only as Behaviour 3 says.
-- **Depends on:** nothing. It merges after the registry sweep's change to the entry, when that
-  is open, since both name the entry's title. **PR:** one. **Brief:** about 15 lines.
+- The registry sweep's change to the entry names the entry's title too. **PR:** one. **Brief:**
+  about 15 lines.
 
 ### Task WP-38: a zlib block is inflated by one reader, reset at each stream
 
@@ -1830,7 +1823,7 @@ its allocation bound was written), on main, and numbered here (PP-12).
   stores for it.
 - **Exclusions and registry:** none: radosgw's page a stream is the same cost in kind, not a
   defect.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 20 lines.
+- **PR:** one. **Brief:** about 20 lines.
 
 ### Task WP-39: compression, a later stream is held to the first stream's zlib window
 
@@ -1858,11 +1851,11 @@ WP-38's review raised it as its I3. Decided by the owner on 2026-12-23: match Ce
 - **s3-tests (PP-19):** none: no S3 request writes such a block.
 - **Exclusions and registry:** the sentence of `docs/differences.md` that says rgw-go holds no stream to
   a declared window goes.
-- **Depends on:** nothing left: WP-37 and WP-38 are merged. **PR:** one. **Brief:** about 15 lines.
+- **PR:** one. **Brief:** about 15 lines.
 
 ### Task WP-40: s3 and authz, a part's repeated tag key is refused before the permission check
 
-**Part of S19** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not beside.
+**Part of S19** (the owner, 2026-12-25), whose section binds the group.
 
 WP-31's review found it. Cut to this one spec by the owner on 2026-12-23: the other paths that can name
 a tag key twice have been pinned since, in `internal/authz/repeatedtagkey_test.go`.
@@ -1882,7 +1875,7 @@ a tag key twice have been pinned since, in `internal/authz/repeatedtagkey_test.g
   moves the check behind the permission check fails it.
 - **s3-tests (PP-19):** none beside WP-31's.
 - **Exclusions and registry:** none.
-- **Depends on:** nothing left: WP-31 is merged. **PR:** one. **Brief:** about 10 lines.
+- **PR:** one. **Brief:** about 10 lines.
 
 ### Task WP-41: the repeated `x-amz-trailer` refusal on every route
 
@@ -1973,7 +1966,7 @@ numbered here because PP-12 forbids a ledger line being a finding's only record.
 - **Exclusions and registry:** `docs/differences.md:2129-2160`: the repeated-header bullet loses its
   SigV4-only qualifier and its fail-open clause. `docs/ceph-upstream-bugs.md` gains nothing:
   radosgw's last-instance reading is its frontend's documented behaviour, not a defect.
-- **Depends on:** WP-36 merged. **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task WP-42: a part sent again in fewer stripes leaves nothing of its earlier uploads
 
@@ -2023,8 +2016,7 @@ reproduced on a running radosgw v20.2.6 the same day.
 - **s3-tests (PP-19):** none: no S3 request shows what is left.
 - **Exclusions and registry:** a `docs/differences.md` line; the registry entries on a part's
   earlier uploads and on an empty part's head get rgw-go's new behaviour.
-- **Depends on:** WP-33 merged; before WP-34, which changes how the same parts are read.
-  **PR:** one. **Brief:** about 30 lines.
+- **PR:** one. **Brief:** about 30 lines.
 
 ### Task WP-43: a bucket delete clears the entries of uploads that ended
 
@@ -2073,8 +2065,7 @@ branch.
 - **Exclusions and registry:** the second of the "Four limits" under "Every part an upload registers
   is retired with it", and the first as far as it reaches; "A bucket delete refuses a bucket whose
   index counts an entry no listing shows"; rgw-go's behaviour in the two registry entries.
-- **Depends on:** nothing left: WP-33 is merged. **Not beside:** WP-47 and F78 (`mp_abort.go`), F59 and F72
-  (`bucketops.go`). **PR:** one. **Brief:** about 30 lines.
+- **PR:** one. **Brief:** about 30 lines.
 
 ### Task WP-44: an abort keeps the parts another version shares with an unlinked one
 
@@ -2122,12 +2113,12 @@ branch.
   repeated. Deliberate breaks: the check after the removal, one that counts the removed version, and
   the cached bucket record.
 - **s3-tests (PP-19):** none: no S3 request stops a gateway between a head and its link.
-- **Depends on:** WP-33 merged. **PR:** one. **Brief:** about 20 lines.
+- **PR:** one. **Brief:** about 20 lines.
 
 ### Task WP-45: a completion that lost its lock does not answer 200
 
-Found on 2026-12-22 by WP-44 and its review, on the emulator at both releases, on main too. It
-loses acknowledged data, so it goes before other new work.
+Found on 2026-12-22 by WP-44 and its review, on the emulator at both releases, on main too. It loses
+acknowledged data.
 
 - **Layer:** driver. **Cluster:** no.
 - **Files:** `completeLocked` and `replayRecorded` (`internal/driver/mp_complete.go`), `doWriteMeta`
@@ -2190,12 +2181,12 @@ loses acknowledged data, so it goes before other new work.
   completed upload's parts alone" says holds until this task; in the registry, "radosgw's
   CompleteMultipartUpload does not keep its lock past rgw_mp_lock_max_time" gains the abort that
   takes the lapsed lock.
-- **Depends on:** WP-44 merged. **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task WP-46: a completion whose link is refused keeps the parts of its upload
 
-Found on 2026-12-22 by WP-44's review, on main too. It loses acknowledged data in a fleet that
-mixes gateways, so it goes before other new work.
+Found on 2026-12-22 by WP-44's review, on main too. It loses acknowledged data in a fleet that mixes
+gateways.
 
 - **Layer:** driver. **Cluster:** no.
 - **Files:** `removeFailedVersion`, `removeUnlinkedVersion` (`internal/driver/olh.go`), `linkVersion`
@@ -2230,8 +2221,7 @@ mixes gateways, so it goes before other new work.
 - **s3-tests (PP-19):** none: the race needs a write between a head and its link.
 - **Exclusions and registry:** `docs/differences.md`, "rgw-go removes the instance a failed versioned
   write made", and the abort entry's sentence on a completion whose op it ended.
-- **Depends on:** WP-44 merged; before or after WP-45, whose undo follows the same rule. **PR:** one.
-  **Brief:** about 25 lines.
+- WP-45's undo follows the same rule. **PR:** one. **Brief:** about 25 lines.
 
 ### Task WP-47: an abort that cannot tell what a write names keeps the upload
 
@@ -2280,8 +2270,7 @@ Found on 2026-12-22 by WP-44's review.
 - **s3-tests (PP-19):** none: no S3 request holds a write between its prepare and its head.
 - **Exclusions and registry:** `docs/differences.md`, "AbortMultipartUpload leaves a completed
   upload's parts alone".
-- **Depends on:** WP-59's first pull request, which splits `readKeyVersions`. WP-44 is merged. **Not beside:** F78, V26,
-  WP-34, WP-43 and WP-60, or another task that changes `mp_abort.go` or `mp_cleanup.go`. **PR:** one. **Brief:** about 15 lines.
+- WP-59's first pull request splits `readKeyVersions`. **PR:** one. **Brief:** about 15 lines.
 
 ### Task WP-48: no version left unlinked holds the parts of an acknowledged one
 
@@ -2349,8 +2338,7 @@ Found on 2026-12-23 by WP-46's review, on the emulator at both releases, on main
 - **Exclusions and registry:** `docs/differences.md`, "rgw-go removes the instance a failed versioned
   write made"; the registry's "radosgw-admin bucket check unlinked --fix can remove a completed
   multipart object's data".
-- **Depends on:** WP-59's first pull request, which changes the same functions. WP-45 and WP-46 are merged. **Not beside:**
-  WP-49 and WP-50. **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task WP-49: a PutObject's and a CopyObject's condition holds in its link
 
@@ -2382,9 +2370,7 @@ Proposed by WP-46, 2026-12-23.
   between a check and a link.
 - **Exclusions and registry:** `docs/differences.md`, "A conditional write to a versioned bucket
   commits only if its condition held when it linked".
-- **Depends on:** WP-59's first pull request, which changes `put_versioned.go`. WP-46, V42 and C20 are merged. **Not
-  beside:** WP-48 and WP-50, or C21, whose V58 changes `setOLH` too.
-  **PR:** one. **Brief:** about 15 lines.
+- **PR:** one. **Brief:** about 15 lines.
 
 ### Task WP-50: a retry finishes a refused completion's stopped removal
 
@@ -2417,7 +2403,7 @@ the version, where WP-48's is gone. If WP-48's design ends up marking the record
 - **s3-tests (PP-19):** none: no S3 request stops a gateway.
 - **Exclusions and registry:** `docs/differences.md`, "rgw-go removes the instance a failed versioned
   write made".
-- **Depends on:** WP-48's design. WP-45 and WP-46 are merged. **Not beside:** WP-48 and WP-49. **PR:** one. **Brief:** about 15 lines.
+- It follows WP-48's design. **PR:** one. **Brief:** about 15 lines.
 
 ### Task WP-52: a CRC32 or CRC32C upload's completion accepts the composite of its parts too
 
@@ -2512,7 +2498,7 @@ Proposed by WP-14, and added to phase 2 by the owner on 2026-12-23. WP-51 is num
   S3's; and "CompleteMultipartUpload combines the parts it completes and compares the whole
   supplied checksum", which says what a value is compared with. The registry entry's **rgw-go**
   line becomes "differs". Announce the difference to the rgw-rs session.
-- **Depends on:** WP-14. **PR:** one. **Brief:** about 30 lines.
+- **PR:** one. **Brief:** about 30 lines.
 
 ### Task WP-53: a part refused under a prefix it had before can be sent again
 
@@ -2569,8 +2555,8 @@ whole of it is implemented on both releases.
   [ceph/s3-tests#763](https://github.com/ceph/s3-tests/pull/763), needs a gateway with short GC timers.
 - **Exclusions and registry:** `docs/differences.md`: a part sent again after such a completion is
   stored where radosgw answers 409. The registry entry's **rgw-go** line becomes "differs".
-- **Depends on:** nothing left. **Not beside:** WP-58, which changes `putPart` too. WP-42 is merged, whose cleanup frees the prefixes this task no longer reuses and whose
-  cluster specs it extends. **PR:** one. **Brief:** about 15 lines.
+- WP-42's cleanup frees the prefixes this task no longer reuses, and this task extends its cluster specs. **PR:** one.
+  **Brief:** about 15 lines.
 
 ### Task WP-54: a completed object names every part it was completed with
 
@@ -2736,8 +2722,7 @@ Numbered on 2026-12-23 from WP-42's review. WP-51 is numbered on another branch.
   after a gap under its own prefix; and an object whose manifest misnames a part is read, copied and
   deleted whole, `?layout` showing the corrected names. rgw-rs gets both. The registry entry's
   **rgw-go** line becomes "differs", and it gains what the cluster showed.
-- **Depends on:** WP-42 merged, which changes the same matching of parts. Before other new work.
-  **PR:** one. **Brief:** about 35 lines.
+- **PR:** one. **Brief:** about 35 lines.
 
 ### Task WP-55: a checksum trailer whose line ends in LF CRLF, as minio-go sends it, is read
 
@@ -2847,8 +2832,8 @@ Numbered on 2026-12-23 from WP-52's run of minio-go.
 - **Exclusions and registry:** `docs/differences.md`, "aws-chunked trailer sections are read line by
   line", gains the case; the registry entry's **rgw-go** line becomes "differs". Announce the
   difference to the rgw-rs session.
-- **Depends on:** nothing. minio-go's streamed uploads complete on Tentacle since WP-52; with this
-  task those that send trailers do too. **PR:** one. **Brief:** about 25 lines.
+- minio-go's streamed uploads complete on Tentacle since WP-52; with this task those that send
+  trailers do too. **PR:** one. **Brief:** about 25 lines.
 
 ### Task WP-57: a completion yields to a radosgw's completion of the same upload
 
@@ -2895,9 +2880,8 @@ Found by T-12's upload specs on real clusters on 2026-12-24, and numbered here (
 - **s3-tests (PP-19):** none: the race needs a gateway stopped halfway.
 - **Exclusions and registry:** `docs/differences.md` drops the gap it names under "CompleteMultipartUpload
   renews its lock before the head write".
-- **Depends on:** WP-42 merged, which changes the same specs. V48 waits for it: it frees a losing
-  completion's parts unless this check knows the head. T-12's group of the upload specs waits for it too,
-  so it goes before other new work. **PR:** one. **Brief:** about 40 lines.
+- V48 frees a losing completion's parts unless this check knows the head. **PR:** one. **Brief:** about
+  40 lines.
 
 ### Task WP-59: two completions of one upload leave no two versions over its parts
 
@@ -2980,9 +2964,8 @@ Found by WP-57's review on 2026-12-24, and numbered here before WP-57 merges (PP
 - **Exclusions and registry:** `docs/differences.md` drops the versioned case under
   "CompleteMultipartUpload renews its lock before the head write" for the limits above, and the registry
   entry's rgw-go line follows.
-- **Depends on:** WP-57 and WP-54, whose code it changes. It loses acknowledged data, so it goes before
-  other new work, right after WP-54. WP-48 is near it: it deals with a version left unlinked and a
-  radosgw's retry. **PR:** one.
+- It loses acknowledged data. WP-48 is near it: it deals with a version left unlinked and a radosgw's
+  retry. **PR:** one.
 
 ### Task WP-56: ListMultipartUploads names who began an upload
 
@@ -3022,7 +3005,7 @@ Numbered on 2026-12-24 from the specs T-12 moved to a real cluster.
   under each of the two settings, listed by both users. It carries `object_ownership`, so it runs
   once BC-28f lifts that marker, and waits for its turn at the pin.
 - **Exclusions and registry:** none. Both documents say already that rgw-go names the initiator.
-- **Depends on:** nothing. **PR:** one.
+- **PR:** one.
 
 ### Task WP-58: a system user's write is not held to a quota
 
@@ -3045,7 +3028,8 @@ Found by BC-32's review on 2026-12-24, on main, and numbered here (PP-12). Mecha
   [rgw_op.cc:4676](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4676)),
   as well as its first. rgw-go checks twice too. The op's check, before the body, has the exemption; the
   store's, after it, has none, since nothing tells the store who writes. So a system user's PutObject into
-  a bucket whose quota is full is read whole and then refused with QuotaExceeded.
+  a bucket whose quota is full is read whole and then refused with QuotaExceeded. Its POST object and its
+  part into such a bucket are refused too.
 - **The callers of `CheckQuota`,** read on 2026-12-24:
   - `putStream` (`internal/driver/put.go`), for a client's body: PutObject and the POST object. No
     exemption, so the one in `PostObject.Execute` has no effect on a full quota until this lands.
@@ -3066,7 +3050,7 @@ Found by BC-32's review on 2026-12-24, on main, and numbered here (PP-12). Mecha
   exemption left out of each store check, given to every request, and given to an admin.
 - **s3-tests (PP-19):** none, unless the harness's conf names a system user by then.
 - **Exclusions and registry:** none; rgw-go then answers as radosgw does.
-- **Depends on:** nothing. **Not beside:** WP-53 and F79, which change the same files. **PR:** one. **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task WP-60: an upload whose completed null version got a new write tag can still be ended
 
@@ -3138,9 +3122,8 @@ need no race. Main has it.
 - **Exclusions and registry:** `docs/differences.md`, "AbortMultipartUpload leaves a completed upload's parts alone", "A
   CompleteMultipartUpload records itself on the meta object before its head write", and the passages that say a new tag
   leaves an upload with neither a retry nor an abort. #80896's rgw-go line follows.
-- **Depends on:** WP-59, which changes `replayRecorded` and who may withdraw a completion's data. WP-59 judges versions
-  with an id, and leaves the null version's tag test as it is. Not beside WP-47 or WP-50, which change the same abort and
-  replay: either order. WP-48 deals with a version left unlinked, which this one is not. V77 waits for it. **PR:** one.
+- WP-59 changes `replayRecorded` and who may withdraw a completion's data. It judges versions with an id, and leaves the
+  null version's tag test as it is. WP-48 deals with a version left unlinked, which this one is not. **PR:** one.
   **Brief:** about 25 lines.
 
 ### Task WP-61: a copy of an object a radosgw appends to gets data of its own, and is a normal object
@@ -3218,8 +3201,7 @@ pull requests: the appendable objects, whose data is at stake, then what else a 
   gains entries for the append under a shared prefix, with [#81312](https://tracker.ceph.com/issues/81312);
   the append onto a whole object's manifest, with [#83163](https://tracker.ceph.com/issues/83163); and the
   copy of a restored object, with [#83199](https://tracker.ceph.com/issues/83199).
-- **Depends on:** nothing. **Not beside:** V51, whose second pull request changes the same function, WP-49,
-  and F90, which changes the transition. **PR:** two. **Brief:** about 30 lines.
+- **PR:** two. **Brief:** about 30 lines.
 
 ### Task WP-62: a read by partNumber finds its part and says where it lies
 
@@ -3281,8 +3263,7 @@ pull requests: the part reads, then the conditions.
 - **Exclusions and registry:** `docs/differences.md` gains an entry for Squid and Tentacle with what a
   client meets. The registry's "radosgw's GET compares If-Match and If-None-Match as prefixes and takes `*`
   literally": its rgw-go line for the `*`; entries for the other three.
-- **Depends on:** nothing. **Not beside:** V39 and V52, which change how a read finds its head. **PR:**
-  two. **Brief:** about 30 lines.
+- **PR:** two. **Brief:** about 30 lines.
 
 ### Task WP-63: a part's upload takes no versionId for its key
 
@@ -3385,8 +3366,7 @@ Found on 2026-12-25 by the work on S39, and numbered here (PP-12). The rest of a
   gateway reads it or frees it, whichever of them completed or aborted the upload. The index entries rgw-go
   left keep a bucket until an admin's bucket removal with purge-objects. As written, this task changes
   neither.
-- **Depends on:** S39. **Not beside:** WP-53 and WP-58, which change how a part is written. **PR:** one.
-  **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task WP-64: a copy honours If-Match and If-None-Match on its destination
 
@@ -3459,57 +3439,6 @@ Added on 2026-12-26 by the owner, who chose AWS's semantics over Ceph's where th
   differences from main. The registry gains an entry for the headers that no release reads, with
   [#79570](https://tracker.ceph.com/issues/79570), and one for the 200 to a copy whose data was dropped.
 - **PR:** one. **Brief:** about 30 lines.
-
-## Order
-
-Everything starts after the index's deferred benchmark run and the shared tasks it names.
-
-| Wave | Tasks, in parallel | Waits for |
-|---|---|---|
-| 1 | WP-1, WP-3, WP-4, WP-10 (a), WP-16, WP-18 (a), WP-20 | nothing |
-| 2 | WP-2, WP-10 (b), WP-17, WP-18 (b) | WP-1; WP-4 and WP-10 (a); WP-16; WP-18 (a) |
-| 3 | WP-5, WP-19, WP-21, WP-20b | WP-2; WP-17 and WP-18; WP-20, S2 and V6; WP-20 |
-| 4 | WP-6, WP-8 | WP-3 and WP-5; WP-5 and WP-10 (b) |
-| 5 | WP-7, WP-9, WP-11 | WP-6, V11 and V14a; WP-8; WP-8 and WP-10 (b) |
-| 6 | WP-12, then WP-13 | WP-9; WP-12, WP-7 and V14a |
-| 7 | WP-25, WP-26 | WP-13 |
-| any time, first | WP-27 | nothing |
-| any time | WP-28 | nothing |
-| after WP-26 | WP-29 | WP-26 |
-| any time | WP-30 | nothing |
-| after S12 | WP-31 | S12 |
-| after WP-29 | WP-32 | WP-29 |
-| any time | WP-33, WP-35, WP-36, WP-37, WP-38 | nothing |
-| after WP-33 | WP-34 | WP-33 and WP-42 |
-| cluster, one at a time | WP-24, WP-15, WP-14 | WP-19 and WP-21; WP-8 to WP-11 and WP-13; WP-6 to WP-13, WP-22, T-1, and BC-34 or the POST line deselected |
-| late | WP-39 | WP-37 and WP-38 merged |
-| with S19 | WP-40 | WP-31 merged |
-| late | WP-41 | WP-36 merged |
-| late | WP-42, WP-43, WP-44 | WP-33 merged |
-| next, before other new work | WP-45, WP-46 | WP-44 merged |
-| next, before other new work | WP-54 | WP-42 merged |
-| any time | WP-56 | nothing |
-| late | WP-47 with V36 | WP-59's first pull request; not beside F78, V26, WP-34, WP-43 and WP-60 |
-| next, after WP-59's first pull request | WP-48 | WP-59's first pull request |
-| after WP-14 (a) | WP-52 | WP-14 merged |
-| after WP-42 | WP-53 | WP-42 merged |
-| late | WP-49, WP-50 | WP-59's first pull request, one after the other; WP-50 after WP-48's design |
-| any time | WP-55 | nothing |
-| next, before other new work | WP-57 | WP-42 merged |
-| any time | WP-58 with F73 | nothing |
-| after WP-54, before other new work | WP-59 | WP-54 and WP-57 merged |
-| after WP-59 | WP-60, not beside WP-47 or WP-50 | WP-59 merged, which changes the same replay. rgw-go loses nothing by it, so it goes ahead of nothing but V77 |
-| after S39, before other new work | WP-63 | S39 merged; not beside WP-53 or WP-58 |
-
-- Wave 1 is wider than the subagent budget allows at once; the controller starts WP-10 (a),
-  WP-1 and WP-16, which unblock the most.
-- The cluster tasks run one at a time across the whole plan, and WP-14 (a) lands with the other
-  units' recordings through the controller.
-- Cross-unit order this unit imposes:
-  - BC-26 lands after WP-6 and WP-7 on the files they share, and after WP-13 for its PR (b);
-  - V13a and V13b follow WP-16 and WP-17;
-  - C11 follows WP-11;
-  - L5a follows WP-5 on `internal/op/multipart.go`.
 
 ## Defects
 
