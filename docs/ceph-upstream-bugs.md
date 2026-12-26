@@ -41589,9 +41589,10 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw holds a request's versionId to no rule, though its head names rely on version ids without an underscore
 
-- **Kind:** defect, possibly security-relevant. Unreproduced on radosgw:
-  derived from the source, and seen on rgw-go over its RADOS emulator while
-  it mirrored it.
+- **Kind:** defect, possibly security-relevant (authorization). Reproduced on
+  running radosgw v19.2.7 and v20.2.4 on 2026-12-26: a user whom the bucket's
+  policy allows on one key alone, and who knows the id of a version of another
+  key, reads that version, removes its tags and deletes it.
 - **Evidence:** paths are under `src/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - `rgw_obj_key::get_oid` names a version's head `_:<instance>_<name>`:
@@ -41610,11 +41611,42 @@ Every new entry adds its row to this table, in document order.
     and a search of `rgw_rest_s3.cc`, `rgw_rest.cc`, `rgw_op.cc` and
     `rgw_common.cc` for `"versionId"` at both tags finds no check of what
     it holds.
+  - So version `V` of the key `y_k` and version `V_y` of the key `k` have one
+    head name, `_:V_y_k`.
+  - Run on radosgw v19.2.7 and v20.2.4, with the same answers. Alice puts
+    `y_k`, tagged, in her bucket with versioning enabled, and is answered the
+    version id `V`. The bucket's policy allows bob `s3:*` on `bkt/k` and
+    nothing else, and there is no key `k`. Then, in this order:
+
+    | Request | Answer |
+    |---|---|
+    | bob, `GET y_k?versionId=V` | 403 |
+    | bob, `GET k?versionId=V_y` | 200, with `y_k`'s body |
+    | bob, `DELETE k?tagging&versionId=V_y` | 204, and `y_k`'s version `V` has no tags left |
+    | bob, `PUT k?versionId=V_y` | 200, and `y_k`'s version `V` is unchanged |
+    | bob, `DELETE k?versionId=V_y` | 204, and `GET y_k?versionId=V` by alice is then 404 |
+
+    With the bucket's versioning suspended after alice's write the answers are
+    the same, but that the PUT writes over the head: alice's
+    `GET y_k?versionId=V` is 403 after it.
+  - What bounds it: `V` is random, so bob has to have learned it, and the name
+    of the other key has to end in `_` and the name of a key he is allowed on.
   - So the rule the head name's encoding relies on holds for the instances
     the gateway generates, and nothing holds an instance a request names
     to it. The upload id's form of the same sink is
     "[radosgw lets an upload id address another key's multipart upload](#radosgw-lets-an-upload-id-address-another-keys-multipart-upload)".
-- **Releases:** v19.2.7 and v20.2.4.
+- **Releases:** v19.2.7 and v20.2.4. Ceph's main still has it for the read,
+  the tags and the delete, as read at c163de7e6c1 and not run: a request's
+  `versionId` becomes the object's instance as sent
+  ([rgw_rest_s3.cc:5928-5948](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_rest_s3.cc#L5928-L5948)), and the head's name is built as before
+  ([rgw_obj_types.h:238-254](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_obj_types.h#L238-L254)).
+  [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901), which that commit
+  merged on 2026-12-24, clears the instance in PutObject, CopyObject and
+  CompleteMultipartUpload alone
+  ([rgw_op.cc:4533](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L4533), [rgw_op.cc:5046](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L5046),
+  [rgw_op.cc:6547](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L6547), [rgw_op.cc:7753](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L7753) and
+  [rgw_op.cc:8046](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L8046)), so the PUT above is the one
+  request it changes.
 - **rgw-go:** does not reproduce it. `meta.ObjKey.OID` builds the same name
   (`internal/meta/objkey.go`) and the instances it makes hold no `_`
   (`noUnderscoreAlnum`, `internal/meta/olh.go`), and a request's `versionId`
@@ -41633,8 +41665,8 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of the RADOS formats, 2026-11-21,
   reading how a request's key becomes a head name; seen on rgw-go over
-  its emulator on both releases, and derived from the source for radosgw,
-  not reproduced.
+  its emulator on both releases. Reproduced on radosgw on 2026-12-26, in the
+  review of a change to rgw-go's policy checks on an object's tags.
 
 ## radosgw registers a part numbered below 1, which no completion or abort lists
 
