@@ -41,7 +41,7 @@ The set's files:
 | `B-bucket-config.md` | CORS, website, encryption configuration, ownership controls, public access block, policy status, POST object | BC-2 to BC-35 |
 | `WP-write-path.md` | checksums, compression and placement on writes, `?layout`, admin otp | WP-1 to WP-21, WP-24 to WP-50, WP-52 to WP-64 |
 | `T-gate-tooling.md` | the s3-tests selection in Go, the include list, the harness, the removal of the in-memory stand-ins, the phase 2 gate | T-tasks, with WP-22 and WP-23 |
-| `F-floor-19.2.7.md` | the floor bump to Squid v19.2.7: phase 1 maintenance that lands before phase 2, and F21 to F38, phase 1 maintenance numbered from the sweeps of 2026-11-21 and 2026-11-28 and the fuzz runs of 2026-11-28 and 2026-11-29, and F39 to F94, numbered since | F1-F59, F61-F94 |
+| `F-floor-19.2.7.md` | the floor bump to Squid v19.2.7: phase 1 maintenance that lands before phase 2, and F21 to F38, phase 1 maintenance numbered from the sweeps of 2026-11-21 and 2026-11-28 and the fuzz runs of 2026-11-28 and 2026-11-29, and F39 to F94 and F96, numbered since | F1-F59, F61-F94, F96 |
 | `CL-citation-links.md` | Ceph citations as clickable links, in the docs and in Go comments | CL1-CL6 |
 | `SM-service-map.md` | rgw-go's registration in the manager's service map: the go-ceph binding, the harness's radosgw readers, the gateway's metadata and status | SM1-SM6 |
 
@@ -2685,10 +2685,11 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
    - F85 to F89, C29 and WP-62 wait for nothing, and S42 for S24. They go ahead of nothing.
    - F91, numbered on 2026-12-25 from WP-59's work, waits for nothing, not beside F79. Until it lands a write that read its bucket before a reshard, in a zone that logs data, waits 450 s and is answered 500.
    - S43 and S44 no longer wait for the owner. Each decides whom a bucket's policy lets in: until S43 lands a grant to an account lets in all its users, and until S44 lands a policy on Squid can let in everyone but those it names.
-   - F92, numbered on 2026-12-25 from F78's work, F93, F94, WP-64 and T-15, numbered on 2026-12-26: what they wait for is on the board alone.
+   - F92, numbered on 2026-12-25 from F78's work, F93, F94, F96, WP-64 and T-15, numbered on 2026-12-26: what they wait for is on the board alone.
      - F92: until it lands, two deletes of one empty bucket can both answer 409 and leave it, and a third delete, or an admin purge beside one delete, can leave a name that no CreateBucket takes until an administrator removes it.
      - F93: until it lands, creations of buckets that overlap can take an owner over the limit an administrator set.
      - F94: until it lands, a client that asks ListBuckets for a page gets every bucket.
+     - F96: until it lands, an object that someone stored by hand under a locator in a metadata pool can make a listing of users or buckets leave some out or never end.
      - WP-64: until it lands, a copy that a client sends with a condition on its destination replaces the object whatever the condition says, and is answered 200.
      - T-15: until it lands, a fix Ceph has merged with an S3 test since 2026-10-12 can be missing from rgw-go without a test that shows it.
    - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix. It is done: it fixed a part checksum kept at the version it was read at, and recorded a sync policy's user, kept the same way, in `docs/differences.md`.

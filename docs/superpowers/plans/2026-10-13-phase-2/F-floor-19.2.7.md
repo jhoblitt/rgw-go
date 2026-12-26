@@ -5021,6 +5021,83 @@ S3 ListBuckets reads neither max-buckets nor continuation-token").
   main. The registry entry's rgw-go line, which leaves the question open, gets the answer.
 - **PR:** one. **Brief:** about 25 lines.
 
+### Task F96: a metadata listing gets past objects stored under a locator
+
+Found on 2026-12-26 by the review of [#970](https://github.com/jhoblitt/rgw-go/pull/970), run on both releases, and
+numbered here (PP-12).
+
+- **Layer:** radosclient and driver. **Cluster:** yes, both releases.
+- **Files:** `ListPage` (`internal/radosclient/listpage.go`), the list token and `ListAfter`
+  (`internal/radosclient/listtoken.go`), the contract of `ListObjectsFrom` (`internal/radosclient/cluster.go`), their
+  specs; `docs/differences.md`, "Admin listing markers are rgw-go's own".
+- **Security boundary:** yes: the token comes back from a client. Adversarial review applies (PP-14).
+- **Why.** A page's token holds the name of its last object. The next page starts at the hash of that name, and skips
+  whatever sorts at or before it (`internal/radosclient/listpage.go:46`). RADOS places an object that has a locator by
+  the locator's hash
+  ([OSDMap.cc:2685-2695](https://github.com/ceph/ceph/blob/v19.2.7/src/osd/OSDMap.cc#L2685-L2695),
+  [OSDMap.cc:2711-2721](https://github.com/ceph/ceph/blob/v20.2.4/src/osd/OSDMap.cc#L2711-L2721)),
+  and orders it by the locator before the name
+  ([hobject.cc:335-370](https://github.com/ceph/ceph/blob/v19.2.7/src/common/hobject.cc#L335-L370),
+  [hobject.cc:331-366](https://github.com/ceph/ceph/blob/v20.2.4/src/common/hobject.cc#L331-L366)).
+  So after such an object the listing resumes at an unrelated place: behind it, and pages repeat, or ahead of it, and
+  keys are skipped. The contract of `ListObjectsFrom` says that a token fits only objects without a locator, and
+  nothing holds a namespace to that.
+- **What was seen,** with objects put under a locator in `users.uid` of a throwaway site:
+
+  | Objects | Squid | Tentacle |
+  |---|---|---|
+  | 30 users, a locator each, 3 a page | the same pages for ever: stopped after 200, with 11 of the 30 | ended after 4 of the 30 |
+  | 30 ordinary users and one under a locator, 3 a page | ended after 27 of the 31 | ended after 30 of the 31 |
+  | 8 ordinary users and 60 objects under locators that are no user, 7 a page | no answer in 5 s | no answer in 5 s |
+
+  The same objects in one page of 1,000 are all listed. In the last row `Store.List` itself does not end, as it goes
+  on until its page is full: one `GET /admin/user?list` runs until its client leaves. Which keys are missed
+  depends on the hashes and on the placement groups.
+- **What radosgw does,** by reading: its marker is a librados cursor, which holds the hash, the locator and the name, so
+  it resumes in the right place. It lists the names of such objects like any other
+  ([rgw_tools.cc:354-394](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_tools.cc#L354-L394),
+  [rgw_tools.cc:370-410](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_tools.cc#L370-L410)).
+- **Who meets it:** nobody through a gateway. Neither radosgw nor rgw-go writes an object under a locator in a metadata
+  pool, so it takes a write by hand from someone with access to the pool. One such object is enough.
+- **What it costs then:**
+  - An administrator's list of users, buckets or metadata leaves some out, or never ends.
+  - The walks of a whole section, in pages of 1,000, can miss a key too. They look for another holder of an access key,
+    for another bucket or instance with the same id, and list every bucket for the admin API. A missed key lets two
+    users hold one access key, or two buckets one id.
+- **Not made worse by #970.** Of its four loops only the user list reads such a listing. The code before it gave the
+  same answers to the same objects, and did not end where the new one does not: the endless loop is in `Store.List`,
+  below the guard against an empty page. The other three read an owner's bucket list, which is the omap of one object.
+- **Decision:** the token holds the last object's locator beside its name, and the page resumes by the hash and in the
+  order RADOS uses. Refusing a namespace that holds such an object would let one stray object stop every listing.
+- **Behaviour:**
+  1. A listing by pages of any size ends, and gives each object's key once, whatever locators the objects have.
+     Objects made or removed between two pages move no other object out of the listing or into it twice.
+  2. A page that leaves no object behind it says so, also where the last object has a locator.
+  3. The token of an object without a locator stays as it is today, byte for byte, and one given out before the change
+     still resumes.
+  4. A token that rgw-go cannot read, one with a damaged locator too, is refused as today. Name and locator may hold any
+     byte, and no pair of them reads as another pair.
+  5. A name stored both with a locator and without is two objects, and is listed twice, as radosgw lists it. A read of a
+     key goes to the object without a locator, as today.
+  6. A listing without locators sends the operations it sends today.
+- **Seams:** none new. `ListObjectsFrom` hands on the locator already.
+- **Specs.**
+  - Without a cluster, over the listing source of `listpage_test.go`: locators that hash before and after the name, two
+    objects with one locator, a locator equal to a name, the token's object gone, and the token's round trip with every
+    kind of byte.
+  - On a cluster of each release, for the sections user, bucket and bucket.instance, by pages of 1, 3, 7 and 1,000, each
+    under a bound on its time and on its pages: the three rows above, objects of one hash, and each listing compared
+    with the same one in a single page.
+  - An access key held only by a user behind an object with a locator, with the walk in small pages: a second user is
+    refused it.
+  - The operations of a listing without locators, counted.
+
+  Deliberate breaks: the hash taken from the name; the locator left out of the comparison; the locator compared after
+  the name; the locator left out of the token.
+- **s3-tests (PP-19):** none: no S3 request lists a metadata section.
+- **Exclusions and registry:** the entry in `docs/differences.md` says what the token holds. The registry gains nothing.
+- **PR:** one. **Brief:** about 15 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -5113,6 +5190,7 @@ F91 was numbered on 2026-12-25 from WP-59's work, and gets adversarial review.
 F92 was numbered the same day from F78's work, and gets adversarial review.
 F93 was numbered on 2026-12-26 from the review of #967, and F94 was added the same day by the owner. Both get
 adversarial review.
+F96 was numbered the same day from the review of #970, and gets adversarial review.
 F75 was widened the same day from T-12's group 15.
 
 ## Defects
