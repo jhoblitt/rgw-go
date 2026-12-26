@@ -3440,6 +3440,115 @@ Added on 2026-12-26 by the owner, who chose AWS's semantics over Ceph's where th
   [#79570](https://tracker.ceph.com/issues/79570), and one for the 200 to a copy whose data was dropped.
 - **PR:** one. **Brief:** about 30 lines.
 
+### Task WP-66: an upload whose last part is empty completes in a compressed storage class and keeps its part count
+
+Found on 2026-12-26 during WP-62, in rgw-go and in radosgw alike.
+
+- **Layer:** meta, driver, op and s3. **Cluster:** yes, both releases.
+- **Files:** `mergeCompression` (`internal/driver/mp_complete.go`), `PartsCount` and `PartBounds`
+  (`internal/meta/manifest_read.go`), `redirectToPart` (`internal/op/getobject.go`), `listParts`
+  (`internal/op/objectread.go`), their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the request path. Adversarial review applies (PP-14).
+- **Why:** a client that streams data of unknown length may end its upload with a part of no bytes, and S3's
+  documents set no minimum for the last part. In a compressed storage class the completion is refused, so the
+  client loses the upload. In any other the object completes and forgets the part.
+- **What was run** on 2026-12-26 on v19.2.7 and v20.2.4: parts of 6 MiB, the last one empty, uploaded through
+  rgw-go and through radosgw, each object read through both. Both gateways gave the same answers whoever wrote
+  the object, but for the 206 and `Content-Range` that WP-62 adds to rgw-go's reads of a part.
+
+  | | one part and an empty one | two parts and an empty one | an empty part alone |
+  |---|---|---|---|
+  | ListParts before completion | parts 1 and 2, sizes 6291456 and 0 | parts 1 to 3, the last of size 0 | part 1, size 0 |
+  | completion, not compressed | 200, ETag `...-2` | 200, ETag `...-3` | 200, ETag `...-1` |
+  | the object's size | 6291456 | 12582912 | 0 |
+  | `x-amz-mp-parts-count` | 1 | 2 | 1; none on v19.2.7 |
+  | GET of the empty part's number | 400 InvalidPart | 400 InvalidPart | 200, no bytes |
+  | ObjectParts (v20.2.4 alone has it) | total 1, part 1 | total 2, parts 1 and 2 | total 1, no part listed |
+  | completion, zlib | 400 InvalidPart | 400 InvalidPart | 200, not compressed |
+
+  v19.2.7 sends the count with `partNumber` alone. The stored manifest does keep the empty part, as a last rule
+  with its number and a `part_size` of 0 that starts at the object's size. The refused upload completes neither
+  through the other gateway nor when the completion leaves the empty part out, 400 InvalidPart each time. An
+  abort succeeds. An empty part that is not the last is 400 EntityTooSmall, compressed or not, which is S3's
+  answer to a small part and stays.
+- **radosgw's source:**
+  - The compressor sees no byte of an empty part, so it never marks it compressed
+    ([rgw_compression.cc:49-85](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_compression.cc#L49-L85),
+    [rgw_compression.cc:49-85](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_compression.cc#L49-L85)),
+    and the part gets no compression attribute
+    ([rgw_op.cc:4452-4466](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4452-L4466),
+    [rgw_op.cc:4684-4698](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4684-L4698)).
+    Its record then says `none`
+    ([rgw_compression_types.h:48](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_compression_types.h#L48),
+    [rgw_compression_types.h:48](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_compression_types.h#L48)).
+    The completion refuses a part whose type is not that of the parts before it
+    ([rgw_sal_rados.cc:3535-3547](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3535-L3547),
+    [rgw_sal_rados.cc:4379-4391](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4379-L4391)),
+    and one that names fewer parts than were uploaded
+    ([rgw_sal_rados.cc:3474-3480](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3474-L3480),
+    [rgw_sal_rados.cc:4318-4324](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4318-L4324)).
+  - The count is the part id at the object's end, less one
+    ([rgw_rados.cc:6961-6965](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6961-L6965),
+    [rgw_rados.cc:7611-7615](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7611-L7615);
+    for every read at v20.2.4,
+    [rgw_rados.cc:7709-7716](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7709-L7716)).
+    The end is one past the last part, but where the last rule is an empty part's it is that part itself
+    ([rgw_obj_manifest.cc:130-147](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_manifest.cc#L130-L147),
+    [rgw_obj_manifest.cc:130-147](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_obj_manifest.cc#L130-L147)).
+  - The search for a part stops at the object's end, before it comes to the empty part
+    ([rgw_obj_manifest.cc:200-219](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.cc#L200-L219),
+    [rgw_obj_manifest.cc:200-219](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.cc#L200-L219)).
+    GetObjectAttributes lists the parts by the same walk
+    ([rgw_sal_rados.cc:2853-2893](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L2853-L2893)).
+  - v20.2.4 also puts the count behind a composite checksum
+    ([rgw_rest_s3.cc:564-567](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L564-L567)).
+- **What AWS documents:**
+  - "Part size | 5 MiB to 5 GiB. There is no minimum size limit on the last part of your multipart upload."
+    ([S3 User Guide, multipart upload limits](https://github.com/awsdocs/amazon-s3-userguide/blob/f71b60ebae39abc1e27e173e61499c1e4cdab0d4/doc_source/qfacts.md))
+  - "Each part must be at least 5 MB in size, except the last part." (CompleteMultipartUpload,
+    [botocore's S3 model](https://github.com/boto/botocore/blob/d849a58826e8ee57c4e688d55bce44e2099e7b4c/botocore/data/s3/2006-03-01/service-2.json))
+  - `PartsCount` is "The count of parts this object has.", and `TotalPartsCount` "The total number of parts."
+    (the same model)
+  - Nothing read says that a last part may have no bytes at all, or what a read of one answers, and none of
+    the exchanges recorded in
+    [AWS's own evaluation suite](https://github.com/aws/aws-emulator-evaluation-suite/blob/f50b34c641b6bf6672ece25e44e6ac269475d276/README.md)
+    has such a part. The nearest it records is a HEAD with `partNumber=1` of an empty object: 200 without
+    `Content-Range`, and 416 for `partNumber=2`
+    ([steps 24 and 25](https://github.com/aws/aws-emulator-evaluation-suite/blob/f50b34c641b6bf6672ece25e44e6ac269475d276/wire/s3/batch-keys-tagging-digests-and-part-reads.json)).
+- **Decision:** the owner's, as no merged Ceph fix settles it. ceph/ceph#72508, open, fixes the compression
+  type when an upload begins and leaves the completion's check as it is, so an empty part is still refused.
+  Proposed: both halves, on both releases, since a client loses an upload that S3's documents allow, and since
+  a count one below the ETag's own `-N` misleads a client that checks one against the other. The first half
+  alone is the smaller choice.
+- **Behaviour, as proposed:**
+  1. A completion judges the compression of the parts that have bytes. An empty part neither sets it nor breaks
+     it, and what is stored is what the same parts without it would give, but for the ETag and the last rule.
+     Two parts with bytes whose compression differs are refused as today.
+  2. Where the manifest's last rule is an empty part's after other parts, the count is that part's number, in
+     `x-amz-mp-parts-count`, in ObjectParts and behind a composite checksum, whichever gateway wrote the
+     object.
+  3. GET and HEAD of that part's number answer 200, no bytes, no `Content-Range`, the object's ETag and the
+     count. Its head is not looked for: a completion through rgw-go queues it for the garbage collector. A
+     number past it is 400 InvalidPart, as today.
+  4. GetObjectAttributes lists it last, with size 0 and no checksum, and pages to it.
+  5. The object's bytes, ETag and stored form for an upload that completes today do not change, and no read
+     costs a request more.
+- **Not in it:** numbers with gaps, whose count stays radosgw's (#82424).
+- **Specs,** on a cluster of each release, written and read through rgw-go and radosgw, plain and compressed,
+  in the default class and another: the three shapes of the table; an empty last part made by UploadPartCopy;
+  parts whose compression differs, with and without an empty last part; an object of the compressed shape read
+  whole, by range, by part and copied, through radosgw too; a composite checksum; ObjectParts one part a page.
+
+  Deliberate breaks: every part of type `none` let through; the empty part's type taken for the object's; the
+  count raised for an upload of one part; the head of the empty part read.
+- **s3-tests (PP-19):** an upload with an empty last part, plain and in a compressed class of the test cluster:
+  the ETag's `-N`, the count, and a read of the last number, marked `fails_on_rgw`. The pin moves in the same
+  task.
+- **Exclusions and registry:** `docs/differences.md` gains one entry for both halves. The registry's entries
+  "radosgw refuses to complete a compressed upload whose last part is empty" and "radosgw forgets an empty last
+  part of a completed upload" take rgw-go's new answers.
+- **PR:** one. **Brief:** about 25 lines.
+
 ## Defects
 
 The report's §6 table, carried with class and status. Every entry is new and unreproduced,
