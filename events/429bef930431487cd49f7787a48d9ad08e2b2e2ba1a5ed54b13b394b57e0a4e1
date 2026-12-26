@@ -1,0 +1,1 @@
+{"v":5,"task":"WP-65","kind":"prioritized","actor":"phase2-controller","reason":"by the rule: data lost only after a failure, a radosgw that stops mid-completion","parent":"c84bbbf1fdabc5e93025ee9c64878db87cde4778","priority":50}
