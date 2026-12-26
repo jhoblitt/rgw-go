@@ -86,9 +86,6 @@ var CheckLibradosLine = checkLibradosLine
 // librados version's AES256KRB5 floor.
 var ExplainConnect = explainConnect
 
-// LibradosVersion reports the version of the librados the process runs.
-func LibradosVersion() string { return libradosVersion() }
-
 // CheckTcmalloc exposes the check that the process allocates through the
 // full tcmalloc.
 var CheckTcmalloc = checkTcmalloc

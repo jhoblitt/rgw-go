@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"maps"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -24,10 +21,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/cli"
 	"github.com/jhoblitt/rgw-go/internal/frontend"
 	"github.com/jhoblitt/rgw-go/internal/meta"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/radosclient/goceph"
-	"github.com/jhoblitt/rgw-go/internal/radosclient/radosclientfakes"
 )
 
 var (
@@ -185,15 +180,12 @@ var _ = Describe("the service map metadata", func() {
 var _ = Describe("the service map registration serve makes", func() {
 	var (
 		conf *cephconf.Options
-		zi   *opfakes.FakeZoneInfo
+		zi   *openedZone
 	)
 
 	BeforeEach(func() {
 		conf = cephconf.NewOptions(cephconf.MapGetter{"service_unique_id": "rgw-go-a"})
-		zi = new(opfakes.FakeZoneInfo)
-		zi.ZoneReturns(smZone)
-		zi.ZoneGroupReturns(smZoneGroup)
-		zi.RealmReturns(smRealm)
+		zi = &openedZone{zone: smZone, zoneGroup: smZoneGroup, realm: smRealm}
 	})
 
 	It("is the RADOS client's instance id in decimal, as radosgw's daemon name is", func() {
@@ -265,214 +257,53 @@ func (f recordingFrontend) Serve(ctx context.Context) error {
 	return f.Server.Serve(ctx)
 }
 
-var _ = Describe("serve's startup once the store is open", func() {
-	var (
-		st  *steps
-		fe  recordingFrontend
-		reg *radosclientfakes.FakeServiceRegistrar
-		md  map[string]string
-	)
+func newRecordingFrontend(st *steps) recordingFrontend {
+	GinkgoHelper()
+	srv, err := frontend.New(frontend.Spec{Endpoints: []string{"127.0.0.1:0"}}, http.NotFoundHandler())
+	Expect(err).NotTo(HaveOccurred())
+	return recordingFrontend{Server: srv, steps: st, serveEntered: make(chan struct{})}
+}
 
-	BeforeEach(func() {
-		st = &steps{}
-		srv, err := frontend.New(frontend.Spec{Endpoints: []string{"127.0.0.1:0"}}, http.NotFoundHandler())
-		Expect(err).NotTo(HaveOccurred())
-		fe = recordingFrontend{Server: srv, steps: st, serveEntered: make(chan struct{})}
-		reg = new(radosclientfakes.FakeServiceRegistrar)
-		md = cli.ServiceMetadata(cli.ServiceIdentity{Name: "client.rgw.rgw-go", Zone: smZone, ZoneGroup: smZoneGroup})
-	})
-
-	// start runs the startup over fe and reg until the frontend serves, and
-	// returns a stop that ends it and requires it to return nil.
-	start := func(ctx context.Context, m cli.ServiceMap) (stop func()) {
-		GinkgoHelper()
-		sctx, cancel := context.WithCancel(ctx)
-		done := make(chan error, 1)
-		go func() {
-			done <- cli.StartGateway(sctx, fe, func() error { st.add("drop privileges"); return nil },
-				func(ctx context.Context) error { <-ctx.Done(); return nil }, m)
-		}()
-		Eventually(st.get).WithTimeout(10 * time.Second).WithPolling(10 * time.Millisecond).Should(ContainElement("serve"))
-		stopped := false
-		stop = func() {
-			if stopped {
-				return
-			}
-			stopped = true
-			cancel()
-			Eventually(done).WithTimeout(frontend.DrainTimeout).WithPolling(10 * time.Millisecond).Should(Receive(Succeed()))
+// startGateway runs serve's startup over fe, registering as m says, until the
+// frontend serves, and returns a stop that ends it and requires it to return
+// nil.
+func startGateway(ctx context.Context, fe recordingFrontend, m cli.ServiceMap) (stop func()) {
+	GinkgoHelper()
+	sctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		done <- cli.StartGateway(sctx, fe, func() error { fe.steps.add("drop privileges"); return nil },
+			func(ctx context.Context) error { <-ctx.Done(); return nil }, m)
+	}()
+	Eventually(fe.steps.get).WithTimeout(10 * time.Second).WithPolling(10 * time.Millisecond).Should(ContainElement("serve"))
+	stopped := false
+	stop = func() {
+		if stopped {
+			return
 		}
-		DeferCleanup(stop)
-		return stop
+		stopped = true
+		cancel()
+		Eventually(done).WithTimeout(frontend.DrainTimeout).WithPolling(10 * time.Millisecond).Should(Receive(Succeed()))
 	}
+	DeferCleanup(stop)
+	return stop
+}
 
-	It("listens, drops privileges, registers, then serves, the frontend accepting before the registration", func(ctx SpecContext) {
-		var dialErr error
-		var servedDuringRegister bool
-		reg.ServiceRegisterCalls(func(string, string, map[string]string) error {
-			st.add("register")
-			conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", fe.Addrs()[0].String())
-			if dialErr = err; err == nil {
-				dialErr = conn.Close()
-			}
-			// A serve started before the registration enters within this
-			// wait; one started after it cannot.
-			select {
-			case <-fe.serveEntered:
-				servedDuringRegister = true
-			case <-time.After(500 * time.Millisecond):
-			}
-			return nil
-		})
-		start(ctx, cli.ServiceMap{Registrar: reg, Daemon: "4721", Metadata: md, Interval: func() (int64, error) { return 0, nil }})()
-		Expect(servedDuringRegister).To(BeFalse(), "the frontend served while the registration ran")
-		Expect(st.get()).To(Equal([]string{"listen", "drop privileges", "register", "serve"}))
-		Expect(dialErr).NotTo(HaveOccurred(), "a TCP dial to the frontend while the registration runs")
-	})
-
+var _ = Describe("serve's startup when it does not register", func() {
 	It("neither registers nor serves when it cannot drop its privileges", func(ctx SpecContext) {
 		refused := errors.New("setgroups: operation not permitted")
-		err := cli.StartGateway(ctx, fe, func() error { return refused },
+		st := &steps{}
+		err := cli.StartGateway(ctx, newRecordingFrontend(st), func() error { return refused },
 			func(context.Context) error { return errors.New("the store's workers ran") }, // ends a startup that goes on
-			cli.ServiceMap{Registrar: reg, Daemon: "4721", Metadata: md, Interval: func() (int64, error) { return 0, nil }})
+			cli.ServiceMap{Registrar: new(registrarCluster), Daemon: "4721", Interval: func() (int64, error) { return 0, nil }})
 		Expect(err).To(MatchError(refused))
 		Expect(st.get()).To(Equal([]string{"listen"}))
-		Expect(reg.ServiceRegisterCallCount()).To(BeZero())
-	})
-
-	It("registers once, as daemon 4721 of service rgw, with the metadata, and sends its status", func(ctx SpecContext) {
-		start(ctx, cli.ServiceMap{Registrar: reg, Daemon: "4721", Metadata: md, Interval: func() (int64, error) { return 0, nil }})
-		Expect(reg.ServiceRegisterCallCount()).To(Equal(1))
-		service, daemon, got := reg.ServiceRegisterArgsForCall(0)
-		Expect(service).To(Equal("rgw"))
-		Expect(daemon).To(Equal("4721"))
-		Expect(got).To(Equal(md))
-		Eventually(reg.ServiceUpdateStatusCallCount).WithTimeout(10 * time.Second).WithPolling(10 * time.Millisecond).Should(Equal(1))
-	})
-
-	It("logs a refused registration at error level with the daemon, serves on, and sends no status", func(ctx SpecContext) {
-		logs := captureLogs()
-		reg.ServiceRegisterReturns(errors.New("rados: ret=-16, Device or resource busy"))
-		start(ctx, cli.ServiceMap{Registrar: reg, Daemon: "4721", Metadata: md, Interval: func() (int64, error) { return 10, nil }})
-		Expect(logs).To(gbytes.Say(`"level":"ERROR","msg":"registering in the manager's service map; serving without it",` +
-			`"service":"rgw","daemon":"4721","error":"rados: ret=-16, Device or resource busy"`))
-		Expect(fe.Addrs()).NotTo(BeEmpty())
-		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", fe.Addrs()[0].String())
-		Expect(err).NotTo(HaveOccurred(), "the frontend serves on")
-		Expect(conn.Close()).To(Succeed())
-		Consistently(reg.ServiceUpdateStatusCallCount).WithTimeout(200 * time.Millisecond).WithPolling(10 * time.Millisecond).Should(BeZero())
 	})
 
 	It("registers nothing and sends nothing without a registrar, as --service-map=false leaves it", func(ctx SpecContext) {
-		start(ctx, cli.ServiceMap{Daemon: "4721", Interval: func() (int64, error) { return 10, nil }})()
+		st := &steps{}
+		startGateway(ctx, newRecordingFrontend(st), cli.ServiceMap{Daemon: "4721", Interval: func() (int64, error) { return 10, nil }})()
 		Expect(st.get()).To(Equal([]string{"listen", "drop privileges", "serve"}))
-	})
-})
-
-var _ = Describe("the status serve reports after registering", func() {
-	var (
-		reg      *radosclientfakes.FakeServiceRegistrar
-		sent     chan map[string]string
-		asked    chan time.Duration
-		fire     chan time.Time
-		interval atomic.Int64
-		readErr  atomic.Pointer[error]
-	)
-
-	BeforeEach(func() {
-		reg = new(radosclientfakes.FakeServiceRegistrar)
-		sent = make(chan map[string]string, 10)
-		reg.ServiceUpdateStatusCalls(func(status map[string]string) error {
-			sent <- maps.Clone(status)
-			return nil
-		})
-		asked = make(chan time.Duration, 10)
-		fire = make(chan time.Time)
-		interval.Store(10)
-		readErr.Store(nil)
-	})
-
-	// report runs the loop on a clock the spec moves: each wait it asks for
-	// goes on asked, and passes when the spec sends on fire. The stop it
-	// returns ends it and requires it to return nil.
-	report := func(ctx context.Context) (stop func()) {
-		sctx, cancel := context.WithCancel(ctx)
-		done := make(chan error, 1)
-		go func() {
-			done <- cli.ReportStatus(sctx, cli.ServiceMap{
-				Registrar: reg, Daemon: "4721",
-				Interval: func() (int64, error) {
-					if err := readErr.Load(); err != nil {
-						return 0, *err
-					}
-					return interval.Load(), nil
-				},
-				After: func(d time.Duration) <-chan time.Time {
-					asked <- d
-					return fire
-				},
-			})
-		}()
-		return func() {
-			cancel()
-			Eventually(done).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).Should(Receive(BeNil()))
-		}
-	}
-
-	const short = 100 * time.Millisecond
-
-	It("sends the empty sync list at once and after 10 s, after 5 s once the option reads 5, none after it reads 0, and returns nil on cancel",
-		func(ctx SpecContext) {
-			stop := report(ctx)
-			Eventually(sent).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).Should(Receive(Equal(emptySync)))
-			Eventually(asked).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).Should(Receive(Equal(10 * time.Second)))
-			Consistently(sent).WithTimeout(short).WithPolling(10 * time.Millisecond).ShouldNot(Receive())
-
-			interval.Store(5)
-			fire <- time.Time{}
-			Eventually(sent).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).Should(Receive(Equal(emptySync)))
-			Eventually(asked).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).Should(Receive(Equal(5 * time.Second)))
-
-			interval.Store(0)
-			fire <- time.Time{}
-			Eventually(sent).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).Should(Receive(Equal(emptySync)))
-			Consistently(asked).WithTimeout(short).WithPolling(10 * time.Millisecond).ShouldNot(Receive())
-			Consistently(sent).WithTimeout(short).WithPolling(10 * time.Millisecond).ShouldNot(Receive())
-			stop()
-		})
-
-	It("logs a failed send and makes the next one", func(ctx SpecContext) {
-		logs := captureLogs()
-		calls := 0
-		reg.ServiceUpdateStatusCalls(func(status map[string]string) error {
-			calls++
-			sent <- maps.Clone(status)
-			if calls == 1 {
-				return errors.New("rados: ret=-107, Transport endpoint is not connected")
-			}
-			return nil
-		})
-		stop := report(ctx)
-		Eventually(sent).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).Should(Receive())
-		Eventually(logs).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).Should(gbytes.Say(
-			`"level":"ERROR","msg":"updating the gateway's status in the manager's service map","daemon":"4721",` +
-				`"error":"rados: ret=-107, Transport endpoint is not connected"`))
-		Eventually(asked).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).Should(Receive(Equal(10 * time.Second)))
-		fire <- time.Time{}
-		Eventually(sent).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).Should(Receive(Equal(emptySync)))
-		stop()
-	})
-
-	It("logs an interval it cannot read, sends no more and returns nil on cancel", func(ctx SpecContext) {
-		logs := captureLogs()
-		err := errors.New("rados: ret=-108, Cannot send after transport endpoint shutdown")
-		readErr.Store(&err)
-		stop := report(ctx)
-		Eventually(sent).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).Should(Receive(Equal(emptySync)))
-		Eventually(logs).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).Should(gbytes.Say(
-			`"level":"ERROR","msg":"reading rgw_sync_trace_servicemap_update_interval; sending no more status"`))
-		Consistently(asked).WithTimeout(short).WithPolling(10 * time.Millisecond).ShouldNot(Receive())
-		stop()
 	})
 })
 

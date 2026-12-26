@@ -28,6 +28,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/radosclient/goceph"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephbuild"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
@@ -1488,6 +1489,7 @@ var _ = Describe("goceph registering in the manager's service map", Label("integ
 		// While a registered connection is open, librados puts the host's
 		// build in ceph versions, so a spec that fails still closes it.
 		DeferCleanup(func() { Expect(cluster.Close()).To(Succeed()) })
+		cephbuild.MayRegister(ctx, cluster)
 		daemon = strconv.FormatUint(cluster.InstanceID(), 10)
 		var ok bool
 		registrar, ok = cluster.(radosclient.ServiceRegistrar)

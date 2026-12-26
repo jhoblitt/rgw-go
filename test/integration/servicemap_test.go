@@ -22,6 +22,7 @@ import (
 	"github.com/onsi/gomega/gexec"
 
 	"github.com/jhoblitt/rgw-go/internal/frontend"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephbuild"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -271,8 +272,8 @@ func startSiteRGWGo(ctx context.Context, serveFlags, args []string) siteRGWGo {
 }
 
 // The spec turns rgw-go's registration back on for its own rgw-go alone,
-// which then registers the host's librados build: while it runs, ceph
-// versions lists that build beside the cluster's. Its entry is keyed, as
+// which then registers the librados it links, that of the spec's process: it
+// starts only where that is of the cluster's version. Its entry is keyed, as
 // radosgw's is, by the daemon's librados instance id
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L1174-L1177 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L1211-L1214 at v20.2.4),
@@ -289,6 +290,7 @@ var _ = Describe("rgw-go's service map entry against the radosgw's", Ordered, Co
 	)
 
 	BeforeAll(func(ctx SpecContext) {
+		cephbuild.MayRegister(ctx, cluster)
 		// get-or-create answers the entity's keyring when it exists with
 		// these caps, radosgw's under Rook, and fails when it exists with
 		// others.
