@@ -5271,19 +5271,16 @@ Every new entry adds its row to this table, in document order.
   entry. A user's write claims a new email's index object before it writes
   the user, creating it exclusively, and an index naming an account answers
   409 EmailExists and writes nothing, whatever `rgw_user_unique_email`
-  says, in the RADOS driver (`claimEmail`, `internal/driver/user.go`) and
-  the memstore alike; a user's removal or change of email removes the
-  index only while it names that user (`releaseIndex`; `docs/differences.md`,
+  says (`claimEmail`, `internal/driver/user.go`); a user's removal or
+  change of email removes the index only while it names that user
+  (`releaseIndex`; `docs/differences.md`,
   "The admin user routes answer store failures, and keep the account users
   index clean where radosgw leaves entries behind"). The RADOS driver's
   account removal deletes the email entry only while it names the account,
   under the version it read, so a user radosgw gave the email keeps it
   (`RemoveAccount`, `internal/driver/account.go`; `docs/differences.md`,
   "The admin account routes and the RADOS account store differ from
-  radosgw"). The memstore's `RemoveAccount` deletes the account's email
-  entry without reading it, but no user's write takes an account's entry
-  there, so the entry it deletes names the account. With
-  `rgw_user_unique_email` false, a departing sharer whose user the index
+  radosgw"). With `rgw_user_unique_email` false, a departing sharer whose user the index
   named leaves the other sharers holding the email unindexed, and an
   account created then can take it, so an account and a user hold one
   email, as in radosgw, though no rgw-go write takes the account's entry:
@@ -5299,8 +5296,8 @@ Every new entry adds its row to this table, in document order.
   removal deletes the entry only while it names the account. A prior-art
   search on 2026-10-01 found no earlier issue or fix PR.
 - **Found:** phase 1 admin API work (unit N, Task 1 review), 2026-10-01,
-  building the memstore's shared user and account email index; derived from
-  the source, not reproduced.
+  building the shared user and account email index of an in-memory store
+  since removed; derived from the source, not reproduced.
 
 ## radosgw's LZ4 decompress trusts its block's pair table
 
@@ -12606,8 +12603,7 @@ Every new entry adds its row to this table, in document order.
   tagged in v19.2.7.
 - **rgw-go:** answers the re-sent completion 200 with the stored ETag on
   Squid and Tentacle alike, as both floors do (`Store.Complete`,
-  `internal/driver/mp_complete.go`, and `Store.previouslyCompleted`,
-  `internal/memstore/multipart.go`).
+  `internal/driver/mp_complete.go`).
 - **Upstream:** [#75999](https://tracker.ceph.com/issues/75999), named by
   the fix commits' `Fixes:` trailer; the fix is
   [ceph/ceph#68364](https://github.com/ceph/ceph/pull/68364) on main (still
@@ -37203,8 +37199,9 @@ Every new entry adds its row to this table, in document order.
 - **Found:** phase 2 task WP-13's adversarial review, 2026-11-10, for
   ListParts, and its re-review the same day for CompleteMultipartUpload;
   WP-26's adversarial review, 2026-11-14, for the path through
-  `check_previously_completed`, whose rgw-go half it ran against the
-  memstore. Derived from the source, not reproduced on a radosgw.
+  `check_previously_completed`, whose rgw-go half it ran against an
+  in-memory store since removed. Derived from the source, not reproduced on
+  a radosgw.
 
 ## A radosgw that predates the GCM crypt modes stores a GCM upload's parts in the clear and copies GCM ciphertext as data
 
@@ -41080,9 +41077,9 @@ Every new entry adds its row to this table, in document order.
   query a signature and the arguments read differently").
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of authentication, 2026-11-21, reading
-  the two readers of the query against each other; seen on rgw-go over its
-  in-memory store on both releases, and derived from the source for
-  radosgw, not reproduced. The escaped `=`, the leading `?` and the folded
+  the two readers of the query against each other; seen on rgw-go over an
+  in-memory store, since removed, on both releases, and derived from the
+  source for radosgw, not reproduced. The escaped `=`, the leading `?` and the folded
   name were found by the authentication fuzz run of 2026-11-21 to 2026-11-28,
   and the last two forms on 2026-12-21, reading the two readers again to
   prove that rgw-go refuses every form.
@@ -41146,9 +41143,9 @@ Every new entry adds its row to this table, in document order.
   SigV2 cannot protect query parameters.
 - **Found:** upstream first; met by the adversarial sweep of
   authentication, 2026-11-21, comparing the keys the dispatch tests with
-  the keys the canonical resource writes. Seen on rgw-go over its
-  in-memory store on both releases; derived from the source for radosgw,
-  not reproduced.
+  the keys the canonical resource writes. Seen on rgw-go over an
+  in-memory store, since removed, on both releases; derived from the source
+  for radosgw, not reproduced.
 
 ## radosgw's SigV2 signature covers none of an admin API request's arguments
 
@@ -41195,9 +41192,9 @@ Every new entry adds its row to this table, in document order.
   API's `object-lock` key. Neither was closed on 2026-12-23. Not found by
   us.
 - **Found:** upstream first; met by the adversarial sweep of
-  authentication, 2026-11-21. Seen on rgw-go's admin handler over its
-  in-memory store on both releases; derived from the source for radosgw,
-  not reproduced.
+  authentication, 2026-11-21. Seen on rgw-go's admin handler over an
+  in-memory store, since removed, on both releases; derived from the source
+  for radosgw, not reproduced.
 
 ## radosgw chooses an admin operation by the first admin sub-resource of a query whose order SigV4 does not sign
 
@@ -41260,8 +41257,8 @@ Every new entry adds its row to this table, in document order.
   holds, never from their order").
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of authentication, 2026-11-21. Seen on
-  rgw-go's admin handler over its in-memory store on both releases;
-  derived from the source for radosgw, not reproduced.
+  rgw-go's admin handler over an in-memory store, since removed, on both
+  releases; derived from the source for radosgw, not reproduced.
 
 ## radosgw's SigV2 canonical resource leaves out policy when another admin sub-resource precedes it
 
@@ -41320,8 +41317,8 @@ Every new entry adds its row to this table, in document order.
   both clusters.
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of authentication, 2026-11-21. Seen on
-  rgw-go over its in-memory store on both releases, and derived from the
-  source for radosgw. Reproduced on radosgw by task F25, 2026-12-24.
+  rgw-go over an in-memory store, since removed, on both releases, and
+  derived from the source for radosgw. Reproduced on radosgw by task F25, 2026-12-24.
 
 ## radosgw holds no body read by read_all_input to a signed Content-MD5
 
@@ -41373,8 +41370,8 @@ Every new entry adds its row to this table, in document order.
 - **Found:** the adversarial sweep of authentication, 2026-11-21, reading
   which operations compare `Content-MD5`; the payload-hash entry's
   evidence had already noted that none of its operations compares one.
-  Seen on rgw-go over its in-memory store on both releases, and on
-  radosgw by F26's s3-tests.
+  Seen on rgw-go over an in-memory store, since removed, on both releases,
+  and on radosgw by F26's s3-tests.
 
 ## radosgw's PutObjectTagging evaluates s3:PutObjectTagging without the tags it sets
 

@@ -1113,8 +1113,7 @@ review and verified against the tree.
     email's whose removal a write stopped before, refuses the email to
     every other user until a write of that user takes the email and a later
     one drops it. A refused email claim leaves the write's key claims in
-    place, as any failed write does. The memstore refuses the same emails
-    under its lock.
+    place, as any failed write does.
 - **The admin key, subuser, caps and quota routes differ from radosgw in
   eight ways.** On `/admin/user?key`, `?subuser`, `?caps` and `?quota`
   (`driver/rados/rgw_rest_user.cc` and `driver/rados/rgw_user.cc` at
@@ -1198,8 +1197,7 @@ review and verified against the tree.
     ids before they write anything (`refuseHeldKey`,
     `internal/op/adminuser_sub.go`): a key create, a subuser create, a user
     create or modify and a metadata put naming a key, and a key modify
-    whose result is active. The memstore keeps the same index under its
-    lock.
+    whose result is active.
     A user radosgw or radosgw-admin wrote, or rgw-go wrote before the
     index, has no entries, so a key a write gains that the index holds no
     entry for is looked for outside it: in radosgw's key index, then in
@@ -2389,8 +2387,7 @@ review and verified against the tree.
     both unread, freeing a name another account holds or an email a user
     took (docs/ceph-upstream-bugs.md, "radosgw's account removal deletes a
     name redirect another account holds" and "radosgw lets a user take an
-    account's email and deletes it with the account"). The memstore keeps
-    radosgw's removal.
+    account's email and deletes it with the account").
   - A redirect step that fails is logged and the write goes on, as in
     radosgw, but the log names the account and the kind of redirect, not
     the object, which an email redirect is named by.
@@ -2425,13 +2422,12 @@ review and verified against the tree.
     the account's tenant instead, so it removes an account that still
     owns topics, which rgw-go refuses (docs/ceph-upstream-bugs.md,
     "radosgw's account removal never sees the account's topics"). A
-    failure to read an index or to list the pool refuses the removal. The
-    memstore holds none of these resources.
+    failure to read an index or to list the pool refuses the removal.
 - **The metadata sections write only what keeps a user or bucket whole.**
   The `user`, `bucket` and `bucket.instance` sections of the metadata store
   (`internal/driver/metadata.go` with a file per section beside it,
-  `metadata_user.go`, `metadata_bucket.go` and `metadata_instance.go`;
-  `internal/op/metadata.go`; and the memstore's) are radosgw's handlers
+  `metadata_user.go`, `metadata_bucket.go` and `metadata_instance.go`; and
+  `internal/op/metadata.go`) are radosgw's handlers
   (`driver/rados/rgw_user.cc` and `rgw_bucket.cc`, `rgw_metadata.cc` at
   v19.2.6 and v20.2.4) with these differences, each refusal coming before
   anything is written:
