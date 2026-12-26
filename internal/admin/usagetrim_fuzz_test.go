@@ -4,23 +4,15 @@ package admin_test
 
 import (
 	"context"
-	"flag"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"os/exec"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
-	"github.com/onsi/ginkgo/v2/types"
-	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/admin"
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
@@ -28,7 +20,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
-	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephfuzz"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
@@ -48,80 +40,28 @@ var usageTrimQueries = []string{
 // theirs.
 var usageOwners = map[string]meta.UserID{"b": {ID: "alice"}, "d": {ID: "bob"}, "c": {Tenant: "acme", ID: "bob"}}
 
-const (
-	usageTrimFuzz = "FuzzUsageTrimQuery"
-	// fuzzTimeEnv has the spec below fuzz for as long as it says, as go test's
-	// -fuzztime takes it. make fuzz-usage-trim sets it.
-	fuzzTimeEnv = "RGW_GO_FUZZTIME"
-	// seedsLimit is how long the written queries may take.
-	seedsLimit = 2 * time.Minute
-)
-
-// Ginkgo runs this binary once a process and once a part of the specs, and with
-// it every fuzz test's written inputs, so FuzzUsageTrimQuery skips itself there
-// and this spec, which one process of one part has, runs it.
-var _ = Describe("a trim of the usage log", cephtest.CheckCluster, func() {
-	It("removes no usage of a user whom the query does not name ("+usageTrimFuzz+")", func(ctx SpecContext) {
-		if span := os.Getenv(fuzzTimeEnv); span != "" {
-			// The go command, since only what it builds for -fuzz tells the fuzzer
-			// which code an input reached.
-			suite, _ := GinkgoConfiguration()
-			out, err := runFuzzTest(ctx, "go", "test", "-tags=ceph_preview,integration", "-timeout=0", "-run=^$",
-				"-fuzz=^"+usageTrimFuzz+"$", "-fuzztime="+span, "-parallel="+strconv.Itoa(suite.ParallelTotal), ".")
-			AddReportEntry("fuzzing on "+cephlink.Release().String(), out, ReportEntryVisibilityAlways)
-			if err != nil {
-				Fail("go test, whose output is in the report entry: " + err.Error())
-			}
-			return
-		}
-		self, err := os.Executable()
-		Expect(err).NotTo(HaveOccurred())
-		limited, cancel := context.WithTimeout(ctx, seedsLimit)
-		defer cancel()
-		out, err := runFuzzTest(limited, self, "-test.v", "-test.run=^"+usageTrimFuzz+"$")
-		GinkgoWriter.Print(out) // it names the site's namespace, for a run that finds an object left
-		if err != nil {
-			Fail(usageTrimFuzz + ", whose output is above: " + err.Error())
-		}
-		Expect(strings.Count(out, "--- PASS: "+usageTrimFuzz+"/seed#")).To(Equal(len(usageTrimQueries)), "the written queries that ran")
+var _ = Describe("a trim of the usage log", cephtest.CheckCluster, cephfuzz.Turns(), func() {
+	It("removes no usage of a user whom the query does not name (FuzzUsageTrimQuery)", func(ctx SpecContext) {
+		cephfuzz.Run(ctx, "FuzzUsageTrimQuery", len(usageTrimQueries))
 	})
 })
-
-// runFuzzTest runs a command that runs FuzzUsageTrimQuery, in a process group
-// of its own: go test does not pass on the interrupt that ends a fuzz run.
-func runFuzzTest(ctx context.Context, name string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGINT) }
-	cmd.WaitDelay = 10 * time.Second
-	out, err := cmd.CombinedOutput()
-	return string(out), err
-}
 
 // FuzzUsageTrimQuery sends a usage trim with any query, and holds the records
 // it removes to a reading of the query by net/url: none when a part of it does
 // not decode; else those of the bucket's owner, whom a uid beside the bucket
 // must name, and none for a tenant that is empty beside it; else the uid's; and
 // with neither, every user's for a remove-all that says true.
-//
-// It works on a cluster, so it runs only when it is asked for by name, as the
-// spec above does.
 func FuzzUsageTrimQuery(f *testing.F) {
-	given := func(name string) string { return flag.Lookup("test." + name).Value.String() }
-	fuzzing := given("fuzz") != ""
-	if given("run") == "" && !fuzzing {
-		f.Skip("it needs a cluster: make check-cluster runs its written queries, and make fuzz-usage-trim fuzzes")
-	}
+	p := cephfuzz.Start(f)
 	for _, q := range usageTrimQueries {
 		f.Add(q)
 	}
 	var log *usageLog
-	// The process that hands the workers their inputs tries none itself.
-	if !fuzzing || given("fuzzworker") == "true" {
+	if p != nil {
 		log = newUsageLog(f)
 	}
 	f.Fuzz(func(t *testing.T, query string) {
-		defer log.reportTo(t)()
+		defer p.Try(t)()
 		log.restore()
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/admin/usage", http.NoBody)
 		req.URL.RawQuery = query
@@ -146,19 +86,12 @@ func FuzzUsageTrimQuery(f *testing.F) {
 type usageLog struct {
 	store   *cephsite.Store
 	handler http.Handler
-	tb      testing.TB
 	// has says of which buckets the last look found the record.
 	has map[string]bool
 }
 
 func newUsageLog(f *testing.F) *usageLog {
-	l := &usageLog{tb: f}
-	// No suite runs in this process, so the fixture fails the fuzz test.
-	RegisterFailHandler(func(msg string, skip ...int) {
-		l.tb.Fatalf("%s\n%s", msg, types.NewCodeLocation(append(skip, 0)[0]+1))
-	})
-	GinkgoWriter.TeeTo(os.Stdout)
-	f.Cleanup(cephlink.End)
+	l := &usageLog{}
 	l.store = cephsite.New(context.Background(), cephsite.Config{Params: zoneParams(), Cleanup: f.Cleanup})
 	for bucket, u := range usageOwners {
 		info := meta.NewUserInfo()
@@ -179,14 +112,6 @@ func newUsageLog(f *testing.F) *usageLog {
 	env := &op.Env{Zone: l.store, Users: l.store, Accounts: l.store, Buckets: l.store, UsageReader: l.store, Metrics: new(opfakes.FakeMetrics)}
 	l.handler = admin.NewHandler(env, auth, admin.Config{Prefix: "admin"})
 	return l
-}
-
-// reportTo has the fixture's failures be t's until the function it returns is
-// called.
-func (l *usageLog) reportTo(t *testing.T) (done func()) {
-	was := l.tb
-	l.tb = t
-	return func() { l.tb = was }
 }
 
 // restore writes the records that the last look missed, and all before the
