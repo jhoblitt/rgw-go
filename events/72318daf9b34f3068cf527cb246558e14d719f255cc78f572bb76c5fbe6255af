@@ -1,0 +1,1 @@
+{"v":4,"task":"V57","kind":"conflicted","actor":"phase2-controller","reason":"V70, part of V69, changes the clear that V57 changes (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:5103)","parent":"e5499dd9da0601c589a29387a5c0d4a010574eeb","conflicts":["V69"]}
