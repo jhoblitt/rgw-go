@@ -1264,7 +1264,8 @@ Each fix below that is not this document lands on main before phase 2's tasks st
 - **Candidate home:** `impl-brief-common.md` and the review briefs; the end-of-phase process review.
 ## PP-70: A tool three reviews depended on was untracked, so the record could not say whether it existed
 
-- **Severity:** Major. **Status:** closed by `hack/olhsched/`.
+- **Severity:** Major. **Status:** closed by `hack/olhsched/`, whose place the schedules of `internal/driver` on a cluster
+  (`make check-schedules`) have taken since.
 - **Observed:**
   - The adversarial schedule harness built for V25's review — a step scheduler over the emulator
     and twenty-three families of interleavings — lived only in one agent's scratch directory under

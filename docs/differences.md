@@ -18560,10 +18560,10 @@ does the following.
   version ends on the index entry it read"), so of rgw-go's requests alone
   only one whose waits have run out sends it. The
   write answers 200, as it does where a delete took its version, and the
-  null version stays listed, current, with size 0. Met in schedules of
-  `hack/olhsched/testdata/v45adv_a_test.go` (GRW and GGRW with
-  radosgw's replay; oGNW, in one schedule of 5,000, without) against the
-  emulator.
+  null version stays listed, current, with size 0. The schedules of
+  `internal/driver/schedule_families_integration_test.go` meet it on both
+  releases, by rgw-go's requests alone (Task V46). Schedules against an
+  emulator met it with radosgw's replay too.
 
   radosgw's write links with neither the wait nor the compare, and so
   reaches the rest of what this closes: the key listed with the null version current
@@ -19396,9 +19396,9 @@ does the following.
       refusals did before (`docs/rados-format-opportunities.md`, "[The OLH
       log's removal entry does not say whether its writer guarded
       it](rados-format-opportunities.md#the-olh-logs-removal-entry-does-not-say-whether-its-writer-guarded-it)").
-      In V21's adversarial harness's family of two refused deletes with
-      legal holds written, 3 of 2000 schedules end so, against 237 when
-      the relist looked at the listing alone.
+      The schedules of `internal/driver/schedule_refused_integration_test.go`
+      meet it, and tell it by its steps (`linkedBeforeRefusal`,
+      `internal/driver/schedule_known_integration_test.go`).
     - A delete with no `Expect` and a guarded delete of one version both
       unlink it, a legal hold written between them, and the guarded
       delete's replay keeps the first delete's removal for the hold and
@@ -19408,9 +19408,8 @@ does the following.
       0; the guarded delete's relist then lists the version below it. The
       first delete's check answers 409, the version being still stored, and
       the key reads the older version over the stored newer one until its
-      next write. The adversarial harness's scripted schedule of this shape
-      ends so on both releases, every run; without the older version's
-      delete the version stays current and the first delete answers 409.
+      next write. Without the older version's delete the version stays
+      current and the first delete answers 409.
     - A held version the relist could not list, its relist reaching a bound or
       a read or write of it failing, or another reader's claim landing on its
       record first, is one the relist links its own as if it were not there.

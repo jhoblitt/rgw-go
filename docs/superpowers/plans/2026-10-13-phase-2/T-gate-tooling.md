@@ -509,7 +509,9 @@ queue will give up. Two of its self-test's specs make it fire with requests or w
 head write that lands twice with a delete between (V50), and a queued tail that a head still names.
 It covers every family there is: V33's, V44's and V45's, V43's and T-10's, and V50's, which takes
 the copies in another bucket into account too. V25's invariant, over a recorded completion, is
-checked by T-10's. V25's own schedules, of a named version, are still to move.
+checked by T-10's. V21's, V22's, V23's and V25's own, of named versions, came last
+(`internal/driver/schedule_refused_integration_test.go`). `hack/olhsched`, which the rest of this
+section describes, is gone, and so are the files of it that T-10 and V46 name.
 
 Found by the controller reading the newly committed schedule harness against the reviews that cite
 its coverage, and numbered here rather than carried as a ledger line (PP-12). It is a gate defect
