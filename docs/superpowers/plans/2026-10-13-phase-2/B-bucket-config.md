@@ -24,9 +24,8 @@ public access block, policy status, POST object".
 
 Not in this unit: the route-set mechanism (S2, which replaces the report's BC-1), the
 `IsPublic` judgment (S3), the s3-tests include list's machinery (the T unit, D20), POST
-object's checksum computation (WP-5, WP-6), and its versioned write (V11). This unit adds no
-fakerados work: every write here is a bucket-instance rewrite or a PutObject the emulator
-already serves.
+object's checksum computation (WP-5, WP-6), and its versioned write (V11). Every
+write here is a bucket-instance rewrite or a PutObject.
 
 ## Decisions
 
@@ -134,8 +133,8 @@ VerifyPermission authorizes the op's action through `verifyBucketAction`, with b
 where phase 1's tag rules list the action (`internal/authz/tagrule.go:120-143`); a write goes
 through `retryBucketWrite`. The metadata-master forward is a no-op on one zone, and the code is
 identical at both tags apart from the forward call's `s->err` argument at v20.2.4, unless a
-behaviour line says otherwise. Non-cluster specs run on counterfeiter fakes and memstore; none
-relies on fakerados behaviour beyond what it serves today.
+behaviour line says otherwise. A spec that needs a store runs on a
+cluster of each release.
 
 **CORS: BC-2 to BC-8.**
 
