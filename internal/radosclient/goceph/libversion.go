@@ -43,6 +43,10 @@ var libradosVersion = func() string {
 	return C.GoString(v)
 }
 
+// LibradosVersion is the Ceph version of the librados the process runs, such
+// as "19.2.7", or "" when it cannot tell.
+func LibradosVersion() string { return libradosVersion() }
+
 // libradosFloors are the first release of each major line whose librados
 // parses AES256KRB5 cephx keys, which Squid 19.2.6 and Tentacle 20.2.4
 // clusters create by default; with an older one, connecting to such a

@@ -10,7 +10,8 @@ host reach its mon, OSD and radosgw. Nothing here touches any other cluster.
 ```sh
 make cluster-up RELEASE=squid     # quay.io/ceph/ceph:v19.2.7 under Rook v1.21.1
 make populate RELEASE=squid
-make integration RELEASE=squid    # the integration specs
+# the integration specs, in Squid's builder: some fail on another version's librados
+make integration RELEASE=squid CGO_RUN=hack/rooket/in-builder.sh
 make check-cluster RELEASE=squid  # the specs that share a cluster ("Specs that share a cluster")
 make gate RELEASE=squid           # the phase 0 gate, test/gate/
 make read-gate RELEASE=squid      # the corpus read through rgw-go and the radosgw, compared
@@ -544,6 +545,11 @@ make integration RELEASE=squid      # the go tests in Squid's builder
 make rgw-go-up RELEASE=squid        # rgw-go from the derived image
 make admin-parity RELEASE=squid
 ```
+
+The specs that register in the manager's service map, those of
+`internal/cli`, goceph and `test/integration`, fail before they register when
+librados is of another version than the cluster, so on a host with Tentacle's
+librados `make integration RELEASE=squid` needs `CGO_RUN`.
 
 `CGO_RUN` names what the Makefile runs a librados-linking command through,
 given the release first: the go tests of `make integration`, `make gate` and
