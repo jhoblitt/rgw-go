@@ -44921,7 +44921,9 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#70847](https://github.com/ceph/ceph/pull/70847), merged into
   main at
   [13bf60bce51](https://github.com/ceph/ceph/commit/13bf60bce515484d130d723085e9377a6c1caf6e)
-  on 2026-12-09.
+  on 2026-12-09. A comment of 2026-12-26 on the issue reports the sighting on
+  v20.2.4 above, with the OSD's thread dump attached, and asks for a backport
+  to tentacle; the issue names none.
 - **Found:** the cluster runs of T-12, 2026-12-25.
 
 ## radosgw reads the body of a request as the next request unless its Transfer-Encoding holds chunked once, and last
@@ -45201,9 +45203,18 @@ Every new entry adds its row to this table, in document order.
 
 ## Ceph's main swaps the meaning of a max_buckets of 0 and of a negative one and converts no stored value
 
-- **Kind:** defect, on main only, read at main e8604705a49. Unreproduced: read,
-  not run.
+- **Kind:** defect, on main only, read at main e8604705a49, and run on
+  2026-12-26 on a v20.2.6 build with the swap's one commit picked onto it.
 - **Evidence:**
+  - Run on 2026-12-26 on one cluster, with users made by v20.2.6's
+    radosgw-admin, against a stock v20.2.6 gateway and against a v20.2.6 build
+    with af45a5288b6 picked onto it, whose `check_owner_max_buckets` is main's;
+    it is not a build of main itself. A stored -1 answers CreateBucket 403
+    AccessDenied on the stock gateway and 200 on the build. A stored 0, also
+    one that a `rgw_user_max_buckets` of 0 gave a new user, answers 200 and
+    then 403. An account's value decides for its users and flips the same way.
+    A stored 1 and the default 1000 answer alike on both. The stored values
+    were the same before and after.
   - At both releases a user's or an account's `max_buckets` of 0 is no limit,
     and a negative one refuses every bucket creation
     ([rgw_op.cc:3186-3191](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3186-L3191),
