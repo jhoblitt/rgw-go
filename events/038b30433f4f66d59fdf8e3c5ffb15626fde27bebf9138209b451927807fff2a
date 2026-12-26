@@ -1,0 +1,1 @@
+{"v":4,"task":"C23","kind":"conflicted","actor":"phase2-controller","reason":"both change the lifecycle's walk (docs/superpowers/plans/2026-10-13-phase-2/C-lifecycle.md:1644)","parent":"f4ddd08861e52defdf28efdfcc29558901445e65","conflicts":["C28"]}
