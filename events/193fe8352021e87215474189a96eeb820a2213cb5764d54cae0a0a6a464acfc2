@@ -1,0 +1,1 @@
+{"v":4,"task":"V46","kind":"conflicted","actor":"phase2-controller","reason":"both change the removal of the null version in olh.go (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:4521)","parent":"ce1f31da9a22fa7165974dc61fa0bf1bcf188342","conflicts":["V68"]}
