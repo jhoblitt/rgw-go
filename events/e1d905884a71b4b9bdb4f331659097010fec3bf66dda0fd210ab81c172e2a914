@@ -1,0 +1,1 @@
+{"v":4,"task":"V50","kind":"conflicted","actor":"phase2-controller","reason":"both build on what V47 changed; the plan gives no other reason (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:4702)","parent":"be5f212d338dd0144e0b34b136223a803ebd7833","conflicts":["V51"]}
