@@ -2425,9 +2425,6 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
 
 ### Task S43: a policy that allows the account still needs an identity policy that allows
 
-**Open question, and the task does not start before the owner's answer:** does the fix hold too for users
-outside any account and for a user whom one statement allows by name and another through the account?
-
 Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12).
 
 - **Layer:** authz and policy. **Cluster:** yes, both releases.
@@ -2447,42 +2444,58 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
   account principal, so a bucket policy's grant to a tenant no longer suffices for the tenant's plain users,
   nor one to `arn:aws:iam:::root` for the empty tenant's and the anonymous requester. The release note, the
   commits and the tests speak of accounts alone. Of several statements that allow, main keeps the principal
-  of the last, so the answer depends on their order.
+  of the last, so the answer depends on their order
+  ([rgw_iam_policy.cc:2099-2111](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/rgw/rgw_iam_policy.cc#L2099-L2111)). Of one statement's
+  principals it keeps the first that matches
+  ([rgw_iam_policy.cc:1381-1387](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/rgw/rgw_iam_policy.cc#L1381-L1387)).
 - **Why:** a bucket policy that allows the account means that the account may hand the access on. On rgw-go
   it lets in every user of the account at once, also one whom no identity policy allows anything.
-- **Decision:** the fix, on both releases, for the users of an account. Reason: the owner's rule (design
-  spec §8).
-- **What a client meets.** An account's user whom only the bucket's policy allows, through the account, is
-  refused with 403. The user needs an identity policy, or an ARN of their own in the bucket's policy.
+- **Decision, the owner's, 2026-12-26:** the fix, on both releases.
+  - Users outside any account are treated exactly as Ceph's main treats them. A bucket policy's grant to a
+    tenant no longer suffices for that tenant's plain users.
+  - Of several statements that allow, the order does not matter, as on AWS: an Allow by the user's own
+    principal or by `*` suffices wherever it stands. This differs from main, where a later Allow through
+    the account takes the earlier one's effect away.
+- **What a client meets.** A user whom only the bucket's policy allows, through the account or the tenant, is
+  refused with 403. A user of an account needs an identity policy, or an ARN of their own in the bucket's
+  policy. A plain user of a tenant has the same two ways, and keeps what an ACL or the ownership gives.
 - **Behaviour:**
-  1. For a user of an account whom the bucket's policy allows in one way alone, the order is: identity Deny,
-     bucket Deny, bucket Allow by the user or `*`, identity Allow, account root, refused.
-  2. Every check that takes a bucket's policy follows it, a copy's source and the keys of DeleteObjects
+  1. For a user of an account the order is: identity Deny, bucket Deny, bucket Allow by the user or `*`,
+     identity Allow, account root, refused.
+  2. A user outside any account, and the anonymous requester, are judged in the same order without the
+     account's root. A bucket Allow through the tenant alone decides nothing: the request goes on to the
+     ACLs and the ownership, as if no statement had matched.
+  3. The user's own principal or `*` in any Allow that matches counts, whatever stands before or after it,
+     in another statement or beside the account in the same one.
+  4. Every check that takes a bucket's policy follows it, a copy's source and the keys of DeleteObjects
      among them.
-  3. A requester of another account is judged as today: both sides must allow.
-  4. ACLs, ownership and the public access block keep their place and their answers.
-- **Seams:** the policy's answer says which kind of principal an Allow came through. S21, which
+  5. A requester of another account is judged as today: both sides must allow.
+  6. ACLs, ownership and the public access block keep their place and their answers.
+- **Seams:** the policy's answer says whether any Allow came through the user or `*`, or all of them through
+  the account. S21, which
   reads a request's policy once, keeps that answer with it.
 - **Specs,** for the evaluator, without a store: the table of principal form, requester and identity policy,
-  for users of an account. On a cluster of each release: an account's root, a user with no policy, one with
-  an Allow and one with a Deny; a user of another account.
+  for users of an account, plain users of a tenant and of the empty one, and the anonymous requester; an
+  Allow by the user and one through the account, in both orders and in one statement. On a cluster of each
+  release: an account's root, a user with no policy, one with an Allow and one with a Deny; a user of
+  another account; a tenant's plain user whom the grant to the tenant alone names, and one whom an ACL lets
+  in too; the two statements in both orders.
 
   Deliberate breaks: the account's root made to need a policy; the rule applied across accounts; a copy's
-  source left on the old rule.
+  source left on the old rule; plain users left on it; the last matching statement made to decide.
 - **s3-tests (PP-19):** Ceph's own, unmodified: `test_same_account_bucket_policy_allow_user_arn`,
   `test_same_account_bucket_policy_allow_account_arn` and
   `test_same_account_bucket_policy_allow_account_id`. `fails_on_rgw` on the releases whose radosgw fails
   them. The pin moves in the same task.
 - **Exclusions and registry:** `docs/differences.md` gains an entry that says who loses access and how to
-  give it back. The registry gains an entry for the defect, [#74471](https://tracker.ceph.com/issues/74471);
-  the two that name ceph/ceph#66999 stay.
-- **Depends on:** the owner's answer. **Not beside:** S18, S28 and S44, which change the same functions.
+  give it back, plain users of a tenant among them, and that the order of the statements does not matter,
+  where on main it does. The registry gains an entry for the defect,
+  [#74471](https://tracker.ceph.com/issues/74471), which names main's last matching statement too; the two
+  that name ceph/ceph#66999 stay.
+- **Depends on:** nothing left. **Not beside:** S18, S28 and S44, which change the same functions.
   **PR:** one. **Brief:** about 30 lines.
 
 ### Task S44: on Squid a policy may not allow everyone but those it names
-
-**Open question, and the task does not start before the owner's answer:** what does a policy with the pair
-that was stored before still do?
 
 Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, and numbered here (PP-12).
 
@@ -2498,24 +2511,39 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
   are not evaluated. A copy that names such a bucket as its source ends radosgw there (registry, "radosgw
   terminates on a copy source or system request whose bucket policy does not parse").
 - **Why:** on Squid PutBucketPolicy takes such a policy with 204, and it then grants every requester it does
-  not name, the anonymous one too. AWS does not support the pair.
+  not name, the anonymous one too. AWS does not support the pair: "`NotPrincipal` must be used with
+  `"Effect":"Deny"`. Using it with `"Effect":"Allow"` is not supported"
+  ([IAM user guide](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_notprincipal.html)).
 - **Decision:** PutBucketPolicy refuses it with Tentacle's 400 on both releases. Reason: the owner's rule
-  (design spec §8).
+  (design spec §8). One that was stored before is treated as Tentacle treats it, on both releases (the
+  owner, 2026-12-26).
 - **What a client meets.** PutBucketPolicy with Allow and NotPrincipal answers 400 on Squid. An Allow of `*`
-  beside a Deny with NotPrincipal says the same and is taken.
+  beside a Deny with NotPrincipal says the same and is taken. A Squid bucket that holds such a policy
+  answers 403 to everyone but an administrator, its owner too, until an administrator removes or replaces
+  the policy.
 - **Behaviour:**
   1. The put is refused before anything is stored, and the policy stored before stays.
   2. A Deny with NotPrincipal is taken as today.
-- **Seams:** none new for the put.
+  3. Every request to a bucket whose stored policy holds the pair is refused with 403, but an
+     administrator's. No statement of that policy is evaluated.
+  4. A copy that names such a bucket as its source is refused with 403, and rgw-go serves on, where radosgw
+     ends. That holds for an administrator's copy too, as for any source policy that does not parse today
+     (`internal/authz/evaluator.go:461`).
+- **Seams:** none new.
 - **Specs,** for the parser, without a store: the pair alone, beside other statements and beside a
-  Principal, for each effect. On a cluster of each release: the put, over no policy and over one that stands.
+  Principal, for each effect. On a cluster of each release: the put, over no policy and over one that
+  stands; a stored policy with the pair, written to RADOS directly: a request by the bucket's owner, by a
+  user the policy would let in, by the anonymous requester and by an administrator, who then removes the
+  policy; a copy from that bucket, and a request after it.
 
-  Deliberate breaks: the check made on one release; the check made after the store.
+  Deliberate breaks: the check made on one release; the check made after the store; a stored policy that
+  does not parse read as none.
 - **s3-tests (PP-19):** the put refused, and a Deny with NotPrincipal still taken. `fails_on_rgw` on Squid.
   The pin moves in the same task.
-- **Exclusions and registry:** `docs/differences.md` gains an entry for Squid, with what a client meets.
+- **Exclusions and registry:** `docs/differences.md` gains an entry for Squid, with what a client meets and
+  how an administrator finds and mends a bucket that holds the pair.
   The registry gains an entry for the defect, with [ceph/ceph#58686](https://github.com/ceph/ceph/pull/58686).
-- **Depends on:** the owner's answer. **Not beside:** S18, S28 and S43. **PR:** one. **Brief:** about 20
+- **Depends on:** nothing left. **Not beside:** S18, S28 and S43. **PR:** one. **Brief:** about 20
   lines.
 
 ## Order
@@ -2531,7 +2559,7 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
    - F71, numbered on 2026-12-23 from T-12's work on a flaky spec, waits for nothing, and goes before other new work. Until it lands a gateway can serve a user for 15 minutes after the suspension.
    - F72, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for nothing, and goes before F70, which goes before F68. Until it lands a bucket creation that fails at one index shard can leave empty shards that no bucket names, and one whose client leaves can leave a live bucket in no list, which no suspension reaches.
    - F74 and F75, numbered on 2026-12-24 from specs that T-12 moved to a real cluster. F69 with F74 waits for nothing. F40 with F75, which was widened on 2026-12-25, waits for T-12's group 15 and is low priority. Until it lands a failed read in the admin API's usage, listings, bucket stats or stats sync is answered 500 InternalError whatever the error.
-   - F76, numbered on 2026-12-24 from F66's review, waits for the owner's decision: whether the removal of a user is refused while a bucket that was unlinked still names the user. Until it lands a user made again with the uid owns that bucket.
+   - F76, numbered on 2026-12-24 from F66's review, waits for nothing: the owner decided on 2026-12-26 that the removal of a user is refused with 409 while a bucket that was unlinked still names the user. Until it lands a user made again with the uid owns that bucket.
    - F77, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for nothing. Until it lands a bypass-gc purge whose delete fails goes on with every delete that was waiting for room, up to a page of 1000 keys.
    - F78, numbered on 2026-12-24 from T-12's work on the op's specs, waits for nothing, and goes before other new work. Until it lands an S3 DeleteBucket that parts of an upload overtake 15 times answers 204 and leaves the bucket.
    - F79, numbered on 2026-12-24 from WP-56's review and widened by the owner the same day, waits for nothing. It removes what only multisite uses, so it goes after other fixes.
@@ -2572,11 +2600,11 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
    - V78, numbered on 2026-12-25 from T-12's schedules, waits for V71 and T-12's step 3, not beside V28, V35, V62 or V65. Until it lands a lifecycle transition of a key's newest version that meets a refused delete of it can leave an older version current until the key's next write. No data is lost, but the read of an acknowledged write is, so it goes before V76 and V77.
    - Tasks of different units that change the same functions run one after the other: F58, F59 and F77 with V37; F78 with WP-43 and WP-47; WP-43 with F72; WP-48, WP-50 and WP-59 with V48; WP-59 with V51; WP-49 with C21, whose V58 changes `setOLH` too; WP-61 with V51 and WP-49; F90 with WP-61, C28 and V26; F85 with V56 and V57; WP-62 with V39 and V52; F84 with S24; F87 with WP-41; and F89 with S28. Within a unit, S41 is not beside S18, S33 or S35; S42 not beside S17, S18, S26, S35 or S36; S43 and S44 not beside each other, S18 or S28; C28 not beside C21, C23, C27 or C29; F86 not beside F68, F70, F72 or F89; and F88 not beside F40 or F67.
    - S40, numbered on 2026-12-24 from S32, waits for S32, whose limit does not count a parse.
-   - S41 to S44, C28, C29, F84 to F90, WP-61 and WP-62, numbered on 2026-12-25, are fixes Ceph has merged that rgw-go lacks. The owner's rule takes a merged fix on both releases; what S43 and S44 leave open is not settled by it.
+   - S41 to S44, C28, C29, F84 to F90, WP-61 and WP-62, numbered on 2026-12-25, are fixes Ceph has merged that rgw-go lacks. The owner's rule takes a merged fix on both releases; what it left open in S43 and S44 the owner settled on 2026-12-26.
    - S41 waits for nothing. Until it lands a policy on Squid serves requesters it means to leave out. F84 waits for nothing: until it lands a misspelt tagging body clears an object's tags with 200, and a part with an empty copy source loses its data. WP-61 waits for nothing, not beside V51, WP-49 or F90: a copy of an object that a radosgw appends to shares what each extends, and an append to one that streamed or that lifecycle moved loses its data. F90 waits for nothing, not beside WP-61, C28 or V26: a tag put on an object that a radosgw moved to a cloud lets lifecycle overwrite it later. C28 waits for C26: lifecycle can remove the newest version of a key whose index entries contradict each other. These five go before other new work.
    - F85 to F89, C29 and WP-62 wait for nothing, and S42 for S24. They go ahead of nothing.
    - F91, numbered on 2026-12-25 from WP-59's work, waits for nothing, not beside F79. Until it lands a write that read its bucket before a reshard, in a zone that logs data, waits 450 s and is answered 500.
-   - S43 and S44 do not start before the owner's answer to the question each names. Each decides whom a bucket's policy lets in.
+   - S43 and S44 no longer wait for the owner. Each decides whom a bucket's policy lets in: until S43 lands a grant to an account lets in all its users, and until S44 lands a policy on Squid can let in everyone but those it names.
    - F36, F37 and F38, numbered on 2026-11-29 from the rados-formats fuzz run's remaining findings, wait for no wave either; F38 is an audit of the class F37 belongs to and follows F37's fix. It is done: it fixed a part checksum kept at the version it was read at, and recorded a sync policy's user, kept the same way, in `docs/differences.md`.
 3. **The hot-file rule** (PP-5, settled after the whole-plan review). Where two tasks only add a field, a helper or one call line to a shared file, no order is fixed: whichever lands first, the later rebases. A fixed order stays only where two tasks change the same function body: WP-6, V11 and BC-26 on the write-path op files, and V7b and WP-9 on `mp_complete.go`.
 4. **The cross-unit dependencies,** stated in each unit's Seams:

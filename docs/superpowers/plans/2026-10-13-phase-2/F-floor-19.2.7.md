@@ -3807,20 +3807,18 @@ Found on 2026-12-23 by F66's second review, and run on the emulator on both rele
 - **The same after a chown that stopped.** radosgw's chown takes the bucket off its owner's list first. One that stops
   before it has written both of the bucket's records leaves one that names the removed user: run on both releases by
   the review of T-12's driver specs, 2026-12-24.
-- **Decision, the owner's, before it starts:** refuse the removal with 409 naming the bucket, purge-data or not, never
-  deleting it (recommended), or answer as radosgw does. Somebody unlinked the bucket on purpose, so a purge is no
-  leave to delete it.
+- **Decision, the owner's, 2026-12-26:** the removal is refused with 409 naming the bucket, purge-data or not, and never
+  deletes it. Somebody unlinked the bucket on purpose, so a purge is no leave to delete it.
 - **Cost, and the first question.** The list is what an unlink takes the bucket from, so finding it takes a walk of
   the zone's buckets, a read for each, on every removal of a user. That is an admin request; an S3 request pays
   nothing. The task first settles whether a cheaper way exists. A mark that rgw-go's own unlink leaves would miss the
   buckets radosgw unlinked, and the stored formats stay radosgw's.
-- **Behaviour, if it refuses:**
+- **Behaviour:**
   1. Both routes answer 409 BucketAlreadyExists with the bucket's name, purge-data or not, before anything of the user
      or of a listed bucket is removed. An entry point or an instance that names the user is enough: an unlink leaves the
      user in both records, and a chown that stopped may leave it in one.
   2. A bucket that cannot be read refuses the removal with the store's error.
   3. The way out is a link of the bucket to another user, which works today.
-- **Behaviour, if it answers as radosgw does:** no code. `docs/differences.md` and the registry say that it was decided.
 - **Specs, on a cluster of each release:** the sequence above by both routes, purge-data or not, with an unlink by
   rgw-go and one by radosgw-admin: refused, everything as it was; the link to another user, then the removal; a chown by
   radosgw-admin that stopped after its unlisting, and one that stopped between the two records; another user's unlinked
@@ -3830,7 +3828,7 @@ Found on 2026-12-23 by F66's second review, and run on the emulator on both rele
   what the removal answers.
 - **Exclusions and registry:** `docs/differences.md`, "The admin user routes answer store failures, and keep the
   account users index clean where radosgw leaves entries behind"; the registry entry's rgw-go line.
-- **Depends on:** F66 merged, whose check it adds to; T-12's fixture; the decision. Not beside F70, which changes the
+- **Depends on:** F66 merged, whose check it adds to; T-12's fixture. Not beside F70, which changes the
   same functions. **PR:** one. **Brief:** about 12 lines.
 
 ### Task F77: driver, a bypass-gc purge stops at its first failed delete
@@ -4844,7 +4842,7 @@ Found on 2026-12-25 by WP-59's spec of a bucket resharded in a zone that logs da
 | next, before other new work | F71 | nothing left |
 | late sweep | F72, with F68's first half | nothing left; not beside F59, F86 and WP-43 |
 | with WP-58 | F73 | nothing left |
-| late sweep, once the owner has decided | F76 | the decision; not beside F67, F69 and F70, which change the same file |
+| late sweep | F76 | nothing left; not beside F67, F69 and F70, which change the same file |
 | late sweep | F77 | nothing left; not beside V37, F58 and F59, which change the same removal |
 | next, before other new work | F78 | nothing left; not beside WP-43 and WP-47 |
 | late sweep, after the other fixes | F79 | nothing left; not beside F78 and WP-58 |
