@@ -36,7 +36,7 @@ type PutMetadataOptions struct {
 
 // MetadataStore is the admin API's metadata sections, which Sections names.
 type MetadataStore interface {
-	// Sections names the sections the store serves, in any order.
+	// Sections names the sections the store serves, sorted, each once.
 	Sections() []string
 	Get(ctx context.Context, section, key string) (MetadataEntry, error)
 	Put(ctx context.Context, section, key string, e MetadataEntry, opts PutMetadataOptions) error

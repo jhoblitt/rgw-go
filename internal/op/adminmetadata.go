@@ -29,13 +29,6 @@ import (
 // which set_req_state_err finds no row for and answers UnknownError.
 var errTopLevel = &Error{Code: "UnknownError", Status: 500, Errno: int(syscall.ENOTSUP)}
 
-// metadataSections are the sections store serves, in std::set order and each
-// once, which the top-level listing lists as RGWMetadataTopHandler lists the
-// registered handlers.
-func metadataSections(store MetadataStore) []string {
-	return slices.Compact(slices.Sorted(slices.Values(store.Sections())))
-}
-
 // SyncType is RGWMDLogSyncType as update-type names it
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_metadata.cc#L221-L232):
 // APPLY_ALWAYS, APPLY_UPDATES and APPLY_NEWER.
@@ -131,7 +124,7 @@ func (o *ListMetadata) VerifyPermission(_ context.Context, r *Request) error {
 func (o *ListMetadata) Execute(ctx context.Context, r *Request) error {
 	list := r.Env.Metadata.List
 	if o.Section == "" {
-		list = listSections(metadataSections(r.Env.Metadata))
+		list = listSections(r.Env.Metadata.Sections())
 	}
 	marker := ""
 	if b, ok := fromBase64(o.Marker); ok {
