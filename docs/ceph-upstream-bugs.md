@@ -32329,14 +32329,18 @@ Every new entry adds its row to this table, in document order.
   names"). On a mixed fleet radosgw's replay still removes the data
   whenever it has read the log, and a replay that runs
   after the PUT's head write but before its link is in the log removes
-  it in rgw-go too, after which the PUT's link fails. A removal that a stopped
-  replay left in the log takes a later PUT's data in rgw-go only through a read
-  of the key that comes before the PUT's link, and a slow replay beside a
-  faster one takes it only where the PUT's completion has hidden the other
-  removal from the entry. Both were run on 2026-12-23 on clusters of both
-  releases, and phase 2 Task V68 is to mend them. Pinned in
-  `internal/driver/olh_head_test.go` and
-  `internal/driver/delete_versioned_test.go`. Its lifecycle removes no null
+  it in rgw-go too, after which the PUT's link fails. rgw-go's replay passes
+  over a removal that the head records as carried out (`nullSeen.recorded`,
+  `internal/driver/null_completion.go`), one left in the log by a replay that
+  stopped at its trim, or held by a slow replay beside a faster one. A removal
+  that is carried out and not recorded still takes a later PUT's data in rgw-go:
+  while the replay that carried it out has its head op still to send, whether it
+  is slow or has stopped, and where the head was removed since and its log left
+  behind, so that the PUT's head has no record. Phase 2 Task V79 is to mend
+  both. Pinned in
+  `internal/driver/olh_head_test.go`,
+  `internal/driver/delete_versioned_test.go` and
+  `internal/driver/late_removal_integration_test.go`. Its lifecycle removes no null
   version, and writes no null delete marker over one, that is not proven to
   be linked (`lcBucket.listedAs` and `lcBucket.nullLinked`,
   `internal/driver/lc_actions.go`; `docs/differences.md`, "Lifecycle removes

@@ -53,6 +53,10 @@ var errRemovalLocked = errors.New("the version's object lock holds; a removal lo
 // write stored once that removal had been carried out (nullDataTaken).
 var errRemovalRelisted = errors.New("the version was written or listed again since its removal was logged; it is kept")
 
+// errRemovalRecorded marks, beside errRemovalRelisted, null data kept because
+// the key's head shows its removal as carried out (nullSeen.recorded).
+var errRemovalRecorded = errors.New("the key's head shows the removal as carried out")
+
 // olhIndex is what the OLH head operations ask of the bucket index, on the
 // shard of the head's name and with the head's OLH tag: the pending log's
 // read after marker, its trim up to ver, the clear of the name's OLH entry,
@@ -490,8 +494,9 @@ func (s *Store) followOLH(ctx context.Context, head *op.ObjectState, update func
 // read the log is not in log: the removal then finds the version listed
 // again and keeps it (errRemovalRelisted, olhIndex), and the replay passes it
 // over as it passes over a dropped removal. It does the same for null data
-// written since it read the removal (nullSeen), which keeps the head unless a
-// later removal in the log takes it. A removal another replay has
+// written since it read the removal, and for null data on a head that shows
+// the removal as carried out (nullSeen), which keeps the head unless a later
+// removal in the log takes it. A removal another replay has
 // carried out and trimmed from the log since this one read it
 // (errRemovalLeftLog) shows the read overtaken: the apply ends there, with no
 // later removal sent and no head op, answering 0 and ECANCELED, and the
@@ -639,7 +644,7 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 			guard, gone = b.nullGuard, b.nullGone
 		}
 		if b, ok := idx.(*bucketOLHIndex); ok {
-			b.nullSeen.removing = e.OpTag
+			b.nullSeen.removing = e
 		}
 		var err error
 		if !gone {
@@ -656,6 +661,9 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 			unlisted, ownRefused = append(unlisted, key), append(ownRefused, key)
 			recorded = append(recorded, unlistedVersion{key: key, opTag: e.OpTag, state: removalRefused})
 		case errors.Is(err, errRemovalRelisted):
+			if b, ok := idx.(*bucketOLHIndex); ok && own && errors.Is(err, errRemovalRecorded) {
+				b.nullSeen.ownRecorded = true
+			}
 			slog.DebugContext(ctx, "a replay passes over a removal a link has listed the version again since",
 				slog.Any("error", err),
 				slog.String("bucket", head.Bucket.Info.Bucket.Name), slog.String("key", key.Name), slog.String("instance", key.Instance),
