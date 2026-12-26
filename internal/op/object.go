@@ -352,8 +352,6 @@ type CopyParams struct {
 	Tag string
 }
 
-//counterfeiter:generate . ObjectStore
-
 // ObjectStore reads and writes objects.
 type ObjectStore interface {
 	// StatObject reads the head's version, xattrs and stat in one op, without

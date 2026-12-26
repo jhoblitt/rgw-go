@@ -444,14 +444,13 @@ encrypted is stored in the clear and no ciphertext is served.
 | Rook end to end | kind, Rook, the derived image | the object suite, both TLS passes | nightly and at gates |
 
 The two packages that stood in for Ceph are gone, and no other stand-in is
-added without the owner's yes (`docs/porting-process.md`, PP-73). Two fakes of
-the store remain until T-12's last two pieces remove them: `FakeOLHIndex`,
-written by hand, and `FakeObjectStore`. A spec runs on real clusters of both
-releases, or has no store. It may write RADOS directly for its setup and read
-it for the outcome. A wrapper round the real client
-(`internal/testutil/cephtap`) may record, hold, delay, repeat or refuse a
-request, or lose its answer; it never answers with data, or with a success
-Ceph did not give. Where rgw-go must meet radosgw, a real one serves whole
+added without the owner's yes (`docs/porting-process.md`, PP-73). One fake of
+the store remains until T-12's last piece removes it: `FakeOLHIndex`, written
+by hand. A spec runs on real clusters of both releases, or has no store. It
+may write RADOS directly for its setup and read it for the outcome. A wrapper
+round the real client (`internal/testutil/cephtap`) may record, hold, delay,
+repeat or refuse a request, or lose its answer; it never answers with data,
+or with a success Ceph did not give. Where rgw-go must meet radosgw, a real one serves whole
 requests, held if need be by `internal/testutil/rgwpause`; where two rgw-gos
 must meet, a spec opens a second one.
 

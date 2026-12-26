@@ -48,9 +48,6 @@ var unruled = []Fake{
 	// The owner was asked about them on 2026-12-26.
 	{"hack/internal/harness", "FakeExecer"},
 	{"hack/bench/seam/internal/seam", "FakeLauncher"},
-
-	// A stand-in for the store, which task T-12 is to remove.
-	{"internal/op", "FakeObjectStore"},
 }
 
 // Listed are the generated fakes the tree may hold, and must.
