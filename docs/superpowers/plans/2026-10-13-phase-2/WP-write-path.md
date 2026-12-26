@@ -2248,6 +2248,15 @@ Found on 2026-12-22 by WP-44's review.
     that stands, as an attribute write that stopped leaves, and a write's beside a removal's on one
     entry. At 30 days old, with a listing between, the abort answered 204 and all the upload's
     objects stayed, on the emulator at both releases.
+  - A client alone can bring this about, at will and without limit. WP-59's third review ran it on
+    real gateways on 2026-12-26: a small last part is sent again in 64 loops while the completion
+    runs. Each part sent changes the parts the completion read, so its removal of the upload is
+    refused each time, 15 times, and it answers 200 and leaves the upload. An abort beside PUTs of
+    the key then removes the upload, and the parts sent since stay, about 1,100 objects each time: 3
+    of 6 on Tentacle and 1 of 6 on Squid. No quota counts them. Main does the same.
+  - A completion's retry that finishes a null version leaks the same way: it goes through the same
+    `standingCleanup`, keeps what a pending op may name, and then removes the meta object. For a
+    named version WP-59 closed it.
 - **Behaviour:**
   1. Where a pending op is the only reason to keep the parts, the abort answers 503, and the meta
      object, the parts' entries and the record stay. The unlinked version may already be gone.
@@ -2257,7 +2266,13 @@ Found on 2026-12-22 by WP-44's review.
      version that has a head or an entry that exists; and a write's beside a removal's on one entry.
      For each the task says what drops it, or why an op past the tag timeout there can name no part,
      or keeps today's leak past a stated age. The 503 is never for ever.
-  4. An indexless bucket keeps today's behaviour. A completion's retry still answers its 200.
+  4. An indexless bucket keeps today's behaviour. A completion's retry still answers its 200, but it
+     leaves the upload too where a pending op is the only reason to keep a part. The same later
+     completion or abort then ends it.
+     WP-59 did part of this for a linked named version: while a write of a version that is yet to
+     store its head is under way, its abort answers 503 and its retry 500, and the upload stands. No
+     other op keeps a part from its retry. The abort's other ops, and the null version, are this
+     task's.
   5. A bucket delete aborts the bucket's uploads (`abortMultiparts`) and fails with the first error
      but a missing or standing upload's. So it answers the abort's 503, the bucket stays, and the
      uploads listed after that one are not aborted. It succeeds once the abort does, so the same
@@ -2265,7 +2280,8 @@ Found on 2026-12-22 by WP-44's review.
      the task says what each does.
 - **Specs:** on a cluster of each release, a write held by `internal/testutil/cephtap` between its prepare and its head: a young op, then the abort repeated after it ended and after the
   timeout; a null op, live and dead, on a key with a version and without; each other op of behaviour
-  3, live and dead; the bucket deleted while the op is young, which answers 503, and afterwards.
+  3, live and dead; parts sent again after the completion, then an abort and a retry beside a held PUT of
+  the key, after which nothing stays stored once the PUT ended, the next abort ran and every version is deleted; the bucket deleted while the op is young, which answers 503, and afterwards.
   Deliberate breaks: the meta object removed; the 503 for a dead op.
 - **s3-tests (PP-19):** none: no S3 request holds a write between its prepare and its head.
 - **Exclusions and registry:** `docs/differences.md`, "AbortMultipartUpload leaves a completed
@@ -2938,6 +2954,11 @@ Found by WP-57's review on 2026-12-24, and numbered here before WP-57 merges (PP
   and it stays whole. Half 2 is not tried.
 - **Rejected:** a reference for each version on every part's objects. It costs an operation for each
   object, and rgw-go would need the tag of a head that has not landed.
+- **As built,** after three reviews, with the behaviour in `docs/differences.md`:
+  - Every completion takes those references after all, but a first one that removed the upload under a
+    lock that never lapsed. Nothing else keeps a version whole whoever ends the upload.
+  - Half 3 is dropped. A client could leave uploads of a part stored that way, at will, and no quota
+    counts them. Where a write underway may name one, the completion is refused, as in 1.
 - **Costs and limits,** for `docs/differences.md`:
   - A first completion sends nothing more. Another one reads the key's index entries and heads once
     more, or not at all if the two reads are made one.

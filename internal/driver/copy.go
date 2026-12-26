@@ -413,11 +413,29 @@ func (s *Store) copyLimit() int64 {
 // rgw_max_copy_obj_concurrent_io at a time. Each get runs under the driver's
 // lifetime context, so whether it took its reference is known; the client
 // leaving stops further gets. On a failure the references taken are dropped
-// again and the first error returned. The gets are not an errgroup: one
-// failing must not cancel the others in flight, whose outcome the rollback
-// needs, and the dispatch waits on the request's context, which errgroup's
-// limit cannot.
+// again and the first error returned.
 func (s *Store) refTails(ctx context.Context, src *op.ObjectState, skipFirst bool, tag string) ([]objRef, error) {
+	refs, err := s.takeRefs(ctx, src, skipFirst, tag, false)
+	if err != nil {
+		s.unrefTails(refs, tag)
+		return nil, err
+	}
+	return refs, nil
+}
+
+// takeRefs is refTails without the rollback: the objects referenced come with
+// the error. With passGone, an object that is gone is no error.
+func (s *Store) takeRefs(ctx context.Context, src *op.ObjectState, skipFirst bool, tag string, passGone bool) ([]objRef, error) {
+	pass := func(err error) bool { return passGone && errors.Is(err, radosclient.ErrNotFound) }
+	return s.onTails(ctx, src, skipFirst, pass, func(w *radosclient.WriteOp) { refcount.Get(w, tag+"\x00", true, s.release) })
+}
+
+// onTails sends a write of what add adds to each object walkTails gives, and
+// returns those it landed on, with the first error that pass does not take. The
+// writes are not an errgroup: one failing must not cancel the others in flight,
+// whose outcome a rollback needs, and the dispatch waits on the request's
+// context, which errgroup's limit cannot.
+func (s *Store) onTails(ctx context.Context, src *op.ObjectState, skipFirst bool, pass func(error) bool, add func(*radosclient.WriteOp)) ([]objRef, error) {
 	sem := semaphore.NewWeighted(s.copyLimit())
 	var (
 		wg    sync.WaitGroup
@@ -444,13 +462,14 @@ func (s *Store) refTails(ctx context.Context, src *op.ObjectState, skipFirst boo
 		wg.Go(func() {
 			defer sem.Release(1)
 			w := radosclient.NewWriteOp()
-			refcount.Get(w, tag+"\x00", true, s.release)
+			add(w)
 			_, err := ref.pool.Write(s.w.completions.ctx, ref.oid, w, radosclient.OpFlagNone)
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
 			case err == nil:
 				refs = append(refs, ref)
+			case pass(err):
 			case first == nil:
 				first = op.FromRADOS(err, op.ScopeObject)
 			}
@@ -462,11 +481,7 @@ func (s *Store) refTails(ctx context.Context, src *op.ObjectState, skipFirst boo
 	if err == nil && !errors.Is(walkErr, errStopRefs) {
 		err = walkErr
 	}
-	if err != nil {
-		s.unrefTails(refs, tag)
-		return nil, err
-	}
-	return refs, nil
+	return refs, err
 }
 
 // walkTails calls fn with the object and placement of each stripe of src's

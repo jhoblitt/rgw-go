@@ -16567,15 +16567,153 @@ does the following.
       In the first case both answer 200 and both objects are lost: rgw-go replaces
       the radosgw's, whose completion queued for the GC the parts that rgw-go's
       object names. In the second the parts are queued likewise.
-    - On a bucket with versioning enabled, a version, since each completion
-      writes a head of its own. Both answer 200 for a version that names the same
-      parts, and deleting one loses the other's data. The parts sent again are
-      freed when the later completion ends, and the earlier version breaks off.
-      So it is when a radosgw completes the upload again behind an rgw-go that
-      stalled after its link. Two radosgws do the same
-      (`docs/ceph-upstream-bugs.md`, "[radosgw completes one upload
-      into two versions once the first completion's lock lapses](ceph-upstream-bugs.md#radosgw-completes-one-upload-into-two-versions-once-the-first-completions-lock-lapses)").
-      Plan task WP-59 is to close it.
+- **Beside a completion that stalled past its lock, CompleteMultipartUpload
+  leaves one version of an upload.** On a bucket with versioning enabled each
+  completion writes a head of its own, so neither meets the other's. Two radosgws
+  answer 200 for a version each. Deleting one loses the other's data, and a part
+  sent again in between loses the first version's with nothing deleted
+  (`docs/ceph-upstream-bugs.md`, "[radosgw completes one upload into two versions
+  once the first completion's lock lapses](ceph-upstream-bugs.md#radosgw-completes-one-upload-into-two-versions-once-the-first-completions-lock-lapses)").
+  Of a radosgw's completion and its own, rgw-go lets one stand, whichever stalled.
+  The 500 below is InternalError, "This multipart completion is already in
+  progress".
+  - **rgw-go completes the upload again.** Where its completion is not the first to
+    take the upload's lock, it also reads the writes under way in the key's index
+    entries. While one of a version is younger than the shard's tag timeout, two
+    minutes by default, it answers the 500 and writes nothing. It ends an older one,
+    as an abort does ("AbortMultipartUpload leaves a completed upload's parts
+    alone"), and goes on. A radosgw whose write was ended answers 404 NoSuchKey.
+  - **rgw-go stalled after its own link.** It removes the upload only while it holds
+    the lock. Where the upload is gone, and another version names its parts, it
+    removes its own version and answers the 500. It does the same where a radosgw
+    holds the lock or a write of a version is under way, and the upload then stands.
+    Where another rgw-go holds the lock, and neither is so, it leaves the upload to
+    that one, which finishes the same completion.
+  - Unless it was the first to take the upload's lock, and removed the upload before
+    that lapsed, rgw-go answers 200 for a named version only once that has a
+    reference of its own on every object of its parts, as a copy has on the tails it
+    shares. An earlier completion or abort may have queued the parts for the GC, or
+    may yet, though it stopped before it removed the upload. A version that stays has them
+    whatever the answer, also where rgw-go cannot learn who holds the lock or what
+    else the key holds, and answers 500. Where a part is gone, as after a radosgw's
+    abort and the GC, it removes its version and answers the 500.
+  - The version that goes first gets those references too. Any gateway may replay a
+    version's removal from the key's OLH log, with what it read of the version
+    before, and queues its parts for the GC. That then drops rgw-go's reference
+    alone, and the other version's data stays. A radosgw halfway through its link
+    does so
+    ([rgw_rados.cc:8530-8542](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8530-L8542),
+    [rgw_rados.cc:9276-9288](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9276-L9288)).
+  - It removes the version only as it wrote it, whatever retention or legal hold the
+    upload gave it. No client was told of the version, though one may have seen it
+    listed. The other completion's version has the same locks and stays.
+  - A version whose head was written since stays beside the other, and rgw-go answers
+    the 500. Each has its data without the other. It stays after a client's tags, ACL,
+    retention, in either mode, or legal hold, and after a retry through another rgw-go,
+    which may have answered 200 for it.
+  - **rgw-go stopped after its own link, and a retry through rgw-go finishes its
+    version.** It too answers the 500 while a write of a version is under way, and ends
+    one past the tag timeout. Once a radosgw's version names the parts, both stay and both
+    answer 200, as the rgw-go that stopped may have answered 200 for its own. Each has
+    its data without the other, and keeps it where a radosgw completes the upload yet
+    again. Where the GC took a part of rgw-go's before the retry, every retry answers
+    500 InternalError until the upload ends. So it is where the retry finishes a
+    radosgw's version.
+  - Whoever then removes the upload through rgw-go drops the reference the parts had
+    before, so that they go with the last version that names them. It leaves that
+    reference where another version has none of its own. A copy that a client made of
+    the version onto its key has.
+  - An abort of an upload whose version is linked does the same. While a write of a
+    version is under way it answers 503 ServiceUnavailable, and where it cannot give
+    the version its references, or read the key's versions, a 500. The upload then
+    stands for the next. A part that is gone stops no abort.
+  - **A completion is sent again once the upload is gone.** Either gateway answers it
+    200 by the ETag of the key's current version, which does not tell how the upload
+    ended. A radosgw's abort may have queued the parts, or another version may share
+    them. So rgw-go first gives a version that names the upload's parts references of
+    its own, and marks its head, so that the completion that wrote it no longer
+    removes it. It answers the 500 while a write of a version is under way, and where
+    a part is gone.
+  - The first completion of an upload sends no request more while its lock stands.
+    Another one reads the bucket's record and the null version's index entry besides,
+    and for a write under way the shard's header. A completion that is not the first,
+    took its lapsed lock back, or failed to remove the upload sends up to two requests
+    to each object of the parts. So does each completion sent again, and an abort of an
+    upload whose version is linked. All of these read the key's versions too, and
+    most send a request for each other one that names the parts.
+  - What it costs and cannot know:
+    - The index does not say which upload a write is of. So a retry is refused also
+      for another client's write of a version of the key that is under way, or that
+      a gateway left when it stopped, until the tag timeout.
+    - A radosgw that stalled past its lock before it prepared its index entry is not
+      seen, and the loss stays.
+    - A radosgw that began while the bucket was suspended writes the null version, and
+      past the tag timeout nothing ends that write. Where versioning was enabled since,
+      both answer 200, and deleting either version loses the other's data.
+    - The null version gets no references. In a bucket without versioning, or a
+      suspended one, a radosgw that stopped after it completed or aborted the upload,
+      before it removed that, may have queued the parts. A completion through either
+      gateway then answers 200, and the GC takes the data.
+    - A completion sent again is answered by the ETag alone where the version is the
+      null one or has an id with an underscore, which no gateway gives, or where every
+      part of it was sent again, since the names of its parts then do not tell the
+      upload.
+    - radosgw's lifecycle and bucket removal abort an upload without its lock
+      ([rgw_lc.cc:924](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L924),
+      [rgw_lc.cc:944](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L944),
+      [rgw_sal_rados.cc:986](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L986),
+      [rgw_sal_rados.cc:1006](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L1006)).
+      Where one stopped halfway, or runs beside a completion, that completion is still
+      the first to lock the upload, and the GC takes its data.
+    - Where a reference cannot be taken, rgw-go removes nothing and answers a 500.
+      Its version stays, and beside another, deleting either loses the other's data. A
+      retry takes the references while the upload stands.
+    - An rgw-go that stops between the removal of its version's head and the queueing
+      of its parts leaves its references. The parts then stay stored once every
+      version is deleted, and after `radosgw-admin bucket rm --purge-objects`, as
+      either gateway leaves any object's whose delete stops there.
+    - The reference the parts had before stays where a write was under way when
+      another gateway ended the upload, for the version it may store. If it stores
+      none, the parts stay stored once rgw-go's version is deleted. So they do where
+      rgw-go stops between the removal of the upload and the drop, where a retry
+      through rgw-go gave a radosgw's version a reference and the radosgw then removed
+      the upload, and where a completion that stopped between its head and its link
+      left a head that names the parts and that nothing lists.
+    - A completion may stall until a retry gave its version references, a client
+      deleted that, and the GC, two hours later by default, dropped them. Where it then
+      meets another version, it takes them again before its removal finds the version
+      gone. The GC drops a reference of one name once, so the parts stay stored.
+    - Nothing frees such parts by itself. `rgw-orphan-list` names them once no version
+      does, and they can then be removed by hand.
+    - A client that deletes rgw-go's version, before rgw-go removes it, frees the
+      parts of the other if the GC runs in between too.
+    - An rgw-go that stops between the removal of its version's head and that of its
+      record leaves a record that names no head. A retry through rgw-go then answers
+      500 until the upload is aborted, unless the other completion removes the upload.
+      The version may stay listed with nothing to read.
+    - radosgw answers a completion sent again by the ETag too, and leaves no trace on
+      the version. Where that was rgw-go's, it may still go. The other one, of the same
+      upload, is then current. It has the same data, unless its completion named other
+      parts.
+    - The removal of the version's link is one index write that a completion did not
+      send before. Like every other, it waits where the bucket was resharded since the
+      completion read it, in a zone that logs data, up to 450 s, and is then refused.
+      The version stays listed with nothing to read, and no data is lost.
+    - A radosgw that holds the lock may fail, or be aborting the upload. rgw-go's
+      version goes all the same. The upload then stands for a retry, or is aborted.
+    - Where rgw-go's version was the key's only one, and a radosgw has yet to write its
+      head when it goes, a read of the key before that takes the key's OLH away. The
+      radosgw then answers 404 NoSuchKey.
+      The upload stands, and a retry through rgw-go completes it.
+    - The head of a radosgw's write that was ended stays stored. No index entry names
+      it, and it holds no data. Its manifest names the live version's parts, but
+      `radosgw-admin bucket check unlinked --fix` goes by the index entries and
+      passes it by
+      ([rgw_bucket.cc:725-762](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L725-L762),
+      [rgw_bucket.cc:876-913](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L876-L913)).
+    - In a bucket whose versioning was suspended in between, rgw-go still finds a
+      version written before, stored or under way, but its own null version stays,
+      whoever stores another. An indexless bucket is answered as before.
 - **A completed object names a part after a gap in the part numbers under its
   own prefix.** A part that was sent again is stored under a random prefix, and
   an object takes the prefix of its lowest part. Of two parts of one size and
@@ -16636,7 +16774,9 @@ does the following.
     the first one's answer. When none of them settles it, it answers 500 and
     leaves the head, its index entry pending, an instance unlinked, and the
     record in place, and a retry through rgw-go finishes the completion, unless
-    the holder was one of the aborts below.
+    the holder was one of the aborts below. But where a radosgw holds the lock, it
+    removes the head of a named version again, and the record: a radosgw reads no
+    record and stores a version of its own, beside which nothing would list this one.
   - The holder may be an abort that looked for a head before this one landed,
     and that needs longer than those checks. So the first check that finds the
     lock held raises the meta object's version. An rgw-go's abort compares

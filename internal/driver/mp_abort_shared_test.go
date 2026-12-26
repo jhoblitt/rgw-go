@@ -609,10 +609,14 @@ var _ = Describe("an abort of an upload whose recorded version was never linked"
 							w.later(2 * time.Hour)
 							w.prepared(ctx, "crash", "tx-1", rgwcls.OpAdd)
 							w.later(age)
+							end, refused := func() error { return w.s.Abort(ctx, w.up) }, op.ErrServiceUnavailable
 							if replay {
-								Expect(w.complete(ctx, w.up, w.parts...)).To(Succeed())
+								end, refused = func() error { return w.complete(ctx, w.up, w.parts...) }, op.ErrCompletionInProgress
+							}
+							if age == young {
+								Expect(end()).To(MatchError(refused))
 							} else {
-								Expect(w.s.Abort(ctx, w.up)).To(Succeed())
+								Expect(end()).To(Succeed())
 							}
 							w.whole(ctx, "v1")
 							Expect(slices.Contains(w.dataLeft(ctx), third[0])).To(Equal(age == young))

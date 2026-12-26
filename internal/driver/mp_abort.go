@@ -196,7 +196,7 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 				return cerr
 			}
 			if completed {
-				cleanup, rerr := s.standingCleanup(ctx, up, ref, head, tag, &a.search)
+				cleanup, rerr := s.standingCleanup(ctx, up, ref, head, tag, false, &a.search)
 				if rerr != nil {
 					return rerr
 				}
@@ -212,7 +212,26 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 				}
 				slog.InfoContext(ctx, "removing a completed upload; its parts stay the object's", slog.String("upload", up.ID))
 				d.removeObjs, d.accounted = cleanup.removeObjs, ms.size
-				return s.retireAborted(ctx, up, d, &cleanup)
+				if isNullVersion(head.Key) {
+					return s.retireAborted(ctx, up, d, &cleanup)
+				}
+				reg, lerr := s.listAllParts(ctx, ref, up.ID)
+				if lerr != nil {
+					return lerr
+				}
+				sole, serr := s.besideStored(ctx, up, head, uploadPrefixes(up.Key.Name, up.ID, reg.all()))
+				switch {
+				case errors.Is(serr, errWriteUnderway):
+					return fmt.Errorf("%w: aborting upload %s: %v", op.ErrServiceUnavailable, up.ID, serr) //nolint:errorlint // the cause must not answer for the abort
+				case errors.Is(serr, errPartGone):
+					slog.WarnContext(ctx, "aborting a completed upload whose version lacks a part", slog.String("upload", up.ID), slog.Any("error", serr))
+				case serr != nil:
+					return serr
+				}
+				if rerr = s.retireAborted(ctx, up, d, &cleanup); rerr == nil && sole {
+					s.dropFirstRef(ctx, up, head.Manifest)
+				}
+				return rerr
 			}
 		}
 	}
@@ -239,7 +258,8 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 		slog.WarnContext(ctx, "not aborting an upload whose parts a version of the key names",
 			slog.String("upload", up.ID), slog.String("key", up.Key.Name), slog.String("instance", named.Key.Instance))
 		if len(freed) > 0 {
-			s.enqueueGC(ctx, freed, gcTag(a.unlinked))
+			// Not under the version's tag, whose put counts once (recordedCompleted).
+			s.enqueueGC(ctx, freed, up.ID)
 		}
 		return fmt.Errorf("%w: %w: upload %s was completed as %s", op.ErrNoSuchUpload, errUploadStands, up.ID, versionName(up.Bucket, named.Key))
 	}
@@ -415,6 +435,8 @@ func (s *Store) recordedCompleted(ctx context.Context, up *op.Upload, ref mpRef,
 		}
 		return false, err
 	}
+	// A retry may have given it references of its own.
+	s.putRef(ctx, up, head.Manifest, rgwBlStr([]byte(gcTag(head)))+"\x00")
 	a.unlinked = head
 	return false, nil
 }

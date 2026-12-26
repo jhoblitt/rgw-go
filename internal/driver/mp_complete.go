@@ -285,8 +285,9 @@ func sameCompletion(st *op.ObjectState, a *assembly) bool {
 //     v19.2.7
 //     https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6584,
 //     v20.2.4
-//     https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7472);
-//     any other refusal is 500 "This multipart completion is already in
+//     https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7472),
+//     once a version that names the upload's parts is safe to answer for
+//     (vouch); any other refusal is 500 "This multipart completion is already in
 //     progress";
 //   - the meta object's attrs and version (readMeta). A completion record
 //     there is an earlier completion's whose meta object outlived its head
@@ -294,12 +295,13 @@ func sameCompletion(st *op.ObjectState, a *assembly) bool {
 //   - its parts (listAllParts), those numbered from 1 validated and assembled
 //     (assemble), the others retired with the upload (registeredParts);
 //   - the head of every part (checkPartHeads), and, unless no completion ever
-//     locked the upload, the key's stored versions (uploadVersion): one whose
+//     locked the upload, the key's stored versions (earlierCompletion): one whose
 //     manifest names this upload's objects, with no record, is an earlier
 //     completion a gateway without the record left behind, which is finished
 //     when it is this completion's object, with the checksum and the version
 //     id of that version, and otherwise refused with NoSuchUpload (tracker
-//     #80896). One no link lists is linked first (linkFound);
+//     #80896). One no link lists is linked first (linkFound). While one
+//     may yet be written the answer is the 500 above;
 //   - the checksum of the matched parts, compared with up.SuppliedChecksum,
 //     or NotImplemented for an upload type rgw-go does not compute
 //     (combineChecksums), so a completion that has both a part fault and a
@@ -332,7 +334,9 @@ func sameCompletion(st *op.ObjectState, a *assembly) bool {
 //     head write's race leaks its parts");
 //   - then the parts' history, and the parts the object leaves out, to the GC
 //     and the meta object's removal, which also retires the parts' index
-//     entries (retireUpload).
+//     entries (retireUpload). A version is removed again, and the answer the
+//     same 500, when another completion of the upload stored one of its own
+//     while this one's lock had lapsed (lostUpload).
 //
 // A completion refused before its head write leaves the upload whole: its
 // parts' entries are not sent with the head write's index change, whose
@@ -357,6 +361,11 @@ func (s *Store) Complete(ctx context.Context, up *op.Upload, parts []op.Complete
 		// meets no object, so a missing pool reads as ENOENT here.
 		if errors.Is(err, radosclient.ErrNotFound) {
 			if st, ok := s.checkPreviouslyCompleted(ctx, rec, key, up.ID, parts); ok {
+				if !isNullVersion(st.Key) && !meta.AliasedInstance(st.Key.Instance) && namesUploadObjects(st.Manifest, uploadPrefixes(key.Name, up.ID, nil)) {
+					if verr := s.vouch(ctx, up, st); verr != nil {
+						return nil, fmt.Errorf("%w: finishing %s, which completed upload %s: %w", op.ErrCompletionInProgress, versionName(rec, st.Key), up.ID, verr)
+					}
+				}
 				slog.InfoContext(ctx, "multipart completion already completed", slog.String("upload", up.ID))
 				return &op.PutResult{
 					ETag: st.ETag, Size: st.Size, Mtime: st.Mtime, Epoch: st.Epoch, Version: versionID(st.Key),
@@ -405,8 +414,12 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, hold *complet
 	if herr := s.checkPartHeads(ctx, stored); herr != nil {
 		return nil, false, herr
 	}
+	prefixes := uploadPrefixes(key.Name, up.ID, reg.all())
 	var cur *op.ObjectState
-	if first {
+	if !first {
+		cur, err = s.earlierCompletion(ctx, up, prefixes, "")
+	}
+	if err == nil && cur == nil {
 		// Read for its replay of the key's OLH alone. A delete that logged a
 		// removal and stopped leaves it in the OLH log, for a lifecycle pass
 		// to carry out (settleLogged). Replayed here, it has emptied the head
@@ -414,8 +427,6 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, hold *complet
 		// removal moves the head's write tag between that read and the head
 		// write, which writeMeta would have to send again.
 		_, err = s.currentVersion(ctx, rec, key)
-	} else {
-		cur, err = s.uploadVersion(ctx, up, reg.all())
 	}
 	if err != nil {
 		return nil, false, err
@@ -424,11 +435,24 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, hold *complet
 		if !sameCompletion(cur, a) {
 			return nil, false, fmt.Errorf("%w: upload %s already completed %s with other parts", op.ErrNoSuchUpload, up.ID, key.Name)
 		}
-		if lerr := s.linkFound(ctx, up, cur); lerr != nil {
+		link, lerr := s.linkFound(ctx, up, cur)
+		if lerr != nil {
 			return nil, false, lerr
 		}
+		sole := false
+		if cur.Key.Instance != "" {
+			if sole, err = s.besideStored(ctx, up, cur, prefixes); err != nil {
+				return nil, false, err
+			}
+		}
+		if kerr := link(); kerr != nil {
+			return nil, false, kerr
+		}
 		slog.InfoContext(ctx, "finishing a multipart completion whose meta object outlived its head write", slog.String("upload", up.ID))
-		released := s.retireUpload(ctx, up, hold, ms, &a.cleanup)
+		released, rerr := s.retireStanding(ctx, up, hold, ms, cur, cur.Attrs[meta.AttrIDTag], sole)
+		if rerr != nil {
+			return nil, false, rerr
+		}
 		return &op.PutResult{
 			ETag: a.etag, Size: cur.Size, Mtime: cur.Mtime, Epoch: cur.Epoch, Version: versionID(cur.Key), Checksum: cur.Checksum,
 			Tags: cur.Attrs[tags.Attr], OrigSize: cur.OrigSize(),
@@ -467,7 +491,7 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, hold *complet
 	hw := &headWrite{
 		rec: rec, key: key, tag: tag, manifest: &a.manifest, attrs: attrs, mtime: s.now(), create: true, modifyTail: true,
 		completeMultipart: true, size: a.size, accountedSize: a.accounted, ifMatch: up.IfMatch, ifNoneMatch: up.IfNoneMatch,
-		olhEpoch: new(uint64(0)), hold: hold, uploadPrefixes: uploadPrefixes(key.Name, up.ID, reg.all()),
+		olhEpoch: new(uint64(0)), hold: hold, uploadPrefixes: prefixes,
 	}
 	hr, err := s.writeMeta(ctx, hw, s.newIndexOp(rec, key, tag))
 	if err != nil {
@@ -485,7 +509,23 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, hold *complet
 		// the head would have carried, and there is no version.
 		mtime, version = hw.mtime, ""
 	}
-	released := s.retireUpload(ctx, up, hold, ms, &a.cleanup)
+	var made *madeVersion
+	if key.Instance != "" && !hr.canceled {
+		made = &madeVersion{tag: tag, epoch: hr.epoch, prefixes: prefixes, manifest: &a.manifest}
+	}
+	if made != nil && !first {
+		// Whoever locked the upload before may have queued its parts: a radosgw's
+		// abort, or the removal of a version that a completion left before it
+		// removed the upload.
+		if kerr := s.keepOwn(ctx, up, hold, made, false); kerr != nil {
+			return nil, false, kerr
+		}
+		made.sole = true
+	}
+	released, err := s.retireUpload(ctx, up, hold, ms, &a.cleanup, made)
+	if err != nil {
+		return nil, released, err
+	}
 	orig := a.size
 	if a.compressed {
 		orig = a.cs.OrigSize
@@ -509,7 +549,9 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, hold *complet
 // parts queued for the GC, and a head over them would lose the object's data:
 // NoSuchUpload, with nothing written. A version the record names whose head
 // is gone cannot be linked, and answers InternalError instead, the meta
-// object kept.
+// object kept. A named version gets references of its own first, before it is
+// linked or shown, and one that another completion may be about to store a version
+// beside is refused (besideStored).
 func (s *Store) replayRecorded(ctx context.Context, up *op.Upload, hold *completionHold, ms *metaState, parts []op.CompletePart, tag []byte) (*op.PutResult, bool, error) {
 	refused := fmt.Errorf("%w: an earlier completion of upload %s did not take effect, or its object was replaced", op.ErrNoSuchUpload, up.ID)
 	cur, err := s.recordedHead(ctx, up.Bucket, up.Key, ms.attrs)
@@ -529,6 +571,16 @@ func (s *Store) replayRecorded(ctx context.Context, up *op.Upload, hold *complet
 	if want, eerr := op.CompleteETag(parts); eerr != nil || cur.ETag != want {
 		return nil, false, fmt.Errorf("%w: upload %s already completed %s with other parts", op.ErrNoSuchUpload, up.ID, up.Key.Name)
 	}
+	sole := false
+	if cur.Key.Instance != "" {
+		reg, lerr := s.listAllParts(ctx, hold.ref, up.ID)
+		if lerr != nil {
+			return nil, false, lerr
+		}
+		if sole, err = s.besideStored(ctx, up, cur, uploadPrefixes(cur.Key.Name, up.ID, reg.all())); err != nil {
+			return nil, false, err
+		}
+	}
 	if terr := s.takeOverHead(ctx, cur, tag); terr != nil {
 		return nil, false, fmt.Errorf("finishing upload %s: %w", up.ID, terr)
 	}
@@ -538,7 +590,7 @@ func (s *Store) replayRecorded(ctx context.Context, up *op.Upload, hold *complet
 		}
 	}
 	slog.InfoContext(ctx, "finishing a recorded multipart completion whose meta object outlived its head write", slog.String("upload", up.ID))
-	released, err := s.retireStanding(ctx, up, hold, ms, cur, tag)
+	released, err := s.retireStanding(ctx, up, hold, ms, cur, tag, sole)
 	if err != nil {
 		return nil, false, err
 	}
@@ -677,7 +729,7 @@ func (s *Store) linkRecorded(ctx context.Context, up *op.Upload, cur *op.ObjectS
 	rec := up.Bucket
 	rl, err := s.recordedLinkState(ctx, rec, cur, tag, by)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: reading how %s is linked: %w", op.ErrInternalError, versionName(rec, cur.Key), err)
 	}
 	key := rl.key
 	unsafe := func(why string, err error) error {
@@ -731,39 +783,46 @@ func (s *Store) linkRecorded(ctx context.Context, up *op.Upload, cur *op.ObjectS
 	}
 }
 
-// linkFound links cur, a version an earlier completion of up wrote and left no
-// record of, when no list entry is its own, before a retry answers for it.
+// linkFound gives what links cur, a version an earlier completion of up wrote and
+// left no record of, when no list entry is its own, before a retry answers for it.
 // The null version is judged by the data of its list entry, which may be an
 // earlier null version's, and linked as a replay links one (linkRecorded). A
 // version with an instance is linked the same way only when nothing lists it:
 // a list entry of its instance stays as it is, though it may show what an
 // earlier write of the instance held, since a link would make a version a
-// later write made noncurrent the current one again. An unlisted version whose
+// later write made noncurrent the current one again. It is shown where its own link
+// waits for a replay (showLinked). An unlisted version whose
 // link or removal may still be underway (linkSettled) is InternalError with
-// the upload kept, as is one whose link fails.
-func (s *Store) linkFound(ctx context.Context, up *op.Upload, cur *op.ObjectState) error {
+// the upload kept, as is one whose link fails. The first is told before anything is
+// done to the version: a radosgw that goes on to end the upload would leave the
+// reference the parts had before beside the version's own (besideStored).
+func (s *Store) linkFound(ctx context.Context, up *op.Upload, cur *op.ObjectState) (func() error, error) {
+	none := func() error { return nil }
 	if !isNullVersion(cur.Key) {
 		en, err := s.getInstanceEntry(ctx, up.Bucket, cur.Key)
 		switch {
 		case errors.Is(err, radosclient.ErrNotFound):
-			return nil
+			return none, nil
 		case err != nil:
-			return op.FromRADOS(fmt.Errorf("reading the index entry of %s: %w", versionName(up.Bucket, cur.Key), err), op.ScopeObject)
+			return nil, op.FromRADOS(fmt.Errorf("reading the index entry of %s: %w", versionName(up.Bucket, cur.Key), err), op.ScopeObject)
 		}
-		if listed, lerr := s.listed(ctx, up.Bucket, cur.Key, en); lerr != nil || listed {
-			return op.FromRADOS(lerr, op.ScopeObject)
+		switch listed, lerr := s.listed(ctx, up.Bucket, cur.Key, en); {
+		case lerr != nil:
+			return nil, op.FromRADOS(lerr, op.ScopeObject)
+		case listed:
+			return func() error { return s.showLinked(ctx, up.Bucket, cur.Key, rgwBlStr(cur.Attrs[meta.AttrIDTag])) }, nil
 		}
 		settled, err := s.linkSettled(ctx, up.Bucket, cur.Key)
 		switch {
 		case err != nil:
-			return err
+			return nil, err
 		case !settled:
-			return fmt.Errorf("%w: finishing upload %s: a link or a removal of its %s may still land", op.ErrInternalError, up.ID, versionName(up.Bucket, cur.Key))
+			return nil, fmt.Errorf("%w: finishing upload %s: a link or a removal of its %s may still land", op.ErrInternalError, up.ID, versionName(up.Bucket, cur.Key))
 		}
 	} else if !isOLHHead(cur) {
-		return nil
+		return none, nil
 	}
-	return s.linkRecorded(ctx, up, cur, cur.Attrs[meta.AttrIDTag], byData)
+	return func() error { return s.linkRecorded(ctx, up, cur, cur.Attrs[meta.AttrIDTag], byData) }, nil
 }
 
 // completeRecordedEntry completes the instance entry of rl's version, which
@@ -803,7 +862,20 @@ func (s *Store) completeRecordedEntry(ctx context.Context, rec *op.BucketRecord,
 // removal then goes on without it, since a radosgw's abort of an upload left
 // behind frees the object's own parts. One whose answer is lost frees nothing,
 // as the upload may stand and be completed again.
-func (s *Store) retireUpload(ctx context.Context, up *op.Upload, hold *completionHold, ms *metaState, cleanup *partCleanup) (released bool) {
+//
+// made is the version the completion stored, nil where it wrote the key's own
+// head. The removal then asserts hold from the first, and one that finds the
+// upload or the hold gone asks whether another completion stored a version
+// (lostUpload), whose error is the completion's. So does one that fails, since the
+// upload may then be completed again. A hold that lapsed asks before anything is
+// freed.
+func (s *Store) retireUpload(ctx context.Context, up *op.Upload, hold *completionHold, ms *metaState, cleanup *partCleanup, made *madeVersion) (released bool, err error) {
+	if made != nil && hold.lapsed {
+		var again bool
+		if again, released, err = s.lostUpload(ctx, up, hold, made, nil); !again {
+			return released, err
+		}
+	}
 	if cleanup.search == nil {
 		cleanup.search = &earlierSearch{}
 	}
@@ -813,7 +885,7 @@ func (s *Store) retireUpload(ctx context.Context, up *op.Upload, hold *completio
 	ref := hold.ref
 	d := metaDelete{
 		rec: up.Bucket, key: up.Key, ref: ref, version: ms.version, mtime: ms.mtime,
-		removeObjs: cleanup.removeObjs, accounted: ms.size,
+		removeObjs: cleanup.removeObjs, accounted: ms.size, abort: made != nil, cookie: hold.cookie,
 	}
 	leave := func() {
 		logLeft(ctx, up, cleanup, 0, "the lock on a completed upload lapsed; the parts sent since are leaked")
@@ -821,6 +893,14 @@ func (s *Store) retireUpload(ctx context.Context, up *op.Upload, hold *completio
 	}
 	for attempt := range maxMetaDeleteRetries {
 		err := s.deleteMeta(ctx, d)
+		if made != nil && (errors.Is(err, radosclient.ErrNotFound) || errno(err) == syscall.EBUSY) {
+			var again bool
+			if again, released, err = s.lostUpload(ctx, up, hold, made, err); !again {
+				return released, err
+			}
+			leave()
+			continue
+		}
 		if d.abort && errno(err) == syscall.EBUSY {
 			leave()
 			d.abort = false
@@ -828,24 +908,35 @@ func (s *Store) retireUpload(ctx context.Context, up *op.Upload, hold *completio
 		}
 		if err == nil {
 			s.queueRetired(ctx, up, cleanup, uploadGone)
-			return true
+			if made != nil && made.sole {
+				s.dropFirstRef(ctx, up, made.manifest)
+			}
+			return true, nil
 		}
 		if errors.Is(err, radosclient.ErrNotFound) { // whoever ended the upload frees its parts
-			return true
+			return true, nil
 		}
 		if !errors.Is(err, radosclient.ErrCanceled) || attempt == maxMetaDeleteRetries-1 {
 			slog.ErrorContext(ctx, "failed to remove the multipart meta object", slog.String("oid", ref.oid), slog.Any("error", err))
 			if !errors.Is(err, radosclient.ErrCanceled) {
 				logLeft(ctx, up, cleanup, 0, "a completed upload may still stand; if it was removed, the parts sent since are leaked")
 			}
-			return false
+			if made != nil {
+				_, released, err = s.lostUpload(ctx, up, hold, made, err)
+				return released, err
+			}
+			return false, nil
 		}
 		ms2, err := s.readMeta(ctx, up.Bucket, ref)
 		if err != nil {
 			if !errors.Is(err, radosclient.ErrNotFound) {
 				slog.ErrorContext(ctx, "failed to remove the multipart meta object", slog.String("oid", ref.oid), slog.Any("error", err))
 			}
-			return false
+			if made != nil {
+				_, released, err = s.lostUpload(ctx, up, hold, made, err)
+				return released, err
+			}
+			return false, nil
 		}
 		if err := s.cleanupOrphanedParts(ctx, up, ref, cleanup); err != nil {
 			slog.ErrorContext(ctx, "failed to clean up orphaned parts", slog.String("upload", up.ID), slog.Any("error", err))
@@ -858,7 +949,7 @@ func (s *Store) retireUpload(ctx context.Context, up *op.Upload, hold *completio
 		d.version, d.mtime, d.accounted, d.removeObjs = ms2.version, ms2.mtime, ms2.size, cleanup.removeObjs
 		d.abort, d.cookie = true, hold.cookie
 	}
-	return false
+	return false, nil
 }
 
 // cleanupOrphanedParts is RadosMultipartUpload::cleanup_orphaned_parts

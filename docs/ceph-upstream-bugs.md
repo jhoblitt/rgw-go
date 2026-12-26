@@ -12283,10 +12283,13 @@ Every new entry adds its row to this table, in document order.
   are v19.2.6's line for line.
 - **rgw-go:** does not reproduce it for an upload rgw-go completes, and
   reproduces it in two mixed-fleet cases: a retry, by rgw-go, of an upload
-  whose meta object a floor radosgw left behind and whose object was then
-  overwritten or deleted, in a versioned bucket the version that names the
-  upload deleted, since that meta object carries no record and no version
-  of the key names the upload any longer; and a floor radosgw's retry or
+  whose meta object a floor radosgw left behind and whose object, in a bucket
+  without versioning or a suspended one, was then
+  overwritten or deleted, since that meta object carries no record and no version
+  of the key names the upload any longer (a named version gets references of its
+  own on the parts first, or the completion answers 500: `docs/differences.md`,
+  "Beside a completion that stalled past its lock, CompleteMultipartUpload leaves
+  one version of an upload"); and a floor radosgw's retry or
   abort of an upload rgw-go recorded, since a floor radosgw ignores the
   record. It writes the
   completion record of ceph/ceph#72103, as that PR stands at its second
@@ -12471,12 +12474,12 @@ Every new entry adds its row to this table, in document order.
   ([rgw_op.cc:7907-7914](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_op.cc#L7907-L7914)).
   A lock lost after that look is not noticed, as the tracker reports.
 - **rgw-go:** does not do it alone: a completion checks its lock again after its head
-  write, and a second one finishes or refuses what the first recorded. Beside a radosgw it has
-  the same loss in two orders, reproduced on both releases: a radosgw stalled before
-  its head write while rgw-go completes, and an rgw-go stalled after its link while a
-  radosgw does (`docs/differences.md`, "CompleteMultipartUpload renews its lock
-  before the head write"). Plan task WP-59 is to close both, but for a radosgw that
-  stalled before it prepared its index entry.
+  write, and a second one finishes or refuses what the first recorded. Beside a radosgw
+  it leaves one version, whichever of the two stalled: it refuses its own completion, ends
+  the radosgw's write once that is past the tag timeout, or removes its own version again
+  (`docs/differences.md`, "Beside a completion that stalled past its lock,
+  CompleteMultipartUpload leaves one version of an upload", which names what is left).
+  The loss stays with a radosgw that stalled before it prepared its index entry.
 - **Upstream:** [#81092](https://tracker.ceph.com/issues/81092) (New, no pull
   request), which has the deleted version's half and not the part sent again. A
   search on 2026-12-24 of the tracker and of ceph/ceph's pull requests, for
@@ -12940,8 +12943,9 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's AbortMultipartUpload queues the parts for the GC before it removes the upload
 
 - **Kind:** defect, robustness (triage estimate CVSS about 2.2), found
-  upstream first as a facet of tracker #80896. Unreproduced: derived from
-  the source.
+  upstream first as a facet of tracker #80896. Reproduced on v19.2.7 and
+  v20.2.4 for a gateway that stops before the removal; the other windows are
+  derived from the source.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is v19.2.6's,
   then v20.2.4's.
   - `RadosMultipartUpload::abort` sends every part's objects to the GC
@@ -12989,7 +12993,10 @@ Every new entry adds its row to this table, in document order.
   `:201-212` and `:507-519` at both tags); the abort then answers 503 and
   queues nothing (`Store.Abort`, `internal/driver/mp_abort.go`;
   `docs/differences.md`, "AbortMultipartUpload removes the upload before it
-  frees the parts").
+  frees the parts"). A completion through rgw-go after a radosgw's abort that
+  stopped so loses the data too where it writes the null version or an object of
+  a bucket without versioning. A named version gets references of its own on the
+  parts first, and answers 500 where one is gone.
 - **Upstream:** [#80896](https://tracker.ceph.com/issues/80896) (Fix
   Under Review) covers it as one facet. Its fix,
   [ceph/ceph#72103](https://github.com/ceph/ceph/pull/72103), does not: at
@@ -12998,7 +13005,10 @@ Every new entry adds its row to this table, in document order.
   is none.
 - **Found:** phase 1 unit P, Task 7, 2026-10-05, ordering the abort's GC
   enqueue and meta object removal; upstream reported it first, as part of
-  #80896; derived from the source, not reproduced.
+  #80896. Reproduced for task WP-59, 2026-12-26: a radosgw was held at the
+  `rgw.obj_remove` of the meta object in its abort and killed there. A completion
+  through another gateway, radosgw or rgw-go, then answered 200, and the object
+  read 404 once the GC had run, on a bucket without versioning and a suspended one.
 
 ## radosgw's bucket delete aborts each page of multipart uploads again on every later page
 

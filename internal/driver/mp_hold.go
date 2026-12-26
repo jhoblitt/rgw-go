@@ -197,7 +197,12 @@ func (h *completionHold) checkBefore(ctx context.Context) error {
 // It queues no part, as they are the other request's to free or keep. A
 // removal that is refused, or whose outcome is unknown, leaves the head and
 // its index op, and so does every other cause, over which the record lets a
-// retry finish the completion. A peer that ends the upload over this head
+// retry finish the completion. But a radosgw that holds the upload reads no record
+// and stores a version of its own, beside which nothing would list or remove this
+// one: so a named version's head goes then too, and the record with it (removed),
+// for a retry to complete the upload should the radosgw fail.
+//
+// A peer that ends the upload over this head
 // without moving its version is taken for an abort (docs/differences.md,
 // "CompleteMultipartUpload checks its lock again once its head is written").
 //
@@ -206,8 +211,14 @@ func (h *completionHold) checkBefore(ctx context.Context) error {
 // written in every case, as a record that still stands names the head.
 func (s *Store) loseHold(ctx context.Context, hw *headWrite, x *indexOp, st *op.ObjectState, in *nullInit, ref objRef, epoch uint64, cause error) (headResult, error) {
 	ctx = context.WithoutCancel(ctx)
-	if errors.Is(cause, errUploadGone) {
-		s.undoHead(ctx, hw, x, st, ref, epoch)
+	res := headResult{written: true}
+	gone, radosgws := errors.Is(cause, errUploadGone), false
+	if errors.Is(cause, errUploadHeld) && hw.key.Instance != "" {
+		who, err := holderOf(ctx, hw.hold.ref)
+		gone, radosgws = errors.Is(err, radosclient.ErrNotFound), who == heldByRadosgw
+	}
+	if gone || radosgws {
+		res.removed = s.undoHead(ctx, hw, x, st, ref, epoch) && radosgws
 	}
 	if in != nil {
 		s.olhCancelModification(ctx, s.newOLHIndex(hw.rec, hw.key), in.left, in.opTag)
@@ -215,12 +226,12 @@ func (s *Store) loseHold(ctx context.Context, hw *headWrite, x *indexOp, st *op.
 	if st.Manifest != nil {
 		s.completeAtomicModification(ctx, hw.rec, hw.key, st)
 	}
-	return headResult{written: true}, fmt.Errorf("completing %s: %w", versionName(hw.rec, hw.key), cause)
+	return res, fmt.Errorf("completing %s: %w", versionName(hw.rec, hw.key), cause)
 }
 
 // undoHead removes the head loseHold describes, keeping a key's OLH, and ends
-// its index op.
-func (s *Store) undoHead(ctx context.Context, hw *headWrite, x *indexOp, st *op.ObjectState, ref objRef, epoch uint64) {
+// its index op. It reports whether it did.
+func (s *Store) undoHead(ctx context.Context, hw *headWrite, x *indexOp, st *op.ObjectState, ref objRef, epoch uint64) bool {
 	w := radosclient.NewWriteOp()
 	w.AssertVersion(epoch)
 	w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, []byte(hw.tag+"\x00"))
@@ -229,9 +240,9 @@ func (s *Store) undoHead(ctx context.Context, hw *headWrite, x *indexOp, st *op.
 	removed, err := ref.pool.Write(ctx, ref.oid, w, radosclient.OpFlagFullTry)
 	if err != nil {
 		slog.WarnContext(ctx, "a multipart completion whose upload another request ended leaves its head, which was taken over or changed", append(attrs, slog.Any("error", err))...)
-		return
+		return false
 	}
-	slog.WarnContext(ctx, "another request ended the upload of a multipart completion; its head is removed again", attrs...)
+	slog.WarnContext(ctx, "another request ended or holds the upload of a multipart completion; its head is removed again", attrs...)
 	switch {
 	case !holdsData(st):
 		x.cancel()
@@ -246,6 +257,7 @@ func (s *Store) undoHead(ctx context.Context, hw *headWrite, x *indexOp, st *op.
 			slog.WarnContext(ctx, "the null version a multipart completion replaced stays listed without its data", append(attrs, slog.Any("error", err))...)
 		}
 	}
+	return true
 }
 
 // unlinkReplacedNull unlinks the null version of key whose head undoHead

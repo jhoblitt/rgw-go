@@ -958,7 +958,7 @@ var _ = Describe("a part's number", cephtest.CheckCluster, func() {
 							whole(ctx, "v2", first+second)
 						})
 					}
-					It("reads no other version in its "+name+" when the recorded one names every part a version can", func(ctx SpecContext) {
+					It("reads another version once in its "+name+" when the recorded one names every part a version can", func(ctx SpecContext) {
 						start(ctx, meta.BucketVersioned)
 						w.put(ctx, up, 0, 100)
 						w.put(ctx, up, 0, 100)
@@ -966,7 +966,7 @@ var _ = Describe("a part's number", cephtest.CheckCluster, func() {
 						completeAs(ctx, "v1", one)
 						w.c.ResetCounters()
 						Expect(end(ctx)).To(Succeed())
-						Expect(w.c.Reads(testDataPool, "", w.rec.Info.Bucket.Marker+"__:v0_k")).To(BeZero())
+						Expect(w.c.Reads(testDataPool, "", w.rec.Info.Bucket.Marker+"__:v0_k")).To(Equal(1), "it may be another completion's of the upload")
 						whole(ctx, "v1", first)
 					})
 					It("reads the other versions in its "+name+" when the recorded one does not name an earlier upload of its part", func(ctx SpecContext) {
@@ -1076,8 +1076,14 @@ var _ = Describe("a part's number", cephtest.CheckCluster, func() {
 							radosgw := w.radosgw(ctx).stalls(ctx, up, two...)
 							made[late.instance] = radosgw.instance
 							w.dropAttrs(mOID, uploadLock)
-							Expect(end(ctx)).To(Succeed(), "the radosgw's lock lapsed")
-							Expect(w.c.Object(extraPoolName, "", mOID)).To(BeNil())
+							if late.recorded != "" {
+								refused := map[string]error{"abort": op.ErrServiceUnavailable, "replay": op.ErrCompletionInProgress}[name]
+								Expect(end(ctx)).To(MatchError(refused), "beside the radosgw's write")
+								Expect(w.c.Object(extraPoolName, "", mOID)).NotTo(BeNil(), "the upload stands")
+							} else {
+								Expect(end(ctx)).To(Succeed(), "the radosgw's lock lapsed")
+								Expect(w.c.Object(extraPoolName, "", mOID)).To(BeNil())
+							}
 							Expect(radosgw.ends(ctx)).To(Succeed(), "a radosgw does not look at its lock again")
 							whole(ctx, late.instance, second)
 							Expect(w.state().data).To(ContainElements(sent), "the parts it was to name")
