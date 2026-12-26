@@ -1,0 +1,1 @@
+{"v":4,"task":"C21","kind":"conflicted","actor":"phase2-controller","reason":"V58, part of C21, changes setOLH, as WP-49 does (docs/superpowers/plans/2026-10-13-phase-2/C-lifecycle.md:1549)","parent":"9a2a435972ae03548277b86f17f9f13882ae6923","conflicts":["WP-49"]}
