@@ -158,8 +158,6 @@ type ListObjectsResult struct {
 	NextMarkerInstance string
 }
 
-//counterfeiter:generate . BucketStore
-
 // BucketStore reads and writes bucket entry points and instances and lists
 // the bucket index.
 type BucketStore interface {
@@ -187,7 +185,14 @@ type BucketStore interface {
 	// ErrPermanentRedirect, before the store reads its index or removes
 	// anything: rgw-go has no zonegroup to leave its objects to. A bucket the
 	// store finds another name of is ErrNamedElsewhere, with nothing deleted; it
-	// may look only where the bucket's own records give it cause.
+	// may look only where the bucket's own records give it cause. An upload whose
+	// abort loses to its arriving parts on every try is ErrConcurrentModification:
+	// the bucket stays, without the uploads aborted before that one. Only success,
+	// ErrNoSuchKey and ErrNoSuchBucket say that the bucket is gone. A refusal does
+	// not say that it is there: beside another removal that removes the bucket
+	// whole, this one can end with ErrNamedElsewhere, ErrBucketNotEmpty or
+	// ErrRemovalRaced (docs/differences.md, "A bucket delete refuses a bucket whose
+	// index counts an entry no listing shows").
 	DeleteBucket(ctx context.Context, rec *BucketRecord) error
 	// DeleteBucketAuthorized is DeleteBucket for a request that was let through
 	// on rec: a bucket found changed since is deleted only once allowed lets the

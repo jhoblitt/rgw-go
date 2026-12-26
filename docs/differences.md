@@ -10510,7 +10510,7 @@ differ, rgw-go does the following.
   radosgw aborts every upload the bucket's multipart listing names
   (`RadosBucket::abort_multiparts`, `driver/rados/rgw_sal_rados.cc:958-1013`
   at v19.2.6, `:978-1033` at v20.2.4, called at `:395-400` and
-  `:412-417`), and so does rgw-go, with two differences:
+  `:412-417`), and so does rgw-go, with these differences:
   - rgw-go aborts each upload as AbortMultipartUpload does, under its
     `RGWCompleteMultipart` lock ("AbortMultipartUpload removes the upload
     before it frees the parts"); `abort_multiparts` calls the abort without
@@ -10534,12 +10534,16 @@ differ, rgw-go does the following.
     that follows refuses the bucket ("A bucket delete refuses a bucket whose
     index counts an entry no listing shows"), where radosgw deletes the
     bucket and leaves the meta object and parts.
-  - Both answer 204 and leave the bucket when parts that arrive meanwhile
-    overtake 15 removals of an upload's record in a row, the abort's last
-    try (known gap; `docs/ceph-upstream-bugs.md`, "[radosgw's bucket delete
-    answers success when the abort of an upload loses every
+  - When parts that arrive meanwhile overtake 15 removals of an upload's
+    record in a row, the abort's last try, rgw-go answers 409
+    ConcurrentModification. The bucket stays, with that upload and those
+    listed after it; the uploads listed before it are aborted already. A
+    DeleteBucket sent again once the parts have stopped removes the bucket.
+    radosgw, by its source, leaves the bucket too and answers 204
+    (`docs/ceph-upstream-bugs.md`,
+    "[radosgw's bucket delete answers success when the abort of an upload
+    loses every
     race](ceph-upstream-bugs.md#radosgws-bucket-delete-answers-success-when-the-abort-of-an-upload-loses-every-race)").
-    Phase 2 Task F78 has rgw-go answer 409.
 - **A bucket delete refuses a bucket whose index counts an entry no
   listing shows.** radosgw decides that a bucket is empty from its listing
   alone, in `RadosBucket::remove` and again in `check_bucket_empty`
@@ -10596,15 +10600,21 @@ differ, rgw-go does the following.
     and answers 409 for a moved generation or the removal's own error
     otherwise; the bucket stands named, and a retry deletes it or refuses
     it. An instance gone by then, a removal that landed though its reply
-    was lost, gets no entry point back. Two states can follow, each only
-    when a reshard, which an operator or radosgw makes, or a removal
-    failure lands in that window:
+    was lost, gets no entry point back. Another removal of the same bucket
+    brings the write back too. Two DeleteBuckets that meet can both answer
+    409 and leave the bucket whole, which the next one removes; radosgw, by
+    its source, answers both 204 and the bucket is gone. An admin removal
+    with `purge-objects` that another removal overtakes writes the entry
+    point back and answers 409 as well. Three states can follow, each only
+    when another request lands in that window (Task F92 ends them):
     - A bucket of the same name created while the entry point is gone,
       by any user, keeps the name, since the write back is exclusive and
       must not take a name from a live bucket. The overtaken bucket's
       instance, index and objects stay with no entry point, its owner's
       bucket list still names its old id, and the error log names the
-      instance's id. No S3 request reaches it, and an admin removal by
+      instance's id. An owner whose list keeps the name sees a bucket that
+      is another user's there, and cannot delete it. No S3 request reaches
+      the overtaken bucket, and an admin removal by
       name reaches the new bucket. The way out is the admin link of the
       overtaken bucket by `bucket-id` under a `new-bucket-name`, then the
       admin removal with `purge-objects` of that name.
@@ -10613,7 +10623,29 @@ differ, rgw-go does the following.
       an instance that is gone. GetBucket of the name answers
       NoSuchBucket, and CreateBucket of it answers NoSuchKey, until the
       admin bucket removal of the name removes the dangling entry point.
-      The bucket was empty, so no data is involved.
+      The bucket was empty, so no data is involved. An S3 delete that
+      overtakes a purge is such a removal by itself; when two S3 deletes
+      brought the write back, it takes a third.
+    - The overtaken bucket is back under its name, and its owner's list
+      lacks it, so ListBuckets does not show it. A DeleteBucket removes it.
+      Two requests in the window bring it: a bucket of the same name that
+      the owner creates and deletes, and the CreateBucket that made the
+      bucket, which looks at the name last, finds none, takes the bucket
+      off the list and answers 200. By reading, an admin unlink of the name
+      brings it too.
+  - A DeleteBucket beside another that removes the bucket whole can answer
+    409 for a bucket that is gone. It does where it finds the bucket gone as
+    it looks for the bucket's other names in the listing of all bucket
+    instances (ConcurrentModification), as it counts the entries of an index
+    shard (BucketNotEmpty), and as it removes the entry point
+    (ConcurrentModification). At every other request it answers 204 or a 404.
+    Run on both releases, with a whole second DeleteBucket before each
+    request of the first. radosgw makes neither the look for other names nor
+    the count, and by its source answers 204 where its removal of the entry
+    point is refused
+    ([rgw_op.cc:3792-3797](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3792-L3797),
+    [rgw_op.cc:4001-4006](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4001-L4006)).
+    Phase 2 Task F92 ends these.
   - The admin bucket removal with `purge-objects`, and the user removal
     with `purge-data`, which purge each bucket the same way, skip the check
     (`DeleteBucketPurged`), as radosgw's removal does. They first list again

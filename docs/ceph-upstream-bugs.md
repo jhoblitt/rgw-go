@@ -11105,9 +11105,11 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v19.2.7, v20.2.4 and main at f56e083a420 (2026-12-24;
   [rgw_sal_rados.cc:4328-4329](https://github.com/ceph/ceph/blob/f56e083a42041d4c5dbac21f618845d9dfe88fd3/src/rgw/driver/rados/rgw_sal_rados.cc#L4328-L4329),
   [rgw_op.cc:4498-4503](https://github.com/ceph/ceph/blob/f56e083a42041d4c5dbac21f618845d9dfe88fd3/src/rgw/rgw_op.cc#L4498-L4503)).
-- **rgw-go:** has it, run on 2026-12-24 on clusters of both releases: one part
-  before each of the 15 removals, an answer of success, and the bucket still
-  loads. Phase 2 Task F78 has it answer 409 ConcurrentModification.
+- **rgw-go:** had it until phase 2 Task F78. It answers 409
+  ConcurrentModification, and the bucket stays for a DeleteBucket sent again,
+  without the uploads aborted before that one (`docs/differences.md`, "A bucket
+  delete aborts its multipart uploads under their completion lock"), run on
+  clusters of both releases with one part before each of the 15 removals.
 - **Upstream:** not filed. Searches on 2026-12-24 of the tracker's full text for
   `abort_multiparts`, `RGWDeleteBucket ECANCELED` and `delete bucket incomplete
   multipart 204`, and of ceph/ceph's pull requests for `abort_multiparts` and

@@ -4805,6 +4805,115 @@ Found on 2026-12-25 by WP-59's spec of a bucket resharded in a zone that logs da
 - **Depends on:** nothing. F71 makes an old cached record rarer and replaces no part of this. **Not
   beside:** F79, which changes the same file. **PR:** one. **Brief:** about 12 lines.
 
+### Task F92: driver, two removals of one bucket that meet remove it, and a name written back is right
+
+Found on 2026-12-25 by F78's work, on a cluster of each release, and numbered here (PP-12).
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `deleteBucket`, `removalStill`, `restoreRemoval`, `checkIndexCount` and `unlinkIfRemoved`
+  (`internal/driver/bucketops.go`); `releaseRemoval` and `UnlinkGoneBucket` (`internal/driver/bucketadmin.go`);
+  `refuseOtherNames` (`internal/driver/othername.go`); their specs; `docs/differences.md`.
+- **Security boundary:** yes: the request path. Adversarial review applies (PP-14).
+- **Why, two 409s.** Two DeleteBuckets of one empty bucket can both answer 409 and leave it whole. In the order run, A
+  and B each claim the bucket and read its entry point; then:
+
+  | | Request | Code |
+  |---|---|---|
+  | 1 | A claims the bucket and reads its entry point | `internal/driver/bucketops.go:827`, `:861` |
+  | 2 | B claims it over A and reads the entry point too | the same |
+  | 3 | A removes the entry point | `internal/driver/bucketops.go:872` |
+  | 4 | B's removal of it is refused, as nothing is there at the version B read. B takes that for a bucket somebody rewrote, clears its claim and answers 409 | `internal/driver/bucketadmin.go:1595` |
+  | 5 | A's removal of the instance is refused, as B wrote the instance twice. A reads it again, finds no claim at all, and takes the bucket for a link's | `internal/driver/bucketops.go:760` |
+  | 6 | A writes the entry point back and answers 409 | `internal/driver/bucketops.go:883`, `:728` |
+
+  A third delete removes the bucket. An S3 client that sends a slow DeleteBucket again is enough to bring it.
+- **Why, a 409 for a bucket that is gone.** When a second DeleteBucket runs whole between two requests of the first and
+  answers 204, the first still answers 409 at three of its steps, on both releases alike: as it looks for the bucket's
+  other names and the listing of the instances lacks the bucket (`internal/driver/bucketops.go:801`, `:832`), as it
+  counts the entries of an index shard that is gone (`:836`), and as it removes the entry point (`:873`). At every
+  other request it answers success or a 404. Main does so before F78 too, and F78's sweep counts these answers.
+- **Why, what step 6 writes.** The entry point goes back exclusively, as it was, and nothing is looked at after it.
+  The instance was read before, and the owner's list is not read at all. What was run in the gap before that write, on
+  both releases alike:
+
+  | In the gap | What is left |
+  |---|---|
+  | nothing | the bucket, whole; the next delete removes it |
+  | a third DeleteBucket, sent before the first took the entry point: 204 | an entry point that names an instance that is gone. The name answers 404, and a CreateBucket of it NoSuchKey, until an administrator removes the name |
+  | the owner creates the name, and deletes it | the old bucket is back under its name, and its owner's list lacks it |
+  | the owner creates the name | the new bucket, listed; the old instance and index stay, and no name loads them |
+  | another user creates the name | the same, and the first owner's list still has the name, which now loads the other user's bucket. A DeleteBucket of it is refused, so the first owner cannot get rid of the entry |
+  | another user creates the name, and deletes it | the bucket, whole and listed |
+  | the CreateBucket that made the bucket, having linked it, looks at the name (`unlinkIfRemoved`, `internal/driver/bucketops.go:350`) | it answers 200, and as it found no name it took the bucket off its owner's list: a live bucket in no list |
+
+  A purge needs no third request. An admin removal with `purge-objects` that has taken the entry point, and one S3
+  DeleteBucket that had loaded the bucket before: the DeleteBucket claims over the purge, finds no entry point,
+  removes the bucket and answers 204; the purge finds another claim than its own, writes the entry point back and
+  answers 409. The name is then dead in the same way. Without
+  `purge-objects` both answered success and the bucket was gone.
+
+  By reading alone, not run:
+  - A user removal with `purge-data` purges each bucket as the admin removal does (`removeListed`,
+    `internal/op/adminuser.go:1142`), so one S3 delete beside it leaves the same dead name.
+  - An admin unlink of the name in the gap finds no bucket and takes the entry off the list (`UnlinkGoneBucket`,
+    `internal/driver/bucketadmin.go:1708`): again a live bucket in no list.
+  - The entry point goes back with the owner it had, so a link of radosgw's in the gap, which heeds no claim, leaves an
+    entry point and an instance that name different owners.
+- **What radosgw does** in the order above, by source: it writes no claim and writes no entry point back. B's refused
+  removal of the entry point ends B there
+  ([rgw_rados.cc:5352-5358](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5352-L5358),
+  [rgw_rados.cc:5993-5999](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5993-L5999)),
+  and the op makes its ECANCELED a 204
+  ([rgw_op.cc:3792-3797](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3792-L3797),
+  [rgw_op.cc:4001-4006](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4001-L4006)).
+  Nothing B did stops A, which removes the bucket. Not run with two radosgws.
+- **Behaviour:**
+  1. Of any number of removals at once of a bucket that is empty and stays so, at least one removes it: the entry
+     point, the instance, the index and the entry in the owner's list. S3's DeleteBucket and the admin removals, with
+     and without a purge, count alike.
+  2. None of them answers success while the bucket is there, and none refuses for a bucket that is gone: one that finds
+     at any of its steps that the instance is gone answers success or a 404. An index shard that is gone while the
+     instance stands, as after a reshard, is refused as today.
+  3. A removal that finds its entry point gone goes on as one that never found it does. Only an entry point written
+     anew ends it with today's 409.
+  4. An entry point is written back only for a bucket that stands and that no other removal holds. No removal that saw
+     the name free before the write back removes the instance after it without looking at the name again. Two objects
+     cannot be checked in one request, so a look before the write back is not enough by itself.
+  5. A removal that goes on after another took the entry point owes the bucket its name as well: when it stops, the
+     entry point is written back, though it never read one.
+  6. After a write back the bucket is whole: the entry point names the owner that the instance names, and that owner's
+     list has the bucket, though a bucket of the name came and went meanwhile, or a create or an admin unlink found no
+     name and took the bucket off the list. The name and the list are two objects, so each side looks again after its
+     own write: the write back at the list, and whoever took an entry off for want of a name at the name.
+  7. A name that another bucket has taken meanwhile is left alone, as today. The removal then goes on with the instance
+     while the bucket is still its to remove and still counts nothing, so that no owner's list keeps a name that loads
+     somebody else's bucket. A bucket that did get an object stays as `docs/differences.md` says.
+  8. A reshard that overtakes a removal, and a removal of the instance that fails, answer as today. Their write back
+     holds to 4 to 7 too.
+  9. A removal that meets no other sends what it sends today.
+- **Seams:** none new.
+- **Specs,** on a cluster of each release, with `internal/testutil/cephtap` and two or three gateways, in
+  `internal/op/deletebucketraces_integration_test.go`:
+  - The order of the table: one 204 at least, and the bucket is gone.
+  - F78's sweep, which runs a whole second delete before each request of the first: the 409s it counts are none any
+    more. The same with the second held at each of its own requests, and with an admin removal, a purge and a user
+    removal with `purge-data` as either of the two.
+  - Before the write back, forced by a reshard or by a refused removal of the instance: the name created by the owner;
+    created and deleted by the owner; created by another user, and created and deleted; a third delete, whole and held
+    at each of its requests; the bucket's own create at its look at the name, and at the write that takes the entry off;
+    an admin unlink at the same two. After each: the name loads a bucket that is there or can be created, and each
+    owner's list names what the name loads.
+  - The requests a lone removal sends.
+
+  Deliberate breaks: the refused removal of the entry point answered as today; the write back without the look after
+  it; the write back under another removal's claim; the owner's entry not put back; the create's look at the
+  name not made again; the removal that found no entry point and stops, leaving the bucket without a name; a shard that is
+  gone taken for a bucket that is gone.
+- **s3-tests (PP-19):** none: the state needs two requests held against each other.
+- **Exclusions and registry:** `docs/differences.md`, "A bucket delete refuses a bucket whose index counts an entry no
+  listing shows": the item on the entry point written back loses the states this task ends.
+- **PR:** one. **Brief:** about 35 lines.
+
 ### Task F93: two CreateBuckets at once do not both pass a limit that has room for one
 
 Found on 2026-12-26 by the review of [#967](https://github.com/jhoblitt/rgw-go/pull/967), run on both releases,
@@ -5001,6 +5110,7 @@ review.
 F83 was numbered on 2026-12-25 from F38's audit, and gets the standard review.
 F59 was numbered on 2026-12-22 from V42's, and gets adversarial review.
 F91 was numbered on 2026-12-25 from WP-59's work, and gets adversarial review.
+F92 was numbered the same day from F78's work, and gets adversarial review.
 F93 was numbered on 2026-12-26 from the review of #967, and F94 was added the same day by the owner. Both get
 adversarial review.
 F75 was widened the same day from T-12's group 15.
