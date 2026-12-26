@@ -3284,6 +3284,78 @@ pull requests: the part reads, then the conditions.
 - **Depends on:** nothing. **Not beside:** V39 and V52, which change how a read finds its head. **PR:**
   two. **Brief:** about 30 lines.
 
+### Task WP-64: a copy honours If-Match and If-None-Match on its destination
+
+Added on 2026-12-26 by the owner, who chose AWS's semantics over Ceph's where the two differ.
+
+- **Layer:** s3, op and driver. **Cluster:** yes, both releases.
+- **Files:** `copyObject` (`internal/s3/copyobject.go`), `CopyObject` (`internal/op/copyobject.go`), `CopyParams`
+  (`internal/op/object.go`), the driver's `CopyObject` with its two paths, `shareTails` and `copyData`
+  (`internal/driver/copy.go`), `checkPreconditions` and `cancelWrite` (`internal/driver/headwrite.go`), a new error
+  in `internal/op/errors.go`, their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the request path. Adversarial review applies (PP-14).
+- **Why:** rgw-go reads the copy-source conditions alone (`internal/s3/copyobject.go:54-57`). A client that
+  copies with `If-None-Match: *`, so as to replace nothing, gets 200 and has replaced the object. Both
+  releases of radosgw do the same.
+- **What AWS does** ([CopyObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html),
+  [conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)):
+  - `If-Match` with an ETag that is not the destination's is 412 Precondition Failed. Where the destination
+    has no current object, or a delete marker, it is 404.
+  - `If-None-Match` takes `*` alone, and is 412 where the destination has a current object.
+  - A conflicting request at the same moment is 409 ConditionalRequestConflict. Two writes with
+    `If-None-Match: *` that race are the exception: the first to finish wins and the other is 412. A DELETE
+    that comes in before a write with `If-Match` is done makes it 404.
+  - `If-Match` asks for `s3:GetObject` on the destination beside `s3:PutObject`.
+- **What Ceph does,** [ceph/ceph#71588](https://github.com/ceph/ceph/pull/71588), on main alone since
+  2026-11-13 (88973ff2933), with a backport to umbrella open
+  ([ceph/ceph#75868](https://github.com/ceph/ceph/pull/75868)). It reads the two headers
+  ([rgw_rest_s3.cc:4107-4108](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/rgw/rgw_rest_s3.cc#L4107-L4108))
+  and judges them where a PUT's are judged, on the current version
+  ([rgw_rados.cc:3476-3493](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/rgw/driver/rados/rgw_rados.cc#L3476-L3493)).
+  The 412 and the 404 are AWS's. It differs in four things:
+  - It has no ConditionalRequestConflict. A write that lost a race under an ETag gives the store's own error,
+    and one under `If-Match: *` that lost to another write is answered 200, its data dropped
+    ([rgw_rados.cc:3779-3800](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/rgw/driver/rados/rgw_rados.cc#L3779-L3800)).
+  - `If-None-Match` takes an ETag too
+    ([rgw_rados.cc:8068-8085](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/rgw/driver/rados/rgw_rados.cc#L8068-L8085)).
+  - A condition matches when it only begins with the stored ETag (same lines, and
+    [rgw_rados.cc:8053-8060](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/rgw/driver/rados/rgw_rados.cc#L8053-L8060)).
+  - It asks for no `s3:GetObject`.
+- **Decision:** AWS's semantics, on both releases (the owner, 2026-12-26).
+- **Behaviour:**
+  1. Both headers are read beside the copy-source conditions, whose answers do not change. A source
+     condition that fails is answered first.
+  2. They are judged on the destination's current version, as AWS's answers above, before any data is copied
+     and again by the head's write.
+  3. A head that another request changed in between: 412 for `If-None-Match: *` once an object stands there,
+     404 for `If-Match` once none does, and 409 ConditionalRequestConflict otherwise, `If-Match: *` among
+     them. Nothing of the copy stays, and no reference to the source's tails.
+  4. An ETag matches whole, with or without its quotes. An ETag in `If-None-Match`, which AWS's pages leave
+     open, is judged as rgw-go's PutObject judges it.
+  5. `If-Match` needs `s3:GetObject` on the destination too, refused with 403 before the condition is judged.
+  6. A copy of an object onto itself keeps its own check that the head is the one it read, with the
+     conditions beside it. A versioned destination gets its new version only when the condition holds.
+  7. A copy without the two headers sends no op more than today.
+- **Not in it:** PutObject and CompleteMultipartUpload keep their answers to a lost race, which are
+  Ceph's.
+- **Seams:** the fields of `op.CopyObject` and `op.CopyParams` named `IfMatch` and `IfNoneMatch` are the
+  source's. The destination's are fields of their own, named so that the two cannot be taken for each other.
+- **Specs,** on a cluster of each release, for a small object and one with a tail, on both paths, into a
+  plain, a versioned and a suspended bucket: each header with a match, a mismatch, `*`, no object and a
+  delete marker; an object put, replaced and deleted while the copy is held before its head's write; two
+  copies with `If-None-Match: *` at once; a copy onto itself; a requester without `s3:GetObject`; the
+  source's tails counted after each refusal.
+
+  Deliberate breaks: the destination's header taken for the source's; the check made only before the copy;
+  a lost race answered 200; a refused copy's references left.
+- **s3-tests (PP-19):** Ceph's own, `test_copy_object_dest_if_match` and
+  `test_copy_object_dest_if_none_match`, unmodified where AWS answers the same, and `fails_on_rgw` on the
+  releases, whose radosgw reads neither header. The pin moves in the same task.
+- **Exclusions and registry:** `docs/differences.md` gains an entry for both releases, with the four
+  differences from main. The registry gains an entry for the headers that no release reads, with
+  [#79570](https://tracker.ceph.com/issues/79570), and one for the 200 to a copy whose data was dropped.
+- **PR:** one. **Brief:** about 30 lines.
+
 ## Order
 
 Everything starts after the index's deferred benchmark run and the shared tasks it names.

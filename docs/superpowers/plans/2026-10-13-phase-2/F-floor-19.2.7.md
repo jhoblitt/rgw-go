@@ -4805,6 +4805,113 @@ Found on 2026-12-25 by WP-59's spec of a bucket resharded in a zone that logs da
 - **Depends on:** nothing. F71 makes an old cached record rarer and replaces no part of this. **Not
   beside:** F79, which changes the same file. **PR:** one. **Brief:** about 12 lines.
 
+### Task F93: two CreateBuckets at once do not both pass a limit that has room for one
+
+Found on 2026-12-26 by the review of [#967](https://github.com/jhoblitt/rgw-go/pull/967), run on both releases,
+and numbered here (PP-12).
+
+- **Layer:** op and driver. **Cluster:** yes, both releases.
+- **Files:** `VerifyPermission`, `checkOwnerMaxBuckets` and `Execute` of `CreateBucket` (`internal/op/bucketops.go`),
+  the driver's `CreateBucket` (`internal/driver/bucketops.go`), their specs; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the request path, and a limit an administrator sets. Adversarial review applies
+  (PP-14).
+- **Why.** The count and the create are two steps. `CreateBucket.VerifyPermission` ends with
+  `checkOwnerMaxBuckets` (`internal/op/bucketops.go:154`), which lists the owner's buckets and compares their
+  number with `max_buckets`. The new bucket joins that list only at the end of the driver's `CreateBucket`
+  (`internal/driver/bucketops.go:281`), after the request's body was read and the bucket's index, instance and
+  entry point were written. Nothing counts again. So two requests that both list before either has linked its
+  bucket both pass, and the owner has one bucket too many. More requests at once go over by more. The code
+  before #967 has the same window.
+- **What radosgw does,** by reading: the same. `RGWCreateBucket::verify_permission` ends with the count
+  ([rgw_op.cc:3243](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3243),
+  [rgw_op.cc:3471](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3471)),
+  and `execute` creates the bucket without another
+  ([rgw_op.cc:3640](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3640),
+  [rgw_op.cc:3868](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3868)).
+- **What it costs.** An owner goes over the limit by as many buckets as creations overlap. No data is lost, and
+  the next creation is refused.
+- **Decision:** the task's, how the limit holds. It has to hold between gateways, so a lock or a count in one
+  gateway's memory is no fix; the owner's list in RADOS is all they share. A radosgw beside rgw-go takes no part
+  in it, and can still go over.
+- **Behaviour:**
+  1. Of the creations that rgw-go serves at once, on one gateway or several, no more succeed than the limit has
+     room for. The others answer 400 TooManyBuckets.
+  2. Where there is room for one, one succeeds: two that race do not refuse each other.
+  3. A refused creation leaves no bucket, no index, no instance and no entry in the owner's list, and a gateway
+     that stops in the middle leaves nothing that refuses the owner's later creations.
+  4. A creation of a bucket the owner already has answers as today.
+  5. An owner without a limit pays no op more than today. What the others pay is counted and stated in the pull
+     request.
+- **Seams:** none known; the driver may take the limit with the create.
+- **Specs,** on a cluster of each release: a user and an account with room for one, and two creations of
+  different names held after their count, on one gateway and on two; twenty at once with room for five; the same
+  name twice; a creation refused, and the pools read for what it left; a gateway stopped at each step. The ops of
+  a creation, counted, with a limit and without.
+
+  Deliberate breaks: the second count left out; the lock kept in memory; the refused bucket left linked.
+- **s3-tests (PP-19):** none: a test cannot hold two requests between the count and the create.
+- **Exclusions and registry:** `docs/differences.md` gains an entry. The registry gains one for radosgw's window,
+  unreproduced unless the task runs it.
+- **PR:** one. **Brief:** about 20 lines.
+
+### Task F94: ListBuckets pages its answer, as AWS does
+
+Added on 2026-12-26 by the owner, who chose AWS's semantics. The registry has had the fault since phase 1 ("radosgw's
+S3 ListBuckets reads neither max-buckets nor continuation-token").
+
+- **Layer:** s3 and op. **Cluster:** yes, both releases.
+- **Files:** `listBuckets` (`internal/s3/listbuckets.go`), `ListBuckets` (`internal/op/listbuckets.go`), their specs;
+  `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the request path. Adversarial review applies (PP-14).
+- **Why:** `listBuckets` sets no limit and reads no parameter (`internal/s3/listbuckets.go:51`). A client that asks for
+  10 buckets gets all of them, and no `ContinuationToken`. Both releases of radosgw do the same.
+- **What Ceph does,** [ceph/ceph#64742](https://github.com/ceph/ceph/pull/64742), in v21.0.0 and later
+  (e0d797da790). It reads `max-buckets`, 1 to 10,000, and `continuation-token`, which is the last bucket's name, and
+  answers 400 InvalidArgument to any other `max-buckets`
+  ([rgw_rest_s3.cc:1789-1818](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/rgw/rgw_rest_s3.cc#L1789-L1818)).
+  It writes `ContinuationToken` when more remain
+  ([rgw_rest_s3.cc:1849-1859](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/rgw/rgw_rest_s3.cc#L1849-L1859)).
+- **What AWS has beyond it** ([ListBuckets](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html)):
+  - `prefix`, echoed as `Prefix`. Ceph's pull request for it,
+    [ceph/ceph#67920](https://github.com/ceph/ceph/pull/67920), was closed unmerged.
+  - `bucket-region`, and a `BucketRegion` for each bucket of a paged answer.
+  - A page of 10,000 when a request names any of the other parameters without `max-buckets`.
+- **Decision:** AWS's semantics, on both releases (the owner, 2026-12-26).
+- **Behaviour:**
+  1. `max-buckets` is a whole number from 1 to 10,000. Anything else, an empty value too, is 400 InvalidArgument
+     before anything is listed.
+  2. An answer that leaves buckets out has a `ContinuationToken`, and the request that sends it back goes on after the
+     last bucket of that answer. The last page has none. A bucket made or deleted between two pages moves no other
+     bucket out of the listing or into it twice.
+  3. The token is the client's to send back and nothing more: it widens nobody's listing, and one that rgw-go
+     cannot read, or longer than AWS's 1,024 characters, is 400 InvalidArgument. AWS calls its token obfuscated; the
+     task says what rgw-go's holds.
+  4. `prefix` lists the names that begin with it, one that equals it among them, and only those count against
+     `max-buckets`. The listing begins at the prefix and ends behind it, so that it does not read the owner's whole
+     list.
+  5. `bucket-region` with the zonegroup's `api_name` lists as without it. For another region AWS's page says only that
+     requests to an endpoint of a region other than the parameter's "are not supported"
+     ([ListBuckets](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html)), and names no status or code.
+     The task settles the answer.
+  6. A request with none of the four parameters is answered as today, byte for byte, with every bucket.
+- **Seams:** `op.ListBuckets` has `Marker` and `Limit` already. It takes the prefix too, and tells its caller where
+  the next page begins, which it drops today when it stops at the limit.
+- **Specs,** for the parameters, without a store: each at its bounds, empty, repeated and malformed. On a cluster of
+  each release, for a user and an account: 25 buckets by pages of 10, of 1 and of 25; more buckets than
+  `rgw_list_buckets_max_chunk` in one page; a bucket made and one deleted between two pages; the token's own bucket
+  deleted; a prefix that is a whole name, that matches none, and that spans pages; both regions; the paginator of
+  aws-sdk-go-v2. The answer without a parameter compared with today's.
+
+  Deliberate breaks: a token written on a last page that is full; the limit counted before the prefix; the token's
+  bucket listed twice.
+- **s3-tests (PP-19):** `test_list_buckets_paginated` is in the branch, and radosgw fails it on both releases. Added:
+  `max-buckets` out of range, and `prefix` across pages. `fails_on_rgw` on the releases. The pin moves in the same
+  task.
+- **Exclusions and registry:** `docs/differences.md` gains an entry for both releases, with what goes beyond Ceph's
+  main. The registry entry's rgw-go line, which leaves the question open, gets the answer.
+- **PR:** one. **Brief:** about 25 lines.
+
 ## Order
 
 | Wave | Tasks | Waits for |
@@ -4894,6 +5001,8 @@ review.
 F83 was numbered on 2026-12-25 from F38's audit, and gets the standard review.
 F59 was numbered on 2026-12-22 from V42's, and gets adversarial review.
 F91 was numbered on 2026-12-25 from WP-59's work, and gets adversarial review.
+F93 was numbered on 2026-12-26 from the review of #967, and F94 was added the same day by the owner. Both get
+adversarial review.
 F75 was widened the same day from T-12's group 15.
 
 ## Defects
