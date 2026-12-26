@@ -463,7 +463,9 @@ code giving it, an external review to follow. Two more, `FakeExecer` and
 `FakeLauncher`, run commands and start processes for the specs of the tooling
 under `hack/`. They answer for `ceph`, `radosgw-admin` and `rados` there, and
 no product code runs against them; the owner was asked about them on
-2026-12-26 and has not ruled. Any further test no cluster can run goes to the
+2026-12-26 and has not ruled. `make standins-check`, part of `make check`,
+fails when a deleted stand-in is back or imported, or a generated fake is not
+on its list (`hack/standins`). Any further test no cluster can run goes to the
 owner by name first.
 
 The corpus archives span 15.2 through 19.2; a make target regenerates the

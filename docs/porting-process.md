@@ -1341,7 +1341,8 @@ for something it did not cause.
 
 ## PP-73: Two in-memory stand-ins for Ceph were built without the owner's yes
 
-- **Severity:** Major. **Status:** open until T-12 removes both.
+- **Severity:** Major. **Status:** fixed: T-12 removed both on 2026-12-26, and `make standins-check`
+  fails a change that adds one back.
 - **Observed:**
   - Phase 1's plan (2026-09-29) had unit G write `internal/memstore`, the driver's behaviour over
     maps, and unit M write `internal/testutil/fakerados`, RADOS and the RGW object classes. Section
