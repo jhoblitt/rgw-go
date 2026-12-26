@@ -1,0 +1,1 @@
+{"v":5,"task":"WP-65","kind":"prioritized","actor":"phase2-controller","reason":"corrected by the review of WP-59 round 4: it needs no crash; re-sent parts or two crossing completions suffice, and 33 of 1,260 random histories a release lost data that rgw-go had answered 200 for, on main too","parent":"ba2c662249e026de0e4910cd352afda25094a24f","priority":90}
