@@ -1,0 +1,1 @@
+{"v":4,"task":"V28","kind":"conflicted","actor":"phase2-controller","reason":"V28's delete side and V62 change deleteUnderOLH (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:3104)","parent":"578f94dc2223adfa364cf5766f2e9202a2abf58f","conflicts":["V62"]}
