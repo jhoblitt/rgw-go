@@ -1,0 +1,1 @@
+{"v":4,"task":"V35","kind":"conflicted","actor":"phase2-controller","reason":"both change where a relist places a version (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:6358)","parent":"de95a1d41bdbf052a2fd7a96e0198b59b64518be","conflicts":["V78"]}
