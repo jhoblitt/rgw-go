@@ -1,0 +1,1 @@
+{"v":4,"task":"V62","kind":"conflicted","actor":"phase2-controller","reason":"the plan gives no reason; both change how a version's delete unlinks it (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:5342)","parent":"cb0d57560e96253bc33b23afd27a248bbe0c31aa","conflicts":["V72"]}
