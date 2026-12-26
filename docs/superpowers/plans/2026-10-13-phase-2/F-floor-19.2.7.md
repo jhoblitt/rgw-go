@@ -5124,6 +5124,74 @@ numbered here (PP-12).
 - **Exclusions and registry:** the entry in `docs/differences.md` says what the token holds. The registry gains nothing.
 - **PR:** one. **Brief:** about 15 lines.
 
+### Task F97: a tagging document with an element S3 does not define is refused, not stored as an empty tag set
+
+Found on 2026-12-26 by the review of F84, run on both gateways and both releases, and numbered here (PP-12).
+
+- **Layer:** tags. **Cluster:** yes, both releases.
+- **Files:** `ParseXML` (`internal/tags/xml.go`), read by `internal/s3/objectattrs.go`,
+  `internal/s3/bucketsubres.go` and `internal/op/postobject.go`; their specs; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: a request's body. Adversarial review applies (PP-14).
+- **Why.** F84 refuses another root. Below the root, `Tag` is looked up as an optional element and nothing looks at
+  what the lookup did not find
+  ([rgw_tag_s3.cc:32-43](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag_s3.cc#L32-L43),
+  [rgw_tag_s3.cc:32-43](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag_s3.cc#L32-L43),
+  main [rgw_tag_s3.cc:32-43](https://github.com/ceph/ceph/blob/2eb25b53f82b1e2b3d0840ff48cfc9a88fcec0fa/src/rgw/rgw_tag_s3.cc#L32-L43)).
+  So `<Tagging><TagSet><Tg>...</Tg></TagSet></Tagging>` is answered 200 and clears every tag, as another root did.
+  rgw-go reads it as every Ceph does.
+- **What is read as nothing,** the same on rgw-go and radosgw, on 19.2.7 and 20.2.4:
+
+  | Where | Document | Today |
+  |---|---|---|
+  | in `Tagging` | another name for `TagSet`; a `Tag` with no `TagSet` | 400, nothing changes |
+  | | a `Tag` or an unknown element beside the `TagSet` | dropped |
+  | | a second `TagSet` | dropped, and the first may be empty |
+  | in `TagSet` | another name for `Tag`: misspelt, `tag`, `s:Tag`; a `Tag` one level deeper | dropped: every tag is lost when it was the only one |
+  | | an unknown element beside a valid `Tag` | dropped, the `Tag` is stored |
+  | in `Tag` | another name for `Key` or `Value` | 400, nothing changes |
+  | | an unknown element, a second `Key` or `Value` | dropped, the `Tag` is stored |
+  | in `Key` or `Value` | an unknown element | dropped, the text around it is stored |
+  | in `Tagging` or `TagSet` | text between the elements | dropped |
+
+- **What AWS documents:** MalformedXML, "The XML provided does not match the schema", for both PUTs
+  ([api.go:11007](https://github.com/aws/aws-sdk-go/blob/v1.55.8/service/s3/api.go#L11007),
+  [api.go:10041](https://github.com/aws/aws-sdk-go/blob/v1.55.8/service/s3/api.go#L10041)).
+  [ceph/ceph#23486](https://github.com/ceph/ceph/pull/23486) quotes Amazon S3's 400 MalformedXML of 2018 to an
+  unknown element beside a `Tag`. Nothing is documented for a POST object's field.
+- **Decision: the owner's,** open. No merged Ceph fix settles it, so the rule of design spec §8 does not.
+  - **Refuse:** 400 MalformedXML, as AWS's schema implies. Ceph's main does so for PutPublicAccessBlock
+    ([rgw_public_access.cc:4-18](https://github.com/ceph/ceph/blob/e76c7627c1cbfa3c298f11168a26685add1aa5da/src/rgw/rgw_public_access.cc#L4-L18))
+    and PutBucketEncryption, and rgw-go does for both on both releases. A client that sends an unknown element beside
+    valid tags, and is served by every radosgw today, is refused; beside a radosgw its answer depends on the gateway
+    it meets.
+  - **Keep radosgw's reading:** no client that radosgw serves is refused. A misspelt `Tag` goes on clearing the tags
+    with a 200, and the registry's entry is the only record.
+- **Behaviour,** if it is refused:
+  1. An element is taken only by its name and in its place: one `TagSet` in `Tagging`, any number of `Tag`s in it, one
+     `Key` and one `Value` in each, in any order, and no element in those two. Any other element, a repeated one, or
+     text other than whitespace outside `Key` and `Value` is refused.
+  2. The PUTs answer 400 MalformedXML and a POST object 400 InvalidArgument, as F84's refusals do, before anything is
+     written. The tags, the object and the index stay.
+  3. An empty `TagSet` still clears the tags. Attributes, any default namespace, comments and processing instructions
+     are read as today, and so are the limits and what they answer: a document wrong in both ways is MalformedXML.
+  4. The reader of stored tags is untouched: tags stored today stay readable.
+- **Seams:** none new.
+- **Specs,** if it is refused. For the parser, without a store: every row of the table, each beside its valid
+  neighbour; the documents of the AWS SDKs; an empty set. On a cluster of each release, for each of the three
+  requests: a misspelt `Tag` alone, and one beside a valid `Tag`, refused with the tags, the versions and the index as
+  they were.
+
+  Deliberate breaks: the check made in `TagSet` alone; a second `TagSet` taken; an unknown element refused only when
+  no valid `Tag` stands beside it; the refusal of a PUT after its write.
+- **s3-tests (PP-19),** if it is refused: a misspelt `Tag` on each of the three requests, `fails_on_rgw`, and a known
+  difference on both releases. If it is kept: none.
+- **Exclusions and registry:** the registry's "radosgw drops the elements of a tagging document that it does not
+  know, and clears the tags": its rgw-go line, whichever way the owner decides. If it is refused,
+  `docs/differences.md` gains an entry beside "A tagging document whose root is not `Tagging` is refused", with what
+  a client meets.
+- **PR:** one. **Brief:** about 12 lines.
+
 ## When the tasks were numbered, and their reviews
 
 The list is closed, and F92, F95 and F96 are not on it: they and every later task say in their own sections where they were

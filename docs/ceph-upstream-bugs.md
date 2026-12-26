@@ -104,6 +104,7 @@ its checks against the source at a named tag.
 | [radosgw's ARN conditions compare each ARN component with the text after it](#radosgws-arn-conditions-compare-each-arn-component-with-the-text-after-it) | [#84111](https://tracker.ceph.com/issues/84111) | [ceph/ceph#74912](https://github.com/ceph/ceph/pull/74912) | ✓ |
 | [radosgw takes any policy Action starting with a wildcard for every action](#radosgw-takes-any-policy-action-starting-with-a-wildcard-for-every-action) | [#81229](https://tracker.ceph.com/issues/81229) | [ceph/ceph#72262](https://github.com/ceph/ceph/pull/72262) | ✓ |
 | [radosgw reads a tagging body whose root is not Tagging as an empty tag set](#radosgw-reads-a-tagging-body-whose-root-is-not-tagging-as-an-empty-tag-set) | [#82405](https://tracker.ceph.com/issues/82405) | [ceph/ceph#73582](https://github.com/ceph/ceph/pull/73582), [ceph/ceph#75858](https://github.com/ceph/ceph/pull/75858), [ceph/ceph#75859](https://github.com/ceph/ceph/pull/75859) | ✓ |
+| [radosgw drops the elements of a tagging document that it does not know, and clears the tags](#radosgw-drops-the-elements-of-a-tagging-document-that-it-does-not-know-and-clears-the-tags) | none | none; [ceph/ceph#23486](https://github.com/ceph/ceph/pull/23486) (closed unmerged) | ✓ |
 | [compressor_zlib_winsize 8 writes zlib blocks radosgw cannot read back](#compressor_zlib_winsize-8-writes-zlib-blocks-radosgw-cannot-read-back) | none | none | ✓ |
 | [radosgw's zstd decompress reports success on a frame that fails or decodes short](#radosgws-zstd-decompress-reports-success-on-a-frame-that-fails-or-decodes-short) | [#77334](https://tracker.ceph.com/issues/77334) | [ceph/ceph#69733](https://github.com/ceph/ceph/pull/69733) |  |
 | [radosgw's zlib decompress reports success on a truncated stream](#radosgws-zlib-decompress-reports-success-on-a-truncated-stream) | none | none | ✓ |
@@ -5061,6 +5062,83 @@ Every new entry adds its row to this table, in document order.
   #44967 did not describe.
 - **Found:** phase 1 authorization work (unit Z, Task 8), 2026-10-01,
   transcribing the Tagging parse; reproduced for task F84.
+
+## radosgw drops the elements of a tagging document that it does not know, and clears the tags
+
+- **Kind:** defect, S3-correctness, a loss of tags, unfixed on main at
+  2eb25b53f82, whose fix refuses another root alone ("radosgw reads a tagging
+  body whose root is not Tagging as an empty tag set"). Reproduced on radosgw
+  19.2.7 and 20.2.4, 2026-12-26; main by its source.
+- **Evidence:** `rgw_tag_s3.cc` and `rgw_xml.h` are the same blobs at v19.2.7
+  and v20.2.4.
+  - `RGWObjTagSet_S3::decode_xml` looks `Tag` up as an optional field, so a
+    `TagSet` without one is the empty set, and nothing looks at the children
+    that the lookup did not find
+    ([rgw_tag_s3.cc:32-43](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag_s3.cc#L32-L43),
+    [rgw_tag_s3.cc:32-43](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag_s3.cc#L32-L43),
+    main [rgw_tag_s3.cc:32-43](https://github.com/ceph/ceph/blob/2eb25b53f82b1e2b3d0840ff48cfc9a88fcec0fa/src/rgw/rgw_tag_s3.cc#L32-L43)).
+  - `TagSet`, `Key` and `Value` are mandatory, so a misspelling of one of them
+    is refused
+    ([rgw_tag_s3.cc:14-17](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag_s3.cc#L14-L17),
+    [rgw_tag_s3.cc:55-57](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag_s3.cc#L55-L57),
+    [rgw_tag_s3.cc:14-17](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag_s3.cc#L14-L17),
+    [rgw_tag_s3.cc:55-57](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag_s3.cc#L55-L57),
+    main [rgw_tag_s3.cc:14-17](https://github.com/ceph/ceph/blob/2eb25b53f82b1e2b3d0840ff48cfc9a88fcec0fa/src/rgw/rgw_tag_s3.cc#L14-L17),
+    [rgw_tag_s3.cc:55-57](https://github.com/ceph/ceph/blob/2eb25b53f82b1e2b3d0840ff48cfc9a88fcec0fa/src/rgw/rgw_tag_s3.cc#L55-L57)).
+    `RGWXMLDecoder::decode_xml` decodes the first of several, and skips the
+    rest
+    ([rgw_xml.h:218-241](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_xml.h#L218-L241),
+    [rgw_xml.h:218-241](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_xml.h#L218-L241),
+    main [rgw_xml.h:221-244](https://github.com/ceph/ceph/blob/2eb25b53f82b1e2b3d0840ff48cfc9a88fcec0fa/src/rgw/rgw_xml.h#L221-L244)).
+  - What was run: an object and a bucket with one tag, and a new object by
+    POST, sent each document below to PutObjectTagging, PutBucketTagging and a
+    POST object's `tagging` field, and read back with GetObjectTagging and
+    GetBucketTagging. Both releases gave the same answers, and rgw-go gave
+    them too.
+
+    | Document | PUTs, POST | Tags afterwards |
+    | --- | --- | --- |
+    | `<Tg>`, `<tag>` or `<s:Tag>` for the only `Tag` | 200, 204 | none |
+    | the only `Tag` beside the `TagSet`, or in a `<Tags>` inside it | 200, 204 | none |
+    | an empty `TagSet`, then one with a `Tag` | 200, 204 | none |
+    | `TagSet` holding only the text `k=v` | 200, 204 | none |
+    | a `Tag`, and a `<Tg>` beside it | 200, 204 | the first alone |
+    | two `TagSet`s with a `Tag` each | 200, 204 | the first's |
+    | two `Key`s or two `Value`s in a `Tag` | 200, 204 | the first |
+    | a `Tag` with an unknown element in it, its `Key`, `TagSet` or `Tagging`, or text beside it | 200, 204 | the `Tag` |
+    | another name for `TagSet`, `Key` or `Value`, or a `Tag` with no `TagSet` | 400, 400 | as before |
+- **Impact:** a client that misspells or misplaces `Tag` clears every tag of
+  the object or bucket and is told it succeeded, or loses the one tag it
+  misspelled among others. Policies and lifecycle rules that read tags then
+  decide otherwise. An SDK builds the document itself and does not meet this;
+  a client that writes its own XML does. AWS documents MalformedXML for a
+  body that does not match the schema
+  ([api.go:11007](https://github.com/aws/aws-sdk-go/blob/v1.55.8/service/s3/api.go#L11007),
+  [api.go:10041](https://github.com/aws/aws-sdk-go/blob/v1.55.8/service/s3/api.go#L10041)),
+  and ceph/ceph#23486 quotes Amazon S3's 400 MalformedXML of 2018-08-08 to an
+  `<Abc>` beside the `Tag` of a `TagSet`. It was not checked against Amazon
+  S3 here.
+- **Releases:** v19.2.7, v20.2.4 and main 2eb25b53f82. The `TagSet` without a
+  `Tag` is taken since v17.1.0 and v16.2.12, which made `Tag` optional so that
+  an empty tag set is accepted
+  ([ceph/ceph#38532](https://github.com/ceph/ceph/pull/38532)).
+- **rgw-go:** mirrors it (`tags.ParseXML`, `internal/tags/xml.go`). Whether it
+  refuses such a document is the owner's decision, in plan task F97.
+- **Upstream:** none of its own, searched on 2026-12-26 in the tracker's full
+  text (`TagSet`, `RGWObjTagSet_S3`, `RGWXMLDecoder mandatory`, and `tagging`
+  with `MalformedXML`, `misspelled`, `schema` and `empty tag set`) and in
+  ceph/ceph's pull requests (`TagSet`, `rgw_tag_s3`, `tagging element rgw`,
+  `unknown elements rgw`, `PutObjectTagging MalformedXML`); the same searches
+  find [#82405](https://tracker.ceph.com/issues/82405) and
+  [ceph/ceph#73582](https://github.com/ceph/ceph/pull/73582), the root's.
+  [ceph/ceph#23486](https://github.com/ceph/ceph/pull/23486) meant to refuse
+  an extra element in any S3 document, and closed as stale on 2019-04-22. Ceph has since merged the same refusal for two other
+  documents: [#82454](https://tracker.ceph.com/issues/82454) by
+  [ceph/ceph#73645](https://github.com/ceph/ceph/pull/73645)
+  (PutPublicAccessBlock) and [#82455](https://tracker.ceph.com/issues/82455)
+  by [ceph/ceph#73538](https://github.com/ceph/ceph/pull/73538)
+  (PutBucketEncryption).
+- **Found:** the review of task F84, 2026-12-26.
 
 ## compressor_zlib_winsize 8 writes zlib blocks radosgw cannot read back
 
