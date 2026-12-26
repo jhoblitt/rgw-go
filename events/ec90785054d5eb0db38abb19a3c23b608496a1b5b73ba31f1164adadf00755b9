@@ -1,0 +1,1 @@
+{"v":4,"task":"V57","kind":"conflicted","actor":"phase2-controller","reason":"both change the removal's replay in olh.go (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:5103)","parent":"ef7be9804b185cbd64a4630c3a5f91cd088a92d4","conflicts":["V68"]}
