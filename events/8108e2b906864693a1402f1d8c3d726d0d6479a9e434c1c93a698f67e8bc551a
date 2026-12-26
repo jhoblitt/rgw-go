@@ -1,0 +1,1 @@
+{"v":3,"task":"V40","kind":"removed","actor":"phase2-controller","reason":"answered by reading the code: a cancel can clear a mark, and rgw-go allows for that where it reads it; owner approved the coalescence plan on 2026-12-25","parent":"2b1f0c64b4d717ce6c17ce7f7b7097579f5afbd1"}
