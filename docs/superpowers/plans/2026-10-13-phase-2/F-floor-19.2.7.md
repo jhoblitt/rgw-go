@@ -5030,6 +5030,61 @@ S3 ListBuckets reads neither max-buckets nor continuation-token").
   main. The registry entry's rgw-go line, which leaves the question open, gets the answer.
 - **PR:** one. **Brief:** about 25 lines.
 
+### Task F95: GetObjectAttributes fails when the head of a part cannot be read
+
+Found on 2026-12-25 by the review of T-12's owner rows for the driver (#966), older than they are, and numbered here
+before that pull request merged (PP-12).
+
+- **Layer:** op. **Cluster:** yes, both releases.
+- **Files:** `listParts`, which `GetObjectAttributes.Execute` calls last (`internal/op/objectread.go`), its specs
+  (`internal/op/objectattrs_stored_test.go`), `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the request path. Adversarial review applies (PP-14).
+- **Why.** `ObjectParts` takes one read of a head for each part it lists. `listParts` logs a read that fails and ends
+  the list there, without an error. Run over HTTP on both releases, on an object of three parts with one read refused
+  by EIO:
+
+  | Refused read | Status | Parts listed | `PartsCount`, `TotalPartsCount` | `IsTruncated` |
+  |---|---|---|---|---|
+  | part 1's head | 200 | none | 3 | false |
+  | part 2's head | 200 | 1 | 3 | false |
+  | part 3's head | 200 | 1 and 2 | 3 | false |
+  | the object's own head | 500 | | | |
+
+  `IsTruncated` false tells the client that it has the whole list. One that reads the parts' sizes or checksums to fetch
+  or to verify the object gets too few, and only the count shows it.
+- **What radosgw does,** by source. v20.2.4: `list_parts` leaves its loop at a part whose state it cannot read, with
+  `truncated` as it was
+  ([rgw_sal_rados.cc:2898-2907](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L2898-L2907)),
+  and `send_response` logs the error it returns and goes on to write the counts and `IsTruncated`
+  ([rgw_rest_s3.cc:4081-4112](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4081-L4112)).
+  v19.2.7 has no GetObjectAttributes, which rgw-go serves on Squid as on Tentacle.
+- **Behaviour:**
+  1. A part's head that cannot be read fails the request with that failure's own answer, 500 for EIO, as the object's
+     own head does. No part of the document is sent.
+  2. Only a part that the page lists is read. A page that `max-parts` or `part-number-marker` keeps from the part
+     answers as today.
+  3. A part whose head is not there is no failed read, and is listed as today.
+  4. A request that does not ask for `ObjectParts` reads no part's head, and one that meets no failure costs the reads
+     it costs today.
+- **Specs,** on a cluster of each release, with `cephtap`'s EIO on the read of a part's head:
+  - the first, the second and the last part of three: 500 each, and no later part read;
+  - the same object by pages of one part: the pages before the part and after it answer, and the part's own fails;
+  - the object's own head: as before; a part whose head was removed: as before;
+  - every other attribute asked for, without `ObjectParts`: answered, and no part's head read;
+  - one over HTTP: the status, and a body that is the error document alone.
+
+  "stops at a part head it cannot read, keeping the parts listed so far" holds today's behaviour and changes with it.
+  "returns a canceled request's error rather than ending the list as a failed part head does" keeps its behaviour and
+  loses its comparison.
+
+  Deliberate breaks: the failure logged and the list ended; the failure answered with `IsTruncated` true; the part
+  listed with its extent.
+- **s3-tests (PP-19):** none: no S3 request makes a read fail.
+- **Exclusions and registry:** `docs/differences.md` gains an entry, and "A version reply that does not decode fails the
+  read" no longer names GetObjectAttributes as one that goes on. The registry gains radosgw's form, unreproduced unless
+  the task runs it.
+- **PR:** one. **Brief:** about 15 lines.
+
 ### Task F96: a metadata listing gets past objects stored under a locator
 
 Found on 2026-12-26 by the review of [#970](https://github.com/jhoblitt/rgw-go/pull/970), run on both releases, and
@@ -5199,6 +5254,7 @@ F91 was numbered on 2026-12-25 from WP-59's work, and gets adversarial review.
 F92 was numbered the same day from F78's work, and gets adversarial review.
 F93 was numbered on 2026-12-26 from the review of #967, and F94 was added the same day by the owner. Both get
 adversarial review.
+F95 was numbered the same day from the review of #966, and gets adversarial review.
 F96 was numbered the same day from the review of #970, and gets adversarial review.
 F75 was widened the same day from T-12's group 15.
 
