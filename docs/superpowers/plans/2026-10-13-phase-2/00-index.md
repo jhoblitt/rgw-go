@@ -124,6 +124,75 @@ These are the five input classes the spec implies, no single task's own specs wo
   - Added: WP-52, and S38, a subuser's level applied where ownership decides. S37 is deferred past phase 2.
   - Phase 2 ends when every task is done. The end-of-phase review and phase 3's planning wait for that.
 - **2026-12-25, small tasks are joined,** so that one agent, one review and one CI run serve each group: WP-58 with F73, V52 with C19, C21 with V58, V59 with V61, V26 with V60, V55 with C22, V69 with V70, WP-47 with V36, F72 with the first half of F68, F69 with F74, F40 with F75, F86 with F47, S19 with WP-40, S18 with S23, S28 with S21, and C29 with C24. The task named first is the one that runs, and its section binds the group. V40 is dropped.
+- **2026-12-26, the owner's answers to the questions that were open:**
+  - **S43:** users outside any account are treated as Ceph's main treats them, and of several statements that allow, the order does not matter, as on AWS. This departs from main, where the last matching statement decides.
+  - **S44:** a stored policy with Allow and NotPrincipal is treated as Tentacle treats it, on both releases, and a copy source that names such a bucket is refused.
+  - **F76:** the removal of a user is refused with 409 naming the bucket that still names the user.
+  - **`max_buckets`:** rgw-go follows Tentacle's definition: 0 is no limit, and a negative value refuses bucket creation. It changes only when a Tentacle release does. Ceph's main swapped the two, for users and accounts (af45a5288b6, [ceph/ceph#73449](https://github.com/ceph/ceph/pull/73449), [#82622](https://tracker.ceph.com/issues/82622)), marked for backport to tentacle and umbrella with no pull request yet. Main converts no stored value, and its manual page and the text of `rgw_user_max_buckets` still state the old meaning. The other account limits already read a negative value as unlimited. This departs from a merged fix (registry, "Ceph's main swaps the meaning of a max_buckets of 0 and of a negative one and converts no stored value").
+  - **WP-64 and F94** are added, features to AWS's semantics, which the owner chose over Ceph's where they differ. **T-15** is added, upstream's new S3 tests late in the phase.
+  - **F93** is numbered: two CreateBuckets at the same moment can both pass a bucket limit that has room for one.
+  - **T-12, the specs no cluster can run:** the generated fakes that stay are `FakeAuthorizer`, `FakeMetrics`, `FakeLayoutDocument`, `FakeNotifier`, `FakeMFAVerifier` and, for now, `FakeProbe`. `FakeProbe` stays on condition that every answer it gives has a spec on a real cluster of the real code giving it. The owner flagged it for an external review later, together with the hand-written listing pages of `internal/lifecycle/decide_test.go`, which no bucket index ever checked. Fuzz tests run on a real cluster. A version reply that does not decode fails the read.
+  - **Short pages:** where a spec on a real cluster holds the driver to a promise, the layers above do not handle its breach, and an answer rgw-go does not expect or cannot read fails the request. The driver is held to full pages, so T-12 removes what coped with short ones: the second page in the count of an owner's buckets, the admin user list and the metadata list asking again for what is missing, and the guard against an empty page in the loops of ListBuckets, of the walk over an owner's buckets and of the admin bucket list.
+  - **One board for every phase:** each task on it is tagged with its phase.
+  - **Priorities:** a task has an integer priority on the board, and the next task to start comes from the board, not from the plan. "A task's priority" below gives the number. The rule that half of the free slots go to feature tasks ends once the board holds the numbers.
+  - **Task relationships** (what waits for what, what must not run beside what, the order) move to the board in one migration and then leave the plan files. Until that migration the existing lines stay, and new sections state none.
+
+## A task's priority
+
+The owner's rule of 2026-12-26. The numbers themselves are on the board.
+
+A higher number goes first. The number says how bad it is, for whoever uses the gateway, that this task is not done.
+
+| Value | What belongs here | Example |
+|---|---|---|
+| 100 | What the owner puts before everything. Only the owner gives it. | T-12, the stand-ins for Ceph |
+| 90 | **Serious harm in ordinary use:** one request does it, or two that overlap at any moment. | V71: a DELETE answered 204 leaves the object |
+| 80 | **A promised feature that common clients miss:** an SDK or an ordinary S3 request fails or is misled without it. | F87: streamed uploads of Amazon's Go library are refused |
+| 70 | **Serious harm that is unlikely:** it takes a narrow moment, or a request, setting or form of policy that few use. A feature belongs here when its absence lets a Deny be passed. | V65: a late PUT undoes a DELETE; S17: a Deny on old presigned links is not applied |
+| 50 | **Serious harm only after something else went wrong,** or only through an administrator's request. Also a request that is refused or answered wrongly every time with nothing lost, a key or part that refuses every later write, and every other promised feature. | C27: a write hidden by a radosgw's late cleanup; WP-41: a checksum is not compared; F89: nine small answers |
+| 30 | **Nothing lost, and it passes or stays out of sight:** a wrong answer at a narrow moment or after a failure, a wrong line in a listing, space never freed, leftovers that block a bucket's removal, faults only an operator meets. | WP-47: an abort leaves its parts |
+| 10 | Tests, documents, tidying and cost; differences nobody can reach; what the owner or the plan calls low; the gate. | F61: a lint rule |
+
+**Serious harm** is one of three things:
+
+- a write that was answered as done is lost, or no read or no listing finds it;
+- a delete that was answered as done did not happen, or is undone;
+- someone gets in whom a policy, a suspension, a lock or a missing permission shuts out.
+
+Two things are only wrong answers: an Allow that is read more widely than Amazon reads it, and a 204 for a delete that a lock rightly stopped.
+
+### How to choose
+
+1. Is it serious harm? Then ask what it takes: ordinary use 90, bad luck or rare use 70, a failure or an administrator 50. A slow request, or a radosgw at work beside rgw-go, is bad luck. A gateway that stops, a lost message and a damaged key are failures.
+2. If not, is it a promised feature? A feature is a request, header, condition key or answer that rgw-go does not serve yet. Common clients miss it: 80. Otherwise 50.
+3. If not, is the answer wrong every time? 50. Otherwise 30, or 10 if nobody can meet it.
+4. A task of several parts takes the value of its worst part.
+5. Between two values take the lower, and write the doubt in the task's reason. Use no number between the levels.
+6. **Never raise a task because others wait for it.** The board does that by itself. The gate stays at 10: everything is before it, so a high gate would lift the whole board.
+7. Radosgw having the same fault changes nothing. Nor does the size of the work.
+8. When a review or a run shows that a fault is easier or harder to meet, change the number the same day.
+
+### How features and defects take turns
+
+No share is set. Features stand on three levels, and defects stand between them:
+
+- Only serious harm in ordinary use goes before the features that common clients miss.
+- Features that close a hole in a policy share 70 with the unlikely harm.
+- The rest share 50. Leaks, passing errors and tidying (30 and 10) never go before a feature on their own number, however many arrive.
+- Features cannot crowd out defects either: 13 are left, and none stands above 80.
+
+**Tested** with seven slots that take the top line until the board is empty. All tasks are equally long, dependencies hold, and a task that others wait for sorts by the highest of them.
+
+| | first 10 starts | first 20 | first 40 |
+|---|---|---|---|
+| Features, ties in the board's own order | 4 (40%) | 8 (40%) | 12 (30%) |
+| Features, ties at random, mean of 2,000 runs | 4.5 (45%) | 6.4 (32%) | 11.1 (28%) |
+| Lowest and highest of those runs | 4 to 7 | 4 to 8 | 9 to 12 |
+| The old rule of one half, for comparison | 5 (50%) | 9 (45%) | 12 (30%) |
+
+- The last feature is start 39 of 86. S43 is left out, since it still waited for the owner then.
+- **New defects while the work goes on:** with seven new ones for every seven starts, at the levels of the 41 newest that are still open, every feature still starts, in round 13 at the latest (round 6 without new ones). If ties are mixed instead of oldest first, it is round 15.
+- **Pitmaster's order inside a level is not known yet.** Oldest first is the better choice: with mixed ties and that same stream, the last of today's defects of 50 and above starts in round 21 on average, against round 12.
 
 ## Decisions
 
@@ -2664,6 +2733,18 @@ into a task.
    - A session token carries the level of the key that asked for it, and the check reads the token's, not
      the subuser's record. S38's specs hold no token, since phase 2 authenticates none: the change that
      does crosses each level with ListBuckets, CreateBucket and each operation above.
+
+2. **Whether Squid stays supported.** The owner, 2026-12-26: "Squid compatibility is still a goal, at least for
+   being able to upgrade from squid to tentacle but it might be dropped as part of phase 3 planning". So the
+   upgrade from Squid to Tentacle is the least that stays.
+3. **S3 answers in JSON for the Ceph dashboard.** It asks for them with `Accept: application/json`
+   ([rest_client.py:347](https://github.com/ceph/ceph/blob/v19.2.7/src/pybind/mgr/dashboard/rest_client.py#L347),
+   [rest_client.py:347](https://github.com/ceph/ceph/blob/v20.2.4/src/pybind/mgr/dashboard/rest_client.py#L347)),
+   and rgw-go writes XML alone. Found on 2026-12-24: by reading, none of its bucket pages works against rgw-go
+   (`docs/exclusions.md`, "Costs accepted, collected"). The work starts with a test against a real dashboard.
+4. **`max_buckets`.** Whether a Tentacle release has taken main's swap of 0 and a negative value by then. rgw-go
+   follows the release, and then the values stored under the old meaning need an answer, which main does not
+   give (the owner's decisions, 2026-12-26).
 
 ## Deferred to phase 4
 
