@@ -1,0 +1,1 @@
+{"v":5,"task":"F96","kind":"prioritized","actor":"phase2-controller","reason":"reproduced on both releases: with objects under a locator in the users pool the admin user list skips users or never ends; nothing is lost, and only a direct write to the pool makes the state","parent":"ce75d7cbd921ce3ae3cd2e76e6fe60e9b1bc1b7e","priority":30}
