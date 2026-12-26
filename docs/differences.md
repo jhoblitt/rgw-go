@@ -13740,6 +13740,27 @@ does the following.
   the answer. A lifecycle expiration of that current version logs the same
   refusal and leaves the object, each pass.
 
+  A policy's condition on an object's tag is judged for such a key as if it
+  had no tags, by the ops that read the tags for the check alone:
+  CreateMultipartUpload, CompleteMultipartUpload, AbortMultipartUpload,
+  ListParts, DeleteObject and DeleteObjects. So a Deny on a tag the version
+  carries does not refuse them. radosgw judges them by the tags on the head
+  the version's name spells, but for a DeleteObjects, which reads no key's
+  tags
+  ([rgw_op.cc:727-738](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L727-L738) and
+  [rgw_rados.cc:6238-6258](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6238-L6258) at v19.2.7,
+  [rgw_op.cc:757-768](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L757-L768) and
+  [rgw_rados.cc:6852-6872](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6852-L6872) at v20.2.4),
+  and answers 403 under that Deny. rgw-go's answer can destroy data that
+  radosgw keeps: on a bucket never versioned or suspended, where a null
+  version without tags lies below that version, a DeleteObject removes the
+  null version and a CompleteMultipartUpload writes the upload over it. Plan
+  task S45 makes rgw-go fail such a request instead, with 500 InternalError,
+  and AccessDenied for an entry of a DeleteObjects, wherever a policy names an
+  object's tag: that head may be another key's, and no sound way to tell is
+  known. A DeleteObject that names the version by its id answers 204 and
+  removes nothing, where radosgw answers 403 under that Deny.
+
   A request that neither names such a version nor asks for its data is
   answered as for any other key:
 
