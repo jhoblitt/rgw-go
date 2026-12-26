@@ -3127,6 +3127,15 @@ review and verified against the tree.
   - An UploadPartCopy sent in this form copies its part and leaves the body
     unread, whatever it holds, where both floors' radosgw answer 400
     InvalidArgument.
+- **An empty aws-chunked upload of a stated length needs a Content-Length.** A
+  PutObject, UploadPart or UploadPartCopy in an aws-chunked form, sent with
+  `Transfer-Encoding: chunked` and an `x-amz-decoded-content-length` of 0, is
+  411 MissingContentLength, and nothing is stored. Both floors' radosgw answer
+  it 200, since they take a chunked request for one that has a length
+  ([rgw_rest_s3.cc:2607-2612](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2607-L2612),
+  [rgw_rest_s3.cc:2760-2765](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2760-L2765)).
+  rgw-go serves the same upload with a Content-Length, or without the decoded
+  length. This is a defect of rgw-go, which plan task F98 mends.
 - **DeleteObject takes a body's hash.** A DELETE of an object sent with
   `Transfer-Encoding: chunked`, or with a Content-Length above zero, and signed
   with the SHA-256 of its body is served when that hash is the empty body's,
