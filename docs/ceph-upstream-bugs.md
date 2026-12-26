@@ -698,6 +698,8 @@ its checks against the source at a named tag.
 | [radosgw 20 and later keeps its data log outside the namespace of its log pool](#radosgw-20-and-later-keeps-its-data-log-outside-the-namespace-of-its-log-pool) | none | none | ✓ |
 | [radosgw with an old cached bucket record reopens the index a reshard left behind](#radosgw-with-an-old-cached-bucket-record-reopens-the-index-a-reshard-left-behind) | none | none | ✓ |
 | [Ceph's main swaps the meaning of a max_buckets of 0 and of a negative one and converts no stored value](#cephs-main-swaps-the-meaning-of-a-max_buckets-of-0-and-of-a-negative-one-and-converts-no-stored-value) | [#82622](https://tracker.ceph.com/issues/82622) | [ceph/ceph#73449](https://github.com/ceph/ceph/pull/73449) | ✓ |
+| [radosgw refuses to complete a compressed upload whose last part is empty](#radosgw-refuses-to-complete-a-compressed-upload-whose-last-part-is-empty) | none | none | ✓ |
+| [radosgw forgets an empty last part of a completed upload](#radosgw-forgets-an-empty-last-part-of-a-completed-upload) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -45876,3 +45878,104 @@ Every new entry adds its row to this table, in document order.
 - **Found:** phase 2 task F87, 2026-12-25, from the fix. Reproduced on
   2026-12-26 on v19.2.7 and v20.2.4: both answer 501 NotImplemented to the
   delete, signed over the empty body's hash or another's, and delete nothing.
+
+## radosgw refuses to complete a compressed upload whose last part is empty
+
+- **Kind:** defect, not security-relevant, unfixed at v19.2.7 and v20.2.4. A
+  client cannot complete an upload that S3's documents allow: they set no
+  minimum size for the last part. Reproduced on both.
+- **Evidence:**
+  - An empty part gives the compressor no byte, so it is never marked
+    compressed
+    ([rgw_compression.cc:49-85](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_compression.cc#L49-L85),
+    [rgw_compression.cc:49-85](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_compression.cc#L49-L85))
+    and gets no compression attribute
+    ([rgw_op.cc:4452-4466](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4452-L4466),
+    [rgw_op.cc:4684-4698](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4684-L4698)).
+    Its record then has the default type, `none`
+    ([rgw_compression_types.h:48](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_compression_types.h#L48),
+    [rgw_compression_types.h:48](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_compression_types.h#L48)).
+  - `RadosMultipartUpload::complete` refuses a part whose compression is not
+    that of the parts before it, as "compression type or compressor message was
+    changed during multipart upload"
+    ([rgw_sal_rados.cc:3535-3547](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3535-L3547),
+    [rgw_sal_rados.cc:4379-4391](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4379-L4391)).
+  - Leaving the empty part out of the completion does not help: a completion
+    that names fewer parts than were uploaded is refused too
+    ([rgw_sal_rados.cc:3474-3480](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3474-L3480),
+    [rgw_sal_rados.cc:4318-4324](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4318-L4324)).
+- **Impact:** in a storage class with compression, an upload of parts with
+  bytes and an empty last one, which a client that streams data of unknown
+  length may send, answers 400 InvalidPart to every completion. The client can
+  abort it, or send the last part again with bytes. An upload of one empty part
+  completes.
+- **Releases:** v19.2.7 and v20.2.4, and main at 8274733cec9
+  ([rgw_sal_rados.cc:4710](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/driver/rados/rgw_sal_rados.cc#L4710)).
+  The check came with the compression of multipart uploads, 89174520f6d, first
+  tagged in v11.1.0.
+- **rgw-go:** reproduces it (`mergeCompression`,
+  `internal/driver/mp_complete.go`). Plan task WP-66 proposes to judge the parts
+  with bytes alone.
+- **Upstream:** no report and no fix. The nearest is
+  [#79629](https://tracker.ceph.com/issues/79629), the same refusal after an
+  administrator changes the compression during an upload. Its fix,
+  [ceph/ceph#72508](https://github.com/ceph/ceph/pull/72508), open, read at
+  94f7962e994, keeps the type from the start of the upload and leaves this
+  check as it is, so an empty part is still refused. Searches on
+  2026-12-26 of tracker.ceph.com's full text
+  ("empty part multipart", "zero byte part multipart", "compression
+  multipart", `compressor_message`, `ERR_INVALID_PART`, `parts_count`,
+  `obj_find_part`, `PartsCount`) and of ceph/ceph's pull requests ("empty
+  part", "zero-byte" and "compression" with multipart, `parts_count`)
+  found nothing nearer.
+- **Found:** phase 2 task WP-62, 2026-12-26, uploading an empty last part
+  through rgw-go and radosgw on v19.2.7 and v20.2.4, with zlib.
+
+## radosgw forgets an empty last part of a completed upload
+
+- **Kind:** defect, not security-relevant, unfixed at v19.2.7 and v20.2.4: the
+  completed object reports one part fewer than were uploaded. No byte is lost.
+  Reproduced on both.
+- **Evidence:**
+  - Before completion ListParts lists the empty part, with size 0. The completed
+    object's ETag counts it in its `-N`, and its manifest keeps it as a last rule
+    of `part_size` 0 that starts at the object's size.
+  - `obj_end` rests on that rule, so its part id is the empty part's own number
+    and not one past it
+    ([rgw_obj_manifest.cc:130-147](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_manifest.cc#L130-L147),
+    [rgw_obj_manifest.cc:130-147](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_obj_manifest.cc#L130-L147)).
+    The parts count is that id less one
+    ([rgw_rados.cc:6961-6965](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6961-L6965),
+    [rgw_rados.cc:7611-7615](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7611-L7615)).
+  - `obj_find_part` stops at `obj_end`, before it comes to the empty part, so its
+    number is InvalidPart
+    ([rgw_obj_manifest.cc:200-219](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.cc#L200-L219),
+    [rgw_obj_manifest.cc:200-219](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.cc#L200-L219)).
+    v20.2.4's `RadosObject::list_parts` stops there as well
+    ([rgw_sal_rados.cc:2853-2893](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L2853-L2893)).
+- **Impact:** for an object of two parts and an empty third, the ETag ends in
+  `-3` and `x-amz-mp-parts-count` is 2, v20.2.4's GetObjectAttributes gives a
+  TotalPartsCount of 2 and lists two parts, and `partNumber=3` answers 400
+  InvalidPart. A client that compares its own number of parts with these finds a
+  part missing. A download by parts still has every byte.
+- **Releases:** v19.2.7 and v20.2.4, and main at 8274733cec9
+  ([rgw_rados.cc:8363](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/driver/rados/rgw_rados.cc#L8363),
+  [rgw_rados.cc:8482](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/driver/rados/rgw_rados.cc#L8482)).
+- **rgw-go:** reproduces it (`PartsCount` and `PartBounds`,
+  `internal/meta/manifest_read.go`). Plan task WP-66 proposes to count and serve
+  the empty part.
+- **Upstream:** no report and no fix. The nearest are
+  [#82424](https://tracker.ceph.com/issues/82424), the count of an object whose
+  part numbers have gaps, New, and
+  [ceph/ceph#58288](https://github.com/ceph/ceph/pull/58288), merged, which
+  keeps the count of a one-part upload at 1.
+  [#85486](https://tracker.ceph.com/issues/85486) is about the RADOS objects an
+  empty part leaves. Searches on 2026-12-26 of tracker.ceph.com's full text
+  ("empty part multipart", "zero byte part multipart", "compression
+  multipart", `compressor_message`, `ERR_INVALID_PART`, `parts_count`,
+  `obj_find_part`, `PartsCount`) and of ceph/ceph's pull requests ("empty
+  part", "zero-byte" and "compression" with multipart, `parts_count`)
+  found nothing nearer.
+- **Found:** phase 2 task WP-62, 2026-12-26, reading by part number an object
+  with an empty last part, written through rgw-go and radosgw on v19.2.7 and
+  v20.2.4.
