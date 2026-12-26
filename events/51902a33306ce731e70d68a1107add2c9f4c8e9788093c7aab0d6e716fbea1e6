@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"undepended","actor":"phase2-controller","reason":"V70 is folded into V69; owner approved the coalescence plan on 2026-12-25","dependencies":["V70"],"parent":"d76c01ad8989414f57cce35737c73d47caf94b26"}
