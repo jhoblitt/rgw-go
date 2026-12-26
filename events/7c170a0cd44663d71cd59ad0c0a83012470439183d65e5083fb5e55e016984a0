@@ -1,0 +1,1 @@
+{"v":4,"task":"F67","kind":"conflicted","actor":"phase2-controller","reason":"both change the same user and bucket files (docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md:3340)","parent":"428bc492f1a55268941e96c9cd7db90d4c0e52e6","conflicts":["F76"]}
