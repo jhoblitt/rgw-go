@@ -4,6 +4,7 @@ package op_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/tags"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
@@ -360,10 +362,19 @@ var _ = Describe("admin bucket ops", cephtest.CheckCluster, func() {
 			Expect(byID(ctx)).To(MatchError(op.ErrBucketAlreadyExists))
 			Expect(owner(ctx)).To(Equal(meta.UserOwner(uid("admin"))))
 		})
+		// alone checks that err is want without the store's own error, which names
+		// what it failed on.
+		alone := func(err, want error) {
+			GinkgoHelper()
+			Expect(err).To(MatchError(want))
+			Expect(err.Error()).To(Equal(want.Error()))
+			raw, kept := errors.AsType[*radosclient.Error](err)
+			Expect(kept).To(BeFalse(), "the store's own error: %v", raw)
+		}
 		DescribeTable("refuses rather than link blind",
 			func(ctx context.Context, want error) {
 				store.Site.On(cephtap.Is(cephtap.KindList)).Refuse(cephtap.EIO)
-				Expect(byID(ctx)).To(MatchError(want))
+				alone(byID(ctx), want)
 				Expect(owner(ctx)).To(Equal(meta.UserOwner(uid("admin"))))
 			},
 			Entry("a listing that fails", op.ErrInternalError),
@@ -375,7 +386,7 @@ var _ = Describe("admin bucket ops", cephtest.CheckCluster, func() {
 		It("refuses when a listed bucket cannot be read", func(ctx SpecContext) {
 			other := createBucket(ctx, "other", "test-user1")
 			store.Site.On(cephtap.Reads, store.Site.At(store.EntryPoint(other.Info.Bucket))).Refuse(cephtap.EIO)
-			Expect(byID(ctx)).To(MatchError(op.ErrUnknown))
+			alone(byID(ctx), op.ErrUnknown)
 			Expect(owner(ctx)).To(Equal(meta.UserOwner(uid("admin"))))
 		})
 		It("refuses when the bucket's own name under another tenant loads its id", func(ctx SpecContext) {

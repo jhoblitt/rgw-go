@@ -152,6 +152,11 @@ var _ = Describe("put_obj_tags and delete_obj_tags", cephtest.CheckCluster, func
 		expectError(w.send(w.alice, http.MethodPut, "/plain/src?tagging", taggingDoc(11)), 400, "InvalidTag")
 		Expect(w.stat(ctx, "src").Attrs).NotTo(HaveKey(tags.Attr))
 	})
+	It("refuses a set that names a key twice with InvalidTag, as Amazon S3 does", func(ctx SpecContext) {
+		doc := "<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag><Tag><Key>a</Key><Value>2</Value></Tag></TagSet></Tagging>"
+		expectError(w.send(w.alice, http.MethodPut, "/plain/src?tagging", doc), 400, "InvalidTag")
+		Expect(w.stat(ctx, "src").Attrs).NotTo(HaveKey(tags.Attr))
+	})
 	It("refuses a document that does not parse with MalformedXML", func() {
 		expectError(w.send(w.alice, http.MethodPut, "/plain/src?tagging", "<Tagging><TagSet>"), 400, "MalformedXML")
 	})

@@ -178,6 +178,12 @@ var _ = Describe("multipart handlers", cephtest.CheckCluster, func() {
 		Entry("a part number past int", func(id string) (string, string, string, []string) {
 			return http.MethodPut, "/plain/k?uploadId=" + id + "&partNumber=2147483648", "x", nil
 		}, 400, "InvalidArgument"),
+		Entry("a part number below 1", func(id string) (string, string, string, []string) {
+			return http.MethodPut, "/plain/k?uploadId=" + id + "&partNumber=0", "x", nil
+		}, 400, "InvalidArgument"),
+		Entry("a part number past rgw_multipart_part_upload_limit, 10000", func(id string) (string, string, string, []string) {
+			return http.MethodPut, "/plain/k?uploadId=" + id + "&partNumber=10001", "x", nil
+		}, 400, "InvalidArgument"),
 		Entry("a part without a length that is not chunked", func(id string) (string, string, string, []string) {
 			return http.MethodPut, "/plain/k?uploadId=" + id + "&partNumber=1", "", nil
 		}, 411, "MissingContentLength"),
