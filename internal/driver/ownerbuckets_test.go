@@ -266,6 +266,56 @@ var _ = Describe("the owner's bucket list", cephtest.CheckCluster, func() {
 			Expect(more).To(BeFalse())
 		})
 
+		// What ends every loop over the list: each page moves past the marker
+		// it was asked from, and one with more is full.
+		DescribeTable("walks a list to its end, no page with more being empty or without a marker past the last",
+			func(ctx SpecContext, account bool, maxEntries, run int) {
+				owner, pool, ns, oid := alice, rookMetaPool, uids, "alice.buckets"
+				if account {
+					acct := meta.NewAccountInfo()
+					acct.ID = "RGW00000000000000001"
+					c.Put(rookMetaPool, "accounts", "account."+acct.ID, encode(acct))
+					owner, ns, oid = meta.AccountOwner(acct.ID), "accounts", "buckets."+acct.ID
+				}
+				// Twelve buckets, with runs of entries that do not decode before
+				// them, among them and after them.
+				entries, want := map[string][]byte{}, []string{}
+				for i := range 12 {
+					want = append(want, fmt.Sprintf("m%02d", i))
+					entries[want[i]] = entryOf(want[i])
+				}
+				for _, before := range []string{"a", "m05-", "z"} {
+					for i := range run {
+						entries[fmt.Sprintf("%s%04d", before, i)] = []byte{1}
+					}
+				}
+				c.Put(pool, ns, oid, nil)
+				c.Edit(pool, ns, oid, func(o *cephstate.Object) { maps.Copy(o.Omap, entries) })
+				all, marker := []string{}, ""
+				for page := 0; ; page++ {
+					Expect(page).To(BeNumerically("<=", len(want)), "the listing ends")
+					ents, next, more, err := s.ListUserBuckets(ctx, owner, marker, maxEntries)
+					Expect(err).NotTo(HaveOccurred())
+					all = append(all, names(ents)...)
+					if !more {
+						Expect(next).To(BeEmpty())
+						break
+					}
+					Expect(ents).To(HaveLen(maxEntries), "page %d", page)
+					Expect(next > marker).To(BeTrue(), "%q is not past %q", next, marker)
+					marker = next
+				}
+				Expect(all).To(Equal(want))
+			},
+			Entry("one a page", false, 1, 7),
+			Entry("five a page", false, 5, 7),
+			Entry("all in one page, the last being empty", false, 12, 7),
+			Entry("more a page than there are", false, 13, 7),
+			Entry("runs longer than the class's 1000 entries", false, 5, 1001),
+			Entry("an account's, one a page", true, 1, 7),
+			Entry("an account's, five a page", true, 5, 7),
+		)
+
 		It("skips an entry the class cannot decode, as list_buckets does", func(ctx SpecContext) {
 			seedEntries(map[string][]byte{"a": entryOf("a"), "b": {1}, "c": entryOf("c")})
 			ents, _, more, err := s.ListUserBuckets(ctx, alice, "", 10)
