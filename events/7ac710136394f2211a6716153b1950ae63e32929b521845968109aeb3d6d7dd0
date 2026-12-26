@@ -1,0 +1,1 @@
+{"v":4,"task":"S17","kind":"conflicted","actor":"phase2-controller","reason":"both change the condition keys in authz/env.go (docs/superpowers/plans/2026-10-13-phase-2/00-index.md:953)","parent":"08310bf07df7cb66d8d524c6f4e0dda8b24813e1","conflicts":["S26"]}
