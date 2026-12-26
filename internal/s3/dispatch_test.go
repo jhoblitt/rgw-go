@@ -202,7 +202,7 @@ var _ = Describe("Dispatch", func() {
 		Entry("POST, which has no such branch, is a form upload", request("POST", "/b?ownershipControls"), "post_obj", op.PayloadForms(0)),
 		Entry("an object GET ignores it", request("GET", "/b/k?ownershipControls"), "get_obj", signed),
 		Entry("an object PUT ignores it", request("PUT", "/b/k?ownershipControls"), "put_obj", chunked),
-		Entry("an object DELETE ignores it", request("DELETE", "/b/k?ownershipControls"), "delete_obj", op.PayloadForms(0)),
+		Entry("an object DELETE ignores it", request("DELETE", "/b/k?ownershipControls"), "delete_obj", signed),
 	)
 	It("routes DELETE ?ownershipControls ahead of ?website whatever rgw_enable_static_website says, and GET behind it", func(ctx SpecContext) {
 		for _, rel := range both {
@@ -489,7 +489,7 @@ var _ = Describe("Dispatch", func() {
 			{"tagging", "delete_obj_tags", 0},
 			{"uploadId=u", "abort_multipart", 0},
 			{"annotation", "delete_obj_annotation", 0},
-			{"", "delete_obj", 0},
+			{"", "delete_obj", signed},
 		}),
 		Entry("object POST on Squid", "POST", "/b/k", squid, []step{
 			{"uploadId=u", "complete_multipart", signed},
@@ -535,7 +535,8 @@ var _ = Describe("Dispatch", func() {
 		Entry("S3 Select keeps get_obj's op type", request("POST", "/b/k?select-type=2"), denc.Squid, signed),
 		Entry("ListObjects takes neither", request("GET", "/b"), denc.Squid, op.PayloadForms(0)),
 		Entry("ListObjectsV2 takes neither", request("GET", "/b?list-type=2"), denc.Tentacle, op.PayloadForms(0)),
-		Entry("DeleteObject takes neither", request("DELETE", "/b/k"), denc.Tentacle, op.PayloadForms(0)),
+		Entry("DeleteObject takes a single chunk, as on ceph main", request("DELETE", "/b/k"), denc.Squid, signed),
+		Entry("DeleteObject takes a single chunk, as on ceph main", request("DELETE", "/b/k"), denc.Tentacle, signed),
 		Entry("AbortMultipartUpload takes neither", request("DELETE", "/b/k?uploadId=u"), denc.Squid, op.PayloadForms(0)),
 		Entry("GetObjectAttributes takes neither on Tentacle", request("GET", "/b/k?attributes"), denc.Tentacle, op.PayloadForms(0)),
 		Entry("?attributes keeps get_obj's single chunk on Squid", request("GET", "/b/k?attributes"), denc.Squid, signed),

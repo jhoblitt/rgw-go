@@ -5192,6 +5192,54 @@ Found on 2026-12-26 by the review of F84, run on both gateways and both releases
   a client meets.
 - **PR:** one. **Brief:** about 12 lines.
 
+### Task F98: an empty aws-chunked upload sent with a chunked Transfer-Encoding and a decoded length of 0 is taken
+
+Found on 2026-12-26 by the review of F87's change ([#978](https://github.com/jhoblitt/rgw-go/pull/978)), older than it,
+run on main on both releases, and numbered here (PP-12).
+
+- **Layer:** s3. **Cluster:** yes, both releases.
+- **Files:** `putObjectParams` (`internal/s3/putobject.go`), `uploadPartParams` (`internal/s3/multipart.go`), their
+  specs; `docs/differences.md`.
+- **Security boundary:** yes: the length and the framing of an untrusted body. Adversarial review applies (PP-14).
+- **Why.** Both functions refuse a request that names no length: one whose `ContentLength` is 0 and that sent no
+  Content-Length header (`internal/s3/putobject.go:96`, `internal/s3/multipart.go:301`). The authenticator has put the
+  decoded length in `ContentLength` by then, so a chunked upload that says it decodes to 0 bytes looks like one without
+  a length. Any other decoded length, or none, passes.
+- **What was seen,** over HTTP on both releases alike, on main at 81594e70f84 and on a radosgw of the release:
+
+  | Request | rgw-go | radosgw |
+  |---|---|---|
+  | PutObject or UploadPart, `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, decoded length 0, chunked | 411 MissingContentLength | 200, an empty object or part |
+  | the same with its CRC32 in the trailer | 411 | 200 |
+  | the same as `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` | 411 | 200 |
+  | UploadPartCopy, `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, decoded length 0, chunked | 411 | 200, the part copied |
+  | PutObject or UploadPart, decoded length 0, with a Content-Length in place of the chunked encoding | 200 | 200 |
+  | PutObject or UploadPart, decoded length 0, with neither | 411 | 411 |
+  | PutObject or UploadPart, `UNSIGNED-PAYLOAD` or the empty body's hash, an empty chunked body | 200 | 200 |
+
+  Nothing is stored where rgw-go answers 411, so no data is lost: a client that sends an empty file so cannot store it.
+- **What radosgw does:** it asks for a length or for a Transfer-Encoding of `chunked`, whatever the length is
+  ([rgw_rest_s3.cc:2607-2612](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2607-L2612),
+  [rgw_rest_s3.cc:2760-2765](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2760-L2765)).
+- **Behaviour:**
+  1. An aws-chunked PutObject, UploadPart or UploadPartCopy sent with `Transfer-Encoding: chunked` and a decoded length
+     of 0 gets the answer that the same request gets today with a Content-Length, and stores the same. That holds for
+     what is refused too: a wrong checksum or signature in its trailer, and data sent though the length says 0.
+  2. A request with neither a Content-Length nor a chunked Transfer-Encoding stays 411, before any of it is read.
+  3. Every other request is answered as today.
+- **Specs,** on a cluster of each release, for the three operations: each of the three aws-chunked forms with a decoded
+  length of 0, chunked and with a Content-Length, the two answers compared; an empty checksum trailer, right and wrong;
+  data sent behind a length of 0; neither framing, 411; the next request on the connection answered as itself. The
+  condition itself by its values, without a store.
+
+  Deliberate breaks: the check dropped; the check held to the decoded length alone; one of the two functions left as it
+  is.
+- **s3-tests (PP-19):** an empty upload in the unsigned form, chunked, with a decoded length of 0: stored, and read back
+  empty. Both releases of radosgw should pass it, so it needs no mark. The pin moves in the same task.
+- **Exclusions and registry:** `docs/differences.md`, "An empty aws-chunked upload of a stated length needs a
+  Content-Length", goes. The registry gains nothing: the defect is rgw-go's.
+- **PR:** one. **Brief:** about 10 lines.
+
 ## When the tasks were numbered, and their reviews
 
 The list is closed, and F92, F95 and F96 are not on it: they and every later task say in their own sections where they were

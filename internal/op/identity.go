@@ -130,6 +130,12 @@ type AuthResult struct {
 	// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth_s3.h#L638-L661 at v19.2.6,
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.h#L641-L664 at v20.2.4).
 	PayloadSHA256 string
+	// BodySHA256 is the SHA-256, in hex as the client sent it, that the
+	// signature holds the whole body to, and nil when it holds the body to
+	// none: an unsigned payload, an aws-chunked one, or no body at all. Body
+	// checks it as it is read; an op that reads no body checks it with
+	// RefuseUnreadBody.
+	BodySHA256 *string
 	// QueryMeta is the x-amz-meta-* parameters and x-amz-security-token a
 	// SigV2 presigned request signs in its query, by lower-case name, each
 	// value joined as the string to sign joins it. That string runs the
@@ -261,6 +267,23 @@ func PayloadUnsignedChunked(hash string) bool {
 	return hash == "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
 }
 
+// emptySHA256 is the SHA-256 of no bytes.
+const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+// RefuseUnreadBody is do_aws4_auth_completion for an op that reads no body:
+// AWSv4ComplSingle has then hashed nothing, so a request whose signature
+// holds its body to any hash but the empty body's is ErrContentSHA256Mismatch
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L1360-L1381 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L1597-L1618 at v20.2.4).
+// The body the client sent stays unread, so nothing checks that it is empty,
+// and nothing the op does depends on it.
+func RefuseUnreadBody(r *Request) error {
+	if r.BodySHA256 != nil && *r.BodySHA256 != emptySHA256 {
+		return fmt.Errorf("%w: x-amz-content-sha256 is not the empty body's", ErrContentSHA256Mismatch)
+	}
+	return nil
+}
+
 // PayloadForms is the set of signed payload forms an op accepts. radosgw's
 // SigV4 abstractor chooses the payload completer by op type and throws
 // ERR_NOT_IMPLEMENTED for a form the op is not listed for, before the access
@@ -273,7 +296,8 @@ type PayloadForms uint8
 // The payload forms.
 const (
 	// PayloadSigned is a non-empty body whose x-amz-content-sha256 is its
-	// SHA-256, verified whole (AWSv4ComplSingle).
+	// SHA-256, verified whole (AWSv4ComplSingle), or by RefuseUnreadBody for
+	// an op that reads none.
 	PayloadSigned PayloadForms = 1 << iota
 	// PayloadChunked is an aws-chunked body, x-amz-content-sha256 starting
 	// "STREAMING-" (AWSv4ComplMulti); radosgw takes it for RGW_OP_PUT_OBJ only.

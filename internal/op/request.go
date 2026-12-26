@@ -73,6 +73,8 @@ type Request struct {
 	// auth sets with Body (AuthResult.Trailers); nil for a payload that keeps
 	// none.
 	Trailers Trailers
+	// BodySHA256 is AuthResult.BodySHA256, for RefuseUnreadBody.
+	BodySHA256 *string
 	// ContentLength is the declared length, -1 when unknown.
 	ContentLength int64
 	// RemoteAddr is the client's address as net/http gives it, host and port.
