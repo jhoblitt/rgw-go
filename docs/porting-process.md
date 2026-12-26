@@ -1453,3 +1453,38 @@ for something it did not cause.
   says how a task is done, and the board says when.
 - **Candidate home:** the project CLAUDE.md's line on the board; the plan template, whose task
   sections lose "Depends on"; the pitmaster skill.
+
+## PP-77: Every pull request that numbered a task conflicted in the plan's index
+
+- **Severity:** Minor. **Status:** closed by the index's rule that a new task adds nothing to it.
+- **Observed,** on 2026-12-26: the pull requests #958, #966, #970 and #972 each conflicted in the phase 2 plan's
+  `00-index.md` and in no other file. Each new task changed the same lines there: its unit's range of ids, the count of
+  tasks, and the list of tasks by the day they were numbered.
+- **Cost:** four extra rounds of CI, and several rebases by hand.
+- **Improvement:** a document that many branches edit holds no range, count or list that grows with each task. The
+  board lists the tasks, and a task's section is the only place its number is added.
+- **Candidate home:** the plan template's index.
+
+## PP-78: A task merged with a schedule family failing, since nothing runs the long schedules
+
+- **Severity:** Major. **Status:** open.
+- **Observed:**
+  - `make check-schedules` draws 5,000 schedules of each family. It is in neither the gate nor CI, whose cluster specs
+    draw a hundred or more of each.
+  - V75 passed its gate, its review and CI, and merged on 2026-12-25 with a family failing. At seed 4063 of "several
+    replays that clear the key's OLH" a PUT is answered 200, and the key then reads 404.
+  - V71's author found it a day later by running the target. It is numbered V81.
+- **Cost:** a defect on main for a day, and a plan task to mend it.
+- **Candidate mend,** not decided: the long schedule run is required before merge for a change to the files it
+  exercises.
+- **Candidate home:** the gate, or the review brief's questions beside PP-75's.
+
+## PP-79: A reviewer's `radosgw-admin` made a default zone on both shared clusters
+
+- **Severity:** Minor. **Status:** mended in the briefs; open in the tools.
+- **Observed,** on 2026-12-26: a reviewer ran `radosgw-admin` without realm flags against both shared clusters. It
+  created a zone and a zone group named `default`, and three pools. No brief had warned of it.
+- **Cost:** a clean-up by hand on both clusters the same day.
+- **Improvement:** the briefs now warn of it.
+- **Candidate mend,** not decided: the fixture, or a wrapper around the command, refuses a run without them.
+- **Candidate home:** the cluster fixture; the review brief.
