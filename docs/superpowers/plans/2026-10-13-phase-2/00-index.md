@@ -2632,6 +2632,163 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
   The registry gains an entry for the defect, with [ceph/ceph#58686](https://github.com/ceph/ceph/pull/58686).
 - **PR:** one. **Brief:** about 20 lines.
 
+### Task S45: a policy that names an object tag fails a request whose tags are those of a version with an underscore in its id
+
+Found on 2026-12-26 by T-12's work on the tag lookup's specs, on main, and numbered here (PP-12).
+
+- **Layer:** op and authz. **Cluster:** yes, both releases.
+- **Files:** `objectFor` (`internal/authz/tagrule.go`), `statVersion` (`internal/op/deletetags.go`), their
+  specs; `docs/differences.md`.
+- **Security boundary:** yes: authorization, on the request path. Adversarial review applies (PP-14).
+- **Why.** A version's head is named from its id and its key, joined by `_`, so an id that holds a `_` can name
+  the head of another key too. rgw-go therefore serves no such version (`docs/differences.md`, "A version id
+  holding an underscore names no version"). Where the *current* version of a key is one, `StatObject` of the
+  key answers `ErrNoSuchKey` (`headRef`, `internal/driver/readpool.go`). The two reads that fetch an object's
+  tags for a policy, `objectFor` and `statVersion`, take that error for an object that is not there. The
+  check is then made as if the object had no tags, and a Deny on one of them does not hold.
+- **How the state comes about,** through S3 alone, on a radosgw. A request's object takes the query's
+  `versionId` as its instance ([rgw_rest_s3.cc:4976-4985](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L4976-L4985),
+  [rgw_rest_s3.cc:5506-5515](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5506-L5515)). PutObject replaces it where versioning
+  is enabled and nowhere else ([rgw_op.cc:4278-4285](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4278-L4285),
+  [rgw_op.cc:4491-4498](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4491-L4498)), and the write links
+  whatever instance it is left with as the key's current version
+  ([rgw_rados.cc:3312-3315](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3312-L3315) and [rgw_rados.cc:3369-3375](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3369-L3375),
+  [rgw_rados.cc:3433-3436](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3433-L3436) and [rgw_rados.cc:3490-3496](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3490-L3496)).
+  - Run on v19.2.7 and v20.2.4 on 2026-12-26, on a bucket never versioned and on a suspended one:
+    `PUT k?versionId=a_b` with a tag answers 200.
+  - Run on radosgw v20.2.6 on 2026-12-26, on a bucket never versioned: the GET of `k` then answers 200 with
+    `x-amz-version-id: a_b`, and the version listing shows `a_b` as the latest.
+  - Ceph's main no longer makes it: [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901), merged on
+    2026-12-24 and in no tag, clears the instance of such a write
+    ([rgw_op.cc:4530-4533](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L4530-L4533), [rgw_op.cc:5041-5047](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L5041-L5047)).
+  - A CopyObject onto `k?versionId=a_b` makes it as well.
+  - rgw-go ignores a write's `versionId` (D3) and never makes it.
+
+  So any client that may write the key can make it through a radosgw of the floors' lines beside rgw-go, and
+  it can be in data a radosgw wrote before rgw-go served the zone.
+- **What radosgw's policy check reads there:** the tags on the head the version's name spells.
+  `rgw_iam_add_objtags` reads the object's attrs ([rgw_op.cc:727-738](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L727-L738),
+  [rgw_op.cc:757-768](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L757-L768)),
+  and that read follows the OLH to the head, whatever the id holds
+  ([rgw_rados.cc:6238-6258](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6238-L6258), [rgw_rados.cc:6852-6872](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6852-L6872)).
+  That is the version's own head until the other key that shares the name writes it. Then it is that key's:
+  registry, "radosgw holds a request's versionId to no rule, though its head names rely on version ids without
+  an underscore".
+- **What a client meets today.** Under a policy that allows a user everything and denies it where
+  `s3:ExistingObjectTag/protected` is `true`, on such a key with that tag, run on both releases on
+  2026-12-26:
+
+  | Request | radosgw | rgw-go today | rgw-go after S45 |
+  |---|---|---|---|
+  | CreateMultipartUpload | 403 | 200 | 500 |
+  | CompleteMultipartUpload | 403 | 200, and the upload is the key's new current version | 500 |
+  | ListParts | 403 | 200 | 500 |
+  | AbortMultipartUpload | 403 | 204, and the upload is gone | 500 |
+  | DeleteObject | 403 | 204, and with versioning enabled or suspended a delete marker hides the key | 500 |
+  | a DeleteObjects entry | deleted: it reads no key's tags | deleted, as DeleteObject | AccessDenied for the key |
+
+  - The last column was run too, with both `ErrNoSuchKey` branches taken out.
+  - Each multipart op answers the same when its request names a `versionId`, which their check ignores.
+  - These six are all. The other ops that a policy judges by an object's tags answer 404 already: GetObject and
+    HeadObject, the tagging, ACL, attributes, retention and legal-hold ops, and the source of a CopyObject or
+    an UploadPartCopy. RestoreObject and SelectObjectContent are not served and answer 501, or 400.
+  - PutObject reads no object's tag, on either gateway, and stays served.
+  - **Today's answers destroy data that radosgw keeps.** Where a null version without tags lies below `a_b`, on a
+    bucket never versioned or suspended, rgw-go removes it for a DeleteObject and for a DeleteObjects entry, and
+    a CompleteMultipartUpload writes the upload over it. radosgw answers the DeleteObject and the
+    CompleteMultipartUpload 403 and the null version stays; for the DeleteObjects entry it removes it as rgw-go
+    does. Where versioning was enabled after the write, both gateways leave it. With both branches out it stays,
+    unchanged, after each of the six ops. All of it was run on both releases on 2026-12-26. The version `a_b`
+    itself is removed by none of rgw-go's answers.
+  - An Allow on the tag errs the other way and refuses what radosgw serves.
+- **Decision:** a check that needs the tags of such a version fails the request, as for any tags that cannot be
+  read (`docs/differences.md`, "Tags that cannot be read refuse the request"). It never passes as "no tags"; a
+  delete that names `a_b` is apart, below.
+  Reason: the project's rule, "An answer rgw-go does not expect or cannot read fails the request; it is never
+  read as empty or as success". The tags are in the head alone, the head may be another key's, and no sound
+  proof of whose it is is known (below).
+  - So both `ErrNoSuchKey` branches go. `StatObject` keeps its refusal of such a version, which is what then
+    fails the request, and no read is added to the driver.
+  - The other paths to the error fail the request too: a bucket removed since the request loaded it, for a
+    named version, and for a key whose OLH head has a pending entry (`refreshIndexOp`,
+    `internal/driver/indexop.go`). Nothing is left there to serve.
+- **What a client then meets.** The table's last column, for every requester, the bucket's owner and an
+  administrator too, as long as a policy in play names an object's tag. Where no policy names a tag nothing
+  changes. The key is freed by a PutObject of it through rgw-go, whose version is then the current one: run with
+  both branches out, on all three kinds of bucket and both releases, a CreateMultipartUpload is 500 before it and
+  200 after, and a DeleteObject then 204. A PutObject through a radosgw frees it too, and so does a DeleteObject
+  through one, but not on a bucket never versioned, where `a_b` stays current. So does taking the tag out of the
+  policy. So whoever may write the key through a radosgw can block these ops on it, and its owner
+  undoes that with one PutObject.
+- **Behaviour:**
+  1. The six ops over such a key, but for a delete that names `a_b`, are refused where a policy of the bucket or
+     of the requester names `s3:ExistingObjectTag` or `s3:ResourceTag`, whatever its effect and operator, and
+     store, remove and show nothing.
+  2. The refusal is 500 InternalError, but for what is settled below on a caller with no right, and AccessDenied
+     for a DeleteObjects entry. It does not match `ErrNoSuchKey`, which a DeleteObject answers as a success.
+  3. The same holds in a bucket removed since the request loaded it.
+  4. A missing object, a missing version and a delete marker have no tags, as today: the store answers a state
+     for each, and no error.
+  5. A policy that names no tag costs no read and changes no answer.
+- **Seams:** none new.
+- **To settle in the brief: `DELETE ?versionId=a_b`,** a request that names the version. radosgw answers 403
+  under the Deny. rgw-go answers 204 and removes nothing, since `StatObject` answers a version named so as one
+  that does not exist (`noVersion`, `internal/driver/stat.go`), and so for a DeleteObjects entry, which
+  radosgw deletes. Recommended: leave it. rgw-go serves no request that names such a version, S3 answers 204
+  for a version that is not there, and nothing is removed or told.
+- **To settle in the brief: what a caller with no right is answered.** With both branches out, where a policy
+  names a tag, an anonymous DeleteObject or CreateMultipartUpload is 500 for such a key and 403 for a missing key
+  and for an ordinary one (run on both releases). So anyone learns that the key exists and is in this state;
+  today, and on radosgw, the answer is 403. Tags that do not decode tell as much already (`docs/differences.md`,
+  "Tags that cannot be read refuse the request"). Recommended: when the tags cannot be read, judge the request
+  without them, to choose the refusal and never to let it through. A request refused even so gets that refusal,
+  403, and one that would pass gets the 500. An administrator always gets the 500, since op.Run passes an
+  administrator over a policy's 403. The same then holds for tags that do not decode.
+- **Open: reading the tags behind a proof.** radosgw refuses with 403, or serves, by tags that rgw-go does not
+  read. To answer as it does, the head must be proved to be the version's own. Take this up only with a proof
+  that stands against all of this, run on both releases on 2026-12-26 except where it says otherwise:
+  - **The write tag,** which a write puts in the head's `user.rgw.idtag` and in the version's index entry. It
+    holds after each write tried, by PutObject, CopyObject, PutObjectTagging and PutObjectAcl, once the NUL at
+    the end of the head's is left out. It matches falsely after a lost completion: `k` is overwritten at `x_y`
+    by a radosgw that ends before its index completion, and again by another; `y_k` is written at `x`, over
+    the same head; two minutes later a radosgw lists the versions. The listing repairs `k`'s entry from the
+    head its name spells, `y_k`'s write tag included, and `k` would be judged by `y_k`'s tags.
+  - **The object the head's manifest names,** as stored: `decodeState` puts the key asked for in its place. It
+    names `y_k` in that state. It matches falsely after `DELETE y_k?tagging&versionId=x`, which changes the
+    tags on `k`'s head and leaves the manifest.
+  - **Both together** pass, by source and not run, when a lost completion and a tag change through `y_k` meet.
+  - **The ETag and the size** prove nothing: two keys may hold the same bytes.
+- **Specs,** on a cluster of each release:
+  - The six ops, and the four multipart ones with a `versionId` too, on a bucket never versioned, a suspended one
+    and one whose versioning was enabled after the write, beside a radosgw that answers the same requests. A real
+    radosgw makes the state, by `PUT ?versionId=a_b` or a CopyObject onto it (`internal/testutil/rgwpause`), so
+    that nothing rests on our reading of the format. The core of this spec is written and fails on main; its
+    author has it. The upload, the key's versions and its listing are unchanged after each refusal.
+  - The same with a null version without tags below `a_b`: after each refused op it is still there and reads as it
+    was written. The written spec has this case.
+  - A DeleteObject and a DeleteObjects entry that name `a_b`: as the brief settles, 204 and deleted as
+    recommended, with nothing removed.
+  - An anonymous caller, over such a key, a missing one and an ordinary one: as the brief settles, 403 for all
+    three as recommended.
+  - A PutObject through rgw-go frees the key.
+  - An Allow on the tag, a Deny on its absence, each condition key, an identity's policy, an administrator, and
+    a policy that names no tag, whose reads are counted.
+  - A key that names no version, in a bucket removed since the request loaded it, whose OLH head has a pending
+    entry: no spec covers the branch for an unnamed key today. The bucket is removed by a purge, and the head
+    put back with a pending entry by a direct write, which no request makes. The check of a
+    CreateMultipartUpload is refused.
+  - The specs of the named version in such a bucket (`removedUnder`, `internal/authz/site_integration_test.go`)
+    and "take a current version whose id holds an underscore for none"
+    (`internal/op/deletetags_test.go`) hold today's behaviour, and change with this task.
+
+  Deliberate breaks: each `ErrNoSuchKey` branch put back alone; the refusal answered as `ErrNoSuchKey`; the
+  branch kept for a key that names no version; the 403 of a caller with no right given to an administrator.
+- **s3-tests (PP-19):** none is reasonable. A client of rgw-go alone cannot make the state, and a suite that
+  runs against one gateway has no second one to make it with.
+- **Exclusions and registry:** the passage in `docs/differences.md`, "A version id holding an underscore names no
+  version", that names this task then says that these requests fail. rgw-rs is told.
+- **PR:** one. **Brief:** about 25 lines.
+
 ## The phase 2 gate
 
 Spec §9: "Every phase gate includes writing with one gateway and reading with the other on a shared zone, s3-tests parity with radosgw for the phase's ops, and a benchmark run." For phase 2 that is:

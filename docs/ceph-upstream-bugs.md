@@ -621,7 +621,7 @@ its checks against the source at a named tag.
 | [radosgw's SigV2 canonical resource leaves out policy when another admin sub-resource precedes it](#radosgws-sigv2-canonical-resource-leaves-out-policy-when-another-admin-sub-resource-precedes-it) | pending | pending |  |
 | [radosgw holds no body read by read_all_input to a signed Content-MD5](#radosgw-holds-no-body-read-by-read_all_input-to-a-signed-content-md5) | [#81230](https://tracker.ceph.com/issues/81230) | pending |  |
 | [radosgw's PutObjectTagging evaluates s3:PutObjectTagging without the tags it sets](#radosgws-putobjecttagging-evaluates-s3putobjecttagging-without-the-tags-it-sets) | [#82944](https://tracker.ceph.com/issues/82944) (overlaps) | pending |  |
-| [radosgw's DeleteObjects evaluates each key's delete permission without the key's tags](#radosgws-deleteobjects-evaluates-each-keys-delete-permission-without-the-keys-tags) | pending | pending | ✓ |
+| [radosgw's DeleteObjects evaluates each key's delete permission without the key's tags](#radosgws-deleteobjects-evaluates-each-keys-delete-permission-without-the-keys-tags) | none | none | ✓ |
 | [radosgw's permission override lets an admin's DeleteObject past a policy that holds its DeleteObjects](#radosgws-permission-override-lets-an-admins-deleteobject-past-a-policy-that-holds-its-deleteobjects) | pending | pending | ✓ |
 | [radosgw takes a peer address as aws:SourceIp unparsed, and NotIpAddress is false for one that does not parse](#radosgw-takes-a-peer-address-as-awssourceip-unparsed-and-notipaddress-is-false-for-one-that-does-not-parse) | pending | pending | ✓ |
 | [radosgw matches an ARN's account without regard to case](#radosgw-matches-an-arns-account-without-regard-to-case) | pending | pending | ✓ |
@@ -41474,14 +41474,57 @@ Every new entry adds its row to this table, in document order.
     "[radosgw evaluates a tag-conditioned policy without the tags it fails to read](#radosgw-evaluates-a-tag-conditioned-policy-without-the-tags-it-fails-to-read)"
     and
     "[radosgw's DeleteObjects checks s3:BypassGovernanceRetention on the bucket's ARN, not each key's](#radosgws-deleteobjects-checks-s3bypassgovernanceretention-on-the-buckets-arn-not-each-keys)".
-- **Releases:** v19.2.7 and v20.2.4.
+  - Run on v19.2.7 and v20.2.4 on 2026-12-26, with the same answers. The
+    bucket's policy allows bob `s3:*` on the bucket and its keys, and denies
+    him `s3:*` on the keys under `StringEquals` on
+    `s3:ExistingObjectTag/protected` `true`. `plain` is an ordinary key with
+    that tag. `below` has a null version without tags, and above it a current
+    version with the tag, put as `PUT below?versionId=a_b` before versioning
+    was enabled ("[radosgw holds a request's versionId to no rule, though its
+    head names rely on version ids without an
+    underscore](#radosgw-holds-a-requests-versionid-to-no-rule-though-its-head-names-rely-on-version-ids-without-an-underscore)").
+    Bob's DeleteObject of either key is 403 and removes nothing. His
+    DeleteObjects that names both, without a version, is 200 with a `Deleted`
+    element for each and no `Error`. It leaves:
+
+    | Versioning | `plain` | `below` |
+    |---|---|---|
+    | never set | nothing: the object is gone | the null version is gone, the tagged one is still current |
+    | suspended | a null delete marker: the object is gone | a null delete marker in the null version's place, and the tagged version |
+    | enabled after the writes | the object, hidden by a delete marker | both versions, hidden by a delete marker |
+
+  - So it takes no version id with an underscore: a tag on an ordinary key is
+    enough.
+- **Impact:** a Deny on an object's tag does not protect the object from a
+  user who may otherwise delete it. A DeleteObjects of the key removes the
+  object for good on a bucket never versioned, and the null version on a
+  suspended one, and hides the key on an enabled one.
+- **Releases:** v19.2.7 and v20.2.4. Ceph's main still has it, as read at
+  c163de7e6c1 (2026-12-24) and not run: the call that adds the tags is still
+  made for the request's object alone
+  ([rgw_op.cc:8467-8480](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L8467-L8480), [rgw_op.cc:879-887](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L879-L887)),
+  and each key's action is evaluated with nothing added for it
+  ([rgw_op.cc:8557-8567](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L8557-L8567)).
 - **rgw-go:** does not reproduce it: it judges each key with the tags of
   the version the key names, or of the current one, as its DeleteObject
   does, and refuses a key whose tags a policy needs and that cannot be read
   (`tagRule`, `internal/authz/tagrule.go`; `docs/differences.md`,
   "[DeleteObjects judges each key with the key's
-  tags](differences.md#object-write-differences)").
-- **Upstream:** pending.
+  tags](differences.md#object-write-differences)"). Until plan task S45 lands
+  one key passes in rgw-go too, by another cause: `below` above, whose tags
+  neither its DeleteObject nor its DeleteObjects takes into account.
+- **Upstream:** none known. On 2026-12-26 a search of the tracker's full text
+  for `RGWDeleteMultiObj`, `rgw_iam_add_objtags`, `ExistingObjectTag`,
+  `DeleteObjects policy`, `DeleteObjects ResourceTag` and
+  `multi object delete tag policy`, and of ceph/ceph's pull requests, open and
+  closed, for the first three, `DeleteObjects policy` and
+  `multi-object delete policy tag`, found no report or fix of it. The same
+  searches find [#83175](https://tracker.ceph.com/issues/83175) and
+  [ceph/ceph#73895](https://github.com/ceph/ceph/pull/73895), a DeleteObject's
+  defect in the same tag read. Nearest is
+  [#83805](https://tracker.ceph.com/issues/83805), with
+  [ceph/ceph#74612](https://github.com/ceph/ceph/pull/74612), open: it checks
+  s3:BypassGovernanceRetention for each key and adds no key's tags.
 - **Found:** the adversarial sweep of authorization, 2026-11-21, setting
   the single delete's tag rule against the multi-object delete's. Reproduced
   2026-12-22 by an s3-test, `test_bucket_policy_deny_multi_delete_existing_tag`:
@@ -41610,9 +41653,10 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw holds a request's versionId to no rule, though its head names rely on version ids without an underscore
 
-- **Kind:** defect, possibly security-relevant. Unreproduced on radosgw:
-  derived from the source, and seen on rgw-go over its RADOS emulator while
-  it mirrored it.
+- **Kind:** defect, possibly security-relevant (authorization). Reproduced on
+  running radosgw v19.2.7 and v20.2.4 on 2026-12-26: a user whom the bucket's
+  policy allows on one key alone, and who knows the id of a version of another
+  key, reads that version, removes its tags and deletes it.
 - **Evidence:** paths are under `src/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - `rgw_obj_key::get_oid` names a version's head `_:<instance>_<name>`:
@@ -41631,11 +41675,42 @@ Every new entry adds its row to this table, in document order.
     and a search of `rgw_rest_s3.cc`, `rgw_rest.cc`, `rgw_op.cc` and
     `rgw_common.cc` for `"versionId"` at both tags finds no check of what
     it holds.
+  - So version `V` of the key `y_k` and version `V_y` of the key `k` have one
+    head name, `_:V_y_k`.
+  - Run on radosgw v19.2.7 and v20.2.4, with the same answers. Alice puts
+    `y_k`, tagged, in her bucket with versioning enabled, and is answered the
+    version id `V`. The bucket's policy allows bob `s3:*` on `bkt/k` and
+    nothing else, and there is no key `k`. Then, in this order:
+
+    | Request | Answer |
+    |---|---|
+    | bob, `GET y_k?versionId=V` | 403 |
+    | bob, `GET k?versionId=V_y` | 200, with `y_k`'s body |
+    | bob, `DELETE k?tagging&versionId=V_y` | 204, and `y_k`'s version `V` has no tags left |
+    | bob, `PUT k?versionId=V_y` | 200, and `y_k`'s version `V` is unchanged |
+    | bob, `DELETE k?versionId=V_y` | 204, and `GET y_k?versionId=V` by alice is then 404 |
+
+    With the bucket's versioning suspended after alice's write the answers are
+    the same, but that the PUT writes over the head: alice's
+    `GET y_k?versionId=V` is 403 after it.
+  - What bounds it: `V` is random, so bob has to have learned it, and the name
+    of the other key has to end in `_` and the name of a key he is allowed on.
   - So the rule the head name's encoding relies on holds for the instances
     the gateway generates, and nothing holds an instance a request names
     to it. The upload id's form of the same sink is
     "[radosgw lets an upload id address another key's multipart upload](#radosgw-lets-an-upload-id-address-another-keys-multipart-upload)".
-- **Releases:** v19.2.7 and v20.2.4.
+- **Releases:** v19.2.7 and v20.2.4. Ceph's main still has it for the read,
+  the tags and the delete, as read at c163de7e6c1 and not run: a request's
+  `versionId` becomes the object's instance as sent
+  ([rgw_rest_s3.cc:5928-5948](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_rest_s3.cc#L5928-L5948)), and the head's name is built as before
+  ([rgw_obj_types.h:238-254](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_obj_types.h#L238-L254)).
+  [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901), which that commit
+  merged on 2026-12-24, clears the instance in PutObject, CopyObject and
+  CompleteMultipartUpload alone
+  ([rgw_op.cc:4533](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L4533), [rgw_op.cc:5046](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L5046),
+  [rgw_op.cc:6547](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L6547), [rgw_op.cc:7753](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L7753) and
+  [rgw_op.cc:8046](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L8046)), so the PUT above is the one
+  request it changes.
 - **rgw-go:** does not reproduce it. `meta.ObjKey.OID` builds the same name
   (`internal/meta/objkey.go`) and the instances it makes hold no `_`
   (`noUnderscoreAlnum`, `internal/meta/olh.go`), and a request's `versionId`
@@ -41654,8 +41729,8 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of the RADOS formats, 2026-11-21,
   reading how a request's key becomes a head name; seen on rgw-go over
-  its emulator on both releases, and derived from the source for radosgw,
-  not reproduced.
+  its emulator on both releases. Reproduced on radosgw on 2026-12-26, in the
+  review of a change to rgw-go's policy checks on an object's tags.
 
 ## radosgw registers a part numbered below 1, which no completion or abort lists
 

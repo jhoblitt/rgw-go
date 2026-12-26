@@ -320,8 +320,12 @@ func withObjectForDeny(obj, bucket *tags.Set, existing bool) envTags {
 // sets r.StatForTags, the version that reads; for any other bucket check,
 // r.ObjState when it is the key's, and otherwise a stat of the key, of its
 // current version for a multipart upload's op.
-// A missing object, whether the stat reports it or fails with NoSuchKey, is a
-// state that does not exist; any other failure is an error.
+// A missing object is a state that does not exist. A stat that fails with
+// NoSuchKey gives no state, so the check adds no tags. The driver fails so in
+// a bucket removed since the request loaded it, for a named version and for a
+// key whose OLH head has a pending entry, and for a key whose current
+// version's id holds an underscore, which must not pass for a key without
+// tags (plan task S45). Any other failure is an error.
 func (e *Evaluator) objectFor(ctx context.Context, r *op.Request, a policy.Action, rec *op.BucketRecord,
 	key meta.ObjKey, obj *op.ObjectState, f form,
 ) (*op.ObjectState, error) {
