@@ -3263,6 +3263,66 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 			settledOn(ctx, "")
 		})
 
+		// A second null write links, and the relist of a second delete, which a tag
+		// write refuses, ends before it links that write's data: the data has a
+		// newer epoch and no list entry, so only the epoch tells the first relist
+		// that it is not the data it is to list. The second delete's record has a
+		// later pass list it, where it belongs.
+		nullRecord := func() rgwcls.DirEntry {
+			GinkgoHelper()
+			en, ok := instanceEntry("")
+			Expect(ok).To(BeTrue(), "the null data's record")
+			return en
+		}
+		var left rgwcls.DirEntry
+		refusedAgain := func(ctx context.Context) {
+			GinkgoHelper()
+			nullPut(ctx, "tag-new", "new")
+			expect := head(ctx, "")
+			at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
+			driver.SetRelistBackstopForTest(s, time.Nanosecond)
+			defer driver.SetRelistBackstopForTest(s, 0)
+			_, err := del(ctx, "", op.DeleteParams{Expect: expect})
+			concurrent(err)
+			left = nullRecord()
+		}
+		leftToPass := func(ctx context.Context, below ...string) {
+			GinkgoHelper()
+			settle(s)
+			Expect(olhHead().Data).To(Equal([]byte("new")))
+			Expect(nullRecord()).To(Equal(left), "its record, not reset to what the first relist had read")
+			Expect(nullMarker()).To(BeTrue(), "the second delete's marker, which the first relist left")
+			Expect(listed()).To(Equal(append([]string{""}, below...)))
+			clock.Add(int64(driver.UnlistedSettle) + int64(time.Second))
+			_, err := s.RelistUnlistedForTest(ctx, rec)
+			Expect(err).NotTo(HaveOccurred())
+			settle(s)
+			Expect(nullMarker()).To(BeFalse())
+			Expect(listed()).To(Equal(append([]string{""}, below...)), "the newer null data, listed by the pass")
+			settledOn(ctx, "")
+		}
+		It("leaves the data of a newer null write, unlisted by a second refused delete, when its epoch moved during the fallback", func(ctx SpecContext) {
+			nullCurrent(ctx)
+			expect := head(ctx, "")
+			at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
+			at(calls("bucket_trim_olh_log"), 1, func() {
+				put(ctx, "v3")
+				atOLHRead(func() { refusedAgain(ctx) })
+			})
+			_, err := del(ctx, "", op.DeleteParams{Expect: expect})
+			concurrent(err)
+			leftToPass(ctx, "v3", "v1")
+		})
+		It("leaves the data of a newer null write, unlisted by a second refused delete, when its epoch moved between two rounds", func(ctx SpecContext) {
+			nullCurrent(ctx)
+			expect := head(ctx, "")
+			at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
+			before(relinks, 1, func() { refusedAgain(ctx) })
+			_, err := del(ctx, "", op.DeleteParams{Expect: expect})
+			concurrent(err)
+			leftToPass(ctx, "v1")
+		})
+
 		It("lists the null data again once six writers' links in a row have each refused its relist's link", func(ctx SpecContext) {
 			nullCurrent(ctx)
 			expect := head(ctx, "")
