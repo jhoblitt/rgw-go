@@ -19,9 +19,27 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
+
+// bucketPages is a store that keeps how many entries each of its bucket
+// listings was asked for and calls after once the listing is answered.
+type bucketPages struct {
+	op.UserStore
+	after func()
+	asked []int
+}
+
+func (p *bucketPages) ListUserBuckets(ctx context.Context, owner meta.Owner, marker string, maxEntries int) (ents []meta.BucketEnt, next string, more bool, err error) {
+	ents, next, more, err = p.UserStore.ListUserBuckets(ctx, owner, marker, maxEntries)
+	p.asked = append(p.asked, maxEntries)
+	if p.after != nil {
+		p.after()
+	}
+	return ents, next, more, err
+}
 
 var _ = Describe("ListBuckets", cephtest.CheckCluster, func() {
 	var (
@@ -71,10 +89,21 @@ var _ = Describe("ListBuckets", cephtest.CheckCluster, func() {
 		Expect(calls).To(Equal([]string{"begin", "a,b"}))
 	})
 	It("reads rgw_list_buckets_max_chunk buckets at a time and hands on each page as it is read", func(ctx SpecContext) {
-		env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "1"})
-		calls, err := run(ctx, &op.ListBuckets{Limit: -1}, &op.Request{Env: env, Identity: identity(alice)})
+		_, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: "d", Owner: meta.UserOwner(alice.Info.UserID)})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(calls).To(Equal([]string{"begin", "a", "b"}))
+		env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "1"})
+		lists := &bucketPages{UserStore: store}
+		env.Users = lists
+		c, cancel := context.WithCancel(ctx)
+		DeferCleanup(cancel)
+		lists.after = func() {
+			if len(lists.asked) > 3 {
+				cancel()
+			}
+		}
+		calls, err := run(c, &op.ListBuckets{Limit: -1}, &op.Request{Env: env, Identity: identity(alice)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(calls).To(Equal([]string{"begin", "a", "b", "d"}))
 	})
 	It("stops at a page that lists nothing, as radosgw's loop stops at an empty marker", func(ctx SpecContext) {
 		env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "0"})
@@ -89,6 +118,25 @@ var _ = Describe("ListBuckets", cephtest.CheckCluster, func() {
 		calls, err = run(ctx, &op.ListBuckets{Limit: -1, Marker: "a"}, &op.Request{Env: env, Identity: identity(alice)})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(calls).To(Equal([]string{"begin", "b"}))
+	})
+	It("ends when the request's context does", func(ctx SpecContext) {
+		env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "1"})
+		c, cancel := context.WithCancel(ctx)
+		DeferCleanup(cancel)
+		lists := &bucketPages{UserStore: store, after: cancel}
+		env.Users = lists
+		calls, err := run(c, &op.ListBuckets{Limit: -1}, &op.Request{Env: env, Identity: identity(alice)})
+		Expect(err).To(MatchError(context.Canceled))
+		Expect(calls).To(Equal([]string{"begin", "a"}))
+		Expect(lists.asked).To(HaveLen(2), "the second is refused")
+	})
+	It("ends with an empty page when what is left of the list does not decode", func(ctx SpecContext) {
+		pool, ns, oid := store.OwnerBuckets(meta.UserOwner(alice.Info.UserID))
+		store.Site.Edit(pool, ns, oid, func(o *cephstate.Object) { o.Omap["z"] = []byte{1} })
+		env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "2"})
+		calls, err := run(ctx, &op.ListBuckets{Limit: -1}, &op.Request{Env: env, Identity: identity(alice)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(calls).To(Equal([]string{"begin", "a,b", ""}))
 	})
 	It("reads the default chunk for a chunk option below zero or past an int32", func(ctx SpecContext) {
 		// With a and b, one bucket more than the default.
