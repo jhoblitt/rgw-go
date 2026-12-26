@@ -1,0 +1,1 @@
+{"v":4,"task":"F86","kind":"conflicted","actor":"phase2-controller","reason":"both change s3/bucket.go (docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md:4502)","parent":"e8be44899e69db45b23792b0812bf2871874f70d","conflicts":["F89"]}
