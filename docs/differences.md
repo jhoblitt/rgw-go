@@ -12198,13 +12198,7 @@ does the following.
   counts those left out.
   - The client is answered 500 InternalError, but by an op that has a rule of
     its own for a head it cannot read, whatever the read failed with.
-  - Three go on. GetObjectAttributes ends its list of the parts before the first
-    part whose head it cannot read, and answers 200 with IsTruncated false and
-    the count of all the parts (`GetObjectAttributes`,
-    `internal/op/objectread.go`), as a v20.2.4 radosgw does
-    ([rgw_sal_rados.cc:2894-2908](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L2894-L2908),
-    [rgw_rest_s3.cc:4081-4112](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4081-L4112)).
-    A website request's file test takes a key it cannot read for no file, so
+  - Two go on. A website request's file test takes a key it cannot read for no file, so
     the client gets the index document under the key, or 404, or the redirect
     of a routing rule (`GetObject.isFile`, `internal/op/website_get.go`), as
     radosgw's `web_dir` does
@@ -12221,8 +12215,7 @@ does the following.
     frees the late part and nothing of the object.
   - A write that an existing head refused, and that then cannot read that head,
     answers 408 RequestTimeout: it may have landed, so what it stored stays
-    (`inDoubt`, `internal/driver/headwrite.go`). A GET of one part answers 400
-    InvalidPart when that part's head cannot be read.
+    (`inDoubt`, `internal/driver/headwrite.go`).
 
   No client meets this today: the class encodes the reply afresh from a
   version that it has just decoded
@@ -12664,6 +12657,51 @@ does the following.
   success](ceph-upstream-bugs.md#radosgw-logs-a-served-error-document-as-a-200-success)").
   rgw-go logs the status it sent, so a 404's entry counts no successful op
   and takes the bucket name `-` (`op.LogUsage`, `internal/op/usagelog.go`).
+- **A read by partNumber answers 206 and where its part lies.** rgw-go
+  answers a GET or HEAD with `partNumber` on both releases as main does at
+  8274733cec9. A release's radosgw answers it otherwise in three ways, which
+  `docs/ceph-upstream-bugs.md` holds under "[radosgw answers a partNumber read
+  with 200 and no
+  Content-Range](ceph-upstream-bugs.md#radosgw-answers-a-partnumber-read-with-200-and-no-content-range)",
+  "[radosgw looks for a part's head in the bucket's own pool
+  alone](ceph-upstream-bugs.md#radosgw-looks-for-a-parts-head-in-the-buckets-own-pool-alone)"
+  and "[radosgw takes a part's head it cannot read for a missing part, or for
+  the end of the
+  parts](ceph-upstream-bugs.md#radosgw-takes-a-parts-head-it-cannot-read-for-a-missing-part-or-for-the-end-of-the-parts)".
+  - The answer is 206 with `Content-Range: bytes first-last/total`, the part's
+    place in the whole object, in the client's bytes of a compressed object
+    (`GetObject.resolvePartRange`, `internal/op/getobject.go`), where a
+    release's radosgw answers 200 without the header
+    ([rgw_rest_s3.cc:402-415](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L402-L415),
+    [rgw_rest_s3.cc:405-418](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L405-L418)). Part 1 of
+    an object that was not uploaded in parts is the whole object, and answers
+    206 too. A client that tests for 200 alone meets the difference.
+  - Four answers stay 200 without the header, as on main at 8274733cec9: a
+    part or an object without bytes, part 1 of an object uploaded in parts that
+    has none, a compressed part that no block starts, and a part that does not
+    fit in its object. A `Range` header beside `partNumber` is a range within the part, and
+    `Content-Range` gives that range of the part's size, as in every radosgw.
+  - A part's head is looked for in the pool of the storage class its upload
+    named, and then in the bucket's own (`readPartHead`,
+    `internal/op/getobject.go`), for GET, HEAD and GetObjectAttributes. A
+    release's radosgw looks in the bucket's own alone
+    ([rgw_rados.cc:6982-6992](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6982-L6992),
+    [rgw_rados.cc:7632-7642](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7632-L7642)),
+    so it answers 400 InvalidPart for every part of an object uploaded to
+    another class. A v20.2.4 radosgw lists such a part in ObjectParts without
+    its checksum and, where the class compresses, with its stored size, where
+    rgw-go gives the size as uploaded (`docs/ceph-upstream-bugs.md`, "[radosgw
+    gives the stored size for a compressed part of another storage
+    class](ceph-upstream-bugs.md#radosgw-gives-the-stored-size-for-a-compressed-part-of-another-storage-class)").
+  - A part's head that cannot be read fails the request as an object's does: 500
+    UnknownError for an EIO, 408 RequestTimeout for an ETIMEDOUT, 403
+    AccessDenied for an EPERM, and never 404 or 200. Every radosgw, main at
+    8274733cec9 included, answers 400 InvalidPart to a GET or HEAD
+    ([rgw_rados.cc:7085-7088](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7085-L7088),
+    [rgw_rados.cc:7747-7750](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7747-L7750)),
+    which an SDK does not send again, and ends GetObjectAttributes' list of the
+    parts there with 200
+    ([rgw_sal_rados.cc:2902-2907](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L2902-L2907)).
 - **A partNumber read shows its part's checksum bare.** A checksum-mode
   GET or HEAD with `partNumber` reports the part head's own
   `user.rgw.cksum` as its armor alone, with

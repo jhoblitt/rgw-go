@@ -325,7 +325,7 @@ func (s *getObjectSink) Flush() error { return s.w.Flush() }
 func (s *getObjectSink) headers() http.Header {
 	o, r, st := s.o, s.r, s.o.State
 	h := http.Header{}
-	if o.Range != "" {
+	if o.Range != "" || o.PartRange != nil {
 		h.Add("Content-Range", contentRange(o))
 	}
 	SetContentLength(h, o.Length)
@@ -470,8 +470,12 @@ func (s *getObjectSink) restoreUndecodable(attr string) {
 
 // contentRange is dump_range
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest.cc#L757-L778 at v19.2.6):
-// the bytes served of the size the range resolved against.
+// the bytes served of the size the range resolved against, or for a read by
+// partNumber their place in the whole object.
 func contentRange(o *op.GetObject) string {
+	if p := o.PartRange; p != nil {
+		return fmt.Sprintf("bytes %d-%d/%d", p.Offset, p.Offset+o.Length-1, p.ObjSize)
+	}
 	if o.ObjSize == 0 {
 		return "bytes */0"
 	}

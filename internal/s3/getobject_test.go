@@ -5,6 +5,7 @@ package s3_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -455,11 +456,35 @@ var _ = Describe("get_obj", cephtest.CheckCluster, func() {
 		rec = do("GET", "/plain/small?partNumber=99999999999", nil)
 		Expect(rec.Body.String()).To(ContainSubstring("<Message>Invalid partNumber: The option value &apos;99999999999&apos; seems to be invalid</Message>"))
 		rec = do("GET", "/plain/small?partNumber=1", nil)
-		Expect(rec.Code).To(Equal(200), "part 1 of a single-part object is the object")
+		Expect(rec.Code).To(Equal(206), "part 1 of a single-part object is the object")
+		Expect(rec.Header().Get("Content-Range")).To(Equal("bytes 0-1023/1024"))
 		Expect(rec.Header()).NotTo(haveHeaderAnyCase("x-amz-mp-parts-count"))
 		Expect(do("GET", "/plain/small?partNumber=2", nil).Code).To(Equal(400))
-		Expect(do("GET", "/plain/small?partNumber=%201", nil).Code).To(Equal(200), "strtoll skips leading blanks")
+		Expect(do("GET", "/plain/small?partNumber=%201", nil).Code).To(Equal(206), "strtoll skips leading blanks")
 		Expect(do("GET", "/plain/small?partNumber=1%20", nil).Code).To(Equal(400), "and nothing may follow the digits")
+	})
+	It("partNumber: given twice, the last counts, as RGWHTTPArgs::append keeps it", func() {
+		rec := do("GET", "/plain/small?partNumber=x&partNumber=1", nil)
+		Expect(rec.Code).To(Equal(206))
+		Expect(rec.Header().Values("Content-Range")).To(Equal([]string{"bytes 0-1023/1024"}))
+		Expect(do("GET", "/plain/small?partNumber=1&partNumber=x", nil).Code).To(Equal(400))
+	})
+	It("partNumber: tells nothing of an encrypted object, nor of one the requester may not read", func(ctx SpecContext) {
+		env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_trust_forwarded_https": "true"})
+		for _, mode := range []string{"SSE-C-AES256", "SSE-KMS", "AES256"} {
+			w.setAttrs(ctx, "small", map[string][]byte{meta.AttrCryptMode: []byte(mode)})
+			for _, proto := range []string{"http", "https"} {
+				for _, method := range []string{"GET", "HEAD"} {
+					rec := do(method, "/plain/small?partNumber=1", map[string]string{"X-Forwarded-Proto": proto})
+					Expect(rec.Code).To(BeNumerically(">=", 400), "%s of %s over %s", method, mode, proto)
+					Expect(rec.Header()).NotTo(Or(haveHeaderAnyCase("Content-Range"), haveHeaderAnyCase("ETag")), "%s of %s over %s", method, mode, proto)
+				}
+			}
+		}
+		env.Authz = missingObjectRule()
+		rec := send(w.handler(env, w.bob), "HEAD", "/plain/small?partNumber=1", nil)
+		Expect(rec.Code).To(Equal(403))
+		Expect(rec.Header()).NotTo(Or(haveHeaderAnyCase("Content-Range"), haveHeaderAnyCase("ETag")))
 	})
 	It("partNumber: refuses a bad value only after the bucket, the key and the permission, and before the Range", func() {
 		env.Authz = missingObjectRule()
@@ -610,7 +635,9 @@ var _ = Describe("get_obj", cephtest.CheckCluster, func() {
 	It("serves a part of a multipart object with its length, range and the parts count", func() {
 		addMultipart(w.store, w.plain, "k")
 		rec := do("GET", "/plain/k?partNumber=2", nil)
-		Expect(rec.Code).To(Equal(200))
+		Expect(rec.Code).To(Equal(206))
+		total := partSizes[0] + partSizes[1] + partSizes[2]
+		Expect(exactHeader(rec.Header(), "Content-Range")).To(Equal(fmt.Sprintf("bytes %d-%d/%d", partSizes[0], partSizes[0]+partSizes[1]-1, total)))
 		Expect(rec.Header().Get("Content-Length")).To(Equal(strconv.Itoa(8 << 20)))
 		Expect(exactHeader(rec.Header(), "x-amz-mp-parts-count")).To(Equal("3"))
 		Expect(exactHeader(rec.Header(), "ETag")).To(Equal(`"`+md5Of(make([]byte, partSizes[1]))+`"`), "the part head's attrs")

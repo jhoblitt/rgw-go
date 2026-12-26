@@ -60,7 +60,7 @@ var _ = Describe("GetObject of one part over the driver", cephtest.CheckCluster,
 		reads := s.Site.Record(cephtap.Reads, cephtap.In(s.Site.Place(pool, ns)))
 		Expect(op.Run(ctx, o, r)).To(Succeed())
 
-		Expect(o.Status).To(Equal(http.StatusOK))
+		Expect(o.Status).To(Equal(http.StatusPartialContent))
 		Expect(sink.body.Bytes()).To(Equal(second), "part 2 is 8 MiB")
 		Expect(*o.PartsCount).To(Equal(3))
 		var oids []string
