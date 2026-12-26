@@ -183,6 +183,100 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 			Entry("unlocked, false and then true", "false", []string{"false", "true"}, 409),
 			Entry("unlocked, an empty value", "false", []string{""}, 400),
 		)
+		Describe("of a bucket another owner has", func() {
+			const unavailable = "<Code>BucketAlreadyExists</Code><Message>The requested bucket name is not available. " +
+				"The bucket namespace is shared by all users of the system. Specify a different name and try again.</Message>"
+			asIdentity := func(id op.Identity) *s3.Handler {
+				return s3.NewHandler(env, s3.AuthenticatorFunc(func(context.Context, *http.Request, op.PayloadForms) (*op.AuthResult, error) {
+					return &op.AuthResult{Identity: id}, nil
+				}), testConfig(s3.Config{}))
+			}
+			identity := func(who *op.UserRecord) op.Identity {
+				return op.Identity{User: &who.Info, Owner: meta.UserOwner(who.Info.UserID), Tenant: who.Info.UserID.Tenant, OpMask: who.Info.OpMask}
+			}
+			account := func(id op.Identity, acctID string) op.Identity {
+				acct := meta.NewAccountInfo()
+				acct.ID, acct.Name, acct.MaxBuckets = acctID, "acct-"+acctID, 1000
+				store.AddAccount(acct)
+				id.Account, id.Owner = &acct, meta.AccountOwner(acct.ID)
+				return id
+			}
+			// probes sends to target a creation for each thing that a message
+			// may tell of the bucket.
+			probes := func(id op.Identity, target string) []*httptest.ResponseRecorder {
+				by := asIdentity(id)
+				var out []*httptest.ResponseRecorder
+				for _, hdr := range [][]string{
+					nil,
+					{"X-Amz-Bucket-Object-Lock-Enabled", "true"},
+					{"X-Amz-Bucket-Object-Lock-Enabled", "false"},
+					{"X-Amz-Storage-Class", "WARM"},
+					{"X-Amz-Acl", "public-read"},
+				} {
+					out = append(out, serveReq(by, http.MethodPut, target, nil, hdr...))
+				}
+				for _, index := range []string{"<Type>Indexless</Type>", "<Type>Normal</Type><NumShards>11</NumShards>", "<Type>Normal</Type><NumShards>12</NumShards>"} {
+					out = append(out, serveReq(by, http.MethodPut, target, strings.NewReader(config("<BucketIndex>"+index+"</BucketIndex>"))))
+				}
+				return out
+			}
+			DescribeTable("tells nothing of it",
+				func(ctx SpecContext, who func() op.Identity, target string, code int, body string) {
+					id := who()
+					for _, lock := range []string{"false", "true"} {
+						Expect(put("/plain", "", "X-Amz-Bucket-Object-Lock-Enabled", lock).Code).To(Equal(200))
+						before, err := store.GetBucket(ctx, "", "plain")
+						Expect(err).NotTo(HaveOccurred())
+						for i, rec := range probes(id, target) {
+							Expect(rec.Code).To(Equal(code), "lock %s, probe %d: %s", lock, i, rec.Body.String())
+							Expect(rec.Body.String()).To(ContainSubstring(body), "lock %s, probe %d", lock, i)
+							Expect(rec.Body.String()).NotTo(ContainSubstring("Cannot modify"))
+						}
+						after, err := store.GetBucket(ctx, "", "plain")
+						Expect(err).NotTo(HaveOccurred())
+						Expect(after).To(Equal(before))
+						Expect(store.DeleteBucket(ctx, after)).To(Succeed())
+					}
+				},
+				Entry("to another user", func() op.Identity { return identity(alice) }, "/plain", 409, unavailable),
+				Entry("to a user of an account", func() op.Identity { return account(identity(alice), "RGW00000000000000001") }, "/plain", 409, unavailable),
+				Entry("to an admin", func() op.Identity {
+					id := identity(alice)
+					id.Admin = true
+					return id
+				}, "/plain", 409, unavailable),
+				Entry("to a system user", func() op.Identity {
+					id := identity(alice)
+					id.Admin, id.System = true, true
+					return id
+				}, "/plain", 409, unavailable),
+				Entry("to a user with no bucket left to create", func() op.Identity {
+					carol := store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "carol"}, DisplayName: "Carol", OpMask: op.OpTypeAll, MaxBuckets: 1})
+					if rec := serveReq(as(carol), http.MethodPut, "/carols", nil); rec.Code != 200 {
+						Fail(rec.Body.String())
+					}
+					return identity(carol)
+				}, "/plain", 400, "<Code>TooManyBuckets</Code>"),
+				Entry("to a user of another tenant", func() op.Identity {
+					return identity(store.AddUser(meta.UserInfo{UserID: meta.UserID{Tenant: "t2", ID: "bob"}, DisplayName: "Bob", OpMask: op.OpTypeAll, MaxBuckets: 1000}))
+				}, "/:plain", 403, "<Code>AccessDenied</Code>"),
+				Entry("to an anonymous one", op.Anonymous, "/plain", 403, "<Code>AccessDenied</Code>"),
+			)
+			It("still tells those who share the owner what differs", func() {
+				first := account(identity(bob), "RGW00000000000000001")
+				Expect(serveReq(asIdentity(first), http.MethodPut, "/plain", nil).Code).To(Equal(200))
+				second := identity(alice)
+				second.Account, second.Owner = first.Account, first.Owner
+				Expect(serveReq(asIdentity(second), http.MethodPut, "/plain", nil).Code).To(Equal(200))
+				rec := serveReq(asIdentity(second), http.MethodPut, "/plain", nil, "X-Amz-Bucket-Object-Lock-Enabled", "true")
+				Expect(rec.Code).To(Equal(409))
+				Expect(rec.Body.String()).To(ContainSubstring("object lock</Message>"))
+				Expect(put("/bobs", "").Code).To(Equal(200))
+				sub := identity(bob)
+				sub.SubUser = "swift"
+				Expect(serveReq(asIdentity(sub), http.MethodPut, "/bobs", nil).Code).To(Equal(200))
+			})
+		})
 		// What a create stores is not always what its request says. A bucket that
 		// the request itself has made must compare the same whatever it says.
 		DescribeTable("does not refuse a creation over the bucket it made itself, nor the same request again",

@@ -28358,9 +28358,9 @@ Every new entry adds its row to this table, in document order.
   the bucket's objects is told, and nothing is changed.
 - **Releases:** v21.0.0, v21.2.2, v21.3.0, v22.0.0 and main cf0539b381b. Not
   v19.2.7 or v20.2.4, but for the zone group and the placement.
-- **rgw-go:** makes the checks in v21's order on both releases, and tells the same
-  (`docs/differences.md`, "CreateBucket of a bucket that exists is refused when it
-  asks for another object lock or index").
+- **rgw-go:** refuses another owner's bucket before the checks, on both releases,
+  with #68722's code and message (`docs/differences.md`, "CreateBucket of a
+  bucket that exists is refused when it asks for another object lock or index").
 - **Upstream:** [ceph/ceph#68722](https://github.com/ceph/ceph/pull/68722) for
   [#76398](https://tracker.ceph.com/issues/76398) compares the owner before any
   setting, "without leaking details about the existing bucket's configuration" by

@@ -317,13 +317,13 @@ var _ = Describe("bucket ops", cephtest.CheckCluster, func() {
 				Expect(o.Existed).To(BeTrue())
 				Expect(r.BucketRec.Info.Owner).To(Equal(meta.UserOwner(bob.Info.UserID)))
 			})
-			It("refuses another owner by the ACL comparison", func(ctx SpecContext) {
+			It("refuses another owner", func(ctx SpecContext) {
 				_, _, err := create(ctx, bob, "plain")
 				Expect(err).NotTo(HaveOccurred())
 				alice.Info.MaxBuckets = 0
 				_, r, err := create(ctx, alice, "plain")
 				Expect(err).To(MatchError(op.ErrBucketAlreadyExists))
-				Expect(messageOf(err)).To(Equal("Cannot modify existing access control policy"), "rgw_op.cc:3569-3578")
+				Expect(messageOf(err)).To(HavePrefix("The requested bucket name is not available."))
 				Expect(r.BucketRec.Info.Owner.String()).To(BeEmpty(), "refused before s->bucket_owner is set")
 			})
 			It("refuses a changed placement", func(ctx SpecContext) {
@@ -386,6 +386,7 @@ var _ = Describe("bucket ops", cephtest.CheckCluster, func() {
 				bucketIndex = "Cannot modify existing bucket's index type or shard count"
 				objectLock  = "Cannot modify existing bucket's object lock"
 				acp         = "Cannot modify existing access control policy"
+				unavailable = "The requested bucket name is not available. The bucket namespace is shared by all users of the system. Specify a different name and try again."
 			)
 			type edits = []func(*op.CreateBucket)
 			lock := func(v string) func(*op.CreateBucket) {
@@ -548,17 +549,45 @@ var _ = Describe("bucket ops", cephtest.CheckCluster, func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(o.Existed).To(BeTrue())
 			})
-			It("refuses another owner's bucket at the first difference too, which its message names, as v21 does", func(ctx SpecContext) {
-				_, _, err := create(ctx, alice, "plain", lock("true"))
-				Expect(err).NotTo(HaveOccurred())
-				_, _, err = create(ctx, bob, "plain")
-				Expect(err).To(MatchError(op.ErrBucketAlreadyExists))
-				Expect(messageOf(err)).To(Equal(objectLock))
-				_, _, err = create(ctx, bob, "plain", lock("true"))
-				Expect(err).To(MatchError(op.ErrBucketAlreadyExists))
-				Expect(messageOf(err)).To(Equal(acp))
-				Expect(listed(ctx)).To(BeEmpty())
-			})
+			DescribeTable("refuses another owner's bucket alike, whatever the request asks of it",
+				func(ctx SpecContext, first edits, change func(*op.BucketRecord)) {
+					alice.Info.MaxBuckets = 0
+					_, _, err := create(ctx, alice, "plain", first...)
+					Expect(err).NotTo(HaveOccurred())
+					rec := stored(ctx)
+					change(rec)
+					Expect(store.PutBucketInfo(ctx, rec)).To(Succeed())
+					writes := store.Site.Record(cephtap.Writes)
+					for name, again := range map[string]edits{
+						"nothing": nil, "object lock": {lock("true")}, "no object lock": {lock("false")}, "a placement": {fast},
+						"an indexless index": {index(meta.IndexIndexless, 0)}, "11 shards": {index(meta.IndexNormal, 11)},
+						"12 shards": {index(meta.IndexNormal, 12)}, "an ACL": {public},
+						"the owner's own ACL": {func(o *op.CreateBucket) { o.ACL.ACL = policyOf(alice).ACL }},
+					} {
+						for _, system := range []bool{false, true} {
+							o := &op.CreateBucket{ACL: policyOf(bob)}
+							for _, e := range again {
+								e(o)
+							}
+							r := request(bob, "plain")
+							r.Identity.System = system
+							err := op.Run(ctx, o, r)
+							Expect(err).To(MatchError(op.ErrBucketAlreadyExists), name)
+							Expect(messageOf(err)).To(Equal(unavailable), name)
+							Expect(o.Existed).To(BeFalse(), name)
+							Expect(r.BucketRec.Info.Owner.String()).To(BeEmpty(), "refused before s->bucket_owner is set")
+						}
+					}
+					Expect(writes.Ops()).To(BeEmpty())
+					Expect(listed(ctx)).To(BeEmpty())
+				},
+				Entry("plain", nil, func(*op.BucketRecord) {}),
+				Entry("with object lock", edits{lock("true")}, func(*op.BucketRecord) {}),
+				Entry("in another zonegroup", nil, elsewhere),
+				Entry("in another placement", edits{fast}, func(*op.BucketRecord) {}),
+				Entry("with an ACL that does not decode", nil, func(rec *op.BucketRecord) { rec.Attrs[meta.AttrACL] = []byte{0xff} }),
+				Entry("given away with the requester's ACL", nil, func(rec *op.BucketRecord) { rec.Attrs[meta.AttrACL] = aclAttr(policyOf(bob)) }),
+			)
 			It("does not compare a bucket of the name in another tenant", func(ctx SpecContext) {
 				_, _, err := create(ctx, bob, "plain", lock("true"))
 				Expect(err).NotTo(HaveOccurred())
@@ -643,6 +672,9 @@ var _ = Describe("bucket ops", cephtest.CheckCluster, func() {
 				Entry("with another ACL", func(p *op.CreateBucketParams) {
 					p.Attrs[meta.AttrACL] = aclAttr(policyOf(alice))
 				}, nil, acp),
+				Entry("for another owner, with object lock", func(p *op.CreateBucketParams) {
+					p.Owner, p.ObjectLock = meta.UserOwner(alice.Info.UserID), true
+				}, nil, unavailable),
 			)
 			It("lets one of two creations at once that differ in object lock through, and refuses the other", func(ctx SpecContext) {
 				gate := store.Site.On(cephtap.Writes, store.Site.At(store.EntryPoint(meta.BucketID{Name: "plain"}))).Times(2).Hold()

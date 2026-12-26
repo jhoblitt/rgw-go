@@ -10527,15 +10527,19 @@ differ, rgw-go does the following.
   - A bucket that another request creates while this one runs is held to the same
     checks. v21.1.2 compares only its index, and answers 200 whatever that says
     ([rgw_sal_rados.cc:187-205](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/driver/rados/rgw_sal_rados.cc#L187-L205)).
-  - The checks are the same for a bucket of another owner, so the message tells
-    the requester which of them differs first. Another user of the bucket's
-    tenant who may create buckets, which without tenants is every user, so learns
-    its object lock state and, on Tentacle, its index type and shard count, as
-    from v21 (`docs/ceph-upstream-bugs.md`, "[v21's CreateBucket tells another
-    user a bucket's object lock state, index type and shard
-    count](ceph-upstream-bugs.md#v21s-createbucket-tells-another-user-a-buckets-object-lock-state-index-type-and-shard-count)"). A radosgw of either
-    release tells the zone group and the placement alone.
-  - A bucket whose ACL does not decode is taken as its owner's alone. v21.0.0
+  - A bucket of another owner is refused before any of the checks, a system
+    request's too, with 409 BucketAlreadyExists and "The requested bucket name is
+    not available. The bucket namespace is shared by all users of the system.
+    Specify a different name and try again.", so the answer tells nothing else of
+    the bucket. That is the order, the code and the message of
+    [ceph/ceph#68722](https://github.com/ceph/ceph/pull/68722), not merged on
+    2026-12-26. Radosgw 19.2.7 and 20.2.4 answer another owner with the first of
+    the zone group, the placement and the ACL that differs, "Cannot modify
+    existing access control policy" for the last, and v21 with the index and
+    object lock before the ACL (`docs/ceph-upstream-bugs.md`, "[v21's
+    CreateBucket tells another user a bucket's object lock state, index type and
+    shard count](ceph-upstream-bugs.md#v21s-createbucket-tells-another-user-a-buckets-object-lock-state-index-type-and-shard-count)").
+  - A bucket whose ACL does not decode is so taken as its owner's alone. v21.0.0
     compares no owner beside the ACL, and answers 200 to anybody.
 - **CreateBucket of a bucket that exists creates nothing.** For a request that
   passes the checks of a bucket that exists, a radosgw of either release makes a

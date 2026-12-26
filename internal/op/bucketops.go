@@ -235,8 +235,8 @@ func checkOwnerMaxBuckets(ctx context.Context, r *Request) error {
 // after every check radosgw makes before it creates one
 // (docs/differences.md). The location constraint picks the bucket's
 // zonegroup, the placement is selected, and a bucket of the name that exists
-// must be the one the request asks for (checkExisting). One that is, and is
-// the ACL owner's, is Existed, with nothing created, whatever ownership
+// must be the ACL owner's and the one the request asks for (checkExisting).
+// One that is, is Existed, with nothing created, whatever ownership
 // setting it has. Otherwise the bucket is created for the ACL's owner with the
 // ACL as its user.rgw.acl, the ownership setting, when the request names one,
 // in v21.1.2's form
@@ -341,8 +341,7 @@ func (o *CreateBucket) Execute(ctx context.Context, r *Request) error {
 
 // create has the store create the bucket want lays out, or, with want.Exists,
 // answer for the one there. A bucket the store finds is held to the checks of
-// one read before it, and to its owner, which radosgw does not compare
-// (docs/differences.md).
+// one read before it.
 func (o *CreateBucket) create(ctx context.Context, r *Request, want CreateBucketParams) error {
 	r.BucketRec = &BucketRecord{Info: meta.BucketInfo{Owner: want.Owner}}
 	rec, err := r.Env.Buckets.CreateBucket(ctx, want)
@@ -353,9 +352,6 @@ func (o *CreateBucket) create(ctx context.Context, r *Request, want CreateBucket
 	case errors.Is(err, ErrBucketAlreadyExists) && rec != nil:
 		if cerr := o.checkExisting(ctx, r, rec, want); cerr != nil {
 			return cerr
-		}
-		if rec.Info.Owner.String() != want.Owner.String() {
-			return err
 		}
 		o.Existed = true
 	case err != nil:
@@ -512,6 +508,11 @@ func selectBucketPlacement(zg meta.ZoneGroup, user *meta.UserInfo, rule meta.Pla
 // differs is BucketAlreadyExists with radosgw's message. An ACL that does not
 // decode is not compared.
 //
+// Another owner's bucket is refused before any of them, a system request's
+// too, in the words of https://github.com/ceph/ceph/pull/68722, since each
+// message tells what the bucket has. radosgw compares no owner but the ACL's
+// (docs/differences.md, the same entry).
+//
 // want is what the request would store, since existing may be the bucket this
 // very request made: a create whose entry-point write is applied and then sent
 // again finds the name taken. An ACL that enforcedOverCanned stores as the
@@ -519,6 +520,10 @@ func selectBucketPlacement(zg meta.ZoneGroup, user *meta.UserInfo, rule meta.Pla
 // ownership header, stores for the request.
 func (o *CreateBucket) checkExisting(ctx context.Context, r *Request, existing *BucketRecord, want CreateBucketParams) error {
 	info := &existing.Info
+	if info.Owner.String() != want.Owner.String() {
+		return ErrBucketAlreadyExists.WithMessage("The requested bucket name is not available. " +
+			"The bucket namespace is shared by all users of the system. Specify a different name and try again.")
+	}
 	if !r.Identity.System && want.Zonegroup != info.Zonegroup {
 		return ErrBucketAlreadyExists.WithMessage("Cannot modify existing bucket's zonegroup")
 	}
