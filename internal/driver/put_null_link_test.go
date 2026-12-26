@@ -1880,6 +1880,9 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 				stopBefore(ctx, their, shard, "bucket_prepare_op")
 				stopBefore(ctx, their, olhOID, "obj_remove")
 				Expect(pendingDels()).To(HaveLen(1))
+				// The DELETE has the hosts' time, however late its radosgw started, and
+				// the write after it needs a later one.
+				clock.Store(time.Now().UnixNano())
 				laterPut(ctx, "tag-during")
 				goOn := func() {
 					Expect(their.at.Release()).To(Succeed())
