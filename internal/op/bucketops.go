@@ -536,15 +536,17 @@ func (o *DeleteBucket) VerifyPermission(ctx context.Context, r *Request) error {
 	return VerifyBucketPermission(ctx, r, a, acl.PermFor(a))
 }
 
-// Execute removes the bucket. A plain ConcurrentModification from the
-// store is success, as radosgw makes it
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L3792-L3797;
-// v20.2.4
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4001-L4006);
-// ErrRemovalRaced, a removal that lost the entry point after claiming the
-// bucket, which stays, ErrRenamePending and ErrNamedElsewhere are the 409s
-// they are. A
-// bucket an unfinished admin rename marks is refused with
+// Execute removes the bucket, and succeeds only once it is gone. Every
+// ConcurrentModification of the store's is the 409 it is, since none tells that
+// the bucket is gone: the abort's of an upload whose parts overtook each of its
+// tries leaves it, and ErrRemovalRaced, ErrRenamePending and ErrNamedElsewhere
+// do not tell (BucketStore.DeleteBucket). radosgw makes
+// -ECANCELED success, for a race that another delete won
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3792-L3797 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4001-L4006 at v20.2.4),
+// and so answers 204 for a bucket such an abort left there (docs/differences.md,
+// "A bucket delete aborts its multipart uploads under their completion lock").
+// A bucket an unfinished admin rename marks is refused with
 // ConcurrentModification first, as its other name shares the index
 // (docs/differences.md, "Bucket link and unlink write differently from
 // radosgw").
@@ -556,15 +558,11 @@ func (o *DeleteBucket) Execute(ctx context.Context, r *Request) error {
 	if err := refuseUnfinishedRename(ctx, r.Env, r.BucketRec); err != nil {
 		return err
 	}
-	err := r.Env.Buckets.DeleteBucketAuthorized(ctx, r.BucketRec, func(now *BucketRecord) error {
+	return r.Env.Buckets.DeleteBucketAuthorized(ctx, r.BucketRec, func(now *BucketRecord) error {
 		r.policies().forgetBucket(r.BucketRec)
 		r.BucketRec = now
 		return reauthorize(r, func() error { return o.VerifyPermission(ctx, r) })
 	})
-	if lostRace(err) {
-		return nil
-	}
-	return err
 }
 
 // Complete does nothing: the handler logs the request's usage once its

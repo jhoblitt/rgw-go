@@ -177,8 +177,8 @@ type RenameLeft struct {
 }
 
 // ErrRenamePending is ConcurrentModification for a bucket an unfinished
-// rename marks. An S3 DeleteBucket answers it as the 409 it is, where it
-// takes a plain ConcurrentModification from the store as a lost race.
+// rename marks. A purge that meets it stops, where it judges the bucket again
+// after a plain ConcurrentModification (lostRace).
 var ErrRenamePending = fmt.Errorf("an unfinished bucket rename holds the bucket: %w", ErrConcurrentModification)
 
 // ErrRemovalRaced is ConcurrentModification for a bucket removal that lost
