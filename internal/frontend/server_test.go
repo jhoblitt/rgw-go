@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -106,21 +107,29 @@ func listen(ctx context.Context, network, address string) net.Listener {
 }
 
 // freePort returns a port no socket holds, in IPv4 and, where the host has
-// it, IPv6.
+// it, IPv6. The kernel picks one that is free in IPv4, which another process
+// may have in IPv6, so freePort asks again until one is free in both.
 func freePort(ctx context.Context) int {
 	GinkgoHelper()
 	var lc net.ListenConfig
-	l, err := lc.Listen(ctx, "tcp4", "0.0.0.0:0")
-	Expect(err).NotTo(HaveOccurred())
-	addr, ok := l.Addr().(*net.TCPAddr)
-	Expect(ok).To(BeTrue(), "a tcp4 listener's address is %T", l.Addr())
-	if l6, err := lc.Listen(ctx, "tcp6", net.JoinHostPort("::", strconv.Itoa(addr.Port))); err == nil {
-		Expect(l6.Close()).To(Succeed())
-	} else {
-		Expect(err).To(MatchError(syscall.EAFNOSUPPORT), "port %d is taken in IPv6", addr.Port)
+	for range 50 {
+		l, err := lc.Listen(ctx, "tcp4", "0.0.0.0:0")
+		Expect(err).NotTo(HaveOccurred())
+		addr, ok := l.Addr().(*net.TCPAddr)
+		Expect(ok).To(BeTrue(), "a tcp4 listener's address is %T", l.Addr())
+		l6, err := lc.Listen(ctx, "tcp6", net.JoinHostPort("::", strconv.Itoa(addr.Port)))
+		Expect(l.Close()).To(Succeed())
+		switch {
+		case err == nil:
+			Expect(l6.Close()).To(Succeed())
+			return addr.Port
+		case errors.Is(err, syscall.EAFNOSUPPORT):
+			return addr.Port
+		}
+		Expect(err).To(MatchError(syscall.EADDRINUSE))
 	}
-	Expect(l.Close()).To(Succeed())
-	return addr.Port
+	Fail("each port that was free in IPv4 is taken in IPv6")
+	return 0
 }
 
 // requireIPv6 skips the spec on a host without IPv6 loopback.
