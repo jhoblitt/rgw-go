@@ -338,8 +338,8 @@ CLUSTER_START_WITH ?=
 # is: a spec's name, which FOCUS matches, may hold any character that a shell,
 # or make without $(value), would act on. make gives its commands a variable of
 # its command line too, and expands it for them unless it is unexported.
-unexport PKGS FOCUS PART PROCS REPLACE CLUSTER_START_WITH CLUSTER_DISK CLUSTER_DISK_GB
-CHECKCLUSTER_TARGETS = check-cluster check-cluster-build check-cluster-run check-schedules fuzz-usage-trim cluster-shared
+unexport PKGS FOCUS FUZZ PART PROCS REPLACE CLUSTER_START_WITH CLUSTER_DISK CLUSTER_DISK_GB
+CHECKCLUSTER_TARGETS = check-cluster check-cluster-build check-cluster-run check-schedules fuzz-usage-trim fuzz-auth cluster-shared
 $(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_RELEASE = $(value RELEASE)
 $(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_TAGS = $(SPEC_TAGS)
 $(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_PACKAGES = $(value PKGS)
@@ -381,12 +381,21 @@ check-schedules: need-release ## Run SCHEDULES schedules of concurrent requests 
 	  go run "-tags=$(GO_TAGS)" ./hack/checkcluster run
 
 # How long to fuzz, as go test's -fuzztime takes it. PROCS is how many workers.
+# A target with several fuzz tests runs each for that long, one after another, or
+# those alone whose name FUZZ matches.
 FUZZTIME ?= 1m
+FUZZ ?=
 
 .PHONY: fuzz-usage-trim
 fuzz-usage-trim: export CHECKCLUSTER_PACKAGES = ./internal/admin
 fuzz-usage-trim: export CHECKCLUSTER_FOCUS = FuzzUsageTrimQuery
 fuzz-usage-trim: need-release ## Fuzz the query of DELETE /admin/usage for FUZZTIME on the RELEASE cluster, as check-cluster runs its specs
+	$(CGO_RUN_RELEASE) env "RGW_GO_FUZZTIME=$(FUZZTIME)" go run "-tags=$(GO_TAGS)" ./hack/checkcluster run
+
+.PHONY: fuzz-auth
+fuzz-auth: export CHECKCLUSTER_PACKAGES = ./internal/auth
+fuzz-auth: export CHECKCLUSTER_FOCUS = $(or $(value FUZZ),Fuzz)
+fuzz-auth: need-release ## Fuzz the requests that internal/auth authenticates, each test (or FUZZ) for FUZZTIME, as check-cluster runs its specs
 	$(CGO_RUN_RELEASE) env "RGW_GO_FUZZTIME=$(FUZZTIME)" go run "-tags=$(GO_TAGS)" ./hack/checkcluster run
 
 .PHONY: cluster-shared

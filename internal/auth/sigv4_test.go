@@ -577,6 +577,40 @@ var _ = Describe("canonicalQueryV4", func() {
 })
 
 var _ = Describe("authData.verify", func() {
+	DescribeTable("takes the signature for the request it signs and refuses it for another",
+		func(ctx SpecContext, presigned bool, authData func(*requestView, *Config) (*authData, error), sign func(context.Context) *http.Request) {
+			signed := sign(ctx)
+			changed := httptest.NewRequestWithContext(ctx, signed.Method, strings.Replace(signed.URL.String(), "/bucket/key", "/bucket/Key", 1), nil)
+			changed.Header = signed.Header
+			Expect(changed.URL.Path).To(Equal("/bucket/Key"))
+			cfg := DefaultConfig()
+			for req, want := range map[*http.Request]bool{signed: true, changed: false} {
+				d, err := authData(newRequestView(req), &cfg)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(d.presigned).To(Equal(presigned))
+				ok, err := d.verify(testSecret)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(ok).To(Equal(want), "GET %s", req.URL.Path)
+			}
+		},
+		Entry("SigV4, by header", false, func(rv *requestView, cfg *Config) (*authData, error) { return authDataV4(rv, false, cfg, signingTime) },
+			func(ctx context.Context) *http.Request {
+				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://s3.example.com/bucket/key", nil)
+				sdkSign(ctx, req, unsignedPayload)
+				return req
+			}),
+		Entry("SigV4, presigned", true, func(rv *requestView, cfg *Config) (*authData, error) { return authDataV4(rv, true, cfg, signingTime) },
+			func(ctx context.Context) *http.Request { return presignedGet(ctx, "http://s3.example.com/bucket/key") }),
+		Entry("SigV2, by header", false, func(rv *requestView, cfg *Config) (*authData, error) { return authDataV2(rv, cfg, signingTime) },
+			func(ctx context.Context) *http.Request {
+				return v2SignedOver(ctx, http.MethodGet, "/bucket/key", "", "/bucket/key")[0].req
+			}),
+		Entry("SigV2, presigned", true, func(rv *requestView, cfg *Config) (*authData, error) { return authDataV2(rv, cfg, signingTime) },
+			func(ctx context.Context) *http.Request {
+				return v2SignedOver(ctx, http.MethodGet, "/bucket/key", "", "/bucket/key")[1].req
+			}),
+	)
+
 	It("falls back to the alternative signature", func() {
 		d := &authData{signature: "alt", sign: fixedSign("main"), altSign: fixedSign("alt")}
 		Expect(d.verify(testSecret)).To(BeTrue(), "the fallback matches")
