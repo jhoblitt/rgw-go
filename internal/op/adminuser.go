@@ -735,7 +735,8 @@ func boolU8(b bool) uint8 {
 
 // eachUserBucket pages the buckets uid's own list holds,
 // rgw_list_buckets_max_chunk at a time, and calls fn with each page, as the
-// user ops' list_buckets loops do.
+// user ops' list_buckets loops do. The last page may be empty, and the only
+// one of a list that holds no bucket is.
 func eachUserBucket(ctx context.Context, env *Env, uid meta.UserID, fn func([]meta.BucketEnt) error) error {
 	return eachOwnerBucket(ctx, env, meta.UserOwner(uid), fn)
 }
@@ -747,13 +748,10 @@ func eachOwnerBucket(ctx context.Context, env *Env, owner meta.Owner, fn func([]
 		if err != nil {
 			return err
 		}
-		if len(ents) == 0 {
-			return nil
-		}
 		if err := fn(ents); err != nil {
 			return err
 		}
-		if !more || next == "" {
+		if !more {
 			return nil
 		}
 		marker = next
@@ -1100,7 +1098,7 @@ func (o *RemoveUser) Execute(ctx context.Context, r *Request) error {
 func (o *RemoveUser) removeBuckets(ctx context.Context, env *Env, uid meta.UserID) func([]meta.BucketEnt) error {
 	owner := meta.UserOwner(uid)
 	return func(ents []meta.BucketEnt) error {
-		if !o.PurgeData {
+		if !o.PurgeData && len(ents) > 0 {
 			return ErrBucketAlreadyExists
 		}
 		for i := range ents {

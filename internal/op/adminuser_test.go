@@ -403,6 +403,22 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rec.Info.Flags & meta.BucketSuspended).To(BeZero())
 		})
+		It("ends the listing of the user's buckets when the request's context does", func(ctx SpecContext) {
+			env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "1"})
+			create(ctx, "leseb", "", "", "")
+			// Three, as with two the listing ends at its second page anyway.
+			for _, name := range []string{"b1", "b2", "b3"} {
+				bucket(ctx, name, user("leseb"))
+			}
+			c, cancel := context.WithCancel(ctx)
+			DeferCleanup(cancel)
+			lists := &bucketPages{UserStore: store, after: cancel}
+			env.Users = lists
+			m := modify("leseb")
+			m.Suspended = new(true)
+			Expect(run(c, m)).To(MatchError(context.Canceled))
+			Expect(lists.asked).To(HaveLen(2), "the second is refused")
+		})
 		It("suspends the buckets of every page of the user's list", func(ctx SpecContext) {
 			env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "1"})
 			create(ctx, "leseb", "", "", "")
@@ -659,6 +675,23 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 	})
 
 	Describe("remove", func() {
+		DescribeTable("removes a user whose list names no bucket, without purge-data",
+			func(ctx SpecContext, listed func(ctx context.Context)) {
+				create(ctx, "leseb", "", "", "")
+				listed(ctx)
+				Expect(run(ctx, removeUser("leseb"))).To(Succeed())
+				_, err := store.GetUser(ctx, meta.UserID{ID: "leseb"})
+				Expect(err).To(MatchError(op.ErrNoSuchUser))
+			},
+			Entry("who never had one", func(context.Context) {}),
+			Entry("whose last one is gone", func(ctx context.Context) {
+				Expect(store.DeleteBucket(ctx, bucket(ctx, "b1", user("leseb")))).To(Succeed())
+			}),
+			Entry("whose list holds an entry that does not decode", func(ctx context.Context) {
+				Expect(store.DeleteBucket(ctx, bucket(ctx, "b1", user("leseb")))).To(Succeed())
+				relist(user("leseb"), "b2", []byte{1})
+			}),
+		)
 		It("removes a user, refusing when buckets remain unless purging", func(ctx SpecContext) {
 			create(ctx, "leseb", "", "", "")
 			b := bucket(ctx, "b1", user("leseb"))
