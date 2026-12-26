@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"undepended","actor":"phase2-controller","reason":"S21 is folded into S28; owner approved the coalescence plan on 2026-12-25","dependencies":["S21"],"parent":"f1ea6cff15747d818a95080760e45b811e0530f0"}
