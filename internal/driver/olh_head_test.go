@@ -1812,18 +1812,33 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 
 	Describe("clearOLHHead", func() {
 		var (
-			idx *driver.FakeOLHIndex
+			idx *olhLog
 			old string
 		)
-		BeforeEach(func() {
-			idx = &driver.FakeOLHIndex{WritesBefore: nWrites}
+		// clearing is the clear of the head st at olh.ver 10, the epoch of the
+		// unlink that left the key no version.
+		clearing := func(ctx context.Context, st *op.ObjectState) error {
+			return s.ClearOLHHeadForTest(ctx, idx.index(s), st, 10)
+		}
+		// left checks that nothing was asked of the index, whose OLH entry stays.
+		left := func() {
+			GinkgoHelper()
+			Expect(idx.asked()).To(BeEmpty())
+			_, there := idx.entry()
+			Expect(there).To(BeTrue(), "the index's OLH entry")
+		}
+		BeforeEach(func(ctx SpecContext) {
+			idx = newOLHLog(c, s, rec, "k")
+			idx.past(ctx, marks("dm", "").at(9))
+			idx.run(ctx, unlinks("dm", "t"))
+			idx.reset()
 			old = pending(time.Date(2026, 10, 15, 9, 0, 0, 0, time.UTC), "aaaaaaaaaaaaaaaa")
 		})
 
 		It("expires pending attrs, removes the head under its guards, then clears the index", func(ctx SpecContext) {
 			olhHead("10", info("v1", false), map[string][]byte{old: pendingAt(now.Add(-3 * time.Hour))})
 			st := state()
-			Expect(s.ClearOLHHeadForTest(ctx, idx, st, 10)).To(Succeed())
+			Expect(clearing(ctx, st)).To(Succeed())
 			ws := writes()
 			Expect(ws).To(HaveLen(2))
 			Expect(ws[0].Steps()).To(Equal([]radosclient.Step{tagGuard(), &radosclient.RmXattrStep{Name: old}}))
@@ -1837,9 +1852,12 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 			Expect(execIn(rm, 2, "obj_check_attrs_prefix", rgwcls.DecodeCheckAttrsPrefixOp)).To(Equal(rgwcls.CheckAttrsPrefixOp{CheckPrefix: meta.AttrOLHPendingPrefix, FailIfExist: true}))
 			Expect(steps[3]).To(Equal(&radosclient.RemoveStep{}))
 			Expect(head()).To(BeNil())
-			Expect(idx.Methods()).To(Equal([]string{"clear"}))
-			Expect(idx.Calls[0].Head).To(BeIdenticalTo(st))
-			Expect(idx.Calls[0].Writes).To(Equal(2), "after the head's removal")
+			Expect(idx.methods()).To(Equal([]string{"clear"}))
+			Expect(idx.asked()[0].Key).To(Equal(st.Key))
+			Expect(idx.asked()[0].Tag).To(Equal(olhTag), "under the tag of the head read")
+			Expect(idx.asked()[0].Writes).To(Equal(2), "after the head's removal")
+			_, there := idx.entry()
+			Expect(there).To(BeFalse(), "the index's OLH entry")
 		})
 
 		DescribeTable("is ECANCELED, keeping the head and the index, when",
@@ -1847,9 +1865,9 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 				olhHead("10", info("v1", false), nil)
 				st := state()
 				stage()
-				Expect(s.ClearOLHHeadForTest(ctx, idx, st, 10)).To(MatchError(radosclient.ErrCanceled))
+				Expect(clearing(ctx, st)).To(MatchError(radosclient.ErrCanceled))
 				Expect(head()).NotTo(BeNil())
-				Expect(idx.Calls).To(BeEmpty())
+				left()
 			},
 			Entry("a pending attr remains", func() { setAttr(meta.AttrOLHPendingPrefix+"x", pendingAt(now)) }),
 			Entry("olh.ver moved", func() { setAttr(meta.AttrOLHVer, []byte("11")) }),
@@ -1860,8 +1878,10 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 			olhHead("10", info("v1", false), nil)
 			st := state()
 			c.Remove(testDataPool, "", oid)
-			Expect(s.ClearOLHHeadForTest(ctx, idx, st, 10)).To(Succeed())
-			Expect(idx.Methods()).To(Equal([]string{"clear"}))
+			Expect(clearing(ctx, st)).To(Succeed())
+			Expect(idx.methods()).To(Equal([]string{"clear"}))
+			_, there := idx.entry()
+			Expect(there).To(BeFalse(), "the index's OLH entry")
 		})
 
 		DescribeTable("is ECANCELED, leaving the index, after a removal that failed or may have landed",
@@ -1869,12 +1889,12 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 				olhHead("10", info("v1", false), nil)
 				st := state()
 				c.FailNextWrite(testDataPool, "", oid, errno)
-				err := s.ClearOLHHeadForTest(ctx, idx, st, 10)
+				err := clearing(ctx, st)
 				Expect(err).To(MatchError(radosclient.ErrCanceled))
 				var re *radosclient.Error
 				Expect(errors.As(err, &re)).To(BeTrue(), "the removal's own failure")
 				Expect(re.Errno).To(BeEquivalentTo(errno))
-				Expect(idx.Calls).To(BeEmpty())
+				left()
 			},
 			Entry("an I/O error", syscall.EIO),
 			Entry("an op past its deadline", syscall.ETIMEDOUT),
@@ -1882,37 +1902,49 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 
 		It("returns the index clear's failure", func(ctx SpecContext) {
 			olhHead("10", info("v1", false), nil)
-			boom := errors.New("boom")
-			idx.ClearErr = boom
-			Expect(s.ClearOLHHeadForTest(ctx, idx, state(), 10)).To(MatchError(boom))
+			c.On(cephtap.Writes, cephtap.Calls("bucket_clear_olh")).Refuse(cephtap.EIO)
+			err := clearing(ctx, state())
+			Expect(errnoOf(err)).To(Equal(syscall.EIO), "%v", err)
 		})
 
 		It("returns a failed expiry before the removal", func(ctx SpecContext) {
 			olhHead("10", info("v1", false), map[string][]byte{old: pendingAt(now.Add(-3 * time.Hour))})
 			c.FailNextWrite(testDataPool, "", oid, syscall.EIO)
-			Expect(s.ClearOLHHeadForTest(ctx, idx, state(), 10)).NotTo(Succeed())
+			Expect(clearing(ctx, state())).NotTo(Succeed())
 			Expect(nWrites()).To(Equal(1))
-			Expect(idx.Calls).To(BeEmpty())
+			left()
 		})
 	})
 
 	Describe("repairOLH", func() {
-		var idx *driver.FakeOLHIndex
+		// The index's OLH entry has another tag than the head, which a key has
+		// that lost its head: its next write makes one under a new tag
+		// (docs/ceph-upstream-bugs.md, on the link of radosgw's that "removes an
+		// OLH head the index still names").
+		const indexTag = "indextag"
+		var idx *olhLog
 		BeforeEach(func() {
-			idx = &driver.FakeOLHIndex{}
+			idx = newOLHLog(c, s, rec, "k")
+			idx.tag = indexTag
 		})
+		repair := func(ctx context.Context, st *op.ObjectState) error {
+			idx.reset()
+			return s.RepairOLHForTest(ctx, idx.index(s), st)
+		}
 
 		It("rewrites olh.idtag and olh.info from the index's OLH entry under the old tag's guard", func(ctx SpecContext) {
 			olhHead("5", info("v1", false), nil)
 			st := state()
-			idx.OLH = rgwcls.OLHEntry{Key: rgwcls.ObjKey{Name: "k", Instance: "v2"}, DeleteMarker: true, Exists: true, Tag: "indextag", Epoch: 6}
-			Expect(s.RepairOLHForTest(ctx, idx, st)).To(Succeed())
-			Expect(idx.Methods()).To(Equal([]string{"getOLH"}))
-			Expect(idx.Calls[0].Head).To(BeIdenticalTo(st))
+			idx.run(ctx, links("v1", "").at(5), marks("v2", ""))
+			Expect(repair(ctx, st)).To(Succeed())
+			Expect(idx.methods()).To(Equal([]string{"getOLH"}))
+			Expect(idx.asked()[0].Key).To(Equal(st.Key), "all that the read takes of a head")
+			Expect(st.Attrs).To(HaveKeyWithValue(meta.AttrOLHIDTag, []byte(indexTag)), "the head given carries both")
+			Expect(st.Attrs).To(HaveKeyWithValue(meta.AttrOLHInfo, info("v2", true)))
 			w := writes()[0]
 			Expect(w.Steps()).To(Equal([]radosclient.Step{
 				tagGuard(),
-				&radosclient.SetXattrStep{Name: meta.AttrOLHIDTag, Value: []byte("indextag")},
+				&radosclient.SetXattrStep{Name: meta.AttrOLHIDTag, Value: []byte(indexTag)},
 				&radosclient.SetXattrStep{Name: meta.AttrOLHInfo, Value: info("v2", true)},
 			}))
 			keepsMtime(w)
@@ -1922,24 +1954,25 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 
 		It("keeps the mtime of a null write landing between its read and the rewrite", func(ctx SpecContext) {
 			olhHead("5", info("", false), nil)
+			idx.run(ctx, links("", "").at(6))
 			st := state()
 			later := nullWrite()
-			idx.OLH = rgwcls.OLHEntry{Key: rgwcls.ObjKey{Name: "k"}, Exists: true, Tag: "indextag", Epoch: 6}
-			Expect(s.RepairOLHForTest(ctx, idx, st)).To(Succeed(), "the null write keeps the OLH tag, which is all the rewrite guards")
+			Expect(repair(ctx, st)).To(Succeed(), "the null write keeps the OLH tag, which is all the rewrite guards")
 			Expect(head().Mtime).To(Equal(later), "the null write's mtime, not the one the repair read")
 		})
 
 		It("writes nothing when the tags already agree", func(ctx SpecContext) {
 			olhHead("5", info("v1", false), nil)
-			idx.OLH = rgwcls.OLHEntry{Tag: olhTag}
-			Expect(s.RepairOLHForTest(ctx, idx, state())).To(Succeed())
+			idx.tag = olhTag
+			idx.run(ctx, links("v1", "").at(5))
+			Expect(repair(ctx, state())).To(Succeed())
 			Expect(nWrites()).To(BeZero())
 		})
 
 		It("returns the index read's failure", func(ctx SpecContext) {
 			olhHead("5", info("v1", false), nil)
-			idx.OLHErr = &radosclient.Error{Errno: int32(syscall.ENOENT)}
-			Expect(s.RepairOLHForTest(ctx, idx, state())).To(MatchError(radosclient.ErrNotFound))
+			// The key has no OLH entry.
+			Expect(repair(ctx, state())).To(MatchError(radosclient.ErrNotFound))
 			Expect(nWrites()).To(BeZero())
 		})
 
@@ -1947,8 +1980,8 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 			olhHead("5", info("v1", false), nil)
 			st := state()
 			setAttr(meta.AttrOLHIDTag, []byte("another"))
-			idx.OLH = rgwcls.OLHEntry{Tag: "indextag"}
-			Expect(s.RepairOLHForTest(ctx, idx, st)).To(MatchError(radosclient.ErrCanceled))
+			idx.run(ctx, links("v1", "").at(5))
+			Expect(repair(ctx, st)).To(MatchError(radosclient.ErrCanceled))
 			Expect(head().Xattrs).To(HaveKeyWithValue(meta.AttrOLHIDTag, []byte("another")))
 		})
 	})
