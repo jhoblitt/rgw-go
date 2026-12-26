@@ -1,0 +1,1 @@
+{"v":4,"task":"V56","kind":"conflicted","actor":"phase2-controller","reason":"both change delete_versioned.go (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:5073)","parent":"d1fcf072a201691a8670e7d98d1707da5f1f128f","conflicts":["V62"]}
