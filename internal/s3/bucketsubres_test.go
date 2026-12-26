@@ -172,6 +172,24 @@ var _ = Describe("bucket policy and tagging routes", cephtest.CheckCluster, func
 			Expect(rec.Code).To(Equal(400))
 			Expect(rec.Body.String()).To(ContainSubstring("<Code>MalformedXML</Code>"))
 		})
+		It("refuses a document whose root is not Tagging with MalformedXML and leaves the bucket as it was, where radosgw clears its tags", func(ctx SpecContext) {
+			expectEmptyXML(w.send(w.alice, http.MethodPut, "/plain?tagging", doc), 200)
+			pool, ns, oid := w.store.Instance(w.bucket(ctx).Info.Bucket)
+			before := w.store.Site.Object(pool, ns, oid)
+			Expect(before.Xattrs).To(HaveKey(tags.Attr))
+			for name, other := range otherRoots {
+				By(name)
+				rec := w.send(w.alice, http.MethodPut, "/plain?tagging", other)
+				Expect(rec.Code).To(Equal(400))
+				Expect(rec.Body.String()).To(ContainSubstring("<Code>MalformedXML</Code>"))
+				Expect(w.store.Site.Object(pool, ns, oid)).To(Equal(before))
+			}
+		})
+		It("clears the tags for an empty tag set under Tagging", func() {
+			expectEmptyXML(w.send(w.alice, http.MethodPut, "/plain?tagging", doc), 200)
+			expectEmptyXML(w.send(w.alice, http.MethodPut, "/plain?tagging", tagging(0)), 200)
+			Expect(w.send(w.alice, http.MethodGet, "/plain?tagging", "").Body.String()).To(ContainSubstring("<TagSet></TagSet>"))
+		})
 		It("refuses a body past rgw_max_put_param_size as 416 InvalidRange", func() {
 			w.env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_max_put_param_size": "16"})
 			Expect(w.send(w.alice, http.MethodPut, "/plain?tagging", doc).Code).To(Equal(416))

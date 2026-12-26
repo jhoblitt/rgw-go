@@ -118,15 +118,26 @@ var _ = Describe("ParseXML", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(s.Tags).To(Equal([]tags.Tag{{Key: "a", Value: "x"}, {Key: "b", Value: "1"}, {Key: "b", Value: "2"}}))
 	})
-	DescribeTable("reads a document whose root is not Tagging as the empty set, as radosgw's optional root lookup does",
+	DescribeTable("refuses a document whose root is not Tagging with ErrMalformedXML, which radosgw reads as the empty set",
 		func(doc string) {
-			s, err := tags.ParseXML([]byte(doc), tags.MaxObjectTags)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(s).To(Equal(tags.Set{}))
+			for _, limit := range []int{tags.MaxObjectTags, tags.MaxBucketTags} {
+				s, err := tags.ParseXML([]byte(doc), limit)
+				Expect(err).To(MatchError(tags.ErrMalformedXML))
+				Expect(s).To(Equal(tags.Set{}))
+			}
 		},
-		Entry("another name", "<Foo><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Foo>"),
-		Entry("Tagging under a prefix, which expat does not resolve",
+		Entry("a misspelled name", `<Taging xmlns="`+ns+`"><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Taging>`),
+		Entry("the name in another case", "<tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></tagging>"),
+		Entry("a bare TagSet", "<TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet>"),
+		Entry("a bare Tag", "<Tag><Key>k</Key><Value>v</Value></Tag>"),
+		Entry("an empty element", "<Foo/>"),
+		Entry("an empty tag set under another name", "<Foo><TagSet/></Foo>"),
+		Entry("Tagging inside another element", "<Foo><Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Tagging></Foo>"),
+		Entry("Tagging under a prefix bound to S3's namespace, its children too",
 			`<s3:Tagging xmlns:s3="`+ns+`"><s3:TagSet><s3:Tag><s3:Key>k</s3:Key><s3:Value>v</s3:Value></s3:Tag></s3:TagSet></s3:Tagging>`),
+		Entry("Tagging alone under a prefix", `<s3:Tagging xmlns:s3="`+ns+`"><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></s3:Tagging>`),
+		Entry("another root behind a DOCTYPE that names Tagging", "<!DOCTYPE Tagging><Foo><TagSet/></Foo>"),
+		Entry("another root before Tagging", "<Foo/><Tagging><TagSet/></Tagging>"),
 	)
 	DescribeTable("refuses a document missing a mandatory element with ErrMalformedXML",
 		func(doc []byte) {

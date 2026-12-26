@@ -36,6 +36,16 @@ func taggingDoc(n int) string {
 	return b.String()
 }
 
+// otherRoots are Tagging documents under another root, which radosgw reads as
+// an empty tag set.
+var otherRoots = map[string]string{
+	"a misspelled root":         "<Taging><TagSet><Tag><Key>b</Key><Value>2</Value></Tag></TagSet></Taging>",
+	"a bare TagSet":             "<TagSet><Tag><Key>b</Key><Value>2</Value></Tag></TagSet>",
+	"a prefixed root":           `<s3:Tagging xmlns:s3="http://s3.amazonaws.com/doc/2006-03-01/"><s3:TagSet/></s3:Tagging>`,
+	"a Tagging inside the root": "<Foo><Tagging><TagSet/></Tagging></Foo>",
+	"another root, empty":       "<Foo/>",
+}
+
 var _ = Describe("object put_acls", cephtest.CheckCluster, func() {
 	var w *writeWorld
 	BeforeEach(func(ctx SpecContext) { w = newWriteWorld(ctx, cephlink.Release()) })
@@ -159,6 +169,50 @@ var _ = Describe("put_obj_tags and delete_obj_tags", cephtest.CheckCluster, func
 	})
 	It("refuses a document that does not parse with MalformedXML", func() {
 		expectError(w.send(w.alice, http.MethodPut, "/plain/src?tagging", "<Tagging><TagSet>"), 400, "MalformedXML")
+	})
+	It("refuses a document whose root is not Tagging with MalformedXML and leaves the object as it was, where radosgw clears its tags", func(ctx SpecContext) {
+		expectEmptyXML(w.send(w.alice, http.MethodPut, "/plain/src?tagging", taggingDoc(2)), 200)
+		pool, ns, oid := w.store.Head(w.bucket(ctx), meta.ObjKey{Name: "src"})
+		before := w.store.Site.Object(pool, ns, oid)
+		Expect(before.Xattrs).To(HaveKey(tags.Attr))
+		for name, doc := range otherRoots {
+			By(name)
+			expectError(w.send(w.alice, http.MethodPut, "/plain/src?tagging", doc), 400, "MalformedXML")
+			Expect(w.store.Site.Object(pool, ns, oid)).To(Equal(before))
+		}
+	})
+	It("refuses a document whose root is not Tagging for a version, named or current, and leaves the versions and the index as they were", func(ctx SpecContext) {
+		w.setVersioning(ctx, meta.BucketVersioned)
+		var versions []string
+		for i := range 2 {
+			rec := w.send(w.alice, http.MethodPut, "/plain/v", fmt.Sprintf("data %d", i))
+			Expect(rec.Code).To(Equal(200), rec.Body.String())
+			versions = append(versions, exactHeader(rec.Header(), "x-amz-version-id"))
+			expectEmptyXML(w.send(w.alice, http.MethodPut, "/plain/v?tagging&versionId="+versions[i], taggingDoc(i+1)), 200)
+		}
+		b := w.bucket(ctx)
+		w.store.Settle(b)
+		dataPool, dataNS, _ := w.store.Head(b, meta.ObjKey{Name: "v"})
+		indexPool, indexNS, shard := w.store.Shard(b, "v")
+		data, index := w.store.Site.Objects(dataPool, dataNS), w.store.Site.Objects(indexPool, indexNS)
+		for _, id := range versions {
+			_, _, oid := w.store.Head(b, meta.ObjKey{Name: "v", Instance: id})
+			Expect(data).To(HaveKeyWithValue(oid, HaveField("Xattrs", HaveKey(tags.Attr))))
+		}
+		Expect(index).To(HaveKeyWithValue(shard, HaveField("Omap", Not(BeEmpty()))))
+		for name, doc := range otherRoots {
+			for _, version := range []string{"", "&versionId=" + versions[0], "&versionId=" + versions[1]} {
+				By(name + ", with the query ?tagging" + version)
+				expectError(w.send(w.alice, http.MethodPut, "/plain/v?tagging"+version, doc), 400, "MalformedXML")
+				Expect(w.store.Site.Objects(dataPool, dataNS)).To(Equal(data))
+				Expect(w.store.Site.Objects(indexPool, indexNS)).To(Equal(index))
+			}
+		}
+	})
+	It("clears the tags for an empty tag set under Tagging", func(ctx SpecContext) {
+		expectEmptyXML(w.send(w.alice, http.MethodPut, "/plain/src?tagging", taggingDoc(2)), 200)
+		expectEmptyXML(w.send(w.alice, http.MethodPut, "/plain/src?tagging", taggingDoc(0)), 200)
+		Expect(w.send(w.alice, http.MethodGet, "/plain/src?tagging", "").Body.String()).To(ContainSubstring("<TagSet></TagSet>"))
 	})
 	It("refuses a body past rgw_max_put_param_size with InvalidRange", func() {
 		w.conf["rgw_max_put_param_size"] = "16"

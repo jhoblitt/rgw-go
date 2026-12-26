@@ -4336,8 +4336,12 @@ following.
   such a declaration would remove, is refused.
   rgw-go reads some bodies expat refuses: attributes not separated by
   whitespace; a malformed document type declaration, which Go's decoder
-  passes through unparsed; and a character reference to a surrogate code
-  point, which Go's decoder reads as U+FFFD.
+  passes through unparsed; a character reference to a surrogate code
+  point, which Go's decoder reads as U+FFFD; and a comment or a processing
+  instruction holding bytes that are not UTF-8, or a comment holding a
+  control character, none of which Go's decoder checks. Neither reader
+  uses what a comment or a processing instruction says, so nothing more is
+  stored.
 - **An XML request body is held to 131,072 elements and attributes, 64
   levels and 16 KiB a start tag.**
   `RGWXMLParser` sets no bound on expat, installing only its element and
@@ -6534,6 +6538,35 @@ v20.2.4 tags, rgw-go does the following.
   exactly, a later one replacing an earlier, and a value unquoted only when
   both its ends are quotes; the Content-Type's type is compared exactly
   too, as radosgw compares it.
+- **A tagging document whose root is not `Tagging` is refused.** radosgw
+  looks the root of a PutObjectTagging's, a PutBucketTagging's and a POST
+  object's tagging document up as an optional field and ignores the result
+  ([rgw_rest_s3.cc:808](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L808),
+  [rgw_rest_s3.cc:899](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L899)
+  and
+  [rgw_rest_s3.cc:3099](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3099)
+  at v19.2.7,
+  [rgw_rest_s3.cc:882](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L882),
+  [rgw_rest_s3.cc:973](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L973)
+  and
+  [rgw_rest_s3.cc:3235](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3235)
+  at v20.2.4), so it reads a misspelt `Taging`, a bare `TagSet` or a prefixed
+  `s3:Tagging` as an empty tag set. The two PUTs then answer 200 and clear
+  every tag of the object or bucket, and the POST stores its file without
+  tags (`docs/ceph-upstream-bugs.md`, "[radosgw reads a tagging body whose
+  root is not Tagging as an empty tag
+  set](ceph-upstream-bugs.md#radosgw-reads-a-tagging-body-whose-root-is-not-tagging-as-an-empty-tag-set)").
+  Ceph's main refuses such a document
+  ([2eb25b53f82](https://github.com/ceph/ceph/commit/2eb25b53f82b1e2b3d0840ff48cfc9a88fcec0fa)),
+  and rgw-go does as that fix does, on both releases (`tags.ParseXML`,
+  `internal/tags/xml.go`): the PUTs answer 400 MalformedXML and leave the tags
+  as they were, and the POST answers 400 InvalidArgument and stores nothing.
+  An empty tag set under `Tagging` still clears the tags. Amazon S3 documents
+  MalformedXML, "The XML provided does not match the schema", for both PUTs
+  ([api.go:11007](https://github.com/aws/aws-sdk-go/blob/v1.55.8/service/s3/api.go#L11007),
+  [api.go:10041](https://github.com/aws/aws-sdk-go/blob/v1.55.8/service/s3/api.go#L10041)).
+  Whether it takes a prefixed root bound to its own namespace was not
+  checked; rgw-go, like Ceph's fix, refuses one.
 
 ### Request authentication differences
 

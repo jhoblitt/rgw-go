@@ -38,6 +38,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
+	"github.com/jhoblitt/rgw-go/internal/tags"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 	"github.com/jhoblitt/rgw-go/internal/testutil/rgwpause"
@@ -337,6 +338,61 @@ var _ = Describe("the POST object routes", cephtest.CheckCluster, func() {
 		st, err := g.store.StatObject(ctx, g.plain, meta.ObjKey{Name: "other"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(st.Exists).To(BeFalse())
+	})
+
+	It("refuses a form whose tagging document has another root, and stores nothing of it, where radosgw stores its file without tags", func(ctx SpecContext) {
+		g := newPostGateway(ctx, driver.Options{})
+		post := func(key, tagging, data string) postAnswer {
+			return g.send(ctx, "/plain", strings.NewReader(signedPostFields("alice", "plain", nil, "key", key, "tagging", tagging)+postFileHead("f")+data+postFileEnd))
+		}
+		Expect(post("old", taggingDoc(1), "old data").status).To(Equal(204))
+		pool, ns, oid := g.store.Head(g.plain, meta.ObjKey{Name: "old"})
+		g.store.Settle(g.plain, meta.ObjKey{Name: "old"})
+		before := g.store.Site.Objects(pool, ns)
+		Expect(before).To(HaveKey(oid))
+		Expect(before[oid].Xattrs).To(HaveKey(tags.Attr))
+		for name, doc := range otherRoots {
+			for _, key := range []string{"old", "new"} {
+				By(name + ", to the key " + key)
+				got := post(key, doc, "new data")
+				Expect(got.status).To(Equal(400), got.body)
+				code, message := got.refusal()
+				Expect([]string{code, message}).To(Equal([]string{"InvalidArgument", "Invalid Tagging XML"}))
+				Expect(g.store.Site.Objects(pool, ns)).To(Equal(before))
+			}
+		}
+		listed, err := g.store.ListObjects(ctx, g.plain, op.ListObjectsParams{MaxKeys: 10})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(listed.Entries).To(HaveExactElements(HaveField("Key.Name", "old")))
+	})
+
+	It("refuses a form whose tagging document has another root on a versioned bucket, and adds no version and no index entry", func(ctx SpecContext) {
+		g := newPostGateway(ctx, driver.Options{})
+		g.plain.Info.Flags |= meta.BucketVersioned
+		Expect(g.store.PutBucketInfo(ctx, g.plain)).To(Succeed())
+		post := func(key, tagging, data string) postAnswer {
+			return g.send(ctx, "/plain", strings.NewReader(signedPostFields("alice", "plain", nil, "key", key, "tagging", tagging)+postFileHead("f")+data+postFileEnd))
+		}
+		Expect(post("old", taggingDoc(1), "first").status).To(Equal(204))
+		Expect(post("old", taggingDoc(2), "second").status).To(Equal(204))
+		g.store.Settle(g.plain)
+		listed, err := g.store.ListObjects(ctx, g.plain, op.ListObjectsParams{MaxKeys: 10, ListVersions: true})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(listed.Entries).To(HaveLen(2))
+		dataPool, dataNS, _ := g.store.Head(g.plain, meta.ObjKey{Name: "old"})
+		indexPool, indexNS, _ := g.store.Shard(g.plain, "old")
+		data, index := g.store.Site.Objects(dataPool, dataNS), g.store.Site.Objects(indexPool, indexNS)
+		for name, doc := range otherRoots {
+			for _, key := range []string{"old", "new"} {
+				By(name + ", to the key " + key)
+				got := post(key, doc, "new data")
+				Expect(got.status).To(Equal(400), got.body)
+				code, message := got.refusal()
+				Expect([]string{code, message}).To(Equal([]string{"InvalidArgument", "Invalid Tagging XML"}))
+				Expect(g.store.Site.Objects(dataPool, dataNS)).To(Equal(data))
+				Expect(g.store.Site.Objects(indexPool, indexNS)).To(Equal(index))
+			}
+		}
 	})
 
 	It("counts the whole form in the usage log's bytes received", func(ctx SpecContext) {
