@@ -1,0 +1,1 @@
+{"v":4,"task":"F77","kind":"conflicted","actor":"phase2-controller","reason":"both change the bucket's removal (docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md:3876)","parent":"f138549a23e130efdd9ea9d1d59b2a2ee9ae6c64","conflicts":["V37"]}
