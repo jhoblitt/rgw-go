@@ -9838,9 +9838,13 @@ Every new entry adds its row to this table, in document order.
 - **Impact:** none known in practice. The part head write is never set
   atomic and carries no create and no conditions, so it has no guard that
   ECANCELED or EEXIST would come from, and its setxattr and class call
-  create the object rather than fail with ENOENT. The path needs an OSD
-  reply no known failure gives. Each part also has a head oid of its own,
-  so no other write races it.
+  create the object rather than fail with ENOENT. No known failure makes
+  an OSD answer so. The client's own ENOENT does take the path: the
+  Objecter ends an op with it once the op's pool has been deleted
+  ([Objecter.cc:1556-1582](https://github.com/ceph/ceph/blob/v19.2.7/src/osdc/Objecter.cc#L1556-L1582),
+  [Objecter.cc:1594-1620](https://github.com/ceph/ceph/blob/v20.2.4/src/osdc/Objecter.cc#L1594-L1620)),
+  and the pool's data is gone with it then. Each part also has a head oid of
+  its own, so no other write races it.
 - **Releases:** v19.2.6 and v20.2.4.
 - **rgw-go:** does not reproduce it: a canceled part head write removes
   the part's objects and fails the UploadPart without registering it

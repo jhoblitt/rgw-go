@@ -13,7 +13,7 @@ import (
 )
 
 // cluster is what the fixtures write to and read from: a *site, on a real
-// cluster, or a *memory, which coverage_multipart_test.go alone still takes.
+// cluster.
 type cluster interface {
 	Pool(ctx context.Context, pool, ns string) (radosclient.Pool, error)
 	PoolID(pool string) int64

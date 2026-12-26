@@ -16009,7 +16009,11 @@ does the following.
   rgw-go removes the objects and fails the UploadPart with 500
   InternalError without registering it. The part head write is a
   non-atomic one without conditions or a create, so no reply from an OSD
-  is known to reach this path.
+  is known to reach this path. One answer of the client does: when the
+  part's pool has been deleted meanwhile, the Objecter ends the write with
+  ENOENT itself
+  ([Objecter.cc:1556-1582](https://github.com/ceph/ceph/blob/v19.2.7/src/osdc/Objecter.cc#L1556-L1582),
+  [Objecter.cc:1594-1620](https://github.com/ceph/ceph/blob/v20.2.4/src/osdc/Objecter.cc#L1594-L1620)).
 - **CompleteMultipartUpload's Location finds its domain without CNAME
   lookups.** rgw-go builds the Location as `compute_domain_uri` does, with
   no scheme under a configured name
