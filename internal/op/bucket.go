@@ -225,9 +225,9 @@ type BucketStore interface {
 	RemoveDamagedVersions(ctx context.Context, rec *BucketRecord, key meta.ObjKey) (int, error)
 	// DeleteBucketPurged is DeleteBucket for a bucket a purge has claimed and
 	// emptied, which hold answers before each page of uploads it aborts and
-	// before the bucket goes, its error ending the removal: a store that checks
-	// the index for entries no listing shows removes it without that check, once
-	// it has removed the objects those entries name, which radosgw's removal
+	// before the bucket goes, its error ending the removal: the bucket goes
+	// without DeleteBucket's check of the index for entries no listing shows, once
+	// the store has removed the objects those entries name, which radosgw's removal
 	// leaves. A bucket whose claim is no longer the one hold
 	// answered, or, with owner, that another owner has been given since, is
 	// ErrRemovalRaced and stays.
@@ -237,8 +237,7 @@ type BucketStore interface {
 	UnlinkRemovedBucket(ctx context.Context, owner meta.Owner, b meta.BucketID) error
 	// RelistUnlisted lists again, for a purge, every version the store
 	// recorded as left in no listing, however recent its record, so that
-	// the purge's listing deletes it, and returns how many it listed. A
-	// store that records none returns 0.
+	// the purge's listing deletes it, and returns how many it listed.
 	RelistUnlisted(ctx context.Context, rec *BucketRecord) (int, error)
 	// PutBucketInfo rewrites the instance from rec.Info, guarded by rec.Version.
 	PutBucketInfo(ctx context.Context, rec *BucketRecord) error

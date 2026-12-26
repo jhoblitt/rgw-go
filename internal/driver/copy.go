@@ -196,7 +196,7 @@ func (s *Store) CopyObject(ctx context.Context, src *op.ObjectState, dst *op.Buc
 // which needs decryption rgw-go does not implement, and copying its
 // ciphertext under a head without its crypt attrs would make it unreadable.
 // UploadPartCopy decides its source as get_data does
-// (UploadPart.refuseEncryptedSource), and the stores' CopyPart refuse a
+// (UploadPart.refuseEncryptedSource), and CopyPart refuses a
 // non-empty mode (op.RefuseEncryptedPartSource).
 func (s *Store) copyAttrs(src *op.ObjectState, req map[string][]byte, replace, replaceTags bool) (map[string][]byte, error) {
 	if err := op.RefuseEncryptedSource(src); err != nil {

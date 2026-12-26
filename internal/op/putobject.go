@@ -289,7 +289,7 @@ func blockPublicACLs(rec *BucketRecord) bool {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7296-L7301
 // and
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7318-L7323 at v20.2.4).
-// A store that compares an ETag whole reads it back as that empty string.
+// A compare of the whole ETag reads it back as that empty string.
 const EmptyCondition = "\x00"
 
 // storeCondition is a condition header as the store seam takes it: "" when

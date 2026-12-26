@@ -59,7 +59,7 @@ type Cluster struct {
 	// AtEnd is the Config's Cleanup, or DeferCleanup.
 	AtEnd func(fn func())
 
-	base   context.Context //nolint:containedctx // the spec's, so that a call reads as it does on a store in memory
+	base   context.Context //nolint:containedctx // the spec's, so that a call takes none
 	place  func(meta.Pool) meta.Pool
 	client radosclient.Cluster // empties the namespaces once lease is over
 	lease  *lease

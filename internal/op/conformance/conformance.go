@@ -1,6 +1,6 @@
 // Package conformance declares the store-conformance specs: the behaviors
-// every implementation of op's store interfaces shares, phrased only through
-// those interfaces.
+// op's store interfaces promise, phrased only through those interfaces. The
+// integration suite runs them over the RADOS driver.
 package conformance
 
 import (
@@ -29,15 +29,14 @@ type UsageLog interface {
 	op.UsageLogger
 	// Logged returns the usage-log records of user, in its string form, and
 	// bucket that the entries logged so far make, one per hour as the usage
-	// log merges them. How the entries reach it is the adapter's: one over a
-	// store that holds entries until a flush makes the store flush them
-	// first, or reads a store that flushes each entry as it is logged.
+	// log merges them. The driver holds entries until a flush, so the caller's
+	// store is one that flushes each entry as it is logged.
 	Logged(ctx context.Context, user, bucket string) ([]op.UsageRecord, error)
 }
 
 // Run declares the store-conformance specs against an op.Env factory: the
-// behaviors every implementation of the store interfaces shares (users,
-// buckets, listing, stats, usage). The driver's integration suite calls it.
+// behaviors of the user, bucket, listing, stats and usage interfaces. The
+// driver's integration suite calls it.
 //
 // newEnv returns an Env whose Usage is a UsageLog, and a function that
 // releases it once the spec has removed what it created. Every name a spec

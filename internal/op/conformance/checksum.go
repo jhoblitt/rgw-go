@@ -24,8 +24,7 @@ import (
 
 // RunObjectChecksums declares the store-conformance specs of the checksums
 // PutObject and PutPart compute, verify and store, against Run's kind of
-// Env factory. Run leaves the checksum specs out, so that a store joins
-// each checksum entry point once it implements what that one pins.
+// Env factory. Run declares no checksum spec.
 func RunObjectChecksums(newEnv func(ctx context.Context) (*op.Env, func())) {
 	Describe("object checksum conformance", func() {
 		var f checksumFixture

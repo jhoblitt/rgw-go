@@ -104,8 +104,7 @@ func RefuseNULKeys(info *meta.UserInfo) error {
 // The user metadata section is RGWUserMetadataHandler
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_user.cc#L2719-L2839 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L2741-L2868 at v20.2.4)
-// over a UserStore and an AccountStore. Both stores serve it through these
-// functions, so the section is the same whichever store holds the users.
+// over a UserStore and an AccountStore.
 
 // GetMetadataUser is the user section's get: the user the key names, its
 // rgw_user string form, as RGWUserCompleteInfo with the user's attrs, at
