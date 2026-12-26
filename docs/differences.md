@@ -1571,8 +1571,8 @@ review and verified against the tree.
         [rgw_trim_bilog.cc:586-603](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_trim_bilog.cc#L586-L603),
         [rgw_trim_bilog.cc:766-828](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_trim_bilog.cc#L766-L828)),
         and the link then goes on. The same wait serves a reshard of `c`. The trim
-        is read from the source, not run; the link was run on the emulator with
-        the shards there and gone.
+        is read from the source, not run; the link was run on an in-memory
+        stand-in for RADOS since removed, with the shards there and gone.
       - A reshard is under way by `b`, or by `c` from an older index than that of
         `b` or while `c` is not bob's. Let it end or cancel it, then link again.
       - A shard of the later index is missing, or the two differ in another way.
@@ -2033,7 +2033,7 @@ review and verified against the tree.
       an omap header is an empty index to the class
       ([cls_rgw.cc:464-485](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L464-L485),
       [cls_rgw.cc:514-535](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L514-L535)).
-      Run on the emulator, not on a cluster.
+      Run on an in-memory stand-in for RADOS since removed, not on a cluster.
     - A rename that stopped before the new name's entry point has written only an
       instance there, and is refused the same way while the old owner's list does
       not name the bucket. When the list names it the removal goes on: a rename
@@ -17797,7 +17797,8 @@ does the following.
     OSD. By its source, radosgw's clear leaves the write unlisted there and
     counted.
   - A radosgw's clear beside rgw-go's write still takes it out of the
-    listings: 782 of 6,000 schedules of one such pair on the emulator.
+    listings: 782 of 6,000 schedules of one such pair on an in-memory stand-in
+    for RADOS since removed.
 - **A key whose OLH entry a failed clear took is repaired where that is
   provably safe.** The clear above leaves a version whose write answered
   success stored and listed, and the key without an OLH entry: a GET answers
@@ -18995,7 +18996,7 @@ does the following.
   null version stays listed, current, with size 0. The schedules of
   `internal/driver/schedule_families_integration_test.go` meet it on both
   releases, by rgw-go's requests alone (Task V46). Schedules against an
-  emulator met it with radosgw's replay too.
+  in-memory stand-in for RADOS since removed met it with radosgw's replay too.
 
   radosgw's write links with neither the wait nor the compare, and so
   reaches the rest of what this closes: the key listed with the null version current

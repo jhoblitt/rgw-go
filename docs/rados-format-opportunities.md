@@ -119,9 +119,9 @@ Add an entry whenever work meets a format cost, and update it when a measurement
   field without the class carrying it. The path is an upstream change to
   cls_rgw and `apply_olh_log` together.
 - **Status:** idea.
-- **Found:** phase 2 task V18's re-review, 2026-11-14, in an emulator run
-  of a third request's replay between a conditional marker's link and its
-  own replay.
+- **Found:** phase 2 task V18's re-review, 2026-11-14, in a run on an
+  in-memory stand-in for RADOS since removed of a third request's replay
+  between a conditional marker's link and its own replay.
 
 ## The OLH log's removal entry does not say whether its writer guarded it
 
@@ -131,14 +131,14 @@ Add an entry whenever work meets a format cost, and update it when a measurement
   to
   ([cls_rgw_types.h:520-554](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw_types.h#L520-L554),
   [cls_rgw_types.h:519-553](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw_types.h#L519-L553)).
-- **Cost:** in correctness, from an emulator run. When a request's replay
-  applies another writer's removal of a version and keeps the version for
-  its object lock, it records the removal as pending under that writer's
-  op tag, since only that writer's check after its own replay may remove
-  the version, and a refused delete's relist of an older version of the
-  key leaves the version unlisted rather than list it first until that
-  check ends. Where that writer was a guarded delete, refused for the lock
-  write that moved the version's write tag after its check, its check
+- **Cost:** in correctness, from a run on an in-memory stand-in for RADOS
+  since removed. When a request's replay applies another writer's removal of a
+  version and keeps the version for its object lock, it records the removal as
+  pending under that writer's op tag, since only that writer's check after its
+  own replay may remove the version, and a refused delete's relist of an older
+  version of the key leaves the version unlisted rather than list it first
+  until that check ends. Where that writer was a guarded delete, refused for
+  the lock write that moved the version's write tag after its check, its check
   refuses the removal and marks it refused, so a relist after it lists the
   version first. A relist that read the record before then has linked the
   older version at a fresh epoch, and the delete's own relist lists the
