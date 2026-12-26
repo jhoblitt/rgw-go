@@ -1,0 +1,1 @@
+{"v":4,"task":"V28","kind":"conflicted","actor":"phase2-controller","reason":"both change the relist or the deletes that call it (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:6358)","parent":"546efef9019eb67dd3e0ec3c5dbfa07bb82d9ad4","conflicts":["V78"]}
