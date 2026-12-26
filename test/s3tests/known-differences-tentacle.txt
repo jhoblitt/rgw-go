@@ -387,5 +387,11 @@
 # A form refused by a Deny on the bucket's tag; radosgw judges a form without the bucket's tags (differences: "A POST object is judged with the bucket's tags")
 ^s3tests\.functional\.test_s3::test_post_object_bucket_policy_deny_resource_tag$
 
+# A multipart upload's creation and completion refused by a Deny on the bucket's tag; radosgw judges both without the bucket's tags, and stores the object (differences: "A multipart upload is created and completed under the bucket's tags")
+^s3tests\.functional\.test_s3::test_bucket_policy_deny_resource_tag_multipart$
+
+# A multipart upload's four requests judged by the tags of the key's current version though they name an older version, or none there is; radosgw judges them by the tags of the version named, and serves them (differences: "A versionId does not choose the tags a multipart upload is judged by")
+^s3tests\.functional\.test_s3::test_bucket_policy_existing_tag_multipart_version_id$
+
 # A file that holds its form's boundary inside a line, stored whole; radosgw cuts it there (differences: "A POST form part ends only at a delimiter line")
 ^s3tests\.functional\.test_s3::test_post_object_boundary_inside_file_data$

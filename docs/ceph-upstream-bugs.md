@@ -44808,6 +44808,11 @@ Every new entry adds its row to this table, in document order.
   - Reproduced for the form on v19.2.7 and v20.2.4, 2026-12-25, by s3-tests'
     `test_post_object_bucket_policy_deny_resource_tag`: under the Deny radosgw
     refused a PutObject 403 and answered the same user's form 204.
+  - Reproduced for a multipart upload on v19.2.7 and v20.2.4, 2026-12-25, by
+    s3-tests' `test_bucket_policy_deny_resource_tag_multipart`: under the Deny
+    radosgw refused a PutObject 403, and answered the same user's
+    CreateMultipartUpload 200 and the CompleteMultipartUpload of a part put
+    before the Deny 200, which stored the object.
 - **Impact:** a policy that closes every bucket with a given tag to writes, or
   to one user's writes, does not close it to a form that user signs, or to an
   anonymous one where the bucket grants anonymous writes.
