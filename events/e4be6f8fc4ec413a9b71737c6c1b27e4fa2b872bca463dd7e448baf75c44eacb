@@ -1,0 +1,1 @@
+{"v":2,"task":"V55","kind":"depended","actor":"phase2-controller","reason":"C22, part of V55, takes C21's answer on the reshard log (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:5037)","dependencies":["C21"],"parent":"b8840fa62aa600da9e0fcdde26eeb99cf8acf4c9"}
