@@ -420,3 +420,8 @@
 
 # A form's checksum field that its policy names in no condition, taken as Tentacle takes it; Squid's radosgw refuses the form 403 (differences: "A POST policy needs no condition for a checksum field")
 ^s3tests\.functional\.test_s3::test_post_object_upload_checksum$
+
+# A tagging document under a misspelled root, refused by PutObjectTagging, PutBucketTagging and a POST object; radosgw reads it as an empty tag set, clears the tags or stores the file (differences: "A tagging document whose root is not `Tagging` is refused")
+^s3tests\.functional\.test_s3::test_put_obj_tagging_misspelled_root$
+^s3tests\.functional\.test_s3::test_put_bucket_tagging_misspelled_root$
+^s3tests\.functional\.test_s3::test_post_object_tags_misspelled_root$
