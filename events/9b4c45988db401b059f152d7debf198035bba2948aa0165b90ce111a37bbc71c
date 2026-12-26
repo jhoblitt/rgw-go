@@ -1,0 +1,1 @@
+{"v":4,"task":"V26","kind":"conflicted","actor":"phase2-controller","reason":"both change linkVersion in put_versioned.go (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:3222)","parent":"8b63b82a4ccacd463da2629a215fb822049a8177","conflicts":["V30"]}
