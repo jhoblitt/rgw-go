@@ -1,0 +1,1 @@
+{"v":2,"task":"F68","kind":"depended","actor":"phase2-controller","reason":"F68 keeps its second pull request, which follows F70; owner approved the coalescence plan on 2026-12-25","dependencies":["F70"],"parent":"c471ccc8b7272d4ba3ca3499f3f605640a5215b0"}
