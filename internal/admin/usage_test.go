@@ -6,16 +6,22 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/admin"
+	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
@@ -100,6 +106,13 @@ var _ = Describe("admin usage routes", cephtest.CheckCluster, func() {
 		Expect(res.StatusCode).To(Equal(http.StatusOK), b)
 		return b
 	}
+	// shardNumber is the place of a usage object in a listing of every user's.
+	shardNumber := func(oid string) int {
+		GinkgoHelper()
+		n, err := strconv.Atoi(strings.TrimPrefix(oid, "usage."))
+		Expect(err).NotTo(HaveOccurred())
+		return n
+	}
 	left := func() []string {
 		GinkgoHelper()
 		recs, _, err := fx.store.ReadUsage(context.Background(), "", "", 0, math.MaxUint64, 1000, &op.UsageIter{})
@@ -149,7 +162,111 @@ var _ = Describe("admin usage routes", cephtest.CheckCluster, func() {
 		Expect(b).To(ContainSubstring(`"s3select":{"bytes_processed":0,"bytes_returned":0}},{"user":"alice","buckets":[{"bucket":"plain"`))
 	})
 
+	// page is as many entries as one read of the usage log returns. It merges
+	// those of one user and bucket into one record.
+	const page = 1000
+	// fill stores a page of user's, spread over buckets, and then one entry in
+	// the bucket next, all from the first hour of the 25th on.
+	fill := func(user string, buckets []string, next string) {
+		GinkgoHelper()
+		entry := func(i int, bucket string) rgwcls.UsageLogEntry {
+			return rgwcls.UsageLogEntry{Owner: user, Bucket: bucket, Epoch: at(25, 1) + uint64(i)} //nolint:gosec // an index
+		}
+		var info rgwcls.UsageLogInfo
+		for i := range page {
+			info.Entries = append(info.Entries, entry(i, buckets[i*len(buckets)/page]))
+		}
+		if next != "" {
+			info.Entries = append(info.Entries, entry(page, next))
+		}
+		pool, ns, oid := fx.store.UsageShard(user)
+		fx.store.Site.Apply(pool, ns, oid, func(w *radosclient.WriteOp, r denc.Release) { rgwcls.UsageLogAdd(w, info, r) })
+	}
+
+	It("opens a section for records of no user once another user's came first", func() {
+		// Those of no user are in the first shard, which a user has to share to
+		// come before them.
+		_, _, first := fx.store.UsageShard("")
+		_, _, shared := fx.store.UsageShard("adam")
+		Expect(shared).To(Equal(first))
+		fill("adam", []string{"plain"}, "")
+		put("", "nobody", at(25, 2), "put_obj", 1)
+		b := get("/admin/usage?show-summary=false")
+		Expect(b).To(HavePrefix(`{"entries":[{"user":"adam","buckets":[{"bucket":"plain"`))
+		Expect(b).To(ContainSubstring(`]},{"user":"","buckets":[{"bucket":"nobody"`))
+	})
+
 	Describe("rendering the entries page by page", func() {
+		// record is one bucket record of the document, whose first entry is
+		// i seconds into the first hour of the 25th, without a category.
+		record := func(bucket, owner string, i int) string {
+			t := time.Date(2026, 9, 25, 1, 0, i, 0, time.UTC)
+			return fmt.Sprintf(`{"bucket":%q,"time":%q,"epoch":%d,"owner":%q,`+
+				`"categories":[],"s3select":{"bytes_processed":0,"bytes_returned":0}}`,
+				bucket, t.Format("2006-01-02T15:04:05.000000Z"), t.Unix(), owner)
+		}
+		// buckets names those of alice's first page, enough of them to outgrow
+		// what net/http holds back of a response, and firstPage writes their
+		// records.
+		buckets := func() []string {
+			names := make([]string, 100)
+			for i := range names {
+				names[i] = fmt.Sprintf("a%02d", i)
+			}
+			return names
+		}
+		firstPage := func() string {
+			names := buckets()
+			records := make([]string, len(names))
+			for i, b := range names {
+				records[i] = record(b, "alice", i*page/len(names))
+			}
+			return strings.Join(records, ",")
+		}
+
+		It("writes each page as it is read, in the document radosgw writes", func(ctx SpecContext) {
+			fill("alice", buckets(), "b")
+			_, _, alices := fx.store.UsageShard("alice")
+			_, _, bobs := fx.store.UsageShard("bob")
+			Expect(shardNumber(alices)).To(BeNumerically("<", shardNumber(bobs)), "the shards are read in order")
+			fx.store.AddUsage(op.UsageRecord{Owner: "bob", Bucket: "b1", Epoch: at(25, 1)})
+			written := make(chan struct{})
+			fx.store.Site.On(cephtap.Reads, fx.store.Site.At(fx.store.UsageShard("alice"))).Skip(1).
+				Before(func(ctx context.Context, _ cephtap.Op) {
+					Eventually(ctx, written).WithTimeout(10*time.Second).Should(BeClosed(), "the first page goes out before the second is read")
+				}).Send()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, fx.server.URL+"/admin/usage?show-summary=false", nil)
+			Expect(err).NotTo(HaveOccurred())
+			req.Header.Set("X-Test-User", "usager")
+			res, err := http.DefaultClient.Do(req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.StatusCode).To(Equal(http.StatusOK))
+			start := make([]byte, 2048)
+			_, err = io.ReadFull(res.Body, start)
+			Expect(err).NotTo(HaveOccurred())
+			close(written)
+			Expect(string(start)+body(res)).To(Equal(
+				`{"entries":[{"user":"alice","buckets":[`+firstPage()+`,`+record("b", "alice", page)+`]},`+
+					`{"user":"bob","buckets":[`+record("b1", "bob", 0)+`]}]}`),
+				"a user's run crosses a page, and the next user opens a section of its own")
+		})
+
+		It("ends the response where it stands when a page after the first fails", func() {
+			fill("alice", buckets(), "b")
+			fx.store.Site.On(cephtap.Reads, fx.store.Site.At(fx.store.UsageShard("alice"))).Skip(1).Refuse(cephtap.EIO)
+			res := fx.get("/admin/usage?show-summary=false", "usager")
+			Expect(res.StatusCode).To(Equal(http.StatusOK), "the status is fixed once a page has gone out")
+			Expect(body(res)).To(Equal(`{"entries":[{"user":"alice","buckets":[`+firstPage()),
+				"the document ends unclosed, as radosgw's does")
+		})
+
+		It("answers the error document when the first page fails", func() {
+			fx.store.Site.On(cephtap.Reads, fx.store.Site.At(fx.store.UsageShard(""))).Refuse(cephtap.EIO)
+			res := fx.get("/admin/usage", "usager")
+			Expect(res.StatusCode).To(Equal(500))
+			Expect(errCode(res)).To(Equal("InternalError"))
+		})
+
 		It("names the length of a listing that fits the response buffer and frames a larger one chunked", func() {
 			put("alice", "plain", at(25, 1), "put_obj", 1)
 			res := fx.get("/admin/usage?show-summary=false", "usager")

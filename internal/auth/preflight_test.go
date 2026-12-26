@@ -18,9 +18,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/auth"
-	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
@@ -94,26 +92,20 @@ func noMethod() http.Header { return http.Header{"Origin": {"https://example.org
 var requestIDElement = regexp.MustCompile(`<RequestId>[^<]*</RequestId>`)
 
 var _ = Describe("Verifier on a signed CORS preflight", func() {
-	var (
-		cfg auth.Config
-		v   *auth.Verifier
-	)
+	var v *auth.Verifier
 
 	BeforeEach(func() {
-		cfg = auth.DefaultConfig()
+		cfg := auth.DefaultConfig()
 		cfg.Now = fixedNow
-		v = auth.New(cfg, nil, nil)
+		v = auth.New(cfg, noUsers{}, nil)
 	})
 
 	DescribeTable("refuses a preflight whose Access-Control-Request-Method names no CORS method with 400 InvalidArgument, before the key is looked up", storeless.Spec,
 		func(ctx SpecContext, hdr http.Header) {
 			for _, f := range signedRoutes {
-				users := &opfakes.FakeUserStore{}
-				users.GetUserByAccessKeyReturns(nil, op.ErrNoSuchUser)
 				req := f.build(ctx, http.MethodOptions, "/plain/k", hdr, "AKNOBODY", wrongSecret)
-				_, err := auth.New(cfg, users, nil).Authenticate(ctx, req, 0)
+				_, err := v.Authenticate(ctx, req, 0)
 				Expect(err).To(MatchError(op.ErrInvalidArgument), f.name)
-				Expect(users.GetUserByAccessKeyCallCount()).To(BeZero(), f.name)
 			}
 		},
 		Entry("a missing one", noMethod()),
@@ -126,62 +118,13 @@ var _ = Describe("Verifier on a signed CORS preflight", func() {
 			http.Header{"Origin": {"https://example.org"}, "Access-Control-Request-Method": {http.MethodGet, http.MethodPatch}}),
 	)
 
-	It("takes no rgwx-uid on a system user's preflight", storeless.Spec, func(ctx SpecContext) {
-		rec := &op.UserRecord{Info: user("carol", func(u *meta.UserInfo) { u.System = 1 })}
-		users := &opfakes.FakeUserStore{}
-		users.GetUserByAccessKeyReturns(rec, nil)
-		accounts := &opfakes.FakeAccountStore{}
-		for _, f := range signedRoutes {
-			for _, uid := range []string{"t1%24bob", "RGW00000000000000001"} {
-				req := f.build(ctx, http.MethodOptions, "/plain/k?rgwx-uid="+uid, preflightHeaders(http.MethodGet), accessKeyOf("carol"), wrongSecret)
-				res, err := auth.New(cfg, users, accounts).Authenticate(ctx, req, 0)
-				Expect(err).NotTo(HaveOccurred(), "%s rgwx-uid=%s", f.name, uid)
-				Expect(res.Identity.Owner).To(Equal(meta.UserOwner(meta.UserID{ID: "carol"})), "%s rgwx-uid=%s", f.name, uid)
-				Expect(res.Identity.Tenant).To(BeEmpty(), "%s rgwx-uid=%s", f.name, uid)
-			}
-		}
-		Expect(users.GetUserCallCount()).To(BeZero(), "the rgwx-uid user is not looked up")
-		Expect(accounts.GetAccountCallCount()).To(BeZero(), "the rgwx-uid account is not looked up")
-	})
-
-	// A forged request of any other method gets the same refusal, so the
-	// preflight tells its sender nothing a forged GET does not.
-	DescribeTable("refuses a preflight whose key does not resolve to an active key in its user's record, as a forged request of any method", storeless.Spec,
-		func(ctx SpecContext, mutate func(*op.UserRecord), want error) {
-			rec := &op.UserRecord{Info: user("alice", nil)}
-			mutate(rec)
-			users := &opfakes.FakeUserStore{}
-			users.GetUserByAccessKeyReturns(rec, nil)
-			for _, f := range signedRoutes {
-				for _, m := range []string{http.MethodOptions, http.MethodGet} {
-					req := f.build(ctx, m, "/plain/k", preflightHeaders(http.MethodGet), accessKeyOf("alice"), wrongSecret)
-					_, err := auth.New(cfg, users, nil).Authenticate(ctx, req, 0)
-					Expect(err).To(MatchError(want), "%s %s", f.name, m)
-				}
-			}
-		},
-		Entry("a key the index knows but the user's record lost",
-			func(rec *op.UserRecord) { rec.Info.AccessKeys = nil }, op.ErrAccessDenied),
-		Entry("an inactive key a store returns the user of",
-			func(rec *op.UserRecord) {
-				k := rec.Info.AccessKeys[accessKeyOf("alice")]
-				k.Active = false
-				rec.Info.AccessKeys[accessKeyOf("alice")] = k
-			}, op.ErrInvalidAccessKeyID),
-		Entry("an account user whose account does not load",
-			func(rec *op.UserRecord) { rec.Info.AccountID = "RGW00000000000000001" }, op.ErrAccessDenied),
-	)
-
 	// radosgw takes the canonical method, and so the refusal, after the
 	// credentials and the canonical headers and before the payload checks;
 	// on SigV2, after Content-MD5 and the date and before the skew check.
 	DescribeTable("refuses a preflight's missing method where radosgw's signing reaches it", storeless.Spec,
 		func(ctx SpecContext, build func(context.Context) *http.Request, want error) {
-			users := &opfakes.FakeUserStore{}
-			users.GetUserByAccessKeyReturns(nil, op.ErrNoSuchUser)
-			_, err := auth.New(cfg, users, nil).Authenticate(ctx, build(ctx), 0)
+			_, err := v.Authenticate(ctx, build(ctx), 0)
 			Expect(err).To(MatchError(want))
-			Expect(users.GetUserByAccessKeyCallCount()).To(BeZero())
 		},
 		Entry("after a SigV4 date's skew", func(ctx context.Context) *http.Request {
 			return signWith(ctx, newRequest(ctx, http.MethodOptions, "/plain/k", noMethod()), "AKNOBODY", wrongSecret, fixedNow().Add(-time.Hour))

@@ -25,6 +25,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/frontend"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/radosclient/goceph"
 	"github.com/jhoblitt/rgw-go/internal/radosclient/radosclientfakes"
 )
@@ -59,15 +60,20 @@ func captureLogs() *gbytes.Buffer {
 	return buf
 }
 
-// registrarCluster is a cluster that can register in the service map.
+// registrarCluster is a cluster with the methods to register in the service
+// map. A spec that calls one panics.
 type registrarCluster struct {
-	*radosclientfakes.FakeCluster
-	*radosclientfakes.FakeServiceRegistrar
+	radosclient.Cluster
+	radosclient.ServiceRegistrar
 }
 
-func newRegistrarCluster() registrarCluster {
-	return registrarCluster{new(radosclientfakes.FakeCluster), new(radosclientfakes.FakeServiceRegistrar)}
+// numberedCluster is a cluster that has an instance id and nothing else.
+type numberedCluster struct {
+	radosclient.Cluster
+	id uint64
 }
+
+func (c numberedCluster) InstanceID() uint64 { return c.id }
 
 var _ = Describe("the service map metadata", func() {
 	It("is the frontends' keys and pid from init_frontends, then register_to_service_map's", func() {
@@ -191,16 +197,14 @@ var _ = Describe("the service map registration serve makes", func() {
 	})
 
 	It("is the RADOS client's instance id in decimal, as radosgw's daemon name is", func() {
-		c := new(radosclientfakes.FakeCluster)
-		c.InstanceIDReturns(4721)
-		Expect(cli.ServiceDaemon(c)).To(Equal("4721"))
+		Expect(cli.ServiceDaemon(numberedCluster{id: 4721})).To(Equal("4721"))
 	})
 
 	It("registers through the cluster, with the metadata of the process, its zone and its entity", func(ctx SpecContext) {
-		c := newRegistrarCluster()
+		c := new(registrarCluster)
 		r, md, err := cli.ServiceRegistration(ctx, true, c, conf, zi, "client.rgw.rgw-go", "beast port=8080")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(r).To(Equal(c))
+		Expect(r).To(BeIdenticalTo(c))
 		Expect(md).To(Equal(cli.ServiceMetadata(cli.ServiceIdentity{
 			Name: "client.rgw.rgw-go", ServiceUniqueID: "rgw-go-a", Zone: smZone, ZoneGroup: smZoneGroup, Realm: smRealm,
 			Frontends: "beast port=8080", PID: os.Getpid(),
@@ -208,7 +212,7 @@ var _ = Describe("the service map registration serve makes", func() {
 	})
 
 	It("registers nothing when --service-map is false", func(ctx SpecContext) {
-		r, md, err := cli.ServiceRegistration(ctx, false, newRegistrarCluster(), conf, zi, "client.rgw.rgw-go", "")
+		r, md, err := cli.ServiceRegistration(ctx, false, new(registrarCluster), conf, zi, "client.rgw.rgw-go", "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(r).To(BeNil())
 		Expect(md).To(BeNil())
@@ -216,7 +220,7 @@ var _ = Describe("the service map registration serve makes", func() {
 
 	It("registers nothing, saying so, through a cluster that cannot register", func(ctx SpecContext) {
 		logs := captureLogs()
-		r, _, err := cli.ServiceRegistration(ctx, true, new(radosclientfakes.FakeCluster), conf, zi, "client.admin", "")
+		r, _, err := cli.ServiceRegistration(ctx, true, muteCluster{}, conf, zi, "client.admin", "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(r).To(BeNil())
 		Expect(logs).To(gbytes.Say(`"level":"WARN","msg":"the rados client cannot register in the manager's service map"`))

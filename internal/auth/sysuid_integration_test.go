@@ -4,6 +4,9 @@ package auth_test
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha1" //nolint:gosec // SigV2 signs with HMAC-SHA1
+	"encoding/base64"
 	"net/http"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -17,6 +20,17 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
+// headerV2Get is a GET of target signed by id in its SigV2 Authorization
+// header at v2Date, over the string to sign sts.
+func headerV2Get(ctx context.Context, target, id, sts string) *http.Request {
+	h := hmac.New(sha1.New, []byte(secretOf(id)))
+	h.Write([]byte(sts))
+	req := newGet(ctx, target)
+	req.Header.Set("Date", v2Date)
+	req.Header.Set("Authorization", "AWS "+accessKeyOf(id)+":"+base64.StdEncoding.EncodeToString(h.Sum(nil)))
+	return req
+}
+
 var _ = Describe("A system user's rgwx-uid", cephtest.CheckCluster, func() {
 	var (
 		store *cephsite.Store
@@ -26,7 +40,7 @@ var _ = Describe("A system user's rgwx-uid", cephtest.CheckCluster, func() {
 	BeforeEach(func(ctx SpecContext) {
 		cfg := auth.DefaultConfig()
 		cfg.Now = fixedNow
-		store = cephsite.New(ctx, cephsite.Config{Now: fixedNow})
+		store = newUncachedStore(ctx)
 		store.AddUser(user("t1$bob", nil))
 		store.AddUser(user("carol", func(u *meta.UserInfo) { u.System = 1 }))
 		v = auth.New(cfg, store, store)
@@ -49,6 +63,17 @@ var _ = Describe("A system user's rgwx-uid", cephtest.CheckCluster, func() {
 			Expect(res.Identity.Owner).To(Equal(meta.UserOwner(meta.UserID{ID: "carol"})), route)
 			Expect(res.Identity.Tenant).To(BeEmpty(), route)
 			Expect(res.Identity.System).To(BeTrue(), route)
+		}
+	})
+
+	It("is never looked up on a SigV2 request, so one naming no one is no refusal", func(ctx SpecContext) {
+		for _, uid := range []string{"nobody", "RGW99999999999999999"} {
+			for route, req := range sigV2(ctx, uid) {
+				asked := lookups(store)
+				_, err := v.Authenticate(ctx, req, anyPayload)
+				Expect(err).NotTo(HaveOccurred(), "%s rgwx-uid=%s", route, uid)
+				Expect(objects(asked)).To(Equal([]string{"AKCAROL", "carol"}), "%s rgwx-uid=%s", route, uid)
+			}
 		}
 	})
 

@@ -4,7 +4,6 @@ package auth_test
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -16,8 +15,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/auth"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -31,7 +31,7 @@ var _ = Describe("Verifier.AuthenticateBrowserUpload", cephtest.CheckCluster, fu
 	BeforeEach(func(ctx SpecContext) {
 		cfg = auth.DefaultConfig()
 		cfg.Now = fixedNow
-		store = cephsite.New(ctx, cephsite.Config{Now: fixedNow})
+		store = newUncachedStore(ctx)
 		store.AddUser(user("alice", func(u *meta.UserInfo) {
 			u.OpMask = op.OpTypeRead
 			u.Caps = meta.Caps{"users": 1}
@@ -302,15 +302,36 @@ var _ = Describe("Verifier.AuthenticateBrowserUpload", cephtest.CheckCluster, fu
 		Expect(res.Identity.AccessKey).To(Equal(accessKeyOf("alice")))
 	})
 
+	Context("the identity", func() {
+		It("carries the key's user's stored attrs, where its identity policies live", func(ctx SpecContext) {
+			attrs := map[string][]byte{"user.rgw.user-policy": []byte("policies")}
+			Expect(store.PutUser(ctx, &op.UserRecord{Info: user("ivan", nil), Attrs: attrs}, op.PutUserOptions{})).To(Succeed())
+			asked := lookups(store)
+			res, err := v.AuthenticateBrowserUpload(ctx, v2Form(accessKeyOf("ivan"), secretOf("ivan"), s3testsPolicy))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Identity.Attrs).To(Equal(attrs))
+			Expect(objects(asked)).To(Equal([]string{accessKeyOf("ivan"), "ivan"}))
+		})
+	})
+
+	It("ends a key lookup its client's departure cut short as a gone client's", func(ctx SpecContext) {
+		rctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		store.Site.On(cephtap.Reads, store.Site.At(store.AccessKey(accessKeyOf("alice")))).
+			Before(func(context.Context, cephtap.Op) { cancel() }).Send()
+		res, err := v.AuthenticateBrowserUpload(rctx, aliceV4())
+		refusedAsAccessDenied(res, err, "")
+		Expect(err).To(MatchError(context.Canceled), "the protocol handler ends the request instead of answering it")
+	})
+
 	It("names none of the form's credentials in a refusal or in its log", func(ctx SpecContext) {
 		buf := captureLog()
-		users := &opfakes.FakeUserStore{}
-		users.GetUserByAccessKeyReturns(nil, fmt.Errorf("%w: reading users.keys/AKALICE: rados: timed out", op.ErrServiceUnavailable))
+		store.Site.On(cephtap.Reads, store.Site.At(store.AccessKey(accessKeyOf("alice")))).Refuse(cephtap.ETIMEDOUT)
 		creds := aliceV4()
-		res, err := auth.New(cfg, users, nil).AuthenticateBrowserUpload(ctx, creds)
+		res, err := v.AuthenticateBrowserUpload(ctx, creds)
 		refusedAsAccessDenied(res, err, "a store failure")
-		recs := logRecords(buf)
-		Expect(recs).To(ConsistOf(SatisfyAll(HaveKeyWithValue("level", "ERROR"), HaveKeyWithValue("code", "ServiceUnavailable"))))
+		Expect(err).NotTo(MatchError(radosclient.ErrTimedOut), "the store's error stays out of the answer")
+		Expect(logRecords(buf)).To(ConsistOf(failedKeyLookup("RequestTimeout")))
 		for _, secret := range []string{accessKeyOf("alice"), secretOf("alice"), creds.Signature, creds.Credential} {
 			Expect(err.Error()).NotTo(ContainSubstring(secret))
 			Expect(buf.String()).NotTo(ContainSubstring(secret))
