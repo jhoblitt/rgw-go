@@ -3352,7 +3352,8 @@ Found on 2026-12-25 by the work on S39, and numbered here (PP-12). The rest of a
      the source's version.
   2. A part sent again with another `versionId`, or without, replaces the one before it.
   3. The op, not the driver, drops the id, as it does for the other writes.
-  4. Parts and objects stored before this lands, by either gateway, stay as they are (Left open).
+  4. Parts and objects stored before this lands, by either gateway, stay as they are, unless the
+     question to settle first, below, is settled otherwise.
 - **Specs,** on a cluster of each release, on buckets with versioning enabled, suspended and never set. Each
   part by UploadPart and by UploadPartCopy; ids: an existing version's, one of no version, `null`; on the
   first part, the last, all of them, and different ones. The completed object reads whole through rgw-go and
@@ -3377,11 +3378,13 @@ Found on 2026-12-25 by the work on S39, and numbered here (PP-12). The rest of a
 - **Exclusions and registry:** `docs/differences.md`: "A write's versionId is ignored" gains the parts, and
   the paragraph that says a part keeps its `versionId` goes. The registry's "radosgw loses a multipart upload
   whose UploadPart names a versionId": its rgw-go line.
-- **Left open,** for a decision before this task is briefed: the design spec (§8) has rgw-go read what a
-  defect left behind, or say why it need not. The first RADOS object of each part a radosgw took this way
-  lies under a name that its manifest does not give, so neither gateway reads it or frees it, whichever of
-  them completed or aborted the upload. The index entries rgw-go left keep a bucket until an admin's bucket
-  removal with purge-objects. This task changes neither.
+- **To settle first,** before this task is briefed: whether rgw-go reads or frees what a radosgw stored this
+  way, and whether it clears the index entries it left itself. The design spec (§8) leans to reading: rgw-go
+  "reads correctly whatever state the defect leaves behind, or states why it is unaffected". The first RADOS
+  object of each part a radosgw took this way lies under a name that its manifest does not give, so neither
+  gateway reads it or frees it, whichever of them completed or aborted the upload. The index entries rgw-go
+  left keep a bucket until an admin's bucket removal with purge-objects. As written, this task changes
+  neither.
 - **Depends on:** S39. **Not beside:** WP-53 and WP-58, which change how a part is written. **PR:** one.
   **Brief:** about 25 lines.
 
