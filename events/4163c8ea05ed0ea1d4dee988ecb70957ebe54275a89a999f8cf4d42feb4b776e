@@ -1,0 +1,1 @@
+{"v":4,"task":"C21","kind":"conflicted","actor":"phase2-controller","reason":"both change the unlink in olh.go; V59 is cheaper once C21 is in (docs/superpowers/plans/2026-10-13-phase-2/C-lifecycle.md:1549)","parent":"4bc5f434951ad61c111d2cba68f5f041f44509a1","conflicts":["V59"]}
