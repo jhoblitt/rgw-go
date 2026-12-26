@@ -196,14 +196,14 @@ func (s *Store) FollowOLHForTest(ctx context.Context, head *op.ObjectState, upda
 
 // ApplyOLHLogForTest is applyOLHLog over idx for the external specs, of a
 // page no later page of whose replay links a version's data.
-func (s *Store) ApplyOLHLogForTest(ctx context.Context, idx *FakeOLHIndex, head *op.ObjectState, log map[uint64][]rgw.OLHLogEntry, opTag string, expectTag []byte) (uint64, error) {
+func (s *Store) ApplyOLHLogForTest(ctx context.Context, idx olhIndex, head *op.ObjectState, log map[uint64][]rgw.OLHLogEntry, opTag string, expectTag []byte) (uint64, error) {
 	last, _, err := s.applyOLHLog(ctx, idx, head, log, opTag, expectTag, nil)
 	return last, err
 }
 
 // ApplyOLHLogRefusedForTest is ApplyOLHLogForTest, returning as well the
 // versions whose removal, the writer's own, expectTag refused.
-func (s *Store) ApplyOLHLogRefusedForTest(ctx context.Context, idx *FakeOLHIndex, head *op.ObjectState, log map[uint64][]rgw.OLHLogEntry, opTag string, expectTag []byte) (uint64, []meta.ObjKey, error) {
+func (s *Store) ApplyOLHLogRefusedForTest(ctx context.Context, idx olhIndex, head *op.ObjectState, log map[uint64][]rgw.OLHLogEntry, opTag string, expectTag []byte) (uint64, []meta.ObjKey, error) {
 	return s.applyOLHLog(ctx, idx, head, log, opTag, expectTag, nil)
 }
 
@@ -232,17 +232,17 @@ func UnfinishedOLHTail(err error) (OLHTail, bool) {
 var ErrRefusalUnsettled = errRefusalUnsettled
 
 // FinishOLHLogForTest is finishOLHLog over idx for the external specs.
-func (s *Store) FinishOLHLogForTest(ctx context.Context, idx *FakeOLHIndex, head *op.ObjectState, t OLHTail) error {
+func (s *Store) FinishOLHLogForTest(ctx context.Context, idx olhIndex, head *op.ObjectState, t OLHTail) error {
 	return s.finishOLHLog(ctx, idx, head, olhLogTail{last: t.Last, clear: t.Clear, keep: t.Keep, keepHead: t.KeepHead, heldNull: t.HeldNull, opTag: t.OpTag})
 }
 
 // ClearOLHHeadForTest is clearOLHHead over idx for the external specs.
-func (s *Store) ClearOLHHeadForTest(ctx context.Context, idx *FakeOLHIndex, head *op.ObjectState, ver uint64) error {
+func (s *Store) ClearOLHHeadForTest(ctx context.Context, idx olhIndex, head *op.ObjectState, ver uint64) error {
 	return s.clearOLHHead(ctx, idx, head, ver, false)
 }
 
 // RepairOLHForTest is repairOLH over idx for the external specs.
-func (s *Store) RepairOLHForTest(ctx context.Context, idx *FakeOLHIndex, head *op.ObjectState) error {
+func (s *Store) RepairOLHForTest(ctx context.Context, idx olhIndex, head *op.ObjectState) error {
 	_, err := s.repairOLH(ctx, idx, head, "")
 	return err
 }
