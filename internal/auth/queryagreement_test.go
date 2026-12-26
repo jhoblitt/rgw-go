@@ -266,3 +266,49 @@ var _ = Describe("SigV4's canonical query and the argument parsers", func() {
 		Expect(a.matched).To(BeNumerically(">", 1000), "readings compared")
 	})
 })
+
+// A holder of a presigned URL sends any query whose canonical query is the one
+// the URL signed, and an Authorization header. No router stands before the
+// verifier here, so the queries it refuses are shown too.
+var _ = Describe("presignedForm", func() {
+	const presigned = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AK%2F20150830%2Fus-east-1%2Fs3%2Faws4_request" +
+		"&X-Amz-Date=20150830T123600Z&X-Amz-Expires=10&X-Amz-SignedHeaders=host"
+	known := func(query string) bool {
+		rv := newRequestView(&http.Request{Method: http.MethodGet, RequestURI: "/k?" + query, Header: http.Header{}})
+		return presignedForm(rv, routeHeaders)
+	}
+
+	It("knows every spelling of a presigned URL's query that keeps its signature good", func() {
+		want := canonicalQueryV4(presigned, false)
+		seed := GinkgoRandomSeed()
+		rng := rand.New(rand.NewPCG(uint64(seed), 46)) //nolint:gosec // a generator replayed from the suite's seed
+		good := 0
+		for range 40000 {
+			tokens := strings.Split(presigned, "&")
+			// Every token takes the same change, so that no name is left as it was.
+			ends := []string{"", "%", "%4", "%zz", "+", "%00", " ", "\t"}
+			afterName, afterValue := ends[rng.IntN(len(ends))], ends[rng.IntN(len(ends))]
+			// The signature trims raw white space off a name, and not a '+'.
+			starts := []string{"", " ", "\t", "+"}
+			beforeName := starts[rng.IntN(len(starts))]
+			for i, tok := range tokens {
+				name, value, _ := strings.Cut(tok, "=")
+				if j := rng.IntN(len(name)); rng.IntN(2) == 0 {
+					name = name[:j] + fmt.Sprintf("%%%02x", name[j]) + name[j+1:]
+				}
+				tokens[i] = beforeName + name + afterName + "=" + value + afterValue
+			}
+			if rng.IntN(4) == 0 {
+				tokens = append(tokens, "")
+			}
+			rng.Shuffle(len(tokens), func(i, j int) { tokens[i], tokens[j] = tokens[j], tokens[i] })
+			query := strings.Join(tokens, "&")
+			if canonicalQueryV4(query, false) != want {
+				continue
+			}
+			good++
+			Expect(known(query)).To(BeTrue(), "%q", query)
+		}
+		Expect(good).To(BeNumerically(">", 1000), "queries the signature covers")
+	})
+})

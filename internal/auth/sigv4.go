@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"iter"
 	"maps"
 	"slices"
 	"strings"
@@ -264,6 +265,32 @@ func canonicalURIV4(rawPath string) string {
 	return "/"
 }
 
+// queryPairV4 is a token of the query as SigV4 signs it: its key as sent but
+// for the white space around it, and its decoded key and value.
+type queryPairV4 struct{ rawKey, key, value string }
+
+// signedQueryV4 is each pair of rawQuery that get_v4_canonical_qs signs, in
+// the order sent. It splits a token before it decodes its parts, where
+// parseQuery decodes first, so the two can read different names in one token.
+// What must hold for every query a signature covers is decided on these pairs
+// (presignedForm).
+func signedQueryV4(rawQuery string) iter.Seq[queryPairV4] {
+	return func(yield func(queryPairV4) bool) {
+		for tok := range strings.SplitSeq(strings.ReplaceAll(rawQuery, "+", "%20"), "&") {
+			if tok == "" {
+				continue
+			}
+			k, v := tok, ""
+			if key, val, ok := strings.Cut(tok, "="); ok {
+				k, v = trimSpace(key), trimSpace(val)
+			}
+			if !yield(queryPairV4{k, rgwtext.URLDecode(k, false), rgwtext.URLDecode(v, false)}) {
+				return
+			}
+		}
+	}
+}
+
 // canonicalQueryV4 is get_v4_canonical_qs
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth_s3.cc#L604-L660 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L610-L666 at v20.2.4).
@@ -273,23 +300,13 @@ func canonicalURIV4(rawPath string) string {
 // only. Pairs are ordered by their encoded key alone, as a std::multimap
 // orders them, so equal keys keep their order in the query.
 func canonicalQueryV4(rawQuery string, presigned bool) string {
-	if rawQuery == "" {
-		return ""
-	}
 	type pair struct{ k, v string }
 	var pairs []pair
-	for tok := range strings.SplitSeq(strings.ReplaceAll(rawQuery, "+", "%20"), "&") {
-		if tok == "" {
+	for p := range signedQueryV4(rawQuery) {
+		if presigned && asciiLower(p.rawKey) == "x-amz-signature" {
 			continue
 		}
-		k, v := tok, ""
-		if key, val, ok := strings.Cut(tok, "="); ok {
-			k, v = trimSpace(key), trimSpace(val)
-		}
-		if presigned && asciiLower(k) == "x-amz-signature" {
-			continue
-		}
-		pairs = append(pairs, pair{aws4Recode(k, true), aws4Recode(v, true)})
+		pairs = append(pairs, pair{aws4URIEncode(p.key, true), aws4URIEncode(p.value, true)})
 	}
 	slices.SortStableFunc(pairs, func(a, b pair) int { return strings.Compare(a.k, b.k) })
 	var b strings.Builder

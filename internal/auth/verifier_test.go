@@ -191,7 +191,7 @@ var _ = Describe("Verifier", func() {
 
 	// AKALICE's key is looked up in no store here, so a request the option
 	// passes over is one refused for another reason, before the lookup.
-	It("refuses a request whose signature is in its query, or whose query holds x-amz-algorithm, when presigned URLs are disabled", storeless.Spec, func(ctx SpecContext) {
+	It("refuses a request whose signature is in its query, or whose query holds a presigned URL's parameter, when presigned URLs are disabled", storeless.Spec, func(ctx SpecContext) {
 		noPresign := cfg
 		noPresign.DisablePresignedURLs = true
 		strict := auth.New(noPresign, nil, nil)
@@ -214,6 +214,7 @@ var _ = Describe("Verifier", func() {
 			malformedV4("?X-Amz-Algorithm"),
 			malformedV2("?X-Amz-Algorithm=AWS4-HMAC-SHA256"),
 			unknown("?X-Amz-Algorithm=AWS4-HMAC-SHA256"),
+			malformedV4("?X-AMZ-Algorithm=AWS4-HMAC-SHA256"), malformedV4("?X-Amz-Signature=00"),
 		} {
 			_, err := strict.Authenticate(ctx, req, anyPayload)
 			opErr, ok := errors.AsType[*op.Error](err)
@@ -223,9 +224,8 @@ var _ = Describe("Verifier", func() {
 		}
 		for _, req := range []*http.Request{
 			malformedV4(""), malformedV2(""), unknown(""),
-			// None of these is the name discoverFlavour reads.
-			malformedV4("?X-AMZ-Algorithm=AWS4-HMAC-SHA256"), malformedV4("?prefix=x-amz-algorithm"),
-			malformedV4("?X-Amz-Signature=00"), malformedV2("?AWSAccessKeyId=AKALICE&Signature=x&Expires=1"),
+			// None of these is a SigV4 presigned URL's parameter.
+			malformedV4("?prefix=x-amz-algorithm"), malformedV4("?X-Amz-Meta=1"), malformedV2("?AWSAccessKeyId=AKALICE&Signature=x&Expires=1"),
 		} {
 			_, err := strict.Authenticate(ctx, req, anyPayload)
 			Expect(err).To(HaveOccurred(), "%s %s", req.Header.Get("Authorization"), req.URL.RawQuery)

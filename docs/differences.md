@@ -3150,16 +3150,68 @@ review and verified against the tree.
   chunked Transfer-Encoding").
 - **`rgw_s3_auth_disable_signature_url` refuses presigned URLs alone.** With
   the option on, rgw-go answers 403 AccessDenied to a request whose signature,
-  SigV2 or SigV4, is in its query, and to a signed one whose query holds
-  `x-amz-algorithm`: a SigV4 presigned URL's signature is as good in an
-  Authorization header. It serves every other header-signed request, in the
-  admin API as in S3. Both floors' radosgw refuse every signed request
+  SigV2 or SigV4, is in its query, and to one with an Authorization header
+  whose query holds any parameter of a SigV4 presigned URL, which without the
+  option is 400 (the next entry). It serves every other header-signed request,
+  in the admin API as in S3. Both floors' radosgw refuse every signed request
   ([rgw_rest_s3.cc:5607-5610](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L5607-L5610),
   [rgw_rest_s3.cc:6163-6166](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L6163-L6166));
   rgw-go answers as ceph main does since
   [dd4c7a4d7f4](https://github.com/ceph/ceph/commit/dd4c7a4d7f4d81eebf57d5176bad901fc99e1b6a)
   (`docs/ceph-upstream-bugs.md`, "rgw_s3_auth_disable_signature_url denies
-  header-signed requests too").
+  header-signed requests too"), which looks for `x-amz-algorithm` alone.
+- **A request that carries a presigned URL's parameters is not authenticated
+  by its Authorization header.** rgw-go answers 400 InvalidArgument, before
+  the access key is looked up, to a request that has a non-empty Authorization
+  header, of any scheme, and whose query holds `X-Amz-Algorithm`,
+  `X-Amz-Credential`, `X-Amz-Date`, `X-Amz-Expires`, `X-Amz-SignedHeaders` or
+  `X-Amz-Signature`, in any letter case and with any value or none. It does so
+  in the admin API as in S3. A SigV4 presigned URL's signature is over the
+  same string in an Authorization header, where nothing reads `X-Amz-Expires`
+  and the request is not known for a presigned one. So one who holds the URL
+  and not the secret could use it after it expired, until 15 minutes after its
+  date, and pass a Deny on `s3:authType` `REST-QUERY-STRING`.
+  - Both floors' radosgw serve all of these requests by their header
+    ([rgw_rest_s3.cc:5109-5121](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L5109-L5121),
+    [rgw_rest_s3.cc:5639-5651](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5639-L5651)).
+    A GET of a URL dated 5 or 14 minutes ago with an `X-Amz-Expires` of 10 is
+    403 as presigned and 200 with its signature in the header, on both
+    (`docs/ceph-upstream-bugs.md`, "radosgw does not hold a presigned URL to
+    its expiry when its signature is sent in the Authorization header"). They
+    hold no Deny on `s3:authType` for any request.
+  - Amazon S3 documents that a request carries its authentication in one of
+    its methods
+    ([sig-v4-authenticating-requests](http://web.archive.org/web/20250108115346id_/https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-authenticating-requests.html)),
+    and answers a presigned URL sent with an Authorization header with the same
+    400 InvalidArgument and "Only one auth mechanism allowed", by two checks of
+    AWS's own evaluation suite
+    ([check_registry_v2_manifest_get_serves_the_pushed_manifest_byte_identically.py:18-20](https://github.com/aws/aws-emulator-evaluation-suite/blob/f50b34c641b6bf6672ece25e44e6ac269475d276/behavioral/ecr/check_registry_v2_manifest_get_serves_the_pushed_manifest_byte_identically.py#L18-L20),
+    [check_repository_pull_count_counts_the_registry_v2_pulls.py:227-232](https://github.com/aws/aws-emulator-evaluation-suite/blob/f50b34c641b6bf6672ece25e44e6ac269475d276/behavioral/cloudwatch__ecr/check_repository_pull_count_counts_the_registry_v2_pulls.py#L227-L232)).
+    Of the six parameters its message names `X-Amz-Algorithm` alone. No source
+    read shows its answer to one of the other five without that one: refusing
+    those is rgw-go's own rule.
+  - A name counts whether the signature reads it in the query or the
+    arguments do. The two part at a malformed escape: `X-Amz-Expires%=10` is
+    `X-Amz-Expires` to the signature and names nothing in the arguments. The
+    server's router answers 400 to such a query before either reads it ("A
+    query a signature and the arguments read differently"), and the verifier
+    refuses it without the router too, as it does with
+    `rgw_s3_auth_disable_signature_url` on.
+  - A header-signed request with any other `x-amz-` parameter, such as
+    `x-amz-acl` or `X-Amz-Security-Token`, is served, on both gateways.
+  - A radosgw zone that is not the metadata master forwards a presigned request
+    to the one that is with every parameter of its query and an Authorization
+    header of its own (`RGWRESTSimpleRequest::forward_request`,
+    [rgw_rest_client.cc:424-439](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_client.cc#L424-L439),
+    [rgw_rest_client.cc:431-446](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_client.cc#L431-L446)).
+    radosgw serves that by the header, and rgw-go answers it 400. No supported
+    deployment sends rgw-go one, as a second zone beside it is excluded
+    (docs/exclusions.md, "Multisite").
+  - A SigV2 URL's parameters beside an Authorization header change nothing, as
+    on radosgw, though Amazon S3's message names its `Signature` parameter too:
+    that signature is over `Expires`, which is no date, and verifies nowhere
+    else. Nor does a header's signature verify in a URL, of either version,
+    nor a form's in either.
 - **aws-chunked trailer sections are read line by line.** For every
   aws-chunked payload whose `x-amz-content-sha256` ends in `TRAILER`,
   rgw-go reads the trailer section as lines that end in CRLF, in any order,
@@ -6885,7 +6937,7 @@ does the following.
   rgw-go answers every preflight whose key resolves alike, on both
   releases. It authenticates a preflight so: it runs a suspended user's
   preflight (`internal/s3/handler.go:429`), takes no `rgwx-uid` on any
-  preflight (`internal/auth/verifier.go:132-137`), and reads
+  preflight (`internal/auth/verifier.go:138-143`), and reads
   `rgwx-bucket-instance` on no request. A suspended user's own preflight
   therefore passes where radosgw refuses it; the request it precedes is
   still refused. Only radosgw's own multisite connection sends `rgwx-`

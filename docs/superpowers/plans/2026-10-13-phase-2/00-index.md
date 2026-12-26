@@ -2788,6 +2788,62 @@ Found on 2026-12-26 by T-12's work on the tag lookup's specs, on main, and numbe
   version", that names this task then says that these requests fail. rgw-rs is told.
 - **PR:** one. **Brief:** about 25 lines.
 
+### Task S46: a presigned signature is not taken on the header route
+
+Found on 2026-12-26 by S17's review, on main, and numbered here (PP-12).
+
+- **Layer:** auth. **Cluster:** yes, both releases.
+- **Files:** `presignedForm` and `Authenticate` (`internal/auth/verifier.go`), their specs;
+  `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: authentication, on the request path. Adversarial review applies (PP-14).
+- **Why.** A SigV4 presigned URL and a header-signed request sign the same string, but for `X-Amz-Signature`. So
+  one who holds a URL and not the secret can take that parameter out and send its value in an Authorization
+  header, with the URL's credential and signed headers and its `X-Amz-Date` as `Date`, and it verifies. On that
+  route nothing reads `X-Amz-Expires`, and the request is not known for a presigned one. Run on both releases on
+  2026-12-26:
+
+  | Request, moved to the header | radosgw | rgw-go before S46 | rgw-go after S46 |
+  |---|---|---|---|
+  | an `X-Amz-Expires` of 10, dated 5 or 14 minutes ago (403 as presigned) | 200 | 200 | 400 |
+  | the same, dated 16 minutes ago | 403 RequestTimeTooSkewed | 403 RequestTimeTooSkewed | 400 |
+  | under a Deny on `s3:authType` `REST-QUERY-STRING` | 200, and as presigned | 200, and 403 as presigned | 400 |
+
+  radosgw sets no `s3:authType`, so its side is the expiry alone.
+- **Decision:** a request with an Authorization header whose query holds any of the six parameters of a SigV4
+  presigned URL is 400 InvalidArgument, with Amazon S3's message for a request that uses two mechanisms.
+  Reason: such a request carries two credentials or one moved, and to judge it as either is a guess.
+  - The test is the one `rgw_s3_auth_disable_signature_url` uses, in one place. With the option on, its 403 goes
+    first.
+  - Any of the six is enough, in any letter case: a moved signature is over the other five as the URL had them.
+  - The access key is not looked up, so the refusal tells nothing of it.
+  - The names are taken from the pairs the string to sign is built from, in one walk of the raw query
+    (`signedQueryV4`), and from the parsed arguments beside them. The two readings part: for
+    `X-Amz-Algorithm%=...` the signature reads the name whole, and the arguments lose it. A test on the arguments
+    alone, as [#982](https://github.com/jhoblitt/rgw-go/pull/982) made for `rgw_s3_auth_disable_signature_url`,
+    is blind to a moved signature whose names all end so. The router refuses such a query before the verifier
+    (`s3.AmbiguousQuery`), so no served request passed either test; the verifier now holds without it.
+- **Behaviour:**
+  1. The refusal holds for every op, the admin API's too, for every scheme of the header, and for a parameter
+     sent twice, percent-encoded or without a value.
+  2. A header-signed request with any other `x-amz-` parameter is served as before.
+  3. No other move verifies, before or after: a header's signature in a URL, a SigV2 signature either way, a
+     form's in a header or a URL. Specs hold each, beside a radosgw.
+- **Seams:** none new.
+- **Specs,** on a cluster of each release, each request sent to rgw-go and to a radosgw: the table; an upload, a
+  session token in the query, the admin API and a form beside the moved signature; each of the six names and ten
+  others beside a header; the other moves; and rewritings of a moved request's query, none served: a malformed
+  escape in each name and in all, in every value, an escaped `=`, white space, a repeated name and others,
+  with `rgw_s3_auth_disable_signature_url` off and on, and to the admin API. Without a store: random spellings
+  of the six names, and random queries that keep the canonical query.
+
+  Deliberate breaks: the refusal taken out; `X-Amz-Algorithm` alone looked for; the names compared with their
+  case; the refusal kept for a SigV4 header only; every `x-amz-` parameter refused; the names taken from the
+  arguments alone; the names taken from the signed pairs alone.
+- **s3-tests (PP-19):** one test, for the expiry and the Deny. The pin moves with it.
+- **Exclusions and registry:** a differences entry and a registry entry; the registry's entry on the condition
+  keys radosgw does not set says that `s3:authType` was run. rgw-rs is told.
+- **PR:** one. **Brief:** about 15 lines.
+
 ## The phase 2 gate
 
 Spec §9: "Every phase gate includes writing with one gateway and reading with the other on a shared zone, s3-tests parity with radosgw for the phase's ops, and a benchmark run." For phase 2 that is:

@@ -12,6 +12,7 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
 
 // CredentialStore is the part of op.UserStore the verifier reads: the key
@@ -49,14 +50,16 @@ func New(cfg Config, creds CredentialStore, accounts op.AccountStore) *Verifier 
 // without comparing its signature. payloads is the dispatched route's forms:
 // a signed payload in a form outside them is ErrNotImplemented, answered
 // before the access key is looked up, where get_auth_data_v4 throws it. A
-// SigV2 request that has authenticated is then refused if a sub-resource
-// value spells a later one (packedSubresourceV2), and a presigned one if its
-// Expires holds a line break (expiresLineBreak) or its signed meta does not
-// make one set across its headers and its query (queryMetaV2), rgw-go
-// refusals radosgw does not make; the query's part of that set is the
-// result's QueryMeta. A signed result names its Route, which says what of
-// the query the signature covers; a preflight's names the route of a
-// signature nothing compared, so nothing of a preflight is signed. Every
+// request with an Authorization header whose query holds a presigned URL's
+// parameters is ErrInvalidArgument, a refusal radosgw does not make
+// (presignedForm). A SigV2 request that has authenticated is then refused if
+// a sub-resource value spells a later one (packedSubresourceV2), and a
+// presigned one if its Expires holds a line break (expiresLineBreak) or its
+// signed meta does not make one set across its headers and its query
+// (queryMetaV2), rgw-go refusals radosgw does not make; the query's part of
+// that set is the result's QueryMeta. A signed result names its Route, which
+// says what of the query the signature covers; a preflight's names the route
+// of a signature nothing compared, so nothing of a preflight is signed. Every
 // result carries ContentLength; a Body is the payload's verifying reader,
 // which reports the payload's verdict on the Read that ends it.
 func (v *Verifier) Authenticate(ctx context.Context, req *http.Request, payloads op.PayloadForms) (*op.AuthResult, error) {
@@ -85,6 +88,9 @@ func (v *Verifier) Authenticate(ctx context.Context, req *http.Request, payloads
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth.cc#L520-L524 at v20.2.4).
 	if v.cfg.DisablePresignedURLs && presignedForm(rv, rt) {
 		return nil, op.ErrAccessDenied.WithMessage("Presigned URLs are disabled by admin")
+	}
+	if rt == routeHeaders && presignedForm(rv, rt) {
+		return nil, op.ErrInvalidArgument.WithMessage(oneAuthMechanism)
 	}
 	d, err := v.parseAuthData(rv, ver, rt, payloads)
 	if err != nil {
@@ -184,16 +190,48 @@ func (v *Verifier) Authenticate(ctx context.Context, req *http.Request, payloads
 	return res, nil
 }
 
+// oneAuthMechanism is Amazon S3's message for a request that carries a
+// presigned URL's parameters and an Authorization header
+// (https://github.com/JetBrains/teamcity-s3-artifact-storage-plugin/blob/ce2547d37ee5698b946285511fbe87463941fa46/README.md?plain=1#L66-L69).
+const oneAuthMechanism = "Only one auth mechanism allowed; only the X-Amz-Algorithm query parameter, " +
+	"Signature query string parameter or the Authorization header should be specified"
+
+// presignParams are the query parameters that make a SigV4 presigned URL.
+var presignParams = [...]string{
+	"x-amz-algorithm", "x-amz-credential", "x-amz-date", "x-amz-expires", "x-amz-signedheaders", "x-amz-signature",
+}
+
 // presignedForm reports whether the request is a presigned URL's: its
-// signature is in the query, or its query holds x-amz-algorithm, whatever the
-// value, under any spelling discoverFlavour reads as that name. The second is
-// a SigV4 URL whose signature its holder moved to an Authorization header,
-// where the string to sign is the same. SigV2's cannot move: its string to
-// sign holds Expires where a header-signed one holds a date, and no number of
-// seconds is a date (v2RequestTime).
+// signature is in the query, or its query holds one of presignParams, in any
+// letter case and whatever the value. The second is a SigV4 URL whose
+// signature its holder moved to an Authorization header. The string to sign is
+// the same there, and nothing on that route reads X-Amz-Expires or says that
+// the request was presigned, so Authenticate refuses it (docs/differences.md,
+// "A request that carries a presigned URL's parameters is not authenticated by
+// its Authorization header"). The names are those the signature covers, so a
+// moved signature that verifies has them however the query spells them, and
+// beside them those the arguments are read by. SigV2's cannot move: its string to sign holds
+// Expires where a header-signed one holds a date, and no number of seconds is
+// a date (v2RequestTime).
 func presignedForm(rv *requestView, rt route) bool {
-	_, algorithm := rv.param("x-amz-algorithm")
-	return rt == routeQuery || algorithm
+	if rt == routeQuery {
+		return true
+	}
+	for p := range signedQueryV4(rv.rawQuery) {
+		if isPresignParam(p.key) {
+			return true
+		}
+	}
+	for name := range rv.params {
+		if isPresignParam(name) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPresignParam(name string) bool {
+	return slices.ContainsFunc(presignParams[:], func(p string) bool { return rgwtext.EqualFold(p, name) })
 }
 
 // authRoute is the route a signed request of version ver authenticated on.

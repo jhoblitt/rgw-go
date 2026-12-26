@@ -105,12 +105,15 @@ var _ = Describe("rgw_s3_auth_disable_signature_url", cephtest.CheckCluster, fun
 		replayed := func(target string) *http.Request {
 			return replayedV4(ctx, v4Query.build(ctx, http.MethodGet, target, nil, accessKeyOf("alice"), secretOf("alice")))
 		}
-		Expect(ask(s3API[false], replayed("/plain/k"))).To(Equal(answer{http.StatusOK, "data"}), "the option off: the signature is as good there")
+		off := ask(s3API[false], replayed("/plain/k"))
+		Expect(off.code).To(Equal(http.StatusBadRequest), "the option off")
+		Expect(off.body).To(ContainSubstring("Only one auth mechanism allowed"), "the option off")
 		on := ask(s3API[true], replayed("/plain/k"))
 		Expect(on.code).To(Equal(http.StatusForbidden))
 		Expect(on.body).To(ContainSubstring(denied))
 
-		Expect(ask(adminAPI[false], replayed("/admin/user")).body).NotTo(ContainSubstring("AccessDenied"))
+		offAdmin := ask(adminAPI[false], replayed("/admin/user"))
+		Expect(offAdmin.code).To(Equal(http.StatusBadRequest), offAdmin.body)
 		onAdmin := ask(adminAPI[true], replayed("/admin/user"))
 		Expect(onAdmin.code).To(Equal(http.StatusForbidden), onAdmin.body)
 
@@ -131,7 +134,9 @@ var _ = Describe("rgw_s3_auth_disable_signature_url", cephtest.CheckCluster, fun
 			req := replayed("/plain/k")
 			req.URL.RawQuery = change(req.URL.RawQuery)
 			req.RequestURI = req.URL.RequestURI()
-			Expect(ask(s3API[true], req).code).To(BeNumerically(">=", 400), "%s: %s", name, req.URL.RawQuery)
+			for option, h := range s3API {
+				Expect(ask(h, req).code).To(BeNumerically(">=", 400), "%s, the option %t: %s", name, option, req.URL.RawQuery)
+			}
 		}
 	})
 

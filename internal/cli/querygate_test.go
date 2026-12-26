@@ -184,6 +184,7 @@ var _ = Describe("the router's query gate", func() {
 		Entry("a percent sign ending a value", "x=%"),
 		Entry("one hex digit ending a value", "x=%4"),
 		Entry("a bad hex digit in a value", "x=%zz"),
+		Entry("a presigned URL's names that the arguments lose", "X-Amz-Algorithm%=AWS4-HMAC-SHA256&X-Amz-Expires%=10"),
 		Entry("a percent sign ending a name", "x%=1"),
 		Entry("one hex digit ending a name", "x%4"),
 		Entry("a bad hex digit in a name", "x%4gy=1"),
