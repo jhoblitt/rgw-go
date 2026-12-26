@@ -1,0 +1,1 @@
+{"v":4,"task":"C28","kind":"conflicted","actor":"phase2-controller","reason":"both change the lifecycle worker (docs/superpowers/plans/2026-10-13-phase-2/C-lifecycle.md:1865)","parent":"deb7ac5f851675592a004a615dd5587e7bee970f","conflicts":["C29"]}
