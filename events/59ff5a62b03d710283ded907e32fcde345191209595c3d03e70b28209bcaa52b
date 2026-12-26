@@ -1,0 +1,1 @@
+{"v":4,"task":"V48","kind":"conflicted","actor":"phase2-controller","reason":"both change the completion in mp_complete.go (docs/superpowers/plans/2026-10-13-phase-2/00-index.md:2671)","parent":"fbd6d5881b7c6c01e1c6a9464129634ea432eec4","conflicts":["WP-50"]}
