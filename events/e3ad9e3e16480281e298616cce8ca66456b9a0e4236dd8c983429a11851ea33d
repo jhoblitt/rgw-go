@@ -1,0 +1,1 @@
+{"v":4,"task":"V74","kind":"conflicted","actor":"phase2-controller","reason":"both change the same replay and unlink (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:6523)","parent":"587b975c96c156464d92ce3634f5f32a054a2aca","conflicts":["V79"]}
