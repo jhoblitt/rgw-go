@@ -1,0 +1,1 @@
+{"v":4,"task":"V26","kind":"conflicted","actor":"phase2-controller","reason":"both change mp_abort.go and mp_cleanup.go (docs/superpowers/plans/2026-10-13-phase-2/WP-write-path.md:1597)","parent":"318802f1d86a9ce363d62a766ec7b67843dda4e2","conflicts":["WP-34"]}
