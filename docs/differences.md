@@ -13707,13 +13707,34 @@ does the following.
     and removes it.
 
   A request's `versionId` still reaches a RADOS name outside a version's
-  head: `UploadPart` keeps it on the upload's key, so a part's stripes are
-  named `_multipart:<versionId>_<key>.<upload id>.<n>` and `_shadow:…`
-  (`implicitLocation`, `internal/meta/manifest_iter.go`), which the head
-  write reaches without `headRef` (`headWriteRef`,
-  `internal/driver/headwrite.go`). radosgw builds the same names from the
-  same input, so the names match; nothing reads a namespaced object by key
-  and instance.
+  head: `UploadPart` and `UploadPartCopy` keep it on the upload's key, so a
+  part's stripes are named `_multipart:<versionId>_<key>.<upload id>.<n>` and
+  `_shadow:…` (`implicitLocation`, `internal/meta/manifest_iter.go`), which
+  the head write reaches without `headRef` (`headWriteRef`,
+  `internal/driver/headwrite.go`). Nothing reads a namespaced object by key
+  and instance. This is a defect, which plan task WP-63 ends; the next entry
+  gives what a client meets.
+- **A part whose UploadPart names a versionId is answered otherwise than
+  radosgw answers it, until plan task WP-63.** S3 has no such parameter on
+  UploadPart and UploadPartCopy, and neither gateway ignores it. radosgw
+  loses the part ("[radosgw loses a multipart upload whose UploadPart names a
+  versionId](ceph-upstream-bugs.md#radosgw-loses-a-multipart-upload-whose-uploadpart-names-a-versionid)").
+  Seen on v19.2.7 and v20.2.4, 2026-12-25, on buckets with versioning and
+  without:
+  - Every part with the same id: rgw-go's object reads whole, where the GET
+    of radosgw's answers 404 NoSuchKey.
+  - Different ids, or some parts without one: both complete with 200.
+    rgw-go's GET breaks off after the first part, and radosgw's answers 404.
+  - A part sent again under another id, or with one where it had none: 409
+    BucketAlreadyExists, where radosgw answers 200.
+  - After any such part, the upload completed or aborted, DeleteBucket
+    answers 409 BucketNotEmpty though every version is gone, where radosgw's
+    deletes the bucket.
+
+  By source, not run: what keeps the bucket is the part's entry in the bucket
+  index, which neither a completion nor an abort removes, and the admin bucket
+  removal with purge-objects does not check for it (`DeleteBucketPurged`,
+  `internal/driver/bucketops.go`).
 - **A DELETE of a key with versions on a bucket never versioned removes the
   null version.** A radosgw's write naming a `versionId` on a bucket whose
   versioning was never enabled gives the key an OLH head. Both gateways answer

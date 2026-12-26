@@ -280,7 +280,7 @@ its checks against the source at a named tag.
 | [A stopped account removal or rename blocks the name and email for good](#a-stopped-account-removal-or-rename-blocks-the-name-and-email-for-good) | pending | pending | ✓ |
 | [radosgw's user write can leave an account member out of the account's users index](#radosgws-user-write-can-leave-an-account-member-out-of-the-accounts-users-index) | pending | pending | ✓ |
 | [radosgw's account create and modify store an unparsable or wrapped limit, which can mean no limit](#radosgws-account-create-and-modify-store-an-unparsable-or-wrapped-limit-which-can-mean-no-limit) | pending | pending | ✓ |
-| [radosgw indexes a PutObject naming versionId=null on an unversioned bucket under the null instance](#radosgw-indexes-a-putobject-naming-versionidnull-on-an-unversioned-bucket-under-the-null-instance) | pending | pending | ✓ |
+| [radosgw indexes a PutObject naming versionId=null on an unversioned bucket under the null instance](#radosgw-indexes-a-putobject-naming-versionidnull-on-an-unversioned-bucket-under-the-null-instance) | [#83184](https://tracker.ceph.com/issues/83184) | [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901) | ✓ |
 | [Tentacle's radosgw aborts on a metadata put over an existing bucket instance](#tentacles-radosgw-aborts-on-a-metadata-put-over-an-existing-bucket-instance) | [#81993](https://tracker.ceph.com/issues/81993), [#82468](https://tracker.ceph.com/issues/82468), [#82469](https://tracker.ceph.com/issues/82469), [#82470](https://tracker.ceph.com/issues/82470) | [ceph/ceph#72994](https://github.com/ceph/ceph/pull/72994), [ceph/ceph#73349](https://github.com/ceph/ceph/pull/73349), [ceph/ceph#73509](https://github.com/ceph/ceph/pull/73509), [ceph/ceph#73549](https://github.com/ceph/ceph/pull/73549) |  |
 | [radosgw's bucket instance metadata put overwrites unguarded on Tentacle](#radosgws-bucket-instance-metadata-put-overwrites-unguarded-on-tentacle) | pending | pending | ✓ |
 | [radosgw's bucket instance metadata put drops the bucket's object lock rule](#radosgws-bucket-instance-metadata-put-drops-the-buckets-object-lock-rule) | [#71157](https://tracker.ceph.com/issues/71157), [#73067](https://tracker.ceph.com/issues/73067), [#73069](https://tracker.ceph.com/issues/73069) | [ceph/ceph#63089](https://github.com/ceph/ceph/pull/63089), [ceph/ceph#70501](https://github.com/ceph/ceph/pull/70501), [ceph/ceph#70500](https://github.com/ceph/ceph/pull/70500) |  |
@@ -683,6 +683,7 @@ its checks against the source at a named tag.
 | [radosgw lets a suspended user upload through a browser form](#radosgw-lets-a-suspended-user-upload-through-a-browser-form) | [#83784](https://tracker.ceph.com/issues/83784) | [ceph/ceph#74591](https://github.com/ceph/ceph/pull/74591) | ✓ |
 | [radosgw judges a POST object without the bucket's tags](#radosgw-judges-a-post-object-without-the-buckets-tags) | [#82944](https://tracker.ceph.com/issues/82944), [#84123](https://tracker.ceph.com/issues/84123) and [#83411](https://tracker.ceph.com/issues/83411) are related | none | ✓ |
 | [radosgw judges a multipart upload by the tags of the version its versionId names](#radosgw-judges-a-multipart-upload-by-the-tags-of-the-version-its-versionid-names) | none | [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901) (partial) | ✓ |
+| [radosgw loses a multipart upload whose UploadPart names a versionId](#radosgw-loses-a-multipart-upload-whose-uploadpart-names-a-versionid) | [#83184](https://tracker.ceph.com/issues/83184) is related | [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901) | ✓ |
 | [radosgw matches a bucket policy's patterns however long that takes](#radosgw-matches-a-bucket-policys-patterns-however-long-that-takes) | none | none | ✓ |
 | [radosgw reads the body of a request as the next request unless its Transfer-Encoding holds chunked once, and last](#radosgw-reads-the-body-of-a-request-as-the-next-request-unless-its-transfer-encoding-holds-chunked-once-and-last) | none | [boostorg/beast#3098](https://github.com/boostorg/beast/pull/3098), [boostorg/beast#3100](https://github.com/boostorg/beast/pull/3100) |  |
 | [radosgw's cancelled link removes an OLH head the index still names, and every later PUT of the key is 404](#radosgws-cancelled-link-removes-an-olh-head-the-index-still-names-and-every-later-put-of-the-key-is-404) | none | none | ✓ |
@@ -15250,7 +15251,12 @@ Every new entry adds its row to this table, in document order.
   OLH, so the bucket matched neither radosgw's result nor an unversioned
   write's. One naming another version wrote that instance without
   radosgw's versioned op (F12's task review, 2026-10-14).
-- **Upstream:** pending: sent for reproduction and disclosure.
+- **Upstream:** sent for reproduction and disclosure. That such a bucket's
+  writes keep their `versionId` is
+  [#83184](https://tracker.ceph.com/issues/83184), and its fix,
+  [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901), merged to main on
+  2026-12-24 (c163de7e6c1) and in no release, clears it from the three
+  requests. It mends no key written before.
 - **Found:** phase 1 follow-up X13, 2026-10-08, reading what radosgw does
   with `versionId=null` on a bucket never versioned; confirmed in its
   review. The completion's path: F12's task review, 2026-10-14; the OLH
@@ -44904,6 +44910,100 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#75865](https://github.com/ceph/ceph/pull/75865) for Umbrella, are
   open.
 - **Found:** the review of phase 2 task S39, 2026-12-25.
+
+## radosgw loses a multipart upload whose UploadPart names a versionId
+
+- **Kind:** defect, possibly security-relevant (storage that no quota counts).
+  Reproduced on v19.2.7, v20.2.4 and v20.2.6. An UploadPart or UploadPartCopy
+  with a `versionId` in its query is answered 200, and so is the completion of
+  its upload, and the object cannot be read. Fixed at main c163de7e6c1
+  (2026-12-24), in no release.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - The S3 handler keys every request's object with the query's `versionId`
+    ([rgw_rest_s3.cc:4976-4985](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L4976-L4985),
+    [rgw_rest_s3.cc:5506-5515](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5506-L5515)),
+    and the part's writer takes that object as its target
+    ([rgw_op.cc:4265](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4265),
+    [rgw_op.cc:4478](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4478)).
+  - The target's instance then reaches the part's manifest, too late for the
+    part's first RADOS object. `prepare_head` hands the target to
+    `create_begin`
+    ([rgw_putobj_processor.cc:457-460](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_putobj_processor.cc#L457-L460),
+    [rgw_putobj_processor.cc:491-494](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_putobj_processor.cc#L491-L494)),
+    which takes the name of the first object from the manifest and only then
+    sets the manifest's tail instance to the target's
+    ([rgw_obj_manifest.cc:266-269](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.cc#L266-L269),
+    [rgw_obj_manifest.cc:266-269](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.cc#L266-L269)).
+    Every later name, a reader's of the first object included, carries that
+    instance
+    ([rgw_obj_manifest.cc:253-255](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_manifest.cc#L253-L255),
+    [rgw_obj_manifest.cc:253-255](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_obj_manifest.cc#L253-L255)).
+    So the first object is written as `_multipart_<key>.<upload id>.<n>` and
+    looked for as `_multipart:<versionId>_<key>.<upload id>.<n>`. An id of
+    `null` is left out of the name
+    ([rgw_obj_types.h:234-254](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_types.h#L234-L254),
+    [rgw_obj_types.h:234-254](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_obj_types.h#L234-L254)).
+  - The completion joins the parts' manifests without looking for their objects
+    ([rgw_sal_rados.cc:3526](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3526),
+    [rgw_sal_rados.cc:4370](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4370)),
+    and the garbage collector is given the manifest's names
+    ([rgw_rados.cc:5485-5497](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5485-L5497),
+    [rgw_rados.cc:6132-6144](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6132-L6144)).
+  - Run on v19.2.7 and v20.2.4, 2026-12-25, on buckets with versioning enabled,
+    suspended and never set, with an id of no version: one part by UploadPart,
+    and one by UploadPartCopy. Every request answered 200, the version was
+    listed, and the GET answered 404 NoSuchKey. The same without the id read
+    whole. With two parts of 5 MiB, on buckets with versioning and without, the
+    GET answered 404 where the first part, the last or both named an id, equal
+    or not.
+  - Run on v20.2.6, on a bucket with versioning and one without, with a part of
+    1 MiB: HEAD answered 200 with the full length, and the listing showed the
+    key at that size. The part's object had the name a plain part gets, and
+    `radosgw-admin object stat` showed the query's value as the manifest's
+    `tail_instance`. Once the object was removed and the garbage collector had
+    run, the part's object was still in the data pool and the bucket's stats no
+    longer counted it. A part of an upload that was aborted stayed too, and
+    both outlived the removal of the bucket with `--purge-objects`.
+- **Trigger:** a `versionId` in the query of an UploadPart or UploadPartCopy. S3
+  defines none there and the AWS SDKs offer none, so few clients send it. A part
+  that replaces an earlier one of the same upload is spared, as its first object
+  is named again under a new prefix, once the manifest has the instance
+  ([rgw_putobj_processor.cc:420-433](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_putobj_processor.cc#L420-L433),
+  [rgw_putobj_processor.cc:454-467](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_putobj_processor.cc#L454-L467)):
+  a part sent without an id and then with one read whole on both releases.
+- **Impact:** acknowledged data that no S3 request reads. Whoever may write to a
+  bucket can also store data that is freed by nothing radosgw runs and, once the
+  object or upload is gone, counted for no bucket and no user, so past any
+  quota. That is derived from the run above; no quota was filled this way.
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6 by running it; v21.2.2, and main
+  before c163de7e6c1, by source.
+- **rgw-go:** does not lose the data the same way, and has a defect of its own.
+  It puts the instance on all of a part's names, so parts with one id read whole.
+  Parts with different ids do not, a part cannot be sent again under another, and
+  the bucket cannot be deleted afterwards (`docs/differences.md`, "A part whose
+  UploadPart names a versionId is answered otherwise than radosgw answers it,
+  until plan task WP-63"). Plan task WP-63 has it ignore the id, as Ceph's fix
+  does. A part or object that a radosgw stored this way is lost to rgw-go too,
+  which reads and frees by the same manifest.
+- **Upstream:** no report of it was found on 2026-12-25, in the tracker's full
+  text for `versionId UploadPart`, `upload part versionId`, `tail_instance`,
+  `set_tail_instance`, `create_begin tail_instance` and `multipart versionId
+  NoSuchKey`, or among ceph/ceph's pull requests for the first, third and
+  fourth, `part versionId` and `clear_instance PutObj`. The tracker search finds
+  [#83184](https://tracker.ceph.com/issues/83184), a write that overwrites the
+  version it names. Its fix,
+  [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901), merged to main on
+  2026-12-24, ends this one as well, by source: `RGWPutObj::init_processing`
+  clears the instance for every request the op serves, UploadPart and
+  UploadPartCopy among them
+  ([rgw_op.cc:4530-4533](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L4530-L4533)).
+  Its release note names PutObject, CopyObject and CompleteMultipartUpload
+  alone. The fix was not run here, and frees nothing stored before it. Its
+  backports, [ceph/ceph#75864](https://github.com/ceph/ceph/pull/75864) for
+  Tentacle and [ceph/ceph#75865](https://github.com/ceph/ceph/pull/75865) for
+  Umbrella, are open.
+- **Found:** phase 2 task S39, 2026-12-25, trying the four multipart requests
+  with a `versionId`.
 
 ## radosgw matches a bucket policy's patterns however long that takes
 
