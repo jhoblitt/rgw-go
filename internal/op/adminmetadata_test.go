@@ -24,6 +24,10 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
+// listTimeout bounds a listing spec, so a listing that never ends fails
+// it rather than the suite.
+const listTimeout = 10 * time.Second
+
 // metadataPages is a store that keeps what each of its listings was asked for
 // and calls after once the listing is answered.
 type metadataPages struct {
@@ -35,11 +39,12 @@ type metadataPages struct {
 type metadataPage struct {
 	section, marker, next string
 	maxEntries            int
+	more                  bool
 }
 
 func (p *metadataPages) List(ctx context.Context, section, marker string, maxEntries int) (keys []string, next string, more bool, err error) {
 	keys, next, more, err = p.MetadataStore.List(ctx, section, marker, maxEntries)
-	p.pages = append(p.pages, metadataPage{section, marker, next, maxEntries})
+	p.pages = append(p.pages, metadataPage{section, marker, next, maxEntries, more})
 	if p.after != nil {
 		p.after()
 	}
@@ -190,6 +195,42 @@ var _ = Describe("admin metadata ops", cephtest.CheckCluster, func() {
 			Expect(next.Truncated).To(BeFalse())
 			Expect(next.NextMarker).To(BeEmpty())
 		}, SpecTimeout(listTimeout))
+		DescribeTable("asks once for max-entries, then for none to tell whether a key follows",
+			func(sctx SpecContext, maxEntries, listed int, truncated bool) {
+				// Objects that are no user, so that the pool goes on past the last user.
+				pool, ns, _ := store.User(meta.UserID{ID: "u"})
+				names := make([]string, 30)
+				for i := range names {
+					names[i] = fmt.Sprintf("x%02d.buckets", i)
+				}
+				atOnce(names, func(name string) { store.Site.Put(pool, ns, name, nil) })
+				pages := &metadataPages{MetadataStore: store}
+				env.Metadata = pages
+				o := &op.ListMetadata{Section: "user", Extended: true, MaxEntries: uint64(maxEntries)} //nolint:gosec // an entry's
+				Expect(runIn(sctx, o)).To(Succeed())
+				Expect(o.Keys).To(HaveLen(listed))
+				Expect(o.Count).To(Equal(uint64(listed))) //nolint:gosec // an entry's
+				Expect(o.Truncated).To(Equal(truncated))
+				if truncated {
+					Expect(o.NextMarker).To(Equal(pages.pages[0].next))
+				} else {
+					Expect(o.NextMarker).To(BeEmpty())
+				}
+				asked := []int{}
+				for _, p := range pages.pages {
+					asked = append(asked, p.maxEntries)
+				}
+				if pages.pages[0].more && maxEntries > 0 {
+					Expect(asked).To(Equal([]int{maxEntries, 0}))
+				} else {
+					Expect(asked).To(Equal([]int{maxEntries}))
+				}
+			},
+			Entry("fewer than there are", 2, 2, true, SpecTimeout(listTimeout)),
+			Entry("exactly as many as there are", 3, 3, false, SpecTimeout(listTimeout)),
+			Entry("more than there are", 4, 3, false, SpecTimeout(listTimeout)),
+			Entry("none", 0, 0, true, SpecTimeout(listTimeout)),
+		)
 		DescribeTable("lists from the beginning for a marker from_base64 does not decode",
 			func(marker string) {
 				o := &op.ListMetadata{Section: "user", Marker: marker}

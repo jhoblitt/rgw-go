@@ -3,20 +3,14 @@ package op_test
 import (
 	"context"
 	"errors"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
-
-// listTimeout bounds a listing spec, so a listing that never ends fails
-// it rather than the suite.
-const listTimeout = 10 * time.Second
 
 var _ = Describe("admin metadata ops", func() {
 	var (
@@ -27,18 +21,15 @@ var _ = Describe("admin metadata ops", func() {
 		ctx = context.Background()
 		env = &op.Env{Metrics: op.NopMetrics{}}
 	})
-	runWith := func(c context.Context, o op.Op, caps meta.Caps) error {
+	runAs := func(o op.Op, caps meta.Caps) error {
 		u := meta.NewUserInfo()
 		u.UserID = meta.UserID{ID: "admin"}
 		u.Caps = caps
-		return op.Run(c, o, &op.Request{Env: env, Identity: op.Identity{
+		return op.Run(ctx, o, &op.Request{Env: env, Identity: op.Identity{
 			User: &u, Owner: meta.UserOwner(u.UserID), OpMask: op.OpTypeAll, Caps: caps,
 		}})
 	}
-	runAs := func(o op.Op, caps meta.Caps) error { return runWith(ctx, o, caps) }
 	run := func(o op.Op) error { return runAs(o, meta.Caps{"metadata": meta.CapAll}) }
-	// runIn is run under c, a listing spec's context.
-	runIn := func(c context.Context, o op.Op) error { return runWith(c, o, meta.Caps{"metadata": meta.CapAll}) }
 	put := func(section, key string, sync op.SyncType, body []byte) (*op.PutMetadata, error) {
 		o := &op.PutMetadata{Section: section, Key: key, Sync: sync, Body: body}
 		return o, run(o)
@@ -59,27 +50,6 @@ var _ = Describe("admin metadata ops", func() {
 			Entry("compared exactly", "Always", op.SyncAlways, false),
 			Entry("empty", "", op.SyncAlways, false),
 		)
-	})
-
-	Describe("ListMetadata", func() {
-		It("asks for what max-entries leaves, a last time for none, and reports the truncation", storeless.Spec, func(sctx SpecContext) {
-			fake := new(opfakes.FakeMetadataStore)
-			fake.ListReturnsOnCall(0, []string{"a", "b"}, "b", true, nil)
-			fake.ListReturnsOnCall(1, []string{"c"}, "c", true, nil)
-			fake.ListReturnsOnCall(2, nil, "c", true, nil)
-			env.Metadata = fake
-			o := &op.ListMetadata{Section: "user", Extended: true, MaxEntries: 3}
-			Expect(runIn(sctx, o)).To(Succeed())
-			Expect(o.Keys).To(Equal([]string{"a", "b", "c"}))
-			Expect(o.Truncated).To(BeTrue())
-			Expect(o.Count).To(Equal(uint64(3)))
-			Expect(o.NextMarker).To(Equal("c"))
-			Expect(fake.ListCallCount()).To(Equal(3))
-			for i, want := range []int{3, 1, 0} {
-				_, _, _, maxEntries := fake.ListArgsForCall(i)
-				Expect(maxEntries).To(Equal(want), "call %d", i)
-			}
-		}, SpecTimeout(listTimeout))
 	})
 
 	Describe("PutMetadata", func() {
