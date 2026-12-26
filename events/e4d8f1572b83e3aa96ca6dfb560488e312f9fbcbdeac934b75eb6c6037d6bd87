@@ -1,0 +1,1 @@
+{"v":2,"task":"V78","kind":"depended","actor":"phase2-controller","reason":"the plan orders it so; the board lacked the edge","dependencies":["T-12"],"parent":"df43afd95e52e5ee8faeb353d4e2182eb52ee355"}
