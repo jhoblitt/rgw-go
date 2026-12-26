@@ -110,3 +110,5 @@ before writing Go here.
   in a Go comment the raw URL. rgw-go's own code is cited as a plain `path:line`. `make citecheck`
   checks them, and no other notation is used. Until unit CL's sweep (CL4) reaches a package, its
   Go comments keep their plain form, unchecked.
+- Dependencies, conflicts and priorities live on the pitmaster board only; plan files do not state
+  them. Take the next task from `pitmaster next`.

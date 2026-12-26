@@ -136,10 +136,10 @@ the controller's ruling that splits C10 (C-D16).
 | `internal/driver/store.go` (`Env`) | C5 | one binding line |
 | `internal/driver/bucket.go`, `internal/driver/metadata_instance.go` | C7, V8b | C7's additions are line-local calls |
 | `internal/driver/lc_bucket.go`, `lc_actions.go` (the claim predicate) | C10a, C10b, C11 | C10a creates them; C10b and C11 each widen the predicate in their own PR |
-| `internal/op/object.go` (`DeleteParams`), `internal/driver/delete.go`, `internal/memstore/object.go` | V6, V8a; C10a | C10a adds one line-local field and its use in the unversioned path; V8a changes the signature around it. Whichever lands first, the later rebases (index Order, hot-file rule) |
+| `internal/op/object.go` (`DeleteParams`), `internal/driver/delete.go`, `internal/memstore/object.go` | V6, V8a; C10a | C10a adds one line-local field and its use in the unversioned path; V8a changes the signature around it. Whichever lands first, the later rebases (index, "Where relationships live") |
 | `internal/s3/getobject.go`, `putobject.go`, `multipart.go` | V, WP-7, WP-13, L5b, C8 | each task adds its headers in its own helper, one call line per site; whichever lands first, the later rebases |
 | `internal/driver/run.go` or the worker setup | C9 | one `AddWorker` call |
-| the s3-tests selection, `hack/s3tests/deselect-phase2.txt`, `hack/admin/deselect-phase2.txt`, the ledgers | WP-22, every area's recording task | each area edits only its own lines; the controller lands recordings one at a time |
+| the s3-tests selection, `hack/s3tests/deselect-phase2.txt`, `hack/admin/deselect-phase2.txt`, the ledgers | WP-22, every area's recording task | each area edits only its own lines |
 | `docs/differences.md`, `docs/ceph-upstream-bugs.md` | every task | each PR edits only its own entries |
 
 ## Tasks
@@ -225,8 +225,7 @@ the controller's ruling that splits C10 (C-D16).
   "radosgw stores an empty lifecycle configuration for a body whose root is not
   LifecycleConfiguration", "radosgw's lifecycle grammar reads its numbers as text" and
   "radosgw's lifecycle Date wraps past 2554 and expires at once".
-- **Depends on:** nothing. **PR split:** (a) the encodings; (b) the XML and validation.
-  **Brief:** about 230 lines.
+- **PR split:** (a) the encodings; (b) the XML and validation. **Brief:** about 230 lines.
 
 ### Task C2: lifecycle evaluation
 
@@ -333,7 +332,7 @@ the controller's ruling that splits C10 (C-D16).
 - **Exclusions and registry:** the exclusions for C-D2, C-D3, C-D6 and C-D7, and the registry
   entries for defects LL-1 (prior art upstream, nothing to file), LL-2, LL-3 and LL-6
   (fixed in v19.2.7, so its exclusion is Tentacle's only), each unreproduced; reproductions in C13 (c).
-- **Depends on:** C1, L1 (c). **PR:** one. **Brief:** about 230 lines.
+- **PR:** one. **Brief:** about 230 lines.
 
 ### Task C3: the cls_rgw lc client
 
@@ -365,7 +364,7 @@ the controller's ruling that splits C10 (C-D16).
   get_next_entry, list_entries, put_head and get_head structs; a legacy list reply decoded;
   every call's bytes against a recording `Execer`.
 - **Exclusions and registry:** none.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 150 lines.
+- **PR:** one. **Brief:** about 150 lines.
 
 ### Task C4: the fakerados lc methods
 
@@ -404,7 +403,7 @@ the controller's ruling that splits C10 (C-D16).
   "cls_rgw's lc_get_entry and lc_get_next_entry refuse an lc entry stored in its old pair
   form, which stalls the shard"); a maximum of 0.
 - **Exclusions and registry:** none.
-- **Depends on:** S1, C3. **PR:** one. **Brief:** about 120 lines.
+- **PR:** one. **Brief:** about 120 lines.
 
 ### Task C5: the lc shard store and the options
 
@@ -444,7 +443,7 @@ the controller's ruling that splits C10 (C-D16).
     the error after the 500th;
   - every option at its default, set, and set to garbage; the work-time forms.
 - **Exclusions and registry:** none.
-- **Depends on:** C3, C4, S2. **PR:** one. **Brief:** about 180 lines.
+- **PR:** one. **Brief:** about 180 lines.
 
 ### Task C6: the lifecycle configuration ops
 
@@ -520,8 +519,7 @@ the controller's ruling that splits C10 (C-D16).
   exclusion for an attr holding no rules, 404 where radosgw answers 200, and the rgw-go line
   of the registry's "radosgw stores an empty lifecycle configuration for a body whose root is
   not LifecycleConfiguration" updated to it.
-- **Depends on:** C1, C5, S2. **PR split:** (a) PUT and DELETE; (b) GET and the move.
-  **Brief:** about 200 lines.
+- **PR split:** (a) PUT and DELETE; (b) GET and the move. **Brief:** about 200 lines.
 
 ### Task C7: the lc entry's side effects
 
@@ -547,7 +545,7 @@ the controller's ruling that splits C10 (C-D16).
   of the exclusion untouched.
 - **Exclusions and registry:** retires the lifecycle half of "The instance's lifecycle
   configuration and topic mappings ... are not kept by rgw-go yet".
-- **Depends on:** C5. **PR:** one. **Brief:** about 100 lines.
+- **PR:** one. **Brief:** about 100 lines.
 
 ### Task C8: the lifecycle response headers
 
@@ -579,8 +577,7 @@ the controller's ruling that splits C10 (C-D16).
   ([rgw_lc.cc:2854-2857](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L2854-L2857),
   [rgw_lc.cc:2918-2921](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L2918-L2921); `docs/ceph-upstream-bugs.md`,
   "radosgw's lifecycle Date wraps past 2554 and expires at once").
-- **Depends on:** C2, C6 and L5b; L5b and writepath's header tasks are the hot files it goes
-  after. **PR:** one. **Brief:** about 140 lines.
+- **PR:** one. **Brief:** about 140 lines.
 
 ### Task C9: the worker, the shard protocol
 
@@ -687,7 +684,7 @@ the controller's ruling that splits C10 (C-D16).
   rewrite's exclusion in `docs/differences.md`, and the registry entry's rgw-go line updated to
   it. The reproduced-alike behaviours stay without entries: an entry left processing for two
   days after a failed re-lock, and the local day boundary.
-- **Depends on:** C5. **PR:** one. **Brief:** about 250 lines.
+- **PR:** one. **Brief:** about 250 lines.
 
 ### Task C10a: the worker on unversioned buckets, and the multipart abort
 
@@ -786,8 +783,8 @@ the controller's ruling that splits C10 (C-D16).
     wrapped instant (`docs/ceph-upstream-bugs.md`, "radosgw's lifecycle Date wraps past 2554
     and expires at once").
   The unversioned path's window needs none: the version assert closes it.
-- **Depends on:** C9, C2, L1 (c). **PR split:** (a) the bucket pass, the predicate and current
-  expiration; (b) the multipart abort. **Brief:** about 210 lines.
+- **PR split:** (a) the bucket pass, the predicate and current expiration; (b) the multipart abort.
+  **Brief:** about 210 lines.
 
 ### Task C10b: the worker on versioned buckets
 
@@ -846,8 +843,8 @@ the controller's ruling that splits C10 (C-D16).
 - **Exclusions and registry:** C-D13's exclusion for the versioned path; the registry entries
   for defects LL-11 and LL-12, data corruption, unreproduced, with prior art searched before
   any filing (reproductions in C13 (c)); C-D16's interim exclusion rewritten.
-- **Depends on:** C10a, V6, V8a, V8c, V9. **PR split:** (a) current and delete-marker expiration on
-  versioned and suspended buckets; (b) noncurrent expiration. **Brief:** about 200 lines.
+- **PR split:** (a) current and delete-marker expiration on versioned and suspended buckets; (b)
+  noncurrent expiration. **Brief:** about 200 lines.
 
 ### Task C11: in-cluster transition
 
@@ -906,9 +903,7 @@ the controller's ruling that splits C10 (C-D16).
   acts at the wrapped instant (`docs/ceph-upstream-bugs.md`, "radosgw's lifecycle Date wraps
   past 2554 and expires at once"). Cloud transition stays under "Cloud transition and
   restore".
-- **Depends on:** C10a, C10b, V5b, V7a, V9, WP-11 and L5a; C10b is what the versioned
-  transitions need. **PR:** one.
-  **Brief:** about 190 lines.
+- The versioned transitions build on C10b. **PR:** one. **Brief:** about 190 lines.
 
 ### Task C12: the lifecycle and object-lock parity set
 
@@ -942,10 +937,9 @@ the controller's ruling that splits C10 (C-D16).
 - **Specs:** the ledger checks pass on both releases; the per-PR run's set and time unchanged
   but for the configuration and header tests.
 - **Exclusions and registry:** none new; each known difference cites its exclusion.
-- **Depends on:** WP-22, T-2, V15a for the 12 lifecycle tests
-  and the lock test that also carry `versioning`. **PR split:** (a) object lock, after L2 to
-  L5b; (b) the lifecycle configuration and header tests, after C6 and C8; (c) the worker
-  tests, after C10a, C10b and C11. **Brief:** about 120 lines.
+- The 12 lifecycle tests and the lock test that also carry `versioning` run once V15a has lifted
+  that marker. **PR split:** (a) object lock; (b) the lifecycle configuration and header tests; (c)
+  the worker tests. **Brief:** about 120 lines.
 
 ### Task C13: the cross-gateway and mixed-worker gates
 
@@ -1002,10 +996,9 @@ the controller's ruling that splits C10 (C-D16).
   `objectlock`.
 - **Exclusions and registry:** the reproduction status of LL-1 to LL-12; a security entry that
   reproduces goes to the private channel (code-conventions `bug-reports.md`).
-- **Depends on:** L2, L3, L4, L5a, L5b, C6, C7, C10a, C10b, C11 and T-2.
-  **PR split:** (a) the lock cases 2 to 4; (b) the configuration and side-effect cases 1 and
-  8; (c) the worker cases 5 to 7 and 9, of which 5 and 7 run in `make admin-gate` and 6 and 9 in
-  `make lc-gate`, which CI runs for a change to lifecycle code. **Brief:** about 200 lines.
+- **PR split:** (a) the lock cases 2 to 4; (b) the configuration and side-effect cases 1 and 8; (c)
+  the worker cases 5 to 7 and 9, of which 5 and 7 run in `make admin-gate` and 6 and 9 in `make
+  lc-gate`, which CI runs for a change to lifecycle code. **Brief:** about 200 lines.
 
 ### Task C14: x-amz-expiration's rule-id URL-encoded
 
@@ -1034,7 +1027,7 @@ added the forged `expiry-date` spec and `x-amz-abort-rule-id`.
   `x", expiry-date="Fri, 01 Jan 2100 00:00:00 GMT`, whose `x-amz-expiration` holds one
   `expiry-date`, the rule's own.
 - **Exclusions and registry:** a `docs/differences.md` entry.
-- **Depends on:** C8. **PR:** one. **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task C15: the lifecycle headers on CopyObject, CompleteMultipartUpload and ListParts
 
@@ -1054,7 +1047,7 @@ Found by C8's task review, and numbered here before C8 merged (PP-12).
 - **Specs:** per release, each response with a matching rule, without one, and for a named
   version where C8 sends none.
 - **Exclusions and registry:** `docs/differences.md` entries.
-- **Depends on:** C8. **PR:** one. **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task C16: the worker knows a version by what a write changes, not by its mtime
 
@@ -1152,15 +1145,13 @@ both releases, and numbered here (PP-12).
   was listed" and "A lifecycle transition lands only on the version it read" say what "as
   listed" means on a bucket ever versioned, and that rgw-go transitions a version radosgw never
   does. The rgw-go line of the registry entry for radosgw's transition.
-- **Depends on:** C10b and C11, which are on main. **Merge order:** it shares
-  `internal/driver/lc_actions.go` with V27 and V28, which change `removeVersion` too, so the
-  three merge one after the other, never in parallel. **PR:** one. **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task C17: lifecycle removes a noncurrent version only while it is still noncurrent
 
 Found by the review of C13's uncached recheck on 2026-12-21 (I1), reproduced on the emulator, and
-numbered before that recheck merged (PP-12). It is on main since C10b, and it goes ahead of every
-other lifecycle task: it loses acknowledged data with no fault and no stall.
+numbered before that recheck merged (PP-12). It is on main since C10b, and it loses acknowledged
+data with no fault and no stall.
 
 - **Layer:** driver. **Cluster:** one driver integration spec, on both releases.
 - **Files:** `internal/driver/lc_actions.go` (`removeVersion`), `internal/driver/lc_transition.go`,
@@ -1253,9 +1244,7 @@ other lifecycle task: it loses acknowledged data with no fault and no stall.
 - **Exclusions and registry:** `docs/differences.md`: the known gap in "Lifecycle removes an object
   only as it was listed" is replaced by what this task does, its cost, and any window left; the
   rgw-go line of the registry entry.
-- **Depends on:** C10b, on main, and C13's uncached recheck, merged, whose record read it follows.
-  **Merge order:** it shares `internal/driver/lc_actions.go` with C16, V27 and V28, and goes before
-  any of them still open. **PR:** one. **Brief:** about 45 lines.
+- It follows the record read of C13's uncached recheck. **PR:** one. **Brief:** about 45 lines.
 
 ### Task C18: a key whose OLH entry a failed clear took is repaired
 
@@ -1355,11 +1344,11 @@ merged (PP-12). C17 tried a repair, which did not work on this state, and took i
 - **s3-tests (PP-19):** none: no client can cause the state.
 - **Exclusions and registry:** the line of `docs/differences.md`, "Lifecycle removes an object only
   as it was listed", that says such versions stay; the registry entry's impact and rgw-go lines.
-- **Depends on:** C17, merged. **PR:** one. **Brief:** about 45 lines.
+- **PR:** one. **Brief:** about 45 lines.
 
 ### Task C19: a null version deleted during its transition's replay leaves no empty object
 
-**Part of V52** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not beside.
+**Part of V52** (the owner, 2026-12-25), whose section binds the group.
 
 Found by the fourth review of C17 on 2026-12-22 (M7), reproduced on the emulator on both releases,
 and numbered before C17 merged (PP-12). C17 did not cause it: main's code does the same.
@@ -1412,8 +1401,7 @@ and numbered before C17 merged (PP-12). C17 did not cause it: main's code does t
 - **Exclusions and registry:** as the second point above settles.
 - **V52 may end it:** its read follows again an OLH head that names a null version without data. Run this schedule with
   V52 in before anything is changed here.
-- **Depends on:** C17, merged, whose `linkTransition` it follows; V52, for that reason. **Merge order:** apart from C18,
-  which may change the same replay. **PR:** one. **Brief:** about 40 lines.
+- It follows C17's `linkTransition`. **PR:** one. **Brief:** about 40 lines.
 
 ### Task C20: a write to a key whose OLH entry is gone reads as written
 
@@ -1455,7 +1443,7 @@ code, and numbered before C18 merged (PP-12).
   ops a whole key's PUT sends, unchanged.
 - **s3-tests (PP-19):** none: no client can cause the state.
 - **Exclusions and registry:** the differences entry of C18 and the rgw-go line of the registry entry.
-- **Depends on:** C18. **PR:** one. **Brief:** about 35 lines.
+- **PR:** one. **Brief:** about 35 lines.
 
 ### Task C21: a list entry with no version behind it is removed
 
@@ -1546,11 +1534,11 @@ Found by C18's second review on 2026-12-22 (F1), on the emulator, and numbered b
   line of the registry entry.
 - **Who else needs the removal:** V58, where a link is refused for the dead entry of the current version; V62, on a bucket
   never versioned; V59, for the null version's. Give it one function that each can call.
-- **Depends on:** C18, C20, V42 and V45, merged. Not beside C28, V56, V57, V59, V62, V75 or WP-49. **PR:** one. **Brief:** about 35 lines.
+- **PR:** one. **Brief:** about 35 lines.
 
 ### Task C22: a DELETE that leaves its version stored does not answer 204
 
-**Part of V55** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not beside.
+**Part of V55** (the owner, 2026-12-25), whose section binds the group.
 
 Found by C18's reviews on 2026-12-22 (P4, R5), on the emulator, and numbered before C18 merged
 (PP-12).
@@ -1586,8 +1574,7 @@ Found by C18's reviews on 2026-12-22 (P4, R5), on the emulator, and numbered bef
   radosgw's DELETE after a listing's repair; an absent null version still 204; an ordinary lost race still 204.
 - **s3-tests (PP-19):** none: the state needs steps held apart.
 - **Exclusions and registry:** `docs/differences.md`, as radosgw answers 204 to both.
-- **Depends on:** V55. C18, V42 and V43 are merged. V71 goes before, and changes the same ops. **PR:** one.
-  **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task C23: lifecycle acts on a version linked before its index completion that C16 skips
 
@@ -1641,12 +1628,11 @@ merged (PP-12).
   - every spec of "keeps a write the listing did not show" passes unchanged.
 - **s3-tests (PP-19):** none: the state needs a reshard that refuses a gateway's completion, which
   no client can time.
-- **Depends on:** C16, V43, which lists null versions again, and V44, all merged. Not beside C28 or V28. **PR:** one. **Brief:** about 40
-  lines.
+- V43 lists null versions again. **PR:** one. **Brief:** about 40 lines.
 
 ### Task C24: a lock that times out and lands is released by the lifecycle put and the gc pass
 
-**Part of C29** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not beside.
+**Part of C29** (the owner, 2026-12-25), whose section binds the group.
 
 Found by the review of the lifecycle worker's own shard lock fix on 2026-12-22, and numbered
 before that fix merged (PP-12).
@@ -1674,9 +1660,8 @@ before that fix merged (PP-12).
 
 ### Task C25: a write after a radosgw's first write to a key whose OLH entry was lost reads as written
 
-Found by C20's build and its review on 2026-12-23, on the emulator and on main's code, and
-numbered before C20 merged (PP-12). It loses the read of an acknowledged write, so it goes before
-C26 and other new work.
+Found by C20's build and its review on 2026-12-23, on the emulator and on main's code, and numbered
+before C20 merged (PP-12). It loses the read of an acknowledged write.
 
 - **Layer:** driver. **Cluster:** one driver integration spec, on both releases.
 - **Files:** `internal/driver/olh.go` (`setOLH`), `internal/driver/olh_heal.go` (`aboveLost`) and
@@ -1709,7 +1694,7 @@ C26 and other new work.
 - **s3-tests (PP-19):** none: no client can cause the state.
 - **Exclusions and registry:** the differences entry of C20 and the rgw-go line of the registry
   entry.
-- **Depends on:** C20. **PR:** one. **Brief:** about 35 lines.
+- **PR:** one. **Brief:** about 35 lines.
 
 ### Task C26: a key whose OLH entry was lost lists one latest version
 
@@ -1755,13 +1740,12 @@ numbered before C20 merged (PP-12).
   entry.
 - **To settle with V73 and V74 in view:** both fail because a link or a promotion goes by a list whose order is not the
   order of the writes. Say what of each is left once this is in.
-- **Depends on:** C20 and C25, merged. After C27, which loses more, and V75. Not beside V73 or V74. **PR:** one, or one for the named
-  versions and one for the null ones. **Brief:** about 35 lines.
+- **PR:** one, or one for the named versions and one for the null ones. **Brief:** about 35 lines.
 
 ### Task C27: a write whose OLH entry a radosgw's clear takes before its replay reads as written
 
 Found by C20's third review on 2026-12-23, on the emulator and on main's code, and numbered before
-C20 merged (PP-12). It loses the read of an acknowledged write, so it goes before C26, as C25 does.
+C20 merged (PP-12). It loses the read of an acknowledged write.
 
 - **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/olh.go` (`finishOLHModification`), `internal/driver/olh_heal.go`
@@ -1807,8 +1791,7 @@ C20 merged (PP-12). It loses the read of an acknowledged write, so it goes befor
   registry entry of radosgw's clear.
 - **C25 does not do it:** its second link ends at a key without an OLH entry (`liftLink`,
   `internal/driver/olh_behind.go`).
-- **Depends on:** C20, C25 and V49, merged; V75, which acts at the same point, a replay that finds its log gone
-  (`replayAndCheck`, `internal/driver/olh.go`). Not beside C26, C28, V72, V73 or V74.
+- V75 acts at the same point, a replay that finds its log gone (`replayAndCheck`, `internal/driver/olh.go`).
   **PR:** one. **Brief:** about 35 lines.
 
 ### Task C28: lifecycle leaves a key alone whose index entries contradict each other
@@ -1861,9 +1844,7 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
 - **s3-tests (PP-19):** none: no S3 request makes such entries.
 - **Exclusions and registry:** `docs/differences.md`, "Lifecycle removes an object only as it was listed",
   gains the rule. The registry gains an entry for the defect, with #75991 and its fix.
-- **Depends on:** C26, which changes which version of a key is listed as current. **Not
-  beside:** C21, C23, C27 and C29, which change the same walk or worker. **PR:** one. **Brief:** about 30
-  lines.
+- C26 changes which version of a key is listed as current. **PR:** one. **Brief:** about 30 lines.
 
 ### Task C29: the background workers get past what a dead worker or a removed pool left
 
@@ -1919,8 +1900,7 @@ pull requests: the gc pass first, since the space it leaves grows without bound.
 - **Exclusions and registry:** `docs/differences.md`, the entry on the lifecycle worker's shard protocol,
   gains the claim's age and the longer wait. The registry's "radosgw's gc stalls a converted shard behind an
   entry it cannot free" and the entry that describes 541d13a6305: their rgw-go lines.
-- **Depends on:** nothing. **Not beside:** C28.
-  **PR:** two. **Brief:** about 25 lines.
+- **PR:** two. **Brief:** about 25 lines.
 
 ### Task C30: a noncurrent version whose head read fails while lifecycle expires it is not left stored and unlisted
 
@@ -1953,6 +1933,7 @@ that pull request merged (PP-12).
   - So a client that deletes the versions it sees frees the bucket too, where lifecycle left the version. Where a
     DELETE left it and it was the key's only one, the listing is empty and an S3 delete of the bucket answers 409
     BucketNotEmpty, with a line in the log, until the DELETE is sent again.
+  - No acknowledged write is lost.
   - By source radosgw does the same: its replay ends at a removal that fails
     ([rgw_rados.cc:8530-8541](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8530-L8541),
     [rgw_rados.cc:9275-9287](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9275-L9287)),
@@ -1991,43 +1972,6 @@ that pull request merged (PP-12).
 - **Exclusions and registry:** `docs/differences.md`, "Lifecycle and a bucket delete list again a version a replay left
   unlisted", gains the case. The registry gains radosgw's own form once it has been run, or as unreproduced.
 - **PR:** one. **Brief:** about 25 lines.
-
-## Order
-
-The owner asked for lifecycle early, so C6, C9 and C10a sit in the earliest waves their
-dependencies allow; none of them waits on versioning.
-
-| Wave | Tasks, in parallel | Waits for |
-|---|---|---|
-| 1 | C1 (a), C3 | nothing |
-| 2 | C1 (b), C4 | C1 (a); S1 and C3 for C4 |
-| 3 | C2, C5 | C1 and L1 (c) for C2; C3, C4 and S2 for C5 |
-| 4 | C6 (a), C6 (b), C7, C9 | C1 and C5 |
-| 5 | C10a (a), then C10a (b) | C9, C2, L1 (c) |
-| 6 | C10b (a), then (b) | C10a, V6, V8a, V8c and V9 (V's wave 8; V9 is in V's wave 5) |
-| 7 | C11; C8 | C10a, V7a, V9, WP-11 and L5a for C11, and C10b for versioned transitions; C2, C6, L5b and WP-13 for C8 (L's wave 6) |
-| 8, one at a time | C12 (a), (b), (c); C13 (a), (b), (c) | each PR's own dependencies; T-2 |
-| after C8 | C14, C15 | C8 |
-| next, ahead of every other lifecycle task | C17 | C13's uncached recheck merged. It loses acknowledged data with no fault and no stall |
-| sweep | C18 | C17, whose warning names the state |
-| with V52 | C19 | C17, merged, and V52, whose part it is |
-| sweep | C20 | C18 |
-| sweep | C21 with V58 | C18 |
-| with V55 | C22 | V55, whose part it is, and V71 before it; it takes C21's answer on Tentacle's reshard log |
-| sweep | C16 | C17, which changes the same file; C10b and C11 are on main. It merges apart from V27 and V28, which change it too |
-| sweep | C23 | C16, V43 and V44 |
-| sweep | C29 with C24 | nothing open |
-| sweep, ahead of C26 and other new work | C25 | C20. It loses the read of an acknowledged write |
-| sweep, beside C25 but not at once | C27 | C20, V49 and V75. It loses the read of an acknowledged write too |
-| sweep | C26 | C25, which changes the same link, and V75 and C27, which lose more |
-
-- C12 and C13 are this unit's cluster tasks. They run one at a time with every other unit's
-  cluster tasks, and C12's recordings land one at a time through the controller. C12 (b) can
-  run as soon as C6 and C8 are in.
-- From wave 5 an rgw-go-only zone runs lifecycle on unversioned buckets, and a mixed zone
-  leaves the rest to radosgw's worker (C-D16).
-- The critical path is C3, C4, C5, C9, C10a, then C10b once V8c is in, C11, and C12
-  (c) and C13 (c).
 
 ## Defects
 

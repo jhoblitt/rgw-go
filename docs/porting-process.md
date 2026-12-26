@@ -1410,7 +1410,8 @@ for something it did not cause.
 
 ## PP-76: What a task waits for was written in four places, and they disagreed
 
-- **Severity:** Major. **Status:** open until the relationships are migrated to the board.
+- **Severity:** Major. **Status:** closed by the move of 2026-12-26; open in the plan template and the pitmaster
+  skill.
 - **Observed,** on 2026-12-25 and 2026-12-26:
   - The relationships between tasks lived on the board, in the plan's "Depends on" and "Not beside"
     lines and its order tables, in the controller's notes, and in pull requests that had not merged.
@@ -1429,7 +1430,61 @@ for something it did not cause.
   - The next task to start comes from the board, by a priority each task has there. The rule for the
     number is in the plan's index, "A task's priority".
   - One board serves every phase, and each task is tagged with its phase.
+- **Moved** on 2026-12-26. Every relationship the plan stated between unfinished tasks was read out of it, and
+  compared with the board:
+  - 34 dependencies were on the board already.
+  - 148 conflicts were not, and were added.
+  - Where the plan was unclear, disagreed with itself or was silent, the controller ruled:
+    - V62 waits for V63, V55 for C21, and the gate for C21 by name.
+    - V76, V77 and V78 no longer wait for T-12, whose schedules they need are on main.
+    - S17 is not beside S33, S35 or S36; V31 not beside C27, V72 or V74; WP-35 not beside WP-59; F93 not beside F68,
+      F70, F72 or F86; WP-64 not beside WP-61; and C30 not beside C23, V28, V31, V35, V68, V76, V78 or V79.
+    - Of two tasks kept apart, the one with the higher priority goes first. The plan's remarks on which goes first
+      were not carried over.
+    - The old index put V56 and V55 after V71, V68, V51 "and the other faults that clients alone can cause". That was
+      a ranking, not a dependency, as V56 "waits for nothing", and was dropped on purpose: the board's priorities carry
+      rankings. The board holds V55 on V56 and V71.
+  - The plan files then lost their relationships, finished tasks' included. The rules that are not about a pair of
+    tasks are in the index, "Where relationships live". The reports under `research/` keep theirs: each is a
+    record of what was found on its day.
+  - The index's constraint that cluster tasks run one at a time went too, because the shared clusters carry several
+    tasks' specs at once since 2026-12-23, by the owner's decision then.
 - **Improvement:** a fact that decides what runs next has one home, which a command reads. The plan
   says how a task is done, and the board says when.
 - **Candidate home:** the project CLAUDE.md's line on the board; the plan template, whose task
   sections lose "Depends on"; the pitmaster skill.
+
+## PP-77: Every pull request that numbered a task conflicted in the plan's index
+
+- **Severity:** Minor. **Status:** closed by the index's rule that a new task adds nothing to it.
+- **Observed,** on 2026-12-26: the pull requests #958, #966, #970 and #972 each conflicted in the phase 2 plan's
+  `00-index.md` and in no other file. Each new task changed the same lines there: its unit's range of ids, the count of
+  tasks, and the list of tasks by the day they were numbered.
+- **Cost:** four extra rounds of CI, and several rebases by hand.
+- **Improvement:** a document that many branches edit holds no range, count or list that grows with each task. The
+  board lists the tasks, and a task's section is the only place its number is added.
+- **Candidate home:** the plan template's index.
+
+## PP-78: A task merged with a schedule family failing, since nothing runs the long schedules
+
+- **Severity:** Major. **Status:** open.
+- **Observed:**
+  - `make check-schedules` draws 5,000 schedules of each family. It is in neither the gate nor CI, whose cluster specs
+    draw a hundred or more of each.
+  - V75 passed its gate, its review and CI, and merged on 2026-12-25 with a family failing. At seed 4063 of "several
+    replays that clear the key's OLH" a PUT is answered 200, and the key then reads 404.
+  - V71's author found it a day later by running the target. It is numbered V81.
+- **Cost:** a defect on main for a day, and a plan task to mend it.
+- **Candidate mend,** not decided: the long schedule run is required before merge for a change to the files it
+  exercises.
+- **Candidate home:** the gate, or the review brief's questions beside PP-75's.
+
+## PP-79: A reviewer's `radosgw-admin` made a default zone on both shared clusters
+
+- **Severity:** Minor. **Status:** mended in the briefs; open in the tools.
+- **Observed,** on 2026-12-26: a reviewer ran `radosgw-admin` without realm flags against both shared clusters. It
+  created a zone and a zone group named `default`, and three pools. No brief had warned of it.
+- **Cost:** a clean-up by hand on both clusters the same day.
+- **Improvement:** the briefs now warn of it.
+- **Candidate mend,** not decided: the fixture, or a wrapper around the command, refuses a run without them.
+- **Candidate home:** the cluster fixture; the review brief.

@@ -104,12 +104,12 @@ The unit carries the owner's decisions P5 and FD-10. The unit's own decisions ar
 
 | File | Tasks | Rule |
 |---|---|---|
-| `docs/ceph-upstream-bugs.md` | F2, F4, F5, F6, F7, F8, F9 | F2 first, every fact; then each task only its entry's "rgw-go:" paragraph (FD-2). Shared with rgw-rs. |
-| `docs/differences.md` | F3, F4, F7, F8, F9 | F3 first, every fact; then each task only its own bullet. Announced to the rgw-rs session. |
+| `docs/ceph-upstream-bugs.md` | F2, F4, F5, F6, F7, F8, F9 | F2 edits every fact, and each later task only its entry's "rgw-go:" paragraph (FD-2). Shared with rgw-rs. |
+| `docs/differences.md` | F3, F4, F7, F8, F9 | F3 edits every fact, and each later task only its own bullet. Announced to the rgw-rs session. |
 | `test/s3tests/known-differences-squid.txt` | F3 (comments, if a heading changes), F4, F11 | F4 adds three lines; F11 removes them with the eight condition lines. |
 | `test/s3tests/known-differences-tentacle.txt` | F4 | single owner here; F4's three lines stay. |
-| `test/integration/write_test.go` | F7 (:403-412), F11 (:273-291) | separate hunks; F7 first. |
-| `internal/meta/objectlock.go` | F8, then L1 | F8 adds the lock types; L1 adds after it. |
+| `test/integration/write_test.go` | F7 (:403-412), F11 (:273-291) | separate hunks. |
+| `internal/meta/objectlock.go` | F8, then L1 | F8 adds the lock types, and L1 adds to them. |
 | `internal/meta/bucket_info.go`, `bucket_json.go` | F8 | single owner. |
 | `internal/driver/metadata.go` | F9 | single owner here. |
 
@@ -133,7 +133,7 @@ The unit carries the owner's decisions P5 and FD-10. The unit's own decisions ar
      support floor at run time. docs/porting-process.md:50 and :62 record phase 1's history.
 - **Specs:** none; the s3-tests check skips docs.
 - **Exclusions and registry:** none.
-- **Depends on:** nothing. **PR:** its own. **Brief:** about 40 lines.
+- **PR:** its own. **Brief:** about 40 lines.
 
 ### Task F2: docs, the registry at v19.2.7
 
@@ -196,8 +196,7 @@ The unit carries the owner's decisions P5 and FD-10. The unit's own decisions ar
 - **Specs:** citecheck over the file with 0 failures; a grep for every changed title in
   `docs/differences.md`, the known-differences files and the registry index.
 - **Exclusions and registry:** this task is the registry's facts.
-- **Depends on:** nothing. **PR:** its own; shared with the rgw-rs session. **Brief:** about
-  120 lines.
+- **PR:** its own; shared with the rgw-rs session. **Brief:** about 120 lines.
 
 ### Task F3: docs, the exclusions at v19.2.7
 
@@ -228,8 +227,7 @@ The unit carries the owner's decisions P5 and FD-10. The unit's own decisions ar
   6. The anchors follow F2's retitles.
 - **Specs:** none; a grep that every heading `known-differences-*.txt` names still exists.
 - **Exclusions and registry:** this task is the exclusions' facts.
-- **Depends on:** F2. **PR:** its own; announced to the rgw-rs session. **Brief:** about 90
-  lines.
+- **PR:** its own; announced to the rgw-rs session. **Brief:** about 90 lines.
 
 ### Task F4: auth, an unsigned Content-Type and x-amz-content-sha256, once shown safe
 
@@ -312,8 +310,8 @@ The unit carries the owner's decisions P5 and FD-10. The unit's own decisions ar
 - **Exclusions and registry:** a new exclusion, "SigV4 accepts an unsigned Content-Type and
   x-amz-content-sha256 on Tentacle too", citing the precondition's findings. The "rgw-go:"
   lines of F2's two SigV4 entries: accepted on both releases, as v19.2.7 does.
-- **Depends on:** F2, F3. **PR:** its own. **Brief:** about 170 lines. Adversarial review: the
-  authentication boundary (threat model), with the precondition gate checked first.
+- **PR:** its own. **Brief:** about 170 lines. Adversarial review: the authentication boundary
+  (threat model), with the precondition gate checked first.
 
 ### Task F5: driver, a re-sent completion answers the stored ETag on both releases
 
@@ -333,8 +331,7 @@ The unit carries the owner's decisions P5 and FD-10. The unit's own decisions ar
   ledgers at a later pin bump; F11 does not move the pin.
 - **Exclusions and registry:** none; the entry's "rgw-go:" line says rgw-go answers the stored
   ETag on both, as both floors do.
-- **Depends on:** F2. **PR:** shared with F6, the same behaviour; two commits. **Brief:** about
-  50 lines.
+- **PR:** shared with F6, the same behaviour; two commits. **Brief:** about 50 lines.
 
 ### Task F6: memstore, the same for the in-memory store
 
@@ -345,7 +342,7 @@ The unit carries the owner's decisions P5 and FD-10. The unit's own decisions ar
 - **Behaviour:** as F5. `previouslyCompleted` keeps the stored ETag below Tentacle too.
 - **Specs:** both table entries expect the stored ETag; the memstore spec at :347 likewise.
 - **Exclusions and registry:** none beyond F5's line.
-- **Depends on:** F2. **PR:** with F5. **Brief:** about 35 lines.
+- **PR:** with F5. **Brief:** about 35 lines.
 
 ### Task F7: driver, a reshard guard that meets a missing shard re-reads the bucket and retries
 
@@ -390,7 +387,7 @@ The unit carries the owner's decisions P5 and FD-10. The unit's own decisions ar
 - **Exclusions and registry:** "Dynamic resharding worker" (docs/exclusions.md:262-318) gains
   the missing-shard retry, a Tentacle difference from v20.2.4 (P5). The registry entry's
   "rgw-go:" line: no longer reproduced, on either release.
-- **Depends on:** F2, F3. **PR:** its own. **Brief:** about 140 lines.
+- **PR:** its own. **Brief:** about 140 lines.
 
 ### Task F8: meta, RGWObjectLock typed, and the bucket instance JSON carries obj_lock
 
@@ -445,7 +442,7 @@ The unit carries the owner's decisions P5 and FD-10. The unit's own decisions ar
   - the corpus goldens unchanged.
 - **Exclusions and registry:** a new bullet, "The bucket instance document carries `obj_lock` on
   Tentacle too" (P5); the registry entry's "rgw-go:" line names the JSON form.
-- **Depends on:** F2, F3. **PR:** its own. **Brief:** about 130 lines.
+- **PR:** its own. **Brief:** about 130 lines.
 
 ### Task F9: driver, a bucket instance put takes a document's obj_lock
 
@@ -472,7 +469,7 @@ The unit carries the owner's decisions P5 and FD-10. The unit's own decisions ar
 - **Exclusions and registry:** "The metadata sections write only what keeps a user or bucket
   whole" (:1548-1559): the document's `obj_lock` when present, the stored one when absent, a
   difference from both floors. The registry entry's "rgw-go:" line follows.
-- **Depends on:** F8. **PR:** its own. **Brief:** about 90 lines.
+- **PR:** its own. **Brief:** about 90 lines.
 
 ### Task F10: hack/goldens, v19.2.7's ceph-dencoder by default
 
@@ -486,7 +483,7 @@ The unit carries the owner's decisions P5 and FD-10. The unit's own decisions ar
 - **Specs:** `git diff --exit-code` over the testdata/goldens trees after `hack/goldens/gen.sh`.
   A diff stops the task: it is a finding against the report.
 - **Exclusions and registry:** none.
-- **Depends on:** nothing. **PR:** its own. **Brief:** about 25 lines.
+- **PR:** its own. **Brief:** about 25 lines.
 
 ### Task F11: ops and parity, Squid's pin bumped and radosgw's Squid ledgers re-recorded
 
@@ -524,9 +521,7 @@ The unit carries the owner's decisions P5 and FD-10. The unit's own decisions ar
   and F7's tightened reshard spec; `make release-pins-check` (hack/image/release-pins-check.sh
   fails when the values file and .goreleaser.yaml disagree). Watch the PR's s3-tests check.
 - **Exclusions and registry:** none of its own; F2's conditional entry, if any, follows.
-- **Depends on:** F1, F3, F4, F10, and F5 to F7; the range so that the integration run covers
-  them. It is the first ledger append after the floor moves, so it lands before every phase 2
-  recording task.
+- Its integration run covers F5 to F7. It is the first ledger append after the floor moves.
 - **PR split:** one PR (FD-3), two commits: (1) the pin, the CI comment, the Makefile, the
   README and the fixture; (2) the two ledgers and known-differences-squid.txt. **Brief:** about
   150 lines.
@@ -544,12 +539,12 @@ Found by F3's task review (Important 1), and numbered here before F3 merged (PP-
   2. rgw-go keeps v19.2.6's Squid guard for a versioned instance: `guardHead` exempts an
      instance only when the release is Tentacle. F12 drops that release test, so an instance's
      head write takes no id-tag cmpxattr on either release.
-  3. Today the branch is unreachable, since versioned writes answer 501 until V11. F12 lands
-     before V7a, which writes versioned instances.
+  3. Today the branch is unreachable, since versioned writes answer 501 until V11. V7a is the task
+     that writes versioned instances.
 - **Specs:** the guard table on both releases. A key with no instance is guarded; an instance is
   not; `If-None-Match: *` is not.
 - **Exclusions and registry:** none. The split was an unrecorded difference, and F12 removes it.
-- **Depends on:** F3. **PR:** its own. **Brief:** about 40 lines.
+- **PR:** its own. **Brief:** about 40 lines.
 
 ### Task F13: auth, every prefix init_meta_info renames must be signed
 
@@ -580,7 +575,7 @@ Found in F4's work, and numbered here before F4 merged (PP-12).
   jhoblitt/ceph's `rgw-go-s3tests` branch, with the known-differences lines that radosgw's answer needs.
 - **Exclusions and registry:** a new exclusion, "rgw-go refuses an unsigned header that radosgw renames
   to x-amz-*", on both releases. The registry entry's "rgw-go:" line names the fix.
-- **Depends on:** F4, which changes the same loop. **PR:** its own. **Brief:** about 50 lines.
+- **PR:** its own. **Brief:** about 50 lines.
 
 ### Task F14: op, a CompleteMultipartUpload naming a version answers 501
 
@@ -609,7 +604,7 @@ Found by F12's task review (Important 1), and numbered here before F12 merged (P
   cover D3.
 - **Exclusions and registry:** the registry entry's text and "rgw-go:" line; differences.md's
   versioned-write refusal already says rgw-go answers 501, which F14 makes true for the completion.
-- **Depends on:** nothing. **PR:** its own. **Brief:** about 35 lines.
+- **PR:** its own. **Brief:** about 35 lines.
 
 ### Task F15: auth, SigV2 refuses a renamed header carrying an x-amz directive
 
@@ -639,14 +634,14 @@ Found by F13's adversarial review (Minor 5), and numbered here before F13 merged
   answers 403, if s3-tests can sign SigV2 that way; otherwise the report says why not.
 - **Exclusions and registry:** a new exclusion (rgw-go refuses where radosgw drops the directive);
   the registry entry's "rgw-go:" line.
-- **Depends on:** F13. **PR:** its own. **Brief:** about 45 lines.
+- **PR:** its own. **Brief:** about 45 lines.
 
 ### Task F16: s3, CreateBucket reads its object lock header from the renamed map
 
 Superseded by F18 (the owner, 2026-10-14). rgw-go no longer reproduces the renamed map, so CreateBucket
 keeps reading the `X-Amz-` header alone, as it does today.
 
-- **Depends on:** nothing: the task is superseded and no work remains to order.
+- The task is superseded, and no work remains.
 
 ### Task F17: auth, a SigV2 presigned request means the same wherever its header/query split falls
 
@@ -683,7 +678,7 @@ Found by F15's work (its report's concern 5), and numbered here before F15 merge
   `sts:authentication`; a name on both sides refused; SigV4 and the SigV2 header route unchanged.
 - **s3-tests:** a presigned SigV2 CopyObject whose signed metadata header is moved into the query
   stores that metadata, if s3-tests can presign SigV2 that way; otherwise the report says why not.
-- **Depends on:** F15. **PR:** its own. **Brief:** about 40 lines.
+- **PR:** its own. **Brief:** about 40 lines.
 
 ### Task F18: auth, authz and s3, the S3 API reads X-Amz- headers only
 
@@ -745,8 +740,7 @@ six other header prefixes onto `x-amz-`.
   - F13's `test_sigv4_presigned_put_xgoog_meta_unsigned` asserts a refusal. It is revised to assert
     the property instead, that the presigned PUT stores no metadata from the unsigned header.
   - The next pin bump's known-differences note for that test follows.
-- **Depends on:** F17, since both change sigv2.go and the verifier. **PR:** its own. **Brief:**
-  about 50 lines.
+- **PR:** its own. **Brief:** about 50 lines.
 ### Task F19: auth and s3, a header-signed SigV2 request takes no unsigned query metadata or encryption
 
 Found in F17's work (its report's concern 2), and numbered here before F17 merged (PP-12).
@@ -785,8 +779,7 @@ Found in F17's work (its report's concern 2), and numbered here before F17 merge
   - presigned SigV2, SigV4 and anonymous requests unchanged.
 - **s3-tests:** a header-signed SigV2 PutObject resent with `?x-amz-meta-x=1` stores no `x`, if
   s3-tests can sign SigV2 that way (F15's test shows how).
-- **Depends on:** F18, since both change requestattrs.go and `cryptAttr`. **PR:** its own.
-  **Brief:** about 35 lines.
+- **PR:** its own. **Brief:** about 35 lines.
 ### Task F20: s3, PutObject parses partNumber as radosgw does
 
 Found in F17's work (its report's second round), and numbered here before F17 merged (PP-12).
@@ -811,7 +804,7 @@ Found in F17's work (its report's second round), and numbered here before F17 me
 - **Specs:** `partNumber` of `x`, `1x`, an empty value, a sign, leading spaces and an overflow; with
   and without an `uploadId`; each answered as radosgw answers.
 - **s3-tests:** a PutObject with `?partNumber=x` answers 400, unless s3-tests already has one.
-- **Depends on:** nothing. **PR:** its own. **Brief:** about 25 lines.
+- **PR:** its own. **Brief:** about 25 lines.
 
 ### Task F21: auth, the signature and dispatch read one query
 
@@ -955,7 +948,7 @@ more forms of the same split (its F2 to F4), each on main, added here on 2026-11
   "radosgw's SigV4 canonical query and its argument parser split and decode a query token in
   opposite orders" names the malformed escape alone today; the task adds the three further
   forms to it, mechanism only, and writes its rgw-go line.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 60 lines.
+- **PR:** one. **Brief:** about 60 lines.
 
 ### Task F22: docs, what a SigV2 signature leaves out of an S3 request
 
@@ -1005,7 +998,7 @@ defect is public upstream: tracker [#23182](https://tracker.ceph.com/issues/2318
   without the row's key reaches. A row added later is then recorded or fails the spec.
 - **s3-tests (PP-19):** none: rgw-go answers as radosgw.
 - **Exclusions and registry:** as above; rgw-rs is told.
-- **Depends on:** nothing. **PR:** one, with F23. **Brief:** about 15 lines.
+- **PR:** one, with F23. **Brief:** about 15 lines.
 
 ### Task F23: docs, what a SigV2 signature leaves out of an admin request
 
@@ -1051,7 +1044,7 @@ exactly this, and [#82418](https://tracker.ceph.com/issues/82418) is its class o
 - **Specs:** none.
 - **s3-tests (PP-19):** none: the admin API is not S3's (FD-9's reason).
 - **Exclusions and registry:** as above; rgw-rs is told.
-- **Depends on:** nothing. **PR:** F22's. **Brief:** about 5 lines.
+- **PR:** F22's. **Brief:** about 5 lines.
 
 ### Task F24: admin, an admin request's op does not depend on the order of its query
 
@@ -1114,7 +1107,7 @@ rgw-bug-reproduction's triage rates it new and low.
   unchanged, and an integration spec asserts one reordered request on both releases.
 - **Exclusions and registry:** a `docs/differences.md` entry: the pair's rule, the 400, and
   Behaviour 3. The rgw-go line of the registry entry.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task F25: auth, SigV2's canonical resource writes `policy` wherever the query names it
 
@@ -1168,7 +1161,7 @@ Found by the authentication sweep of 2026-11-21 (F5), on main, and numbered here
   known-differences lines.
 - **Exclusions and registry:** a `docs/differences.md` entry; the rgw-go line of the registry
   entry.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 30 lines.
+- **PR:** one. **Brief:** about 30 lines.
 
 ### Task F26: op and s3, a Content-MD5 binds the body of a parameter document
 
@@ -1239,7 +1232,7 @@ of the same bodies.
 - **Exclusions and registry:** a `docs/differences.md` entry beside "A body read whole is
   checked against its signed hash". The rgw-go line of the registry entry, which today is an
   aside of "radosgw ignores a payload-hash mismatch on bodies read by read_all_input".
-- **Depends on:** nothing. **PR:** one. **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task F27: formatter and admin, a tag's key is never written as markup
 
@@ -1289,7 +1282,7 @@ Found by the multipart and admin sweep of 2026-11-21 (F2), on main, and numbered
   integration spec on both releases, reads the stats of a bucket with such a key.
 - **Exclusions and registry:** a `docs/differences.md` entry; the rgw-go line of the registry
   entry.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 30 lines.
+- **PR:** one. **Brief:** about 30 lines.
 
 ### Task F28: driver, a bucket instance put bounds a new instance's shard count
 
@@ -1334,7 +1327,7 @@ here (PP-12).
 - **s3-tests (PP-19):** none: the metadata API is not S3 (FD-9).
 - **Exclusions and registry:** a `docs/differences.md` entry beside "Counts too large for
   radosgw's integers"; the rgw-go line of the registry entry.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task F29: op and admin, the usage listing renders as it reads
 
@@ -1377,7 +1370,7 @@ here (PP-12).
   pass unchanged.
 - **Exclusions and registry:** none: the bytes are radosgw's. `docs/memory.md` drops the route
   from what it lists as unbounded, if it lists it.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task F30: frontend, a read no handler makes has a deadline, and `OPTIONS *` reaches the handler
 
@@ -1470,7 +1463,7 @@ product's own `frontend.Server`, and numbered here (PP-12).
   net/http makes outside a handler has one timeout for the whole of it, where beast times each
   read; "Expectations other than 100-continue" says when the 417's connection ends. No registry
   entry: radosgw is not at fault.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 35 lines.
+- **PR:** one. **Brief:** about 35 lines.
 
 ### Task F31: frontend, the connection of a request that names two framings is not reused
 
@@ -1552,8 +1545,8 @@ product's own `frontend.Server`, and numbered here (PP-12).
      rule on.
 - **Seams:** the count sits where the frontend sees the bytes net/http reads: a wrapper of each
   accepted connection, above TLS, which passes on what net/http asks of a connection, the TLS
-  handshake and state among them. The handler's half sits with the deadlines. F30 changes the
-  same server and the same wrapper, so the two merge one after the other.
+  handshake and state among them. The handler's half sits with the deadlines. F30 changes the same
+  server and the same wrapper.
 - **Specs:** through `frontend.Server` on a loopback port, on a plain and on a TLS listener:
   - a PUT with `Content-Length: 3` and `Transfer-Encoding: chunked`, in both orders and in
     mixed case: the response carries `Connection: close`, and a request written behind it on
@@ -1578,7 +1571,7 @@ product's own `frontend.Server`, and numbered here (PP-12).
   Transfer-Encoding reads as `chunked`": the request is served where radosgw answers 400, its
   connection is closed, and which other connections the rule closes. No registry entry: radosgw
   is not at fault.
-- **Depends on:** F30. **PR:** one. **Brief:** about 40 lines.
+- **PR:** one. **Brief:** about 40 lines.
 
 ### Task F32: frontend, what net/http answers or rewrites before a handler is recorded and pinned
 
@@ -1666,7 +1659,7 @@ Found by the frontend sweep of 2026-11-28 (F2, F3, and its list of differences t
 - **Exclusions and registry:** `docs/differences.md`, as Behaviour lists. One registry
   entry, "radosgw reads the body of a request as the next request unless its
   Transfer-Encoding holds chunked once, and last"; the rest is no fault of radosgw's.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 20 lines.
+- **PR:** one. **Brief:** about 20 lines.
 
 ### Task F33: s3, op and authz, a value radosgw compares in ASCII folds ASCII letters alone
 
@@ -1761,7 +1754,7 @@ oracle was written, and the twin it names), on main, and numbered here (PP-12).
   markers.
 - **Exclusions and registry:** none: rgw-go then answers as radosgw does. `docs/differences.md`
   names no difference for these values, and the task confirms it.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 30 lines.
+- **PR:** one. **Brief:** about 30 lines.
 
 ### Task F34: meta, a FIFO log layout written as its type alone decodes
 
@@ -1803,7 +1796,7 @@ its rules were written), on main, and numbered here (PP-12).
 - **s3-tests (PP-19):** none: no S3 request writes a bucket instance's log layout.
 - **Exclusions and registry:** none: radosgw reads these bytes at both floors, and the defect is
   rgw-go's.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 20 lines.
+- **PR:** one. **Brief:** about 20 lines.
 
 ### Task F35: meta, a legacy creation time wraps as real_clock does
 
@@ -1854,7 +1847,7 @@ pass against ceph-dencoder), on main, and numbered here (PP-12).
 - **Exclusions and registry:** a `docs/ceph-upstream-bugs.md` entry for radosgw reading a legacy
   bucket creation time past 2554 as one in 1970, beside "radosgw's date conditions wrap past 2554
   and before 1970", reproduced with ceph-dencoder alone; its rgw-go line.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 20 lines.
+- **PR:** one. **Brief:** about 20 lines.
 
 ### Task F36: meta, a legacy `rgw_raw_obj` is refused where radosgw refuses it
 
@@ -1908,7 +1901,7 @@ differential pass against ceph-dencoder), on main, and numbered here (PP-12).
   well-formed legacy `rgw_raw_obj` whose body reads as a length past the buffer — a quirk of
   `DECODE_START` running before the version dispatch — reproduced with ceph-dencoder alone at
   both floors, with its rgw-go line.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 20 lines.
+- **PR:** one. **Brief:** about 20 lines.
 
 ### Task F37: meta, a field an older zone params does not carry takes its member initializer
 
@@ -1953,7 +1946,7 @@ differential pass against ceph-dencoder), on main, and numbered here (PP-12).
   floor, recorded as a golden; an existing version 3 record unchanged.
 - **s3-tests (PP-19):** none: no S3 request writes a zone params record.
 - **Exclusions and registry:** none: the defect is rgw-go's.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 15 lines.
+- **PR:** one. **Brief:** about 15 lines.
 
 ### Task F38: an audit of every field a decoder skips for an older struct version
 
@@ -1990,8 +1983,8 @@ each side can be identical, so only a comparison against the C++ struct finds it
   that field's fix carries one.
 - **Exclusions and registry:** a `docs/differences.md` line for any field deliberately left
   differing, with its reason; nothing otherwise.
-- **Depends on:** F37, whose fix is the pattern this follows. **PR:** one per package, since the
-  packages are unrelated (PP-13). **Brief:** about 30 lines, with the audit table's columns.
+- F37's fix is the pattern this follows. **PR:** one per package, since the packages are unrelated
+  (PP-13). **Brief:** about 30 lines, with the audit table's columns.
 - **Outcome (2026-12-25).** Three values differed:
   - `RGWZoneParams`' system key below version 3, which F37 fixes.
   - The checksum in `RGWUploadPartInfo`, which `decodeCksum` kept at the version it read; radosgw
@@ -2063,7 +2056,7 @@ both releases and neither exists, and that neither is reachable from a `Cluster:
   s3-tests change and moves no pin.
 - **Exclusions and registry:** the registry entry for radosgw writing these bytes unescaped is
   F27's, not this task's; this task cites it.
-- **Depends on:** F27 merged. **PR:** one. **Brief:** about 20 lines.
+- **PR:** one. **Brief:** about 20 lines.
 
 ### Task F40: op, the admin bucket listing renders as it reads
 
@@ -2118,7 +2111,7 @@ and numbered here (PP-12).
 - **s3-tests (PP-19):** none: no S3 request reaches an admin bucket listing.
 - **Exclusions and registry:** a `docs/differences.md` line only if this route's framing changes,
   beside F29's.
-- **Depends on:** F29, merged; T-12's group 15, whose spec F75 changes. **Not beside:** F88. **PR:** one. **Brief:** about 15 lines.
+- F75 changes a spec of T-12's group 15. **PR:** one. **Brief:** about 15 lines.
 
 ### Task F41: cli, the metrics listener bounds the reads net/http makes for it
 
@@ -2166,8 +2159,8 @@ the frontend, one listener over. Numbered here before F30's PR merges (PP-12).
 - **s3-tests (PP-19):** none: the metrics listener is not S3 and no S3 client reaches it.
 - **Exclusions and registry:** none. radosgw's own admin and metrics surfaces are not this listener,
   so there is no parity claim to record; if the task finds one, it records it then.
-- **Depends on:** F30 merged, since it is the same mechanism and F30's specs are the pattern.
-  **PR:** one. **Brief:** about 20 lines.
+- It is the same mechanism as F30's, and F30's specs are the pattern. **PR:** one. **Brief:** about
+  20 lines.
 
 ### Task F42: dropped
 
@@ -2216,7 +2209,7 @@ Numbered here (PP-12).
 - **s3-tests (PP-19):** none: no S3 client hijacks, and the no-handler responses are not S3.
 - **Exclusions and registry:** the `docs/differences.md` lines F30 added are rewritten by whichever
   way this task decides; the looser-than-beast line goes if a `WriteTimeout` lands.
-- **Depends on:** F30 merged. **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task F44: frontend, a target of `*` with bytes after it is a recorded difference
 
@@ -2238,7 +2231,7 @@ radosgw answers 405 with one. Settled on 2026-12-25: rgw-go records the differen
 - **s3-tests (PP-19):** none: botocore cannot send such a target.
 - **Exclusions and registry:** one bullet beside F32's in `docs/differences.md`, with radosgw's answer from a run
   on each release, which is the task's first step.
-- **Depends on:** nothing left: F30 and F32 are merged. **PR:** one. **Brief:** about 10 lines.
+- **PR:** one. **Brief:** about 10 lines.
 
 ### Task F45: a copy asks for the tag permission as radosgw's own fix does
 
@@ -2331,9 +2324,7 @@ header that no reader could decode.
   "CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys of the ACL and the tags they set" and
   "CopyObject honours x-amz-tagging-directive" that say otherwise change with it. The comments of
   `VerifyPermission` and `writeKeys` too. The registry's tagging-directive entry: its rgw-go line.
-- **Depends on:** S19, which changes the same check and gives it the seam used here. WP-31 is merged. **Not
-  beside:** S24, which changes the same case of `opKeys` and goes after this one, or S17 and S26, which change
-  `internal/authz/env.go`. **PR:** one. **Brief:** about 40 lines.
+- S19 gives the check the seam used here. **PR:** one. **Brief:** about 40 lines.
 
 ### Task F46: dropped
 
@@ -2342,7 +2333,7 @@ memstore applies every request attr over the source's under metadata COPY. Dropp
 
 ### Task F47: driver, bucket creation's shard count and upstream's draft clamp
 
-**Part of F86** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not beside.
+**Part of F86** (the owner, 2026-12-25), whose section binds the group.
 
 **Checked on 2026-12-25: nothing is broken.** `defaultLayout` bounds neither count, as released radosgw's
 does, and `ShardsMod` (`internal/meta/bucket_layout.go`) reduces the hash by 65521 before the count, so a
@@ -2391,7 +2382,7 @@ ledger line being a finding's only record.
 - **Exclusions and registry:** the registry entry gains rgw-go's position on #72256, so a later
   reader does not re-litigate it. Track the PR; a merge in a release rgw-go floors on makes
   clamping parity and reopens this task.
-- **Depends on:** F28 merged. **PR:** one. **Brief:** about 20 lines.
+- **PR:** one. **Brief:** about 20 lines.
 
 ### Task F48: formatter and admin, a JSON value is never written as invalid UTF-8
 
@@ -2433,7 +2424,7 @@ finding's only record.
 - **Exclusions and registry:** `docs/differences.md` records that the admin API's JSON parses where
   radosgw's does not, beside F27's entry for the XML; `docs/ceph-upstream-bugs.md` gains or extends
   the entry for radosgw's unparsable admin output.
-- **Depends on:** F27 merged. **PR:** one. **Brief:** about 20 lines.
+- **PR:** one. **Brief:** about 20 lines.
 
 ### Task F49: cli, a profile that asks for too long is refused
 
@@ -2463,7 +2454,7 @@ cannot. The listener is off unless an operator gives `--metrics-addr`, which has
 - **s3-tests (PP-19):** none: this listener serves no S3 request.
 - **Exclusions and registry:** a `docs/differences.md` entry: the bound, what the listener shows to whoever
   reaches it, the arguments of the process among it, and that it should be bound to loopback.
-- **Depends on:** nothing left: F41 is merged. **PR:** one. **Brief:** about 15 lines.
+- **PR:** one. **Brief:** about 15 lines.
 
 ### Task F51: auth, a signed header has one value for the signature and the handlers
 
@@ -2578,7 +2569,7 @@ only record.
 - **Exclusions and registry:** `docs/differences.md` records the refusal, its exemptions and what
   `x-amz-meta-*` leaves open; the registry entry's rgw-go line changes, and its status with it if the
   s3-tests run shows radosgw's behaviour.
-- **Depends on:** F21. **PR:** one. **Brief:** about 35 lines.
+- **PR:** one. **Brief:** about 35 lines.
 
 ### Task F52: op and driver, admin removals decide on the record RADOS holds
 
@@ -2684,8 +2675,8 @@ holds"). The first by reading, not run; the second run on the emulator; the thir
 - **Exclusions and registry:** `docs/differences.md`: "Removing a user with purge-data leaves a
   bucket...", whose known gap this closes, stating the one-page bound; the two purge entries and the
   dangling entry point's. Look for radosgw's own form of Why 2 and register it if its purge has it.
-- **Depends on:** "decide lifecycle's actions on the bucket record RADOS holds" merged, for the
-  uncached read. **PR:** one, or two with Behaviour 6 apart. **Brief:** about 40 lines.
+- The uncached read is the one that "decide lifecycle's actions on the bucket record RADOS holds"
+  added. **PR:** one, or two with Behaviour 6 apart. **Brief:** about 40 lines.
 
 ### Task F53: driver, a purge retried after a death mid-removal leaves no object
 
@@ -2727,7 +2718,7 @@ well as on F52's branch.
 - **s3-tests (PP-19):** none: the defect needs a gateway that dies between two RADOS writes.
 - **Exclusions and registry:** `docs/differences.md`, the admin purge entries. Look for radosgw's
   own form of it and register it if its purge has it.
-- **Depends on:** F52 merged, all three of its parts. **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task F54: op and driver, a purge leaves a bucket another name loads
 
@@ -2772,7 +2763,7 @@ on main as well as on F52's branch.
 - **s3-tests (PP-19):** none: the state needs a stopped radosgw-admin.
 - **Exclusions and registry:** the known gap in `docs/differences.md` goes; the registry's entry on
   radosgw's failed rename gets the purge by the old name.
-- **Depends on:** F52 merged, all three of its parts. **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task F55: driver, a link that finishes radosgw's rename keeps the new name's configuration
 
@@ -2812,7 +2803,7 @@ Found on 2026-12-22 while F54 was written, and run on the emulator on main.
   name; versioning changed through the old; a reshard through the new name; nothing changed.
   Deliberate breaks: the comparison skipped; the layout left out of it; the default ACL always.
 - **s3-tests (PP-19):** none: the state needs a stopped radosgw-admin.
-- **Depends on:** F54 merged, which changes the same link. **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task F56: frontend, a header value ends where its last character does
 
@@ -2842,8 +2833,7 @@ Found on 2026-12-22 by F51's second review, and run against rgw-go; older than F
   skipped, limited to spaces, and moved behind the signature check.
 - **s3-tests (PP-19):** a raw PUT over an object with `If-None-Match: *` and a blank continuation
   line answers 412 and leaves the object. The probe on radosgw decides whether it needs a marker.
-- **Depends on:** F51 merged; F31 merged, which changes the same frontend. **PR:** one.
-  **Brief:** about 20 lines.
+- **PR:** one. **Brief:** about 20 lines.
 
 ### Task F57: driver, a retry of rgw-go's own rename settles a reshard made since
 
@@ -2912,7 +2902,7 @@ releases, on main as well as on F55's branch.
 - **Exclusions and registry:** `docs/differences.md`: the retry's paragraphs under "Bucket link and
   unlink write differently from radosgw", which say the same configuration through both names always
   settles a refusal; and what is left to refuse, with its way out.
-- **Depends on:** F55 merged, whose comparison it reuses. **PR:** one. **Brief:** about 25 lines.
+- It reuses F55's comparison. **PR:** one. **Brief:** about 25 lines.
 
 ### Task F58: driver, a purge that dies between a head and its tails leaves no tails
 
@@ -2964,7 +2954,7 @@ releases, on F53's branch.
 - **s3-tests (PP-19):** none: the defect needs a gateway that dies between two RADOS writes.
 - **Exclusions and registry:** the "Not found" line of "An admin purge finishes the removals an earlier
   gateway left" goes. Register radosgw's own form, unreproduced.
-- **Depends on:** nothing left; F53 is merged. **Not beside:** F59, F77 and V37, which change the same removal. **PR:** one. **Brief:** about 30 lines.
+- **PR:** one. **Brief:** about 30 lines.
 
 ### Task F61: lint, every case fold under internal/ is the ASCII one
 
@@ -3008,7 +2998,7 @@ Found on 2026-12-22 by F33's adversarial review (its L2).
   `x-amz-server-side-encryption` spelled with U+017F is not taken for it, before and after.
 - **s3-tests (PP-19):** none: no answer changes.
 - **Exclusions and registry:** none.
-- **Depends on:** F33 merged. **PR:** one. **Brief:** about 15 lines.
+- **PR:** one. **Brief:** about 15 lines.
 
 ### Task F62: formatter and admin, XML and HTML text marks the bytes it cannot carry
 
@@ -3040,13 +3030,13 @@ UTF-8, and the XML and HTML documents still write one U+FFFD in its place.
 - **s3-tests (PP-19):** none: s3-tests does not exercise the admin API's XML.
 - **Exclusions and registry:** `docs/differences.md`, F27's entry for the text of an XML document, and
   F48's, which says that JSON alone is marked.
-- **Depends on:** F48 merged. **PR:** one. **Brief:** about 15 lines.
+- **PR:** one. **Brief:** about 15 lines.
 
 ### Task F63: admin, an argument that decodes to nothing is refused
 
 F48's adversarial review found it, and ran it on rgw-go; radosgw does the same by its source at both
 tags (`docs/ceph-upstream-bugs.md`, "An admin argument the second decoding empties counts as
-absent"). It loses other users' records, so it goes before every other F task not yet started.
+absent"). It loses other users' records.
 
 - **Layer:** admin and op. **Cluster:** no.
 - **Files:** `ParseArgs`, `Args.String` and the readers beside it (`internal/admin/request.go`); the
@@ -3130,8 +3120,7 @@ absent"). It loses other users' records, so it goes before every other F task no
 - **s3-tests (PP-19):** none: s3-tests does not exercise the admin API's query decoding.
 - **Exclusions and registry:** a `docs/differences.md` entry, with F48's bullet on a stray `%` reduced
   to a pointer to it; the registry entry's rgw-go line.
-- **Depends on:** F48 merged. **PR:** one, or two with the usage trim and the bucket quota first.
-  **Brief:** about 25 lines.
+- **PR:** one, or two with the usage trim and the bucket quota first. **Brief:** about 25 lines.
 
 ### Task F64: op and driver, an unlink and an adoption decide on the record RADOS holds
 
@@ -3185,7 +3174,7 @@ main; of the adoption only the stale read it rests on was run.
 - **s3-tests (PP-19):** none: the state needs a second gateway whose notify is lost.
 - **Exclusions and registry:** `docs/differences.md`, where the way out of a stale list entry rests on the
   unlink. radosgw reads through its cache by design; register it only if a search finds it decides for good.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task F65: op, a listed bucket that loads nothing does not keep its user from being suspended
 
@@ -3232,8 +3221,7 @@ Found on 2026-12-23 by F57's second review, and run on the emulator on both rele
 - **Exclusions and registry:** `docs/differences.md`, the suspension's entry and the way out under "Bucket
   link and unlink write differently from radosgw"; the registry's "radosgw cannot suspend a user whose bucket
   list names a bucket that is gone".
-- **Depends on:** F57 merged; not beside F64, which changes the same files. **PR:** one. **Brief:** about 20
-  lines.
+- **PR:** one. **Brief:** about 20 lines.
 
 ### Task F66: driver, a user's removal takes only that user's keys
 
@@ -3273,7 +3261,7 @@ the second's notifies lost; F64's review ran them again.
 - **s3-tests (PP-19):** none: the state needs a second gateway whose notify is lost.
 - **Exclusions and registry:** `docs/differences.md`; the registry, where radosgw removes a key index
   whoever it names.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 15 lines.
+- **PR:** one. **Brief:** about 15 lines.
 
 ### Task F67: op and driver, what is done to an account or with a user's record rests on the record RADOS holds
 
@@ -3336,9 +3324,7 @@ the task's first step is to run them there.
     write succeeds. The break: the write is kept from its client only once the user is stored.
 - **s3-tests (PP-19):** none: the state needs a second gateway whose notify is lost.
 - **Exclusions and registry:** `docs/differences.md`.
-- **Depends on:** nothing left: F63, F65 and F66 are merged, and T-12's fixture and wrapper are on main. Not beside
-  F69, which changes `PutUser` too, nor F68, F70 and F76, which change the same files, nor F88, which
-  changes the account ops. **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task F68: op, a bucket created as its user is suspended is suspended too
 
@@ -3395,9 +3381,8 @@ Found on 2026-12-23 by F65's review, and run on the emulator on both releases.
 - **s3-tests (PP-19):** none: the state needs an administrator's request inside the client's.
 - **Exclusions and registry:** `docs/differences.md`, "A user is suspended whatever the user's bucket list names";
   the registry's "radosgw lets a CreateBucket under way outlive its user's suspension".
-- **Depends on:** F70, which settles what follows the list's write in a create, and through it F72, which lets a
-  create outlive its client. F65, whose order it rests on, is merged. **Not beside:** F59, F67, which adds the same
-  read, and F86. **PR:** one. **Brief:** about 25 lines.
+- F70 settles what follows the list's write in a create, and F72 lets a create outlive its client. It rests on
+  F65's order. **PR:** one. **Brief:** about 25 lines.
 
 ### Task F69: driver, a user create writes the user exclusively
 
@@ -3443,8 +3428,7 @@ Found on 2026-12-23 by F66's review, and run on the emulator on both releases.
 - **s3-tests (PP-19):** none: the state needs two requests at once or a lost notify.
 - **Exclusions and registry:** `docs/differences.md`; the registry's "radosgw's admin user create writes over a user
   made since it looked".
-- **Depends on:** nothing left: F66, whose release it uses, is merged, and T-12's fixture is on main. Not beside F67,
-  which changes `PutUser` too, nor F70 and F76. **PR:** one. **Brief:** about 15 lines.
+- It uses F66's release. **PR:** one. **Brief:** about 15 lines.
 
 ### Task F70: driver and op, a change of a bucket's owner and the removal of that owner each see the other
 
@@ -3508,9 +3492,8 @@ Found on 2026-12-23 by F66's second review, and run on the emulator on both rele
 - **Exclusions and registry:** `docs/differences.md`, "The admin user routes answer store failures, and keep the
   account users index clean where radosgw leaves entries behind", whose list of what a removal passes loses the
   entries that name this task.
-- **Depends on:** F72, which lets a create outlive its client. F66, whose check it completes, is
-  merged, and T-12's fixture is on main. Before F68, which adds to the same end of a create; not beside
-  F67, F69, F76 and F86, which change the same files. **PR:** one, or two with 4 on its own. **Brief:** about 30 lines.
+- F72 lets a create outlive its client. This task completes F66's check. **PR:** one, or two with 4 on its own.
+  **Brief:** about 30 lines.
 
 ### Task F71: driver, a read under way when its record is invalidated is not cached
 
@@ -3593,10 +3576,7 @@ Squid, with the order forced; not run on a cluster.
 - **Exclusions and registry:** the exception in `docs/differences.md`, "Metadata cache invalidation, both
   directions", goes, and the rgw-go line of the registry's "radosgw caches a record that a read fetched before its
   invalidation" says so. rgw-go cannot mend the cache of a radosgw beside it.
-- **Depends on:** nothing left: F66, which changed the same functions of `internal/driver/sysobj.go`, is merged, and
-  T-12's wrapper is on main. F63, F65, F67, S33, S35 and S36 change neither of the two files nor `internal/driver/notify.go`, so no
-  order binds them. The specs on a cluster are a file of their own, so neither this nor T-12's move of the
-  driver's specs waits for the other. **PR:** one. **Brief:** about 25 lines.
+- The specs on a cluster are a file of their own. **PR:** one. **Brief:** about 25 lines.
 
 ### Task F72: driver, a bucket creation that fails leaves no index shard behind
 
@@ -3660,13 +3640,11 @@ releases. The in-memory cluster hid it, because its write ends before its caller
 - **Exclusions and registry:** the registry's entry on radosgw names this task's second behaviour. An entry in
   `docs/differences.md` for the fifth, and "A user is suspended whatever the user's bucket list names" there no longer
   has the unlisted bucket.
-- **Depends on:** nothing left: T-12's wrapper is on main. Before F70 and F68. **Not beside:** F59 and WP-43, which
-  change the same file, and F86, which changes `CreateBucket`. **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task F73: driver, a system request's upload is held to no quota
 
-**Part of WP-58** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not
-beside.
+**Part of WP-58** (the owner, 2026-12-25), whose section binds the group.
 
 Found on 2026-12-24 by T-12, on a cluster of each release, by a spec that no longer counts the calls of a fake.
 
@@ -3688,12 +3666,12 @@ Found on 2026-12-24 by T-12, on a cluster of each release, by a spec that no lon
   driver's check left out for everybody; the exemption given to an admin who is no system user.
 - **s3-tests (PP-19):** none: the suite has no system user.
 - **Exclusions and registry:** none; rgw-go then does as radosgw.
-- **Depends on:** nothing left: T-12's wrapper is on main. **Not beside:** WP-58, which mends the same fault and lists
-  two writes more, the POST object and the UploadPartCopy. **PR:** one. **Brief:** about 8 lines.
+- WP-58 mends the same fault and lists two writes more, the POST object and the UploadPartCopy. **PR:** one.
+  **Brief:** about 8 lines.
 
 ### Task F74: driver, a key named by a user write is indexed even when the stored user has it already
 
-**Part of F69** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not beside.
+**Part of F69** (the owner, 2026-12-25), whose section binds the group.
 
 Found on 2026-12-24 by T-12, on a cluster of each release.
 
@@ -3718,14 +3696,14 @@ Found on 2026-12-24 by T-12, on a cluster of each release.
 - **s3-tests (PP-19):** none: the state needs a failing OSD request.
 - **Exclusions and registry:** an entry in `docs/differences.md`, as radosgw keeps the dead key; the registry's
   rgw-go line.
-- **Depends on:** nothing left: F66 is merged. Not beside F67, F69, F70 and F76, which change the same file. **PR:** one. **Brief:** about 10 lines.
+- **PR:** one. **Brief:** about 10 lines.
 
 ### Task F75: driver, a failed read of the admin API answers with the code of its error
 
-**Part of F40** (the owner, 2026-12-25), whose section gives the order, the dependencies and what it is not beside.
+**Part of F40** (the owner, 2026-12-25), whose section binds the group.
 
 Found by T-12 on a cluster of each release: the listings on 2026-12-24, the rest on 2026-12-25 by its group
-15. Low priority: a request that should fail does fail, with the wrong code.
+15. A request that should fail does fail, with the wrong code.
 
 - **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `Store.List` and `listErr` (`internal/driver/metadata.go`), `ReadUsage` and `TrimUsage`
@@ -3787,8 +3765,7 @@ Found by T-12 on a cluster of each release: the listings on 2026-12-24, the rest
 - **s3-tests (PP-19):** none: the state needs a failing OSD request.
 - **Exclusions and registry:** the entry "A failed read of the admin API can answer 500 InternalError whatever
   the error" leaves `docs/differences.md`.
-- **Depends on:** T-12's group 15 merged, whose spec it changes. **Not beside:** F88. **PR:** one. **Brief:**
-  about 10 lines.
+- It changes a spec of T-12's group 15. **PR:** one. **Brief:** about 10 lines.
 
 ### Task F76: op and driver, a user's removal and a bucket an unlink took off the user's list
 
@@ -3828,8 +3805,7 @@ Found on 2026-12-23 by F66's second review, and run on the emulator on both rele
   what the removal answers.
 - **Exclusions and registry:** `docs/differences.md`, "The admin user routes answer store failures, and keep the
   account users index clean where radosgw leaves entries behind"; the registry entry's rgw-go line.
-- **Depends on:** F66 merged, whose check it adds to; T-12's fixture. Not beside F70, which changes the
-  same functions. **PR:** one. **Brief:** about 12 lines.
+- It adds to F66's check. **PR:** one. **Brief:** about 12 lines.
 
 ### Task F77: driver, a bypass-gc purge stops at its first failed delete
 
@@ -3873,7 +3849,7 @@ Found on 2026-12-24 by T-12, on a cluster of each release.
 - **s3-tests (PP-19):** none: the state needs a failing OSD request, and the purge is an administrator's.
 - **Exclusions and registry:** `docs/differences.md`, "The admin bucket removal with bypass-gc deletes every tail, and with a
   bound", gains that a failed delete stops the removal, and what radosgw's two callers do. The registry's entry stays.
-- **Depends on:** nothing left: T-12's wrapper is on main. Not beside V37, F59 and F58, which change the same removal. **PR:** one. **Brief:** about 6 lines.
+- **PR:** one. **Brief:** about 6 lines.
 
 ### Task F78: op, an S3 DeleteBucket whose upload's abort loses every race answers 409
 
@@ -3906,9 +3882,7 @@ Found on 2026-12-24 by T-12, on a cluster of each release.
 - **s3-tests (PP-19):** none: the state needs 15 parts, each between two requests of one abort.
 - **Exclusions and registry:** `docs/differences.md`, "A bucket delete aborts its multipart uploads under their completion
   lock": its last item goes and the 409 is a difference; the registry entry's **rgw-go** line.
-- **Depends on:** nothing left: T-12's wrapper is on main. Not beside WP-43 and WP-47, which change
-  `internal/driver/mp_abort.go`. Either order with F59, which changes a later step of the removal. **PR:** one.
-  **Brief:** about 5 lines.
+- **PR:** one. **Brief:** about 5 lines.
 
 ### Task F79: what only multisite uses is removed
 
@@ -3962,9 +3936,7 @@ it, since multisite is excluded, then had the code searched for more of the kind
 - **Exclusions and registry:** `docs/exclusions.md`, "Multisite", lists all eight, and no longer says that the dashboard
   calls the period getter. Each `docs/differences.md` entry that describes one is rewritten or removed, and so are the
   registry's **rgw-go** lines on them. Announce it to rgw-rs.
-- **Depends on:** nothing left: WP-56 is merged and T-12's fixture is on main. It goes after the other fixes by choice, and
-  not beside F78 or WP-58, which change the same files. **PR:** three: item 1; items 2, 4 and 5; items 3, 6, 7 and 8.
-  **Brief:** about 25 lines.
+- **PR:** three: item 1; items 2, 4 and 5; items 3, 6, 7 and 8. **Brief:** about 25 lines.
 
 ### Task F80: s3, GET ?replication says that a bucket has no replication
 
@@ -3990,13 +3962,13 @@ answers 501 NotImplemented, and radosgw has no such error: it answers 200 with a
 - **s3-tests (PP-19):** one test merged into `jhoblitt/ceph`'s `rgw-go-s3tests`: a new bucket's replication is not found.
 - **Registry:** a `docs/differences.md` entry, for radosgw answers 200. `docs/exclusions.md`, "Multisite", gives rgw-go's
   answer as its own, and its line on the dashboard's replication tab is checked again. Announce it to rgw-rs.
-- **Depends on:** nothing. **PR:** one. **Brief:** about 15 lines.
+- **PR:** one. **Brief:** about 15 lines.
 
 ### Task F81: frontend, a connection ends with a chunked body that ends in a trailer or an error
 
 Found on 2026-12-24 by F32's runs of malformed chunked bodies, and run on Go 1.27.3 and 1.27.5
-alike. It goes ahead of other new work. F32's review ran a prototype of the rule in the frontend and
-found the timeout of 0 and the drain below.
+alike. F32's review ran a prototype of the rule in the frontend and found the timeout of 0 and the
+drain below.
 
 - **Layer:** frontend. **Cluster:** for the specs through the S3 handler.
 - **Files:** the handler's wrapper and its body (`internal/frontend/deadline.go`), the connection's
@@ -4121,7 +4093,7 @@ found the timeout of 0 and the drain below.
 - **Registry:** `docs/differences.md`: the connection ends after an HTTP trailer, where radosgw keeps
   it after a valid one, as run on both releases. `docs/exclusions.md`: nothing. Announce it to
   rgw-rs.
-- **Depends on:** nothing. **PR:** one.
+- **PR:** one.
 
 ### Task F82: op, a client's malformed chunked body is a 4xx
 
@@ -4196,12 +4168,12 @@ Found on 2026-12-24 by the same runs, on both releases beside radosgw.
 - **s3-tests (PP-19):** none: its client frames its own chunks.
 - **Registry:** `docs/differences.md`: the answers above, and what rgw-go refuses and radosgw stores,
   the leading zeros and the long extensions, which net/http bounds. `docs/exclusions.md`: nothing.
-- **Depends on:** nothing. **PR:** one.
+- **PR:** one.
 
 ### Task F83: denc, a map that repeats a key decodes as Ceph's does
 
-Found by F38's audit on 2026-12-25, on main, and numbered here (PP-12). Low priority: nothing is known
-to store such a record.
+Found by F38's audit on 2026-12-25, on main, and numbered here (PP-12). Nothing is known to store such
+a record.
 
 - **Layer:** denc and meta. **Cluster:** no.
 - **Files:** `internal/denc/containers.go`; `DecodeManifest` (`internal/meta/manifest.go`); the decoders
@@ -4275,8 +4247,7 @@ to store such a record.
 - **Exclusions and registry:** none. `DecodeMapLast`'s comment states the difference today and
   `docs/differences.md` has no line for it; the fix ends the difference, and the comment's sentence goes
   with it.
-- **Depends on:** nothing. **PR:** one, since the helper and its users change together. **Brief:** about
-  25 lines.
+- **PR:** one, since the helper and its users change together. **Brief:** about 25 lines.
 
 ### Task F59: driver, an S3 bucket delete takes the OLH heads its index still names
 
@@ -4358,8 +4329,7 @@ admin purge has removed these heads since 6183983141e (`finishPurge` and `remove
   data pool, as radosgw's does" in V42's entry goes, and so does "A bucket delete leaves the OLH head of a key
   whose last delete could not clear it". `docs/ceph-upstream-bugs.md`: the rgw-go line of "radosgw's bucket
   delete leaves the OLH head of a key whose last delete could not clear it". radosgw's own defects stay.
-- **Depends on:** nothing left: V42, F53 and F54 are merged. **Not beside:** V37 and F77, which change the same
-  removal. **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task F84: a tagging body or a copy source that says nothing is refused, not stored as empty
 
@@ -4415,8 +4385,7 @@ pull requests, one per fix.
   registry's "radosgw reads a tagging body whose root is not Tagging as an empty tag set": its rgw-go line.
   It gains an entry for the copy source, with [#83150](https://tracker.ceph.com/issues/83150) and
   [ceph/ceph#73868](https://github.com/ceph/ceph/pull/73868).
-- **Depends on:** nothing. **Not beside:** S24, which changes the tagging op. **PR:** two. **Brief:** about
-  25 lines.
+- **PR:** two. **Brief:** about 25 lines.
 
 ### Task F85: on Squid a listing's repair of the index stops at a reshard
 
@@ -4451,8 +4420,7 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
 - **Exclusions and registry:** the passage of `docs/exclusions.md` that gives the guard to Tentacle alone
   goes. The registry's "Squid does not guard listing-time index suggestions against resharding": its rgw-go
   line.
-- **Depends on:** nothing. **Not beside:** V56 and V57, which change what a listing repairs. **PR:**
-  one. **Brief:** about 12 lines.
+- **PR:** one. **Brief:** about 12 lines.
 
 ### Task F86: creating a bucket that exists says so when the request asks for another bucket
 
@@ -4508,9 +4476,7 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
 - **Exclusions and registry:** `docs/differences.md` gains an entry with what a client meets. The registry
   gains an entry for each, with [ceph/ceph#65415](https://github.com/ceph/ceph/pull/65415) and
   [ceph/ceph#61269](https://github.com/ceph/ceph/pull/61269).
-- **Depends on:** nothing. **Not beside:** F68, F70 and F72, which change the same functions, and F89, which
-  changes `internal/s3/bucket.go`.
-  **PR:** one. **Brief:** about 25 lines.
+- **PR:** one. **Brief:** about 25 lines.
 
 ### Task F87: signed requests that Amazon S3 takes are taken, and the presigned switch refuses presigned URLs alone
 
@@ -4572,8 +4538,7 @@ pull requests: uploads without a length, then the other two.
   header-signed requests too": its rgw-go line; new entries for the other two, with
   [ceph/ceph#63326](https://github.com/ceph/ceph/pull/63326) and
   [ceph/ceph#64569](https://github.com/ceph/ceph/pull/64569).
-- **Depends on:** nothing. **Not beside:** WP-41, which changes what the verifier does with trailers.
-  **PR:** two. **Brief:** about 30 lines.
+- **PR:** two. **Brief:** about 30 lines.
 
 ### Task F88: the admin API reads an argument once and answers for accounts as radosgw's fixes do
 
@@ -4630,8 +4595,7 @@ pull requests: the arguments, then the accounts.
   cap type that does not exist for get and delete" and "radosgw's account modify answers BucketAlreadyExists
   for a taken name or email": their rgw-go lines; an entry for the tenant, with
   [ceph/ceph#74088](https://github.com/ceph/ceph/pull/74088).
-- **Depends on:** nothing. **Not beside:** F67, which changes the account ops, and F40. **PR:** two.
-  **Brief:** about 25 lines.
+- **PR:** two. **Brief:** about 25 lines.
 
 ### Task F89: small S3 answers that Ceph has mended
 
@@ -4692,8 +4656,7 @@ pull requests: the refusals and the ACL, then the answers of Squid.
   fails them. The pin moves in the same task.
 - **Exclusions and registry:** `docs/differences.md` gains one entry for Squid's six and one each for 1, 2
   and 3; passages that give each release its own answer go. The registry gains the entries it lacks.
-- **Depends on:** nothing. **Not beside:** S28, which parses an ACL's owner, and F86, which changes
-  `internal/s3/bucket.go`. **PR:** two. **Brief:** about 25 lines.
+- **PR:** two. **Brief:** about 25 lines.
 
 ### Task F90: a tag on an object moved to a cloud does not let lifecycle overwrite it
 
@@ -4745,8 +4708,7 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
   source with a range too" changes. The registry gains entries with
   [#83177](https://tracker.ceph.com/issues/83177), [#84403](https://tracker.ceph.com/issues/84403) and
   [#83193](https://tracker.ceph.com/issues/83193).
-- **Depends on:** nothing. **Not beside:** WP-61, C28 and V26, which change the same files' functions.
-  **PR:** one. **Brief:** about 20 lines.
+- **PR:** one. **Brief:** about 20 lines.
 
 ### Task F91: a write that met a finished reshard goes to the new index at once
 
@@ -4811,8 +4773,8 @@ Found on 2026-12-25 by WP-59's spec of a bucket resharded in a zone that logs da
 - **Exclusions and registry:** `docs/exclusions.md`, "Dynamic resharding worker": the passage that says
   rgw-go polls the shard that refused until it is gone changes. What stays excluded is the lock and the
   clearing of the flag.
-- **Depends on:** nothing. F71 makes an old cached record rarer and replaces no part of this. **Not
-  beside:** F79, which changes the same file. **PR:** one. **Brief:** about 12 lines.
+- F71 makes an old cached record rarer and replaces no part of this. **PR:** one. **Brief:** about
+  12 lines.
 
 ### Task F92: driver, two removals of one bucket that meet remove it, and a name written back is right
 
@@ -5162,101 +5124,46 @@ numbered here (PP-12).
 - **Exclusions and registry:** the entry in `docs/differences.md` says what the token holds. The registry gains nothing.
 - **PR:** one. **Brief:** about 15 lines.
 
-## Order
+## When the tasks were numbered, and their reviews
 
-| Wave | Tasks | Waits for |
-|---|---|---|
-| 1, in parallel | F1, F2, F10 | nothing |
-| 2 | F3 | F2 |
-| 3, in parallel | F4, F5 with F6, F7, F8, F12, F13, F14, F15, F17, F18, F19, F20 | F2 and F3 (F5 and F6 only F2; F13 after F4; F14 nothing; F15 after F13; F17 after F15; F18 after F17; F19 after F18; F20 nothing; F16 superseded by F18) |
-| 4 | F9 | F8 |
-| cluster, one at a time | F11 | F1, F3, F4, F10; after F5 to F7 |
-| then | the deferred benchmark run (spec §9), then phase 2's S1 to S3 | every task of the waves above merged |
-| sweep, in parallel | F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35, F36, F37, F38, F39, F41, F43, F44 | no wave above and no phase 2 task (F22 with F23; F31 after F30; F38 after F37; F39 after F27; F41 after F30; F43 and F44 after F30; F45 after WP-31) |
-| late sweep | F48 | F27 merged |
-| with F86 | F47 | F28 merged |
-| late sweep | F49 | F41 merged |
-| after S19 | F45, then S24 | S19, whose seam both use; not beside S17 and S26 |
-| late sweep | F51 | F21 merged |
-| late sweep | F52 | C13's uncached recheck merged; not beside V28, which adds to the same store interface |
-| late sweep | F53 | F52 merged; not beside a V task that changes the OLH steps |
-| late sweep | F59 | V42, F54 and F53 merged, whose pass it widens |
-| late sweep | F54 | F52 merged; not beside F53, which changes the same removal |
-| late sweep | F55 | F54 merged, which changes the same link |
-| late sweep | F56 | F51 and F31 merged |
-| late sweep | F57 | F55 merged, which changes the same link |
-| late sweep | F58 | F53 merged |
-| late sweep | F61 | F33 merged |
-| late sweep, before every F task not yet started | F63 | F48 merged |
-| late sweep, low priority | F62 | F48 merged |
-| late sweep | F64 | nothing |
-| late sweep, next | F66 | nothing |
-| late sweep | F65 | F57 merged; not beside F64, which changes the same files |
-| late sweep | F67 | nothing left; not beside F68, F69, F70, F76 and F88 |
-| after F70 | F68 | F65 merged, whose order it rests on, and F70; not beside F59, F67, which adds the same read, and F86 |
-| late sweep | F69 with F74 | nothing left; not beside F67, F70 and F76 |
-| after F72 | F70 | F72 merged; not beside F67, F69 and F76, which change the same files, or F86 |
-| next, before other new work | F71 | nothing left |
-| late sweep | F72, with F68's first half | nothing left; not beside F59, F86 and WP-43 |
-| with WP-58 | F73 | nothing left |
-| late sweep | F76 | nothing left; not beside F67, F69 and F70, which change the same file |
-| late sweep | F77 | nothing left; not beside V37, F58 and F59, which change the same removal |
-| next, before other new work | F78 | nothing left; not beside WP-43 and WP-47 |
-| late sweep, after the other fixes | F79 | nothing left; not beside F78 and WP-58 |
-| any time | F80 | nothing |
-| ahead of other new work | F81 | nothing |
-| after F81 | F82 | nothing |
-| late sweep | F91 | nothing left; not beside F79, which changes the same file |
-| any time, low priority | F83 | nothing |
-| any time, low priority | F40 with F75 | F29 merged; T-12's group 15, whose spec F75 changes; not beside F88 |
+The list is closed, and F92, F95 and F96 are not on it: they and every later task say in their own sections where they were
+found and which review they get.
 
-F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
-controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
-none takes P3's Fable review. F21 to F35 were numbered on 2026-11-28, after phase 2 began: F21 to
-F29 from the sweeps of 2026-11-21, F30 to F32 from the frontend sweep of 2026-11-28, and F33 to
-F35 from the fuzz runs of 2026-11-28; F36 to F38 were numbered on 2026-11-29 from the
-rados-formats fuzz run, F38 being the audit that run named rather than a defect it found. F39 and F40 were numbered on
-2026-11-29 from F27 and F29's own task and adversarial reviews: F39 is the cluster case F27's brief
-asked for and a Cluster: no task cannot carry, F40 the collect-then-render shape F29 removed from
-the usage route and left in the bucket listing, and F41 the same unbounded read F30 closed on the
-frontend, found one listener over on the metrics server. F42 to F46 were numbered on 2026-11-30
-from the same wave's reviews: F42 from WP-37's, F43 and F44 from F30's adversarial pass, F45 and
-F46 from WP-31's two. They are maintenance of phase 1 code like the rest of the
-unit, but nothing waits for them except the phase 2 gate, which requires zero open findings. F21
-to F27, F30, F31 and F33 get adversarial review, and so do F39, whose value a client chooses, F41, whose listener serves pprof, F43, which is
-F30's own boundary, and F45, which is an authorization rule;
-F36 to F38 and F40 do not, since no request writes the records they decode or chooses what the
-listing holds. F52 was numbered on 2026-12-21 from C13's sweep of the decisions that rest on a
-cached bucket record, and gets adversarial review. F53 and F54 were numbered on
-2026-12-22 from F52's adversarial review. F57 was numbered on 2026-12-22 from F55's,
-and gets adversarial review. F58 was numbered on 2026-12-22 from F53's, and gets
-adversarial review. F61 was numbered on 2026-12-22 from F33's, and gets the standard review, since
-it changes no answer.
-F62 and F63 were numbered on 2026-12-22 from F48's, and get it too.
-F64 and F65 were numbered on 2026-12-23 from F57's
-second review: F64 gets the standard review, F65 adversarial review. F66 and
-F67 were numbered the same day from F64's search, F68 from F65's review, and F69 and F70 from F66's; all five
-get adversarial review. F60 is not used. F71 was numbered on 2026-12-23 from T-12's work on a
-flaky spec, and gets adversarial review.
-F72 to F75 were numbered on 2026-12-24 from specs that T-12 moved to a real cluster. F72, F73 and F74 get
-adversarial review, F75 the standard review. F76 was numbered the same day from F66's, and gets
-adversarial review.
-F77 was numbered the same day from a spec that T-12 moved to a real cluster, and gets the standard
-review.
-F78 was numbered the same day from T-12's work on the op's specs, and gets adversarial review.
-F79 was numbered the same day from WP-56's review, and gets adversarial review.
-F80 was numbered the same day from the search for what only multisite uses.
+F4 gets an adversarial review; no F task is an OLH driver task, so none takes P3's Fable review. F21 to F35
+were numbered on 2026-11-28, after phase 2 began: F21 to F29 from the sweeps of 2026-11-21, F30 to F32 from
+the frontend sweep of 2026-11-28, and F33 to F35 from the fuzz runs of 2026-11-28; F36 to F38 were numbered on
+2026-11-29 from the rados-formats fuzz run, F38 being the audit that run named rather than a defect it found.
+
+F39 and F40 were numbered on 2026-11-29 from F27 and F29's own task and adversarial reviews: F39 is the
+cluster case F27's brief asked for and a Cluster: no task cannot carry, F40 the collect-then-render shape F29
+removed from the usage route and left in the bucket listing, and F41 the same unbounded read F30 closed on the
+frontend, found one listener over on the metrics server. F42 to F46 were numbered on 2026-11-30 from the same
+wave's reviews: F42 from WP-37's, F43 and F44 from F30's adversarial pass, F45 and F46 from WP-31's two. They
+are maintenance of phase 1 code like the rest of the unit. F21 to F27, F30, F31 and F33 get adversarial
+review, and so do F39, whose value a client chooses, F41, whose listener serves pprof, F43, which is F30's own
+boundary, and F45, which is an authorization rule; F36 to F38 and F40 do not, since no request writes the
+records they decode or chooses what the listing holds. F52 was numbered on 2026-12-21 from C13's sweep of the
+decisions that rest on a cached bucket record, and gets adversarial review. F53 and F54 were numbered on
+2026-12-22 from F52's adversarial review. F57 was numbered on 2026-12-22 from F55's, and gets adversarial
+review. F58 was numbered on 2026-12-22 from F53's, and gets adversarial review. F61 was numbered on 2026-12-22
+from F33's, and gets the standard review, since it changes no answer. F62 and F63 were numbered on 2026-12-22
+from F48's, and get it too.
+
+F64 and F65 were numbered on 2026-12-23 from F57's second review: F64 gets the standard review, F65
+adversarial review. F66 and F67 were numbered the same day from F64's search, F68 from F65's review, and F69
+and F70 from F66's; all five get adversarial review. F60 is not used. F71 was numbered on 2026-12-23 from
+T-12's work on a flaky spec, and gets adversarial review. F72 to F75 were numbered on 2026-12-24 from specs
+that T-12 moved to a real cluster. F72, F73 and F74 get adversarial review, F75 the standard review. F76 was
+numbered the same day from F66's, and gets adversarial review. F77 was numbered the same day from a spec that
+T-12 moved to a real cluster, and gets the standard review. F78 was numbered the same day from T-12's work on
+the op's specs, and gets adversarial review. F79 was numbered the same day from WP-56's review, and gets
+adversarial review. F80 was numbered the same day from the search for what only multisite uses.
+
 F81 and F82 were numbered the same day from F32's runs of malformed chunked bodies, and get adversarial
-review.
-F83 was numbered on 2026-12-25 from F38's audit, and gets the standard review.
-F59 was numbered on 2026-12-22 from V42's, and gets adversarial review.
-F91 was numbered on 2026-12-25 from WP-59's work, and gets adversarial review.
-F92 was numbered the same day from F78's work, and gets adversarial review.
-F93 was numbered on 2026-12-26 from the review of #967, and F94 was added the same day by the owner. Both get
-adversarial review.
-F95 was numbered the same day from the review of #966, and gets adversarial review.
-F96 was numbered the same day from the review of #970, and gets adversarial review.
-F75 was widened the same day from T-12's group 15.
+review. F83 was numbered on 2026-12-25 from F38's audit, and gets the standard review. F59 was numbered on
+2026-12-22 from V42's, and gets adversarial review. F91 was numbered on 2026-12-25 from WP-59's work, and gets
+adversarial review. F93 was numbered on 2026-12-26 from the review of #967, and F94 was added the same day by
+the owner. Both get adversarial review. F75 was widened the same day from T-12's group 15.
 
 ## Defects
 
