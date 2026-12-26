@@ -31,18 +31,22 @@ No fenced block runs past 8 lines, and every Ceph citation in the set is a link 
 
 The set's files:
 
-| File | Unit | Tasks |
+| File | Unit | Task ids begin with |
 |---|---|---|
-| `00-index.md` | this index, and the shared tasks S1 to S36 and S38 to S44 | 43 |
-| `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V80 |
-| `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
-| `C-lifecycle.md` | lifecycle configuration and the worker | C1-C30 |
-| `B-bucket-config.md` | CORS, website, encryption configuration, ownership controls, public access block, policy status, POST object | BC-2 to BC-36 |
-| `WP-write-path.md` | checksums, compression and placement on writes, `?layout`, admin otp | WP-1 to WP-21, WP-24 to WP-50, WP-52 to WP-64 |
-| `T-gate-tooling.md` | the s3-tests selection in Go, the include list, the harness, the removal of the in-memory stand-ins, the phase 2 gate | T-tasks, with WP-22 and WP-23 |
-| `F-floor-19.2.7.md` | the floor bump to Squid v19.2.7: phase 1 maintenance that lands before phase 2, and F21 to F38, phase 1 maintenance numbered from the sweeps of 2026-11-21 and 2026-11-28 and the fuzz runs of 2026-11-28 and 2026-11-29, and F39 to F96, numbered since | F1-F59, F61-F96 |
-| `CL-citation-links.md` | Ceph citations as clickable links, in the docs and in Go comments | CL1-CL6 |
-| `SM-service-map.md` | rgw-go's registration in the manager's service map: the go-ceph binding, the harness's radosgw readers, the gateway's metadata and status | SM1-SM6 |
+| `00-index.md` | this index, and the shared tasks under "Shared tasks" | S |
+| `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V |
+| `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L |
+| `C-lifecycle.md` | lifecycle configuration and the worker | C |
+| `B-bucket-config.md` | CORS, website, encryption configuration, ownership controls, public access block, policy status, POST object | BC |
+| `WP-write-path.md` | checksums, compression and placement on writes, `?layout`, admin otp | WP |
+| `T-gate-tooling.md` | the s3-tests selection in Go, the include list, the harness, the removal of the in-memory stand-ins, the phase 2 gate | T, with WP-22 and WP-23 |
+| `F-floor-19.2.7.md` | the floor bump to Squid v19.2.7: phase 1 maintenance that lands before phase 2, and the phase 1 maintenance found since | F |
+| `CL-citation-links.md` | Ceph citations as clickable links, in the docs and in Go comments | CL |
+| `SM-service-map.md` | rgw-go's registration in the manager's service map: the go-ceph binding, the harness's radosgw readers, the gateway's metadata and status | SM |
+
+The board lists the tasks, and this index does not count or name them: `pitmaster status --detail --tag unit=F` prints a
+unit's (the tag is the file name's part before the first hyphen, and `S` for the shared tasks), `pitmaster show <id>` one
+task, and `pitmaster next` those to start.
 
 `pitmaster graph` draws the dependencies between the tasks, which the board holds ("Where
 relationships live").
@@ -136,7 +140,6 @@ These are the five input classes the spec implies, no single task's own specs wo
   - **F76:** the removal of a user is refused with 409 naming the bucket that still names the user.
   - **`max_buckets`:** rgw-go follows Tentacle's definition: 0 is no limit, and a negative value refuses bucket creation. It changes only when a Tentacle release does. Ceph's main swapped the two, for users and accounts (af45a5288b6, [ceph/ceph#73449](https://github.com/ceph/ceph/pull/73449), [#82622](https://tracker.ceph.com/issues/82622)), marked for backport to tentacle and umbrella with no pull request yet. Main converts no stored value, and its manual page and the text of `rgw_user_max_buckets` still state the old meaning. The other account limits already read a negative value as unlimited. This departs from a merged fix (registry, "Ceph's main swaps the meaning of a max_buckets of 0 and of a negative one and converts no stored value").
   - **WP-64 and F94** are added, features to AWS's semantics, which the owner chose over Ceph's where they differ. **T-15** is added, upstream's new S3 tests late in the phase.
-  - **F93** is numbered: two CreateBuckets at the same moment can both pass a bucket limit that has room for one.
   - **T-12, the specs no cluster can run:** the generated fakes that stay are `FakeAuthorizer`, `FakeMetrics`, `FakeLayoutDocument`, `FakeNotifier`, `FakeMFAVerifier` and, for now, `FakeProbe`. `FakeProbe` stays on condition that every answer it gives has a spec on a real cluster of the real code giving it. The owner flagged it for an external review later, together with the hand-written listing pages of `internal/lifecycle/decide_test.go`, which no bucket index ever checked. Fuzz tests run on a real cluster. A version reply that does not decode fails the read.
   - **Short pages:** where a spec on a real cluster holds the driver to a promise, the layers above do not handle its breach, and an answer rgw-go does not expect or cannot read fails the request. The driver is held to full pages, so T-12 removes what coped with short ones: the second page in the count of an owner's buckets, the admin user list and the metadata list asking again for what is missing, and the guard against an empty page in the loops of ListBuckets, of the walk over an owner's buckets and of the admin bucket list.
   - **One board for every phase:** each task on it is tagged with its phase.
@@ -186,7 +189,7 @@ No share is set. Features stand on three levels, and defects stand between them:
 - Only serious harm in ordinary use goes before the features that common clients miss.
 - Features that close a hole in a policy share 70 with the unlikely harm.
 - The rest share 50. Leaks, passing errors and tidying (30 and 10) never go before a feature on their own number, however many arrive.
-- Features cannot crowd out defects either: 13 are left, and none stands above 80.
+- Features cannot crowd out defects either: 13 were left on 2026-12-26, and none stands above 80.
 
 **Tested** with seven slots that take the top line until the board is empty. All tasks are equally long, dependencies hold, and a task that others wait for sorts by the highest of them.
 
@@ -206,6 +209,9 @@ No share is set. Features stand on three levels, and defects stand between them:
 The board holds what waits for what, what must not run beside what, and each task's priority (the owner, 2026-12-26).
 `pitmaster show ID` gives them for one task, and `pitmaster next` lists what to start. The plan states none of them: a
 task's section names the functions and files it changes, and what it uses of another task's.
+
+A new task adds its section to its unit file and nothing to this index; a shared task's section goes under "Shared
+tasks". What a client or an operator meets until the task is done goes into that section, under "Why".
 
 What makes a conflict (PP-5): two tasks that change the same function body do not run beside each other. Where each only
 adds a field, a helper or a call line to a shared file they may, and whichever lands first, the later rebases.

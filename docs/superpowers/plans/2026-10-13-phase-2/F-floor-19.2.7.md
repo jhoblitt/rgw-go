@@ -5126,6 +5126,9 @@ numbered here (PP-12).
 
 ## When the tasks were numbered, and their reviews
 
+The list is closed, and F92, F95 and F96 are not on it: they and every later task say in their own sections where they were
+found and which review they get.
+
 F4 gets an adversarial review; no F task is an OLH driver task, so none takes P3's Fable review. F21 to F35
 were numbered on 2026-11-28, after phase 2 began: F21 to F29 from the sweeps of 2026-11-21, F30 to F32 from
 the frontend sweep of 2026-11-28, and F33 to F35 from the fuzz runs of 2026-11-28; F36 to F38 were numbered on
