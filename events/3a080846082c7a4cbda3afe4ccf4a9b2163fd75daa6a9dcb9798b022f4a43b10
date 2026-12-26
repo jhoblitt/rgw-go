@@ -1,0 +1,1 @@
+{"v":4,"task":"F92","kind":"conflicted","actor":"phase2-controller","reason":"both change checkIndexCount in bucketops.go (brief of 2026-12-26 (F92 states none in the plan))","parent":"eeea74e028efa05d389c55ef46e52a37dda7f39e","conflicts":["WP-43"]}
