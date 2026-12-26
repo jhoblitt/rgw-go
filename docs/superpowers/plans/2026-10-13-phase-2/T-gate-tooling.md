@@ -25,6 +25,7 @@ shared zone, s3-tests parity with radosgw for the phase's ops, and a benchmark r
 | C12's harness parts: `rgw_lc_debug_interval`, the LC worker per gateway under test, two plain storage classes, `storage_classes` in the conf | T-2 |
 | The storage-class copy tests the include list can run (the writepath report's optional row) | T-3 |
 | The benchmark run's phase 2 paths | T-4 |
+| Upstream's new S3 tests in the test branch, with both gateways measured on them | T-15 |
 | The phase 2 gate, as the index states it | T-gate |
 
 Not in this unit: each area's recording task, which deletes its own deselect and marker lines,
@@ -832,6 +833,38 @@ and nowhere else, on a loaded host.
 - **s3-tests (PP-19):** none: this is test tooling.
 - **Exclusions and registry:** nothing.
 - **Depends on:** nothing. **PR:** one. **Brief:** about 10 lines.
+
+### Task T-15: upstream's new S3 tests, and both gateways measured on them
+
+Added on 2026-12-26 by the owner.
+
+- **Layer:** test tooling and the parity ledgers. **Cluster:** yes, both releases.
+- **Files:** the branch `rgw-go-s3tests` of `jhoblitt/ceph`; the pin (`hack/s3tests/PIN`); the selection's lists in
+  `hack/s3tests`; the ledgers and the known differences in `test/s3tests`; `docs/ceph-upstream-bugs.md`; the plan, for
+  the defects.
+- **Why:** the branch left Ceph's main at 36ae747be89, on 2026-10-12. By 2026-12-25 main's S3 tests had 82 test
+  functions that the branch has not, on object lock, lifecycle, the public access block, policies and copies among
+  others. Each comes with a fix or a feature that Ceph has merged, so one that rgw-go fails is a fix that rgw-go may
+  lack, and nothing shows it today.
+- **When:** late in the phase and before the gate, so that the merge brings what Ceph has added until then and the gate
+  runs on it.
+- **Behaviour:**
+  1. Main's S3 tests are merged into the branch by a pull request into it. The branch's own tests stay, and a test that
+     both sides changed keeps what each change was for.
+  2. The pin moves to the merge. Tests that need what a later phase serves are deselected, each line with its phase.
+  3. radosgw's answers to the new tests are recorded in the ledger of each release, and rgw-go is run on them on both.
+  4. No failure is left without a name. Each test that rgw-go fails is a known difference with its reason, or a defect
+     with a task of its own, numbered before the pull request merges (PP-12). A test that radosgw fails and rgw-go
+     passes says so.
+  5. A test that Ceph changed since is recorded again, and a changed answer is explained in the pull request.
+- **Decision:** a test is not changed to make a gateway pass. One that contradicts AWS stays as Ceph has it, and is a
+  known difference that says so.
+- **Seams:** none new.
+- **Specs:** none of its own. The parity runs of both releases pass with the new pin, and the pull request lists every
+  new test with both gateways' answers.
+- **s3-tests (PP-19):** this is the task.
+- **Exclusions and registry:** what the runs find: an entry in the registry for each defect of radosgw that has none.
+- **PR:** two: the merge into the branch, then the pin with the ledgers. **Brief:** about 15 lines.
 
 ## Order
 

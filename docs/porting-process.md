@@ -1363,6 +1363,10 @@ for something it did not cause.
   - four generated fakes, which stand for rgw-go's own parts: `FakeAuthorizer`, `FakeMetrics`,
     `FakeLayoutDocument` and `FakeNotifier`;
   - a spec may write the state it starts from straight into RADOS, past any gateway.
+- **Approved on 2026-12-26,** two more generated fakes, by name: `FakeMFAVerifier`, for the one spec of a
+  failed check that says yes, and `FakeProbe`, for now, on condition that every answer it gives has a
+  spec on a real cluster of the real code giving it. The owner flagged `FakeProbe` for an external
+  review later.
 - **Improvement:** a question to the owner when the first stand-in was planned would have caught it.
   A plan that adds something that answers in Ceph's place, or that tests a layer otherwise than the
   design's testing section says, puts that to the owner before any spec is written on it.
@@ -1403,3 +1407,29 @@ for something it did not cause.
 - **Improvement:** a family covers a fix when it is red on the commit before the fix, or under a
   mutation that takes the fix out. The PR that brings the fix names that run.
 - **Candidate home:** the review brief's questions, beside PP-74's.
+
+## PP-76: What a task waits for was written in four places, and they disagreed
+
+- **Severity:** Major. **Status:** open until the relationships are migrated to the board.
+- **Observed,** on 2026-12-25 and 2026-12-26:
+  - The relationships between tasks lived on the board, in the plan's "Depends on" and "Not beside"
+    lines and its order tables, in the controller's notes, and in pull requests that had not merged.
+    A change to one was not made in the others.
+  - A rough comparison by script found 33 of 109 unfinished tasks whose plan text named something the
+    board did not wait for. It counts many repeats of one missing link, to T-12, and may hold false
+    alarms. An audit of the board's order by hand found about ten missing dependencies.
+  - The board knew none of the "not beside" pairs. By the same audit 22 pairs of tasks that change the
+    same code could have run side by side.
+- **Cost:** the board's answer to "what is next" could not be trusted, so each start took a reading
+  of the plan and the notes, and a comparison of every unfinished task.
+- **Decided** by the owner on 2026-12-26:
+  - What waits for what, what must not run beside what, and the order move to the board in one
+    migration, and then leave the plan files. Until then the existing lines stay, and a new section
+    states none: it names the functions and files it changes.
+  - The next task to start comes from the board, by a priority each task has there. The rule for the
+    number is in the plan's index, "A task's priority".
+  - One board serves every phase, and each task is tagged with its phase.
+- **Improvement:** a fact that decides what runs next has one home, which a command reads. The plan
+  says how a task is done, and the board says when.
+- **Candidate home:** the project CLAUDE.md's line on the board; the plan template, whose task
+  sections lose "Depends on"; the pitmaster skill.
