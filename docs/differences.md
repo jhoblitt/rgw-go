@@ -4303,8 +4303,12 @@ following.
   such a declaration would remove, is refused.
   rgw-go reads some bodies expat refuses: attributes not separated by
   whitespace; a malformed document type declaration, which Go's decoder
-  passes through unparsed; and a character reference to a surrogate code
-  point, which Go's decoder reads as U+FFFD.
+  passes through unparsed; a character reference to a surrogate code
+  point, which Go's decoder reads as U+FFFD; and a comment or a processing
+  instruction holding bytes that are not UTF-8, or a comment holding a
+  control character, none of which Go's decoder checks. Neither reader
+  uses what a comment or a processing instruction says, so nothing more is
+  stored.
 - **An XML request body is held to 131,072 elements and attributes, 64
   levels and 16 KiB a start tag.**
   `RGWXMLParser` sets no bound on expat, installing only its element and
