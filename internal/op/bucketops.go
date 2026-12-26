@@ -99,9 +99,10 @@ type CreateBucket struct {
 	// reports that it was.
 	ObjectLock    string
 	HasObjectLock bool
-	// BucketIndex reports a valid BucketIndex element in Tentacle's
-	// CreateBucketConfiguration, the index radosgw would give the bucket.
-	BucketIndex bool
+	// BucketIndex is a valid BucketIndex element in Tentacle's
+	// CreateBucketConfiguration, the index radosgw would give the bucket, nil
+	// without one.
+	BucketIndex *RequestedIndex
 	// ACL is the bucket's policy, whose owner the bucket gets.
 	ACL acl.Policy
 	// NonPrivateACL reports that the request names an ACL other than
@@ -117,6 +118,14 @@ type CreateBucket struct {
 	// which S3 answers as created.
 	Existed bool
 	Result  *BucketRecord
+}
+
+// RequestedIndex is the bucket index a CreateBucketConfiguration asks for.
+type RequestedIndex struct {
+	Type meta.IndexType
+	// Shards is NumShards, 0 when the request names none: a NumShards of 0 is
+	// refused.
+	Shards uint32
 }
 
 var _ Op = (*CreateBucket)(nil)
@@ -219,23 +228,23 @@ func checkOwnerMaxBuckets(ctx context.Context, r *Request) error {
 // enforcedOver's InvalidBucketAclWithObjectOwnership, as Amazon S3 takes no
 // ACL beside the setting, but for bucket-owner-full-control and
 // bucket-owner-read, which Amazon S3 ignores on a bucket it creates: a new
-// bucket gets the private ACL for either, and a re-create compares either as
-// radosgw builds it. v21.1.2 creates a bucket beside any ACL
+// bucket gets the private ACL for either. v21.1.2 creates a bucket beside any ACL
 // (docs/differences.md, "CreateBucket with x-amz-object-ownership is
 // authorized as s3:PutBucketOwnershipControls too").
 // A requested index is NotImplemented, for a bucket that does not exist,
 // after every check radosgw makes before it creates one
 // (docs/differences.md). The location constraint picks the bucket's
 // zonegroup, the placement is selected, and a bucket of the name that exists
-// must match the request's zonegroup, placement and ACL. The bucket is then
-// created for the ACL's owner with the ACL as its user.rgw.acl, the
-// ownership setting, when the request names one, in v21.1.2's form
+// must be the one the request asks for (checkExisting). One that is, and is
+// the ACL owner's, is Existed, with nothing created, whatever ownership
+// setting it has. Otherwise the bucket is created for the ACL's owner with the
+// ACL as its user.rgw.acl, the ownership setting, when the request names one,
+// in v21.1.2's form
 // (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_op.cc#L4233-L4237 at v21.1.2),
-// and with object lock when the header is true. A bucket that existed and is
-// the owner's is Existed, whatever object lock or ownership setting it has;
-// one that is another owner's is BucketAlreadyExists, which radosgw answers
-// as created when that owner's create lands during this one
-// (docs/differences.md).
+// and with object lock when the header is true. A bucket another request
+// creates meanwhile is held to the same checks. One that is another owner's
+// is BucketAlreadyExists, which radosgw answers as created when that owner's
+// create lands during this one (docs/differences.md).
 //
 // r.BucketRec carries the usage log's owner and payer, radosgw's
 // s->bucket_owner and s->bucket: none before the existing bucket is read,
@@ -300,37 +309,55 @@ func (o *CreateBucket) Execute(ctx context.Context, r *Request) error {
 		return err
 	default:
 		r.BucketRec = &BucketRecord{Info: meta.BucketInfo{RequesterPays: existing.Info.RequesterPays}}
-		if cerr := o.checkExisting(ctx, r, existing, bucketZG.ID, rule); cerr != nil {
-			return cerr
-		}
-	}
-	// A bucket that exists is answered as radosgw answers it whatever index
-	// the request asks for
-	// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L183-L202 at v20.2.4).
-	if o.BucketIndex && existing == nil {
-		return ErrNotImplemented
 	}
 	owner := meta.ParseOwner(o.ACL.Owner.ID)
 	p := o.ACL
 	if o.enforcedOverCanned() {
 		p = acl.DefaultPolicy(owner, o.ACL.Owner.DisplayName)
 	}
-	attrs := map[string][]byte{meta.AttrACL: encodeAt(p, zi.Release())}
-	if o.ObjectOwnership != nil {
-		attrs[acl.AttrOwnershipControls] = encodeAt(*o.ObjectOwnership, zi.Release())
-	}
-	r.BucketRec = &BucketRecord{Info: meta.BucketInfo{Owner: owner}}
-	rec, err := r.Env.Buckets.CreateBucket(ctx, CreateBucketParams{
+	want := CreateBucketParams{
 		Tenant: r.Tenant, Name: r.Bucket, Owner: owner, Zonegroup: bucketZG.ID, Placement: rule,
-		Attrs: attrs, ObjectLock: lock, Exclusive: true,
-	})
+		Attrs: map[string][]byte{meta.AttrACL: encodeAt(p, zi.Release())}, ObjectLock: lock, Exclusive: true,
+	}
+	if o.ObjectOwnership != nil {
+		want.Attrs[acl.AttrOwnershipControls] = encodeAt(*o.ObjectOwnership, zi.Release())
+	}
+	if existing != nil {
+		if err := o.checkExisting(ctx, r, existing, want); err != nil {
+			return err
+		}
+		held := want
+		held.Exists = true
+		err := o.create(ctx, r, held)
+		if !errors.Is(err, ErrNoSuchBucket) {
+			return err
+		}
+	}
+	if o.BucketIndex != nil {
+		return ErrNotImplemented
+	}
+	return o.create(ctx, r, want)
+}
+
+// create has the store create the bucket want lays out, or, with want.Exists,
+// answer for the one there. A bucket the store finds is held to the checks of
+// one read before it, and to its owner, which radosgw does not compare
+// (docs/differences.md).
+func (o *CreateBucket) create(ctx context.Context, r *Request, want CreateBucketParams) error {
+	r.BucketRec = &BucketRecord{Info: meta.BucketInfo{Owner: want.Owner}}
+	rec, err := r.Env.Buckets.CreateBucket(ctx, want)
 	if rec != nil {
 		r.BucketRec.Info.RequesterPays = rec.Info.RequesterPays
 	}
 	switch {
-	case errors.Is(err, ErrBucketAlreadyExists) && rec != nil && rec.Info.Owner.String() == owner.String():
-		o.Existed, o.Result = true, rec
-		return nil
+	case errors.Is(err, ErrBucketAlreadyExists) && rec != nil:
+		if cerr := o.checkExisting(ctx, r, rec, want); cerr != nil {
+			return cerr
+		}
+		if rec.Info.Owner.String() != want.Owner.String() {
+			return err
+		}
+		o.Existed = true
 	case err != nil:
 		return err
 	}
@@ -472,22 +499,45 @@ func selectBucketPlacement(zg meta.ZoneGroup, user *meta.UserInfo, rule meta.Pla
 	return rule, nil
 }
 
-// checkExisting is the existing-bucket checks
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L3549-L3579;
-// v20.2.4
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3777-L3807):
-// a request may not change the bucket's zonegroup, unless it is a system
-// request, its placement, or its ACL, each refusal BucketAlreadyExists with
-// radosgw's message. An ACL that does not decode is not compared.
-func (o *CreateBucket) checkExisting(ctx context.Context, r *Request, existing *BucketRecord, zonegroup string, rule meta.PlacementRule) error {
+// checkExisting is the checks v21 makes of a bucket that exists
+// (https://github.com/ceph/ceph/blob/e61bfe0d30a0c2ad687f0cdfc96f12e043decfae/src/rgw/rgw_op.cc#L3781-L3828),
+// on both releases, where the floors compare neither the index nor object lock
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3549-L3579 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3777-L3807 at v20.2.4;
+// docs/differences.md, "CreateBucket of a bucket that exists is refused when it
+// asks for another object lock or index"): a request may not change the
+// bucket's zonegroup, unless it is a system request, its placement, the type
+// or the shard count of its present index, each when the request gives it, its
+// object lock, whose header left out asks for none, or its ACL. The first that
+// differs is BucketAlreadyExists with radosgw's message. An ACL that does not
+// decode is not compared.
+//
+// want is what the request would store, since existing may be the bucket this
+// very request made: a create whose entry-point write is applied and then sent
+// again finds the name taken. An ACL that enforcedOverCanned stores as the
+// private one is the same as either that or the one radosgw, which takes no
+// ownership header, stores for the request.
+func (o *CreateBucket) checkExisting(ctx context.Context, r *Request, existing *BucketRecord, want CreateBucketParams) error {
 	info := &existing.Info
-	if !r.Identity.System && zonegroup != info.Zonegroup {
+	if !r.Identity.System && want.Zonegroup != info.Zonegroup {
 		return ErrBucketAlreadyExists.WithMessage("Cannot modify existing bucket's zonegroup")
 	}
-	if !rule.Equal(info.PlacementRule) {
+	if !want.Placement.Equal(info.PlacementRule) {
 		return ErrBucketAlreadyExists.WithMessage("Cannot modify existing bucket's placement rule")
 	}
-	if old, err := BucketACLFor(ctx, existing); err == nil && !samePolicy(old, o.ACL) {
+	if index, now := o.BucketIndex, info.Layout.Current.Layout; index != nil &&
+		(index.Type != now.Type || index.Shards != 0 && index.Shards != now.Normal.NumShards) {
+		return ErrBucketAlreadyExists.WithMessage("Cannot modify existing bucket's index type or shard count")
+	}
+	if want.ObjectLock != info.ObjLockEnabled() {
+		return ErrBucketAlreadyExists.WithMessage("Cannot modify existing bucket's object lock")
+	}
+	asked, err := decodeACL(want.Attrs[meta.AttrACL], "the request")
+	if err != nil {
+		return err
+	}
+	if old, err := BucketACLFor(ctx, existing); err == nil && !samePolicy(old, asked) &&
+		(!o.enforcedOverCanned() || !samePolicy(old, o.ACL)) {
 		return ErrBucketAlreadyExists.WithMessage("Cannot modify existing access control policy")
 	}
 	return nil

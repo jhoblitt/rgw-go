@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/xmltext"
 )
@@ -188,11 +189,15 @@ func checkDelete(t *testing.T, body []byte, root *xmltext.Element, treeErr error
 	}
 }
 
-// createBucketMessages are radosgw's messages for a CreateBucketConfiguration
-// it refuses on Tentacle, and none, which Squid always sends.
+// createBucketRootMessage is the message for a document with another root, the
+// one refusal of a parsed document that Squid makes.
+const createBucketRootMessage = "Missing required element CreateBucketConfiguration"
+
+// createBucketMessages are the messages of a CreateBucketConfiguration's
+// refusals, none for a document that does not parse.
 var createBucketMessages = []string{
 	"",
-	"Missing required element CreateBucketConfiguration",
+	createBucketRootMessage,
 	"Missing required element Type in BucketIndex",
 	"Unknown Type in BucketIndex",
 	"NumShards requires Type to be Normal",
@@ -208,7 +213,7 @@ func checkCreateBucket(t *testing.T, body []byte, root *xmltext.Element, treeErr
 		lc, index, err := parseCreateBucketConfiguration(r, body)
 		if err != nil {
 			msg := op.AsError(err).Message
-			if !errors.Is(err, op.ErrInvalidArgument) || !slices.Contains(createBucketMessages, msg) || (rel == denc.Squid && msg != "") || lc != "" || index {
+			if !errors.Is(err, op.ErrInvalidArgument) || !slices.Contains(createBucketMessages, msg) || (rel == denc.Squid && msg != "" && msg != createBucketRootMessage) || lc != "" || index != nil {
 				t.Fatalf("%q as a bucket configuration on %s: %v", body, rel, err)
 			}
 			continue
@@ -217,25 +222,33 @@ func checkCreateBucket(t *testing.T, body []byte, root *xmltext.Element, treeErr
 			t.Fatalf("%q: read as a bucket configuration on %s, its tree is %v, %v", body, rel, root, treeErr)
 		}
 		constraint := root.FindFirst("LocationConstraint")
-		if (constraint == nil && (lc != "" || rel == denc.Squid)) || (constraint != nil && lc != constraint.Text) {
+		if (constraint == nil && lc != "") || (constraint != nil && lc != constraint.Text) {
 			t.Fatalf("%q: read with the constraint %q on %s", body, lc, rel)
 		}
 		bi := root.FindFirst("BucketIndex")
-		if index != (bi != nil && rel == denc.Tentacle) {
-			t.Fatalf("%q: read with index %t on %s", body, index, rel)
+		if (index != nil) != (bi != nil && rel == denc.Tentacle) {
+			t.Fatalf("%q: read with index %+v on %s", body, index, rel)
 		}
-		if !index {
+		if index == nil {
 			continue
 		}
 		typ := bi.FindFirst("Type")
 		if typ == nil || (!iequals(typ.Text, "Normal") && !iequals(typ.Text, "Indexless")) {
 			t.Fatalf("%q: read with a BucketIndex whose Type is %v", body, typ)
 		}
+		if (index.Type == meta.IndexIndexless) != iequals(typ.Text, "Indexless") {
+			t.Fatalf("%q: read %q as index type %s", body, typ.Text, index.Type)
+		}
+		shards := uint64(0)
 		if n := bi.FindFirst("NumShards"); n != nil {
 			v, err := strconv.ParseUint(n.Text, 10, 32)
 			if err != nil || v == 0 || v > defaultMaxDynamicShards || !iequals(typ.Text, "Normal") || strings.Trim(n.Text, "0123456789") != "" {
 				t.Fatalf("%q: read with a BucketIndex of type %q and %q shards", body, typ.Text, n.Text)
 			}
+			shards = v
+		}
+		if uint64(index.Shards) != shards {
+			t.Fatalf("%q: read %d shards as %d", body, shards, index.Shards)
 		}
 	}
 }

@@ -451,6 +451,9 @@ its checks against the source at a named tag.
 | [radosgw's CreateBucket with object lock skips the two permissions Amazon S3 requires for it](#radosgws-createbucket-with-object-lock-skips-the-two-permissions-amazon-s3-requires-for-it) | [#83767](https://tracker.ceph.com/issues/83767) | [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529) | ✓ |
 | [radosgw's CreateBucket checks s3:PutBucketOwnershipControls before it reads x-amz-object-ownership](#radosgws-createbucket-checks-s3putbucketownershipcontrols-before-it-reads-x-amz-object-ownership) | [#83767](https://tracker.ceph.com/issues/83767) | [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529) | ✓ |
 | [radosgw's CreateBucket takes an ACL other than private without s3:PutBucketAcl](#radosgws-createbucket-takes-an-acl-other-than-private-without-s3putbucketacl) | [#83767](https://tracker.ceph.com/issues/83767) | [ceph/ceph#74529](https://github.com/ceph/ceph/pull/74529) | ✓ |
+| [radosgw answers 200 to a CreateBucket that asks an existing bucket for another object lock or index](#radosgw-answers-200-to-a-createbucket-that-asks-an-existing-bucket-for-another-object-lock-or-index) | [#72148](https://tracker.ceph.com/issues/72148) | [ceph/ceph#65415](https://github.com/ceph/ceph/pull/65415) |  |
+| [v21's CreateBucket tells another user a bucket's object lock state, index type and shard count](#v21s-createbucket-tells-another-user-a-buckets-object-lock-state-index-type-and-shard-count) | [#76398](https://tracker.ceph.com/issues/76398) | [ceph/ceph#68722](https://github.com/ceph/ceph/pull/68722) |  |
+| [Squid's radosgw refuses a CreateBucketConfiguration without a LocationConstraint](#squids-radosgw-refuses-a-createbucketconfiguration-without-a-locationconstraint) | none | [ceph/ceph#61269](https://github.com/ceph/ceph/pull/61269) |  |
 | [Squid stores a lifecycle configuration on an indexless bucket, which its worker cannot list](#squid-stores-a-lifecycle-configuration-on-an-indexless-bucket-which-its-worker-cannot-list) | none | [ceph/ceph#61269](https://github.com/ceph/ceph/pull/61269) | ✓ |
 | [radosgw's lifecycle configuration put and delete fail on a lost bucket race instead of retrying](#radosgws-lifecycle-configuration-put-and-delete-fail-on-a-lost-bucket-race-instead-of-retrying) | pending | pending | ✓ |
 | [radosgw's PutBucketLifecycle compares 16 bytes of a Content-MD5 of any length](#radosgws-putbucketlifecycle-compares-16-bytes-of-a-content-md5-of-any-length) | pending | pending | ✓ |
@@ -28275,6 +28278,124 @@ Every new entry adds its row to this table, in document order.
   permissions on the same Amazon S3 page; ceph main's BlockPublicAcls check
   found by the controller and verified here. Derived from the source, not
   reproduced.
+
+## radosgw answers 200 to a CreateBucket that asks an existing bucket for another object lock or index
+
+- **Kind:** defect, fixed in v21.0.0 for a bucket that existed before the
+  request; unfixed through v21.1.2 and main at e8604705a49 for one that another
+  request creates meanwhile. The race alone is derived from the source.
+- **Evidence:**
+  - Run on 2026-12-26 against radosgw 19.2.7 and 20.2.4: a bucket created without
+    object lock and again with it, and the other way round, is 200 both times
+    (s3-tests `test_bucket_recreate_object_lock_added` and
+    `test_bucket_recreate_object_lock_left_out`, which expect 409).
+  - `RGWCreateBucket::execute` holds a request for a bucket that exists to the
+    bucket's zone group, placement and ACL, and to nothing else
+    ([rgw_op.cc:3549-3579](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3549-L3579),
+    [rgw_op.cc:3777-3807](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3777-L3807)).
+  - It then creates the bucket. `RGWRados::create_bucket` initializes an index
+    and writes an instance, with the object lock asked for, loses at the entry
+    point, removes both and returns the info of the bucket there
+    ([rgw_rados.cc:2424-2456](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L2424-L2456),
+    [rgw_rados.cc:2519-2558](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L2519-L2558)).
+  - `RadosBucket::create` makes that `-ERR_BUCKET_EXISTS`. Tentacle's compares the
+    index there, and returns the same value when it differs
+    ([rgw_sal_rados.cc:173-208](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L173-L208),
+    [rgw_sal_rados.cc:183-225](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L183-L225)),
+    which `send_response` answers with 200
+    ([rgw_rest_s3.cc:2554-2555](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2554-L2555),
+    [rgw_rest_s3.cc:2707-2708](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2707-L2708)).
+  - v21.0.0 compares the index and object lock before the ACL, and answers a
+    request that passes at once
+    ([rgw_op.cc:3801-3836](https://github.com/ceph/ceph/blob/e61bfe0d30a0c2ad687f0cdfc96f12e043decfae/src/rgw/rgw_op.cc#L3801-L3836)). A bucket that another request
+    creates after that read still goes the old way, at v21.1.2 and on main
+    ([rgw_sal_rados.cc:187-205](https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/driver/rados/rgw_sal_rados.cc#L187-L205)).
+- **Impact:** a client that asks for a bucket with object lock, and had it already
+  without, is told that it has one, and stores data there that nothing locks.
+  Each such request also writes and removes a bucket's index and instance; #72148
+  reports a cluster that a client's repeated creates of one bucket slowed for an
+  hour.
+- **Releases:** v19.2.7 and v20.2.4, whole; v21.0.0 to v21.1.2 and main
+  e8604705a49, the race alone.
+- **rgw-go:** does not reproduce it, on either release: it makes v21.0.0's checks,
+  of a bucket that another request creates meanwhile too, and creates nothing for
+  one that exists (`CreateBucket.checkExisting`, `internal/op/bucketops.go`;
+  `docs/differences.md`, "CreateBucket of a bucket that exists is refused when it
+  asks for another object lock or index" and "CreateBucket of a bucket that exists
+  creates nothing").
+- **Upstream:** [#72148](https://tracker.ceph.com/issues/72148), resolved, reports
+  the cost of repeated creates, not the 200.
+  [ceph/ceph#65415](https://github.com/ceph/ceph/pull/65415), its fix, brought the
+  checks, and is in no Squid or Tentacle release through v20.2.6. Searches of
+  tracker.ceph.com and of ceph/ceph's pull requests for `ERR_BUCKET_EXISTS`, which
+  find #72148, and for a create race found no report of the race (2026-12-26).
+- **Found:** 2026-12-25, by a comparison of rgw-go with the fixes Ceph has merged.
+
+## v21's CreateBucket tells another user a bucket's object lock state, index type and shard count
+
+- **Kind:** defect, an information disclosure, in v21.0.0 to v21.3.0, v22.0.0 and
+  main at cf0539b381b. Read in the source, not run.
+- **Evidence:**
+  - `RGWCreateBucket::execute` compares a bucket that exists with the request
+    before anything has asked whether the requester owns it. The first check that
+    fails is 409 BucketAlreadyExists with a message that names it: zone group,
+    placement, index type or shard count, object lock, ACL
+    ([rgw_op.cc:3781-3828](https://github.com/ceph/ceph/blob/e61bfe0d30a0c2ad687f0cdfc96f12e043decfae/src/rgw/rgw_op.cc#L3781-L3828),
+    [rgw_op.cc:4171-4218](https://github.com/ceph/ceph/blob/v21.2.2/src/rgw/rgw_op.cc#L4171-L4218),
+    [rgw_op.cc:4296-4343](https://github.com/ceph/ceph/blob/cf0539b381b0381cb656c04039bbe9989aad0867/src/rgw/rgw_op.cc#L4296-L4343)).
+  - Only the ACL's check, the last, tells another owner's bucket.
+    `verify_permission` asks for s3:CreateBucket and, but for a role, the bucket's
+    tenant
+    ([rgw_op.cc:3727-3775](https://github.com/ceph/ceph/blob/v21.2.2/src/rgw/rgw_op.cc#L3727-L3775)).
+  - Squid and Tentacle compare the zone group, the placement and the ACL alone
+    ([rgw_op.cc:3549-3579](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3549-L3579),
+    [rgw_op.cc:3777-3807](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3777-L3807)), so they tell the first two.
+- **Impact:** a user of the bucket's tenant who may create buckets, which without
+  tenants is every user, those of other accounts among them, learns of any bucket
+  whose name it knows whether it has object lock, from two requests, the type of
+  its index, and by trial its shard count, up to `rgw_max_dynamic_shards`. A user
+  of another tenant and an anonymous one are refused with 403 first. Nothing of
+  the bucket's objects is told, and nothing is changed.
+- **Releases:** v21.0.0, v21.2.2, v21.3.0, v22.0.0 and main cf0539b381b. Not
+  v19.2.7 or v20.2.4, but for the zone group and the placement.
+- **rgw-go:** makes the checks in v21's order on both releases, and tells the same
+  (`docs/differences.md`, "CreateBucket of a bucket that exists is refused when it
+  asks for another object lock or index").
+- **Upstream:** [ceph/ceph#68722](https://github.com/ceph/ceph/pull/68722) for
+  [#76398](https://tracker.ceph.com/issues/76398) compares the owner before any
+  setting, "without leaking details about the existing bucket's configuration" by
+  its comment. It was open, approved and labelled ready to merge on 2026-12-26, and
+  the issue, which is about the error codes, names no backport. Searches of
+  tracker.ceph.com and of ceph/ceph's pull requests found no other report
+  (2026-12-26).
+- **Found:** 2026-12-26, in the review of rgw-go's port of ceph/ceph#65415.
+
+## Squid's radosgw refuses a CreateBucketConfiguration without a LocationConstraint
+
+- **Kind:** defect, fixed in Tentacle.
+- **Evidence:** run on 2026-12-26, radosgw 19.2.7 answers an empty
+  `CreateBucketConfiguration` 400 and 20.2.4 creates the bucket (s3-tests
+  `test_bucket_create_configuration_without_location`). At v19.2.7
+  `RGWCreateBucketParser::get_location_constraint` fails when the document has no
+  `LocationConstraint`, and `get_params` answers its failure with -EINVAL and no
+  message
+  ([rgw_rest_s3.cc:2466-2478](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2466-L2478),
+  [rgw_rest_s3.cc:2525-2528](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2525-L2528)).
+  v20.2.4 reads the element only where there is one, and refuses only a document
+  with another root
+  ([rgw_rest_s3.cc:2637-2649](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2637-L2649)).
+- **Impact:** a client that sends a configuration for another of its elements, or
+  an empty one, cannot create a bucket on Squid.
+- **Releases:** v19.2.7. Not v20.2.0 or later.
+- **rgw-go:** does not reproduce it: it reads the document as Tentacle does on both
+  releases, but for `BucketIndex`, which Squid does not have
+  (`parseCreateBucketConfiguration`, `internal/s3/bucket.go`;
+  `docs/differences.md`, "A CreateBucketConfiguration needs no LocationConstraint
+  on Squid").
+- **Upstream:** fixed by commit 184da0a83bc in
+  [ceph/ceph#61269](https://github.com/ceph/ceph/pull/61269), which adds
+  `BucketIndex`. It names no tracker issue, and no backport to Squid was found.
+- **Found:** 2026-12-25, by a comparison of rgw-go with the fixes Ceph has merged.
 
 ## Squid stores a lifecycle configuration on an indexless bucket, which its worker cannot list
 

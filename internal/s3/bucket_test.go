@@ -24,6 +24,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -127,17 +128,107 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 			Expect(err).NotTo(HaveOccurred())
 			Expect(b.Info.PlacementRule).To(Equal(meta.PlacementRule{Name: "default-placement", StorageClass: "WARM"}))
 		})
-		DescribeTable("refuses a body that is not a CreateBucketConfiguration with a LocationConstraint on Squid", cephtest.On(denc.Squid),
-			func(body string) {
+		DescribeTable("refuses a body that is not a CreateBucketConfiguration",
+			func(body, message string) {
 				rec := put("/plain", body)
 				Expect(rec.Code).To(Equal(400), body)
-				Expect(rec.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"))
+				Expect(rec.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code><Message>" + message + "</Message>"))
 			},
-			Entry("not XML", "nope"),
-			Entry("another root", "<Other><LocationConstraint>x</LocationConstraint></Other>"),
-			Entry("no LocationConstraint", config("")),
-			Entry("a prefixed root", `<s3:CreateBucketConfiguration xmlns:s3="x"><LocationConstraint>ceph-objectstore</LocationConstraint></s3:CreateBucketConfiguration>`),
+			Entry("not XML", "nope", ""),
+			Entry("another root", "<Other><LocationConstraint>x</LocationConstraint></Other>", "Missing required element CreateBucketConfiguration"),
+			Entry("a prefixed root", `<s3:CreateBucketConfiguration xmlns:s3="x"><LocationConstraint>ceph-objectstore</LocationConstraint></s3:CreateBucketConfiguration>`,
+				"Missing required element CreateBucketConfiguration"),
 		)
+		It("creates the bucket in the default zonegroup for a configuration without a LocationConstraint", func(ctx SpecContext) {
+			Expect(put("/plain", config("")).Code).To(Equal(200), "v20.2.4 rgw_rest_s3.cc:2644-2649")
+			b, err := store.GetBucket(ctx, "", "plain")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(b.Info.Zonegroup).To(Equal("zg-1"))
+		})
+		DescribeTable("compares the object lock a re-create asks for with the bucket's",
+			func(ctx SpecContext, first string, again []string, code int) {
+				lock := func(values ...string) *httptest.ResponseRecorder {
+					req := httptest.NewRequestWithContext(ctx, http.MethodPut, "/plain", nil)
+					for _, v := range values {
+						req.Header.Add("X-Amz-Bucket-Object-Lock-Enabled", v)
+					}
+					rec := httptest.NewRecorder()
+					h.ServeHTTP(rec, req)
+					return rec
+				}
+				Expect(lock(first).Code).To(Equal(200))
+				rec := lock(again...)
+				Expect(rec.Code).To(Equal(code), rec.Body.String())
+				switch code {
+				case 200:
+					Expect(rec.Body.String()).To(BeEmpty())
+				case 400:
+					Expect(rec.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"))
+				default:
+					Expect(rec.Body.String()).To(ContainSubstring("<Code>BucketAlreadyExists</Code><Message>Cannot modify existing bucket&apos;s object lock</Message>"))
+				}
+				b, err := store.GetBucket(ctx, "", "plain")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(b.Info.ObjLockEnabled()).To(Equal(first == "true"), "the bucket is as it was")
+			},
+			Entry("locked, true", "true", []string{"true"}, 200),
+			Entry("locked, TRUE", "true", []string{"TRUE"}, 200),
+			Entry("locked, False", "true", []string{"False"}, 409),
+			Entry("locked, no header", "true", nil, 409),
+			Entry("locked, another word", "true", []string{"maybe"}, 400),
+			Entry("locked, true and then false", "true", []string{"true", "false"}, 409),
+			Entry("unlocked, false", "false", []string{"false"}, 200),
+			Entry("unlocked, no header", "false", nil, 200),
+			Entry("unlocked, tRUE", "false", []string{"tRUE"}, 409),
+			Entry("unlocked, false and then true", "false", []string{"false", "true"}, 409),
+			Entry("unlocked, an empty value", "false", []string{""}, 400),
+		)
+		// What a create stores is not always what its request says. A bucket that
+		// the request itself has made must compare the same whatever it says.
+		DescribeTable("does not refuse a creation over the bucket it made itself, nor the same request again",
+			func(ctx SpecContext, body string, hdr ...string) {
+				again := store.Site.On(cephtap.Writes, store.Site.At(store.EntryPoint(meta.BucketID{Name: "plain"}))).SendTwice()
+				rec := put("/plain", body, hdr...)
+				Expect(again.Hits()).To(Equal(1))
+				Expect(rec.Code).To(Equal(200), rec.Body.String())
+				before, err := store.GetBucket(ctx, "", "plain")
+				Expect(err).NotTo(HaveOccurred())
+				rec = put("/plain", body, hdr...)
+				Expect(rec.Code).To(Equal(200), rec.Body.String())
+				after, err := store.GetBucket(ctx, "", "plain")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(after).To(Equal(before))
+			},
+			Entry("nothing named", ""),
+			Entry("object lock", "", "X-Amz-Bucket-Object-Lock-Enabled", "TRUE"),
+			Entry("the zone group by its api name", config("<LocationConstraint>ceph-objectstore</LocationConstraint>")),
+			Entry("the placement by its name", config("<LocationConstraint>ceph-objectstore:default-placement</LocationConstraint>")),
+			Entry("the placement by its name, without the zone group", config("<LocationConstraint>:default-placement</LocationConstraint>")),
+			Entry("the class STANDARD", "", "X-Amz-Storage-Class", "STANDARD"),
+			Entry("another storage class", "", "X-Amz-Storage-Class", "WARM"),
+			Entry("the private ACL", "", "X-Amz-Acl", "private"),
+			Entry("public-read-write", "", "X-Amz-Acl", "public-read-write"),
+			Entry("authenticated-read", "", "X-Amz-Acl", "authenticated-read"),
+			Entry("bucket-owner-read", "", "X-Amz-Acl", "bucket-owner-read"),
+			Entry("bucket-owner-full-control", "", "X-Amz-Acl", "bucket-owner-full-control"),
+			Entry("grants out of order, one twice", "",
+				"X-Amz-Grant-Read", `id="bob", id="alice", uri="http://acs.amazonaws.com/groups/global/AllUsers", id="alice"`,
+				"X-Amz-Grant-Full-Control", `id="alice"`),
+			Entry("BucketOwnerPreferred", "", "X-Amz-Object-Ownership", "BucketOwnerPreferred", "X-Amz-Acl", "bucket-owner-full-control"),
+			Entry("BucketOwnerEnforced", "", "X-Amz-Object-Ownership", "BucketOwnerEnforced"),
+			Entry("BucketOwnerEnforced beside bucket-owner-full-control", "", "X-Amz-Object-Ownership", "BucketOwnerEnforced", "X-Amz-Acl", "bucket-owner-full-control"),
+			Entry("BucketOwnerEnforced beside bucket-owner-read and object lock", "",
+				"X-Amz-Object-Ownership", "BucketOwnerEnforced", "X-Amz-Acl", "bucket-owner-read", "X-Amz-Bucket-Object-Lock-Enabled", "true"),
+		)
+		It("compares a placement that the requester's own default fills in", func(ctx SpecContext) {
+			bob.Info.DefaultPlacement = meta.PlacementRule{Name: "default-placement", StorageClass: "WARM"}
+			store.Site.On(cephtap.Writes, store.Site.At(store.EntryPoint(meta.BucketID{Name: "plain"}))).SendTwice()
+			Expect(put("/plain", "").Code).To(Equal(200))
+			b, err := store.GetBucket(ctx, "", "plain")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(b.Info.PlacementRule.StorageClass).To(Equal("WARM"))
+			Expect(put("/plain", "").Code).To(Equal(200))
+		})
 		It("reads a chunked body whole, as read_all_input allows chunked input whatever its caller asks", func() {
 			chunked := func(body string) *httptest.ResponseRecorder {
 				return serveReq(h, http.MethodPut, "/plain", io.MultiReader(strings.NewReader(body)))
@@ -389,14 +480,6 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 		})
 
 		Describe("on Tentacle", cephtest.On(denc.Tentacle), func() {
-			It("accepts a configuration without a LocationConstraint", func() {
-				Expect(put("/plain", config("")).Code).To(Equal(200), "v20.2.4 rgw_rest_s3.cc:2644-2649")
-			})
-			It("names the missing configuration", func() {
-				rec := put("/plain", "<Other/>")
-				Expect(rec.Code).To(Equal(400))
-				Expect(rec.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code><Message>Missing required element CreateBucketConfiguration</Message>"))
-			})
 			DescribeTable("checks a BucketIndex as radosgw does",
 				func(index string, code int, message string) {
 					rec := put("/plain", config(index))
@@ -421,9 +504,18 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 				Entry("iNDEXlESS with NumShards", "<BucketIndex><Type>iNDEXlESS</Type><NumShards>7</NumShards></BucketIndex>", 400, "NumShards requires Type to be Normal"),
 				Entry("a valid one, which rgw-go does not serve yet", "<BucketIndex><Type>Normal</Type><NumShards>7</NumShards></BucketIndex>", 501, ""),
 			)
+			It("compares a BucketIndex with the bucket's own", func() {
+				Expect(put("/plain", "").Code).To(Equal(200))
+				Expect(put("/plain", config("<BucketIndex><Type>normal</Type></BucketIndex>")).Code).To(Equal(200))
+				Expect(put("/plain", config("<BucketIndex><Type>Normal</Type><NumShards>11</NumShards></BucketIndex>")).Code).To(Equal(200))
+				for _, index := range []string{"<Type>Normal</Type><NumShards>12</NumShards>", "<Type>Indexless</Type>"} {
+					rec := put("/plain", config("<BucketIndex>"+index+"</BucketIndex>"))
+					Expect(rec.Code).To(Equal(409), index)
+					Expect(rec.Body.String()).To(ContainSubstring("<Code>BucketAlreadyExists</Code><Message>Cannot modify existing bucket&apos;s index type or shard count</Message>"), index)
+				}
+			})
 			It("refuses a Type of Indexless with a long s for a bucket the requester owns", func() {
 				Expect(put("/plain", config("")).Code).To(Equal(200))
-				Expect(put("/plain", config("<BucketIndex><Type>Indexless</Type></BucketIndex>")).Code).To(Equal(200))
 				rec := put("/plain", config("<BucketIndex><Type>Indexles\u017f</Type></BucketIndex>"))
 				Expect(rec.Code).To(Equal(400), rec.Body.String())
 				Expect(rec.Body.String()).To(ContainSubstring("<Message>Unknown Type in BucketIndex</Message>"))

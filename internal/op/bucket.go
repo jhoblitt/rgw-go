@@ -34,6 +34,11 @@ type CreateBucketParams struct {
 	// Exclusive asks for an exclusive create, which every create is: see
 	// BucketStore.CreateBucket for an existing name.
 	Exclusive bool
+	// Exists is that the caller has read a bucket of the name. Nothing is
+	// created then: a store with a metadata cache reads the bucket past it, and
+	// answers as for any name that exists, or ErrNoSuchBucket when the bucket
+	// has gone since.
+	Exists bool
 }
 
 // ListObjectsParams is one page of a listing over the bucket index.

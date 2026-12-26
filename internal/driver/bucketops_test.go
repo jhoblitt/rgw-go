@@ -230,6 +230,61 @@ var _ = Describe("CreateBucket and DeleteBucket", cephtest.CheckCluster, func() 
 			Expect(linked(ctx, s, aliceOwner)).To(Equal([]string{"plain:" + first.Info.Bucket.ID}),
 				"a partial creation is repaired, rgw_sal_rados.cc:173-190")
 		})
+		Describe("of a bucket its caller has read", func() {
+			known := func(name string) op.CreateBucketParams {
+				p := params(name)
+				p.Exists = true
+				return p
+			}
+			It("returns the bucket with BucketAlreadyExists, writing nothing", func(ctx SpecContext) {
+				first, err := s.CreateBucket(ctx, params("plain"))
+				Expect(err).NotTo(HaveOccurred())
+				writes := c.Record(cephtap.Writes)
+				again, err := s.CreateBucket(ctx, known("plain"))
+				Expect(err).To(MatchError(op.ErrBucketAlreadyExists))
+				Expect(again.Info.Bucket).To(Equal(first.Info.Bucket))
+				Expect(writes.Ops()).To(BeEmpty())
+			})
+			It("is NoSuchBucket for a name that is free by now, writing nothing", func(ctx SpecContext) {
+				writes := c.Record(cephtap.Writes)
+				rec, err := s.CreateBucket(ctx, known("plain"))
+				Expect(err).To(MatchError(op.ErrNoSuchBucket))
+				Expect(rec).To(BeNil())
+				Expect(writes.Ops()).To(BeEmpty())
+			})
+			It("links a bucket its owner's list lacks, and writes no more", func(ctx SpecContext) {
+				first, err := s.CreateBucket(ctx, params("plain"))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(driver.UnlinkBucket(s, ctx, aliceOwner, first.Info.Bucket)).To(Succeed())
+				writes := c.Record(cephtap.Writes)
+				_, err = s.CreateBucket(ctx, known("plain"))
+				Expect(err).To(MatchError(op.ErrBucketAlreadyExists))
+				Expect(linked(ctx, s, aliceOwner)).To(Equal([]string{"plain:" + first.Info.Bucket.ID}))
+				Expect(writes.Ops()).To(HaveLen(1), "the owner's list")
+			})
+			It("returns another owner's bucket and links nothing", func(ctx SpecContext) {
+				_, err := s.CreateBucket(ctx, params("plain"))
+				Expect(err).NotTo(HaveOccurred())
+				p := known("plain")
+				p.Owner = bobOwner
+				rec, err := s.CreateBucket(ctx, p)
+				Expect(err).To(MatchError(op.ErrBucketAlreadyExists))
+				Expect(rec.Info.Owner).To(Equal(aliceOwner))
+				Expect(linked(ctx, s, bobOwner)).To(BeEmpty())
+			})
+			It("reads past the metadata cache", func(ctx SpecContext) {
+				st := caching(ctx)
+				_, err := st.CreateBucket(ctx, params("plain"))
+				Expect(err).NotTo(HaveOccurred())
+				_, err = st.GetBucket(ctx, "", "plain")
+				Expect(err).NotTo(HaveOccurred())
+				c.Remove(rookMetaPool, rookRoot, "plain")
+				_, err = st.GetBucket(ctx, "", "plain")
+				Expect(err).NotTo(HaveOccurred(), "the cache still holds the bucket")
+				_, err = st.CreateBucket(ctx, known("plain"))
+				Expect(err).To(MatchError(op.ErrNoSuchBucket))
+			})
+		})
 		It("leaves another owner's existing bucket alone and links nothing", func(ctx SpecContext) {
 			first, err := s.CreateBucket(ctx, params("plain"))
 			Expect(err).NotTo(HaveOccurred())
