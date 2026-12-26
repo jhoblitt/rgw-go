@@ -1,0 +1,1 @@
+{"v":4,"task":"S26","kind":"conflicted","actor":"phase2-controller","reason":"both change authz/env.go (docs/superpowers/plans/2026-10-13-phase-2/00-index.md:1565)","parent":"4fd8720d6161cd862feeb05f49a4bb46698752d8","conflicts":["F45"]}
