@@ -10600,15 +10600,21 @@ differ, rgw-go does the following.
     and answers 409 for a moved generation or the removal's own error
     otherwise; the bucket stands named, and a retry deletes it or refuses
     it. An instance gone by then, a removal that landed though its reply
-    was lost, gets no entry point back. Two states can follow, each only
-    when a reshard, which an operator or radosgw makes, or a removal
-    failure lands in that window:
+    was lost, gets no entry point back. Another removal of the same bucket
+    brings the write back too. Two DeleteBuckets that meet can both answer
+    409 and leave the bucket whole, which the next one removes; radosgw, by
+    its source, answers both 204 and the bucket is gone. An admin removal
+    with `purge-objects` that another removal overtakes writes the entry
+    point back and answers 409 as well. Three states can follow, each only
+    when another request lands in that window (Task F92 ends them):
     - A bucket of the same name created while the entry point is gone,
       by any user, keeps the name, since the write back is exclusive and
       must not take a name from a live bucket. The overtaken bucket's
       instance, index and objects stay with no entry point, its owner's
       bucket list still names its old id, and the error log names the
-      instance's id. No S3 request reaches it, and an admin removal by
+      instance's id. An owner whose list keeps the name sees a bucket that
+      is another user's there, and cannot delete it. No S3 request reaches
+      the overtaken bucket, and an admin removal by
       name reaches the new bucket. The way out is the admin link of the
       overtaken bucket by `bucket-id` under a `new-bucket-name`, then the
       admin removal with `purge-objects` of that name.
@@ -10617,7 +10623,16 @@ differ, rgw-go does the following.
       an instance that is gone. GetBucket of the name answers
       NoSuchBucket, and CreateBucket of it answers NoSuchKey, until the
       admin bucket removal of the name removes the dangling entry point.
-      The bucket was empty, so no data is involved.
+      The bucket was empty, so no data is involved. An S3 delete that
+      overtakes a purge is such a removal by itself; when two S3 deletes
+      brought the write back, it takes a third.
+    - The overtaken bucket is back under its name, and its owner's list
+      lacks it, so ListBuckets does not show it. A DeleteBucket removes it.
+      Two requests in the window bring it: a bucket of the same name that
+      the owner creates and deletes, and the CreateBucket that made the
+      bucket, which looks at the name last, finds none, takes the bucket
+      off the list and answers 200. By reading, an admin unlink of the name
+      brings it too.
   - A DeleteBucket beside another that removes the bucket whole can answer
     409 for a bucket that is gone. It does where it finds the bucket gone as
     it looks for the bucket's other names in the listing of all bucket
