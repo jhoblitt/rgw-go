@@ -132,7 +132,7 @@ var _ = Describe("a request's parsed policies", cephtest.CheckCluster, func() {
 	Describe("of a bucket whose versioning is set beside the request", func() {
 		// The record the request loaded knows no version of a key, so that each
 		// delete of one is overtaken.
-		It("are one of the record its keys read again, once for them all", func(ctx SpecContext) {
+		It("are parsed once of the record its keys each read again", func(ctx SpecContext) {
 			names := addKeys(20)
 			logs := captureLogs()
 			m := &multiDelete{}
@@ -142,7 +142,7 @@ var _ = Describe("a request's parsed policies", cephtest.CheckCluster, func() {
 				Expect(res.Err).NotTo(HaveOccurred())
 				Expect(res.DeleteMarker).To(BeTrue(), "the delete is made under the record read again")
 			}
-			Expect(buckets.again.Load()).To(BeEquivalentTo(1))
+			Expect(buckets.again.Load()).To(BeEquivalentTo(len(names)), "each later round reads the record itself")
 			Expect(markedPolicies(logs.String())).To(Equal(2), "the record loaded, and the one read again")
 		})
 
@@ -158,7 +158,7 @@ var _ = Describe("a request's parsed policies", cephtest.CheckCluster, func() {
 				Expect(res.Err).NotTo(HaveOccurred(), res.Key.Name)
 				Expect(res.DeleteMarker).To(BeTrue(), "the delete is made under the record read again")
 			}
-			Expect(buckets.again.Load()).To(BeEquivalentTo(2))
+			Expect(buckets.again.Load()).To(BeEquivalentTo(len(names)))
 		})
 
 		It("judge a delete made again by the policy the bucket has since", func(ctx SpecContext) {

@@ -270,6 +270,16 @@ func (f *writeFixture) setHeadAttrs(ctx context.Context, s op.ObjectStore, key s
 	Expect(s.SetObjectAttrs(ctx, st, set, nil)).To(Succeed())
 }
 
+// replace writes key in plain through s, as another client's PUT does, at the
+// real time, which the site's gateways do not have.
+func (f *writeFixture) replace(ctx context.Context, s op.ObjectStore, key string) {
+	GinkgoHelper()
+	const data = "another client's"
+	Expect(s.PutObject(ctx, f.rec, meta.ObjKey{Name: key}, strings.NewReader(data), op.PutParams{
+		Size: int64(len(data)), Mtime: time.Now(),
+	})).Error().NotTo(HaveOccurred())
+}
+
 // editBucket stores through s what change makes of plain's record, and returns
 // the record as s then reads it.
 func editBucket(ctx context.Context, s op.BucketStore, change func(rec *op.BucketRecord)) *op.BucketRecord {

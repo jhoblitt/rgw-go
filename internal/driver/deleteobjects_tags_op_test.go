@@ -44,7 +44,7 @@ var _ = Describe("DeleteObjects over the RADOS store under a policy naming a tag
 				env.Authz = authz.New(authz.DefaultConfig(rel))
 				u := meta.NewUserInfo()
 				u.UserID, u.DisplayName = meta.UserID{ID: "alice"}, "Alice"
-				alice = op.Identity{User: &u, Owner: initiator, OpMask: op.OpTypeAll}
+				alice = storedIdentity(ctx, s, u)
 			})
 			AfterEach(func() { settle(s) })
 

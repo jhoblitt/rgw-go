@@ -203,7 +203,7 @@ func purgeEntries(ctx context.Context, env *Env, rec *BucketRecord, entries []Ob
 		if versioned && key.Instance == "" {
 			key.Instance = meta.NullInstance
 		}
-		_, err := env.Objects.DeleteObject(ctx, rec, key, DeleteParams{})
+		_, err := env.Objects.DeleteObject(ctx, rec, key, DeleteParams{Unjudged: true})
 		if versioned && errors.Is(err, ErrNoSuchKey) && (repaired == nil || repaired.Name != key.Name || repaired.NS != key.NS) {
 			repaired = &key
 			n, rerr := env.Buckets.RemoveDamagedVersions(ctx, rec, key)
@@ -212,7 +212,7 @@ func purgeEntries(ctx context.Context, env *Env, rec *BucketRecord, entries []Ob
 				return deleted, rerr
 			}
 			if n > 0 {
-				_, err = env.Objects.DeleteObject(ctx, rec, key, DeleteParams{})
+				_, err = env.Objects.DeleteObject(ctx, rec, key, DeleteParams{Unjudged: true})
 			}
 		}
 		switch {

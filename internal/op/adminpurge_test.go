@@ -68,7 +68,7 @@ var _ = Describe("PurgeObjects", cephtest.CheckCluster, func() {
 					{Name: "pre", Instance: meta.NullInstance},
 				}), "a version and a marker by their instances, the null version and a pre-versioning object as null")
 				for i, r := range x.objects.removed() {
-					Expect(r.p).To(Equal(op.DeleteParams{}), "delete %d checks nothing, as rgw_remove_object passes no condition", i)
+					Expect(r.p).To(Equal(op.DeleteParams{Unjudged: true}), "delete %d checks nothing, as rgw_remove_object passes no condition", i)
 				}
 				Expect(x.left(ctx)).To(BeEmpty())
 			},

@@ -1,13 +1,14 @@
 package op
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
-	"sync/atomic"
-
-	"golang.org/x/sync/singleflight"
+	"maps"
+	"reflect"
+	"sync"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/meta"
@@ -21,9 +22,7 @@ import (
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5603-L5609 at v20.2.4).
 const msgForbiddenByLock = "forbidden by object lock"
 
-// removalRetries bounds the re-checks of a delete whose removal the state its
-// check read of the version refused, each reading the version again and
-// checking its tags and its lock on what it read.
+// removalRetries is how many later rounds deleteUnderLock gives a delete.
 const removalRetries = 3
 
 // deleteUnderLock is the store's delete of key, with p, as DeleteObject and
@@ -65,115 +64,188 @@ const removalRetries = 3
 // version at all, and on a bucket whose versioning was never enabled as
 // DeleteParams.AssertEpoch of a version that exists and the Expect of one that
 // does not (guardRemoval). A removal refused so, ConcurrentModification, left
-// the version as it was, so the version is read and checked again, its tags
-// before its lock, up to removalRetries times. Past them a delete held for its
-// tags is SlowDown, with nothing removed, and any other answers the refusal,
-// radosgw's lost race (docs/differences.md, "DeleteObjects checks
-// s3:BypassGovernanceRetention for each key, on the key's ARN").
+// the version as it was, and so did a delete the store answers ErrVersioningSet,
+// whose bucket's versioning, MFA delete or object lock is not as the request
+// loaded it. Either begins a later round, up to removalRetries of them. Past them
+// the delete is SlowDown, with nothing removed (docs/differences.md,
+// "DeleteObjects checks s3:BypassGovernanceRetention for each key, on the key's
+// ARN"). A delete held to no state has its later rounds in the store, which has
+// each judged here (DeleteParams.Again).
 //
-// A delete the store answers ErrVersioningSet was checked, and would have
-// been made, as one of a bucket never versioned. It is made again from the
-// start under the bucket's stored record, which stored reads once for all the
-// keys of a DeleteObjects, its check of the tags included: a delete naming no
-// version then writes a delete marker, one naming null meets MFA delete, and
-// either meets the object lock the bucket may have since. r is left as it is,
-// since other keys of a DeleteObjects read it.
+// A later round is a new decision on a new state. It reads the version it
+// removes and then the bucket's stored record, and judges on them all that the
+// first round's permission rested on (judgeAgain), the lock, and, in the store,
+// the delete's conditions. It is held to the version read, and the record is the
+// newer of the two: whatever forbade the delete when the version came to be as
+// it is, refuses it (docs/differences.md, "A delete that begins again is judged
+// again").
+//
+// r is left as it is, since other keys of a DeleteObjects read it.
 func deleteUnderLock(ctx context.Context, r *Request, key meta.ObjKey, p DeleteParams, bypass bool, check *deleteCheck, stored *storedBucket) (*DeleteObjectResult, error) {
-	res, err := deleteChecked(ctx, r, key, p, bypass, check)
-	if !errors.Is(err, ErrVersioningSet) {
-		return res, err
+	p.Again = func(ctx context.Context, rec *BucketRecord, st *ObjectState) error {
+		return judgeAgain(ctx, stored.under(r, rec), key, st, check)
 	}
-	rec, err := stored.read(ctx, r)
-	if err != nil {
-		return nil, fmt.Errorf("reading the bucket of %s again: %w", versionName(r.BucketRec, key), err)
-	}
-	fresh := *r
-	fresh.BucketRec = rec
-	if check.tagged() {
-		if err := check.verify(ctx, &fresh); err != nil {
-			return nil, err
-		}
-	}
-	if key.Instance != "" && rec.Info.MFAEnabled() && !OwnerMFAVerified(&fresh) {
-		return nil, fmt.Errorf("%w: deleting %s needs the bucket owner's verified x-amz-mfa", ErrMFARequired, versionName(rec, key))
-	}
-	return deleteChecked(ctx, &fresh, key, p, bypass, check)
-}
-
-// storedBucket is the stored record of a request's bucket, whose versioning was
-// set since the request loaded it. One read serves every delete of the request,
-// as the record it loaded does: versioning once set is never unset, so no
-// delete finds that record overtaken in the same way, and each parses no policy
-// of its own. A read that fails is only the answer of the deletes that wait for
-// it.
-type storedBucket struct {
-	reads singleflight.Group
-	rec   atomic.Pointer[BucketRecord]
-}
-
-func (s *storedBucket) read(ctx context.Context, r *Request) (*BucketRecord, error) {
-	_, err, _ := s.reads.Do("", func() (any, error) {
-		if s.rec.Load() != nil {
-			return nil, nil
-		}
-		rec, err := r.Env.Buckets.GetBucketInstanceUncached(ctx, r.BucketRec.Info.Bucket)
-		if err == nil {
-			s.rec.Store(rec)
-		}
-		return nil, err
-	})
-	if err != nil {
-		return nil, err
-	}
-	return s.rec.Load(), nil
-}
-
-// deleteChecked is deleteUnderLock under r's bucket record as it is.
-func deleteChecked(ctx context.Context, r *Request, key meta.ObjKey, p DeleteParams, bypass bool, check *deleteCheck) (*DeleteObjectResult, error) {
-	rec := r.BucketRec
-	target, locked := lockTarget(rec, key)
-	tagged := check.tagged()
-	if !locked && !tagged {
-		return r.Env.Objects.DeleteObject(ctx, rec, key, p)
-	}
-	read := r.Env.Objects.StatObject
-	if key.Instance != "" {
-		read = r.Env.Objects.StatForRemoval
-	}
+	cur := r
+	unread := true // no round has judged cur's record since it was read
 	var lost error
 	for try := range removalRetries + 1 {
+		target, locked := lockTarget(cur.BucketRec, key)
+		_, removes := removalTarget(cur.BucketRec, key)
 		var st *ObjectState
-		if tagged && !locked && try == 0 {
+		switch {
+		case try == 0 && !locked && check.tagged():
 			st = check.removed
-		} else {
+		case locked, try > 0 && removes:
+			read := r.Env.Objects.StatObject
+			if key.Instance != "" {
+				read = r.Env.Objects.StatForRemoval
+			}
 			var err error
-			if st, err = read(ctx, rec, target); err != nil {
+			if st, err = read(ctx, cur.BucketRec, target); err != nil {
 				return nil, err
 			}
-			if tagged {
-				if err := check.verifyAgain(ctx, r, st); err != nil {
+		}
+		switch {
+		case try > 0:
+			if st != nil || !unread {
+				was := cur.BucketRec
+				var err error
+				if cur, err = stored.read(ctx, r); err != nil {
 					return nil, err
 				}
+				if !SameDeleteRules(was, cur.BucketRec) {
+					lost, unread = ErrVersioningSet, true
+					continue
+				}
+			}
+			if err := judgeAgain(ctx, cur, key, st, check); err != nil {
+				return nil, err
+			}
+		case locked && check.tagged():
+			if err := check.verifyAgain(ctx, r, st); err != nil {
+				return nil, err
 			}
 		}
 		if locked {
-			if err := verifyDeleteLock(ctx, r, target, st, bypass); err != nil {
+			if err := verifyDeleteLock(ctx, cur, target, st, bypass); err != nil {
 				return nil, err
 			}
 		}
-		q, guarded := guardRemoval(rec, p, st)
-		res, err := r.Env.Objects.DeleteObject(ctx, rec, key, q)
-		if !guarded || !errors.Is(err, ErrConcurrentModification) || errors.Is(err, ErrVersioningSet) {
+		q, guarded := p, false
+		if st != nil {
+			q, guarded = guardRemoval(cur.BucketRec, p, st)
+		}
+		res, err := r.Env.Objects.DeleteObject(ctx, cur.BucketRec, key, q)
+		switch {
+		case errors.Is(err, ErrVersioningSet):
+			var rerr error
+			if cur, rerr = stored.read(ctx, r); rerr != nil {
+				return nil, rerr
+			}
+			unread = true
+		case guarded && errors.Is(err, ErrConcurrentModification):
+			unread = false
+		default:
 			return res, err
 		}
 		lost = err
-		slog.DebugContext(ctx, "a delete found the version it removes changed since its check; checking it again",
-			slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", target.Name), slog.String("instance", target.Instance))
+		slog.DebugContext(ctx, "a delete found the version it removes, or its bucket, changed since its check; checking it again",
+			slog.String("bucket", cur.BucketRec.Info.Bucket.Name), slog.String("key", target.Name), slog.String("instance", target.Instance))
 	}
-	if tagged {
-		return nil, fmt.Errorf("%w: other writes keep changing %s, the version whose tags its delete is checked on: %s", ErrSlowDown, versionName(rec, target), lost.Error())
+	return nil, fmt.Errorf("%w: other requests keep changing %s, or its bucket, under its delete: %s", ErrSlowDown, versionName(cur.BucketRec, key), lost.Error())
+}
+
+// judgeAgain judges, for a later round of a delete of key, what the first
+// round's permission rested on, r's record being the bucket's as stored and st
+// the version the round removes, nil for none:
+//   - the requester: a user whose record is not the one the request
+//     authenticated with, whose policies, keys and MFA devices are in it, is
+//     SlowDown, since the request sent again authenticates as the user is now;
+//   - check, the delete's permission: on r's record it reads the bucket's
+//     policy, ACL, object ownership and public-access block, its owner, who pays
+//     and whether it is suspended, and the key's tags anew, st's among them;
+//   - MFA delete, for a delete that names a version.
+//
+// An object's ACL permits no delete. An admin, whom no policy stops, has no
+// check.
+func judgeAgain(ctx context.Context, r *Request, key meta.ObjKey, st *ObjectState, check *deleteCheck) error {
+	if err := sameRequester(ctx, r); err != nil {
+		return err
 	}
-	return nil, lost
+	if check != nil {
+		if err := check.verify(ctx, r); err != nil {
+			return err
+		}
+		if st != nil && check.tagged() {
+			if err := check.verifyAgain(ctx, r, st); err != nil {
+				return err
+			}
+		}
+	}
+	if key.Instance != "" && r.BucketRec.Info.MFAEnabled() && !OwnerMFAVerified(r) {
+		return fmt.Errorf("%w: deleting %s needs the bucket owner's verified x-amz-mfa", ErrMFARequired, versionName(r.BucketRec, key))
+	}
+	return nil
+}
+
+// sameRequester refuses a request whose user's record has changed since it
+// authenticated. The record is read as a request sent now would read it.
+func sameRequester(ctx context.Context, r *Request) error {
+	u := r.Identity.User
+	if r.Identity.Anonymous || u == nil {
+		return nil
+	}
+	now, err := r.Env.Users.GetUser(ctx, u.UserID)
+	switch {
+	case errors.Is(err, ErrNoSuchUser):
+	case err != nil:
+		return fmt.Errorf("reading the requester again: %w", err)
+	case reflect.DeepEqual(now.Info, *u) && maps.EqualFunc(now.Attrs, r.Identity.Attrs, bytes.Equal):
+		return nil
+	}
+	return fmt.Errorf("%w: the requester's record changed during the delete", ErrSlowDown)
+}
+
+// SameDeleteRules reports whether a and b, two records of one bucket, have the
+// versioning, MFA delete and object lock that decide what a delete checks and
+// does the same.
+func SameDeleteRules(a, b *BucketRecord) bool {
+	const flags = meta.BucketVersioned | meta.BucketVersionsSuspended | meta.BucketMFAEnabled | meta.BucketObjLockEnabled
+	return a.Info.Flags&flags == b.Info.Flags&flags
+}
+
+// storedBucket is the last stored record of a request's bucket that a later
+// round of its deletes read. Each round reads the record itself, after the
+// version it judges, but rounds that find it unchanged share one, and with it
+// one parse of its policy.
+type storedBucket struct {
+	mu  sync.Mutex
+	rec *BucketRecord
+}
+
+// read is r under its bucket's record, read past the cache.
+func (s *storedBucket) read(ctx context.Context, r *Request) (*Request, error) {
+	rec, err := r.Env.Buckets.GetBucketInstanceUncached(ctx, r.BucketRec.Info.Bucket)
+	if err != nil {
+		return nil, fmt.Errorf("reading bucket %s again: %w", r.BucketRec.Info.Bucket.Name, err)
+	}
+	return s.under(r, rec), nil
+}
+
+// under is a copy of r under rec, or the record of the same content held.
+func (s *storedBucket) under(r *Request, rec *BucketRecord) *Request {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.rec == nil:
+		s.rec = rec
+	case !reflect.DeepEqual(s.rec, rec):
+		r.policies().forgetBucket(s.rec)
+		s.rec = rec
+	}
+	fresh := *r
+	fresh.BucketRec = s.rec
+	return &fresh
 }
 
 // lockTarget is the version a delete of key in rec removes for good

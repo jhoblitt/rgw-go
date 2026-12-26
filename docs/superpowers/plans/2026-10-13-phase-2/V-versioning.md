@@ -2964,7 +2964,10 @@ Mechanism only:
      one does not, such as a suspended record's null version once the bucket is enabled, is never
      removed unchecked. With object lock it runs the check and the guarded removal; without, it
      sends the delete again with the field set. The permission checks, the governance bypass's
-     among them, stay on the request's record. A delete is refused at most once.
+     among them, stay on the request's record in the first round. A refusal begins a later round,
+     which V71 has judged whole on the version and then the bucket's record, both read again
+     (`judgeAgain`, `internal/op/objectlock.go`; `docs/differences.md`, "A delete that begins again
+     is judged again"), so the first round's window alone is this task's.
   4. Lifecycle. Its removals already meet Behaviour 1: `recheck` reads the bucket past the cache
      after the action read the target, and each removal is held to that read, so a lock written
      later refuses it. Each removal therefore sets the field, having decided the lock itself.
@@ -3049,6 +3052,12 @@ Mechanism only:
     hook): the removal refused, then 403 on the next round;
   - an old suspended record over a bucket since enabled and locked, a hold on the null version: a
     delete naming no version writes a delete marker and the null version stays;
+  - the null version named with a condition, found by V71's review, run on Squid: a
+    versioning-enabled bucket without object lock whose key has a null version;
+    `DELETE k?versionId=null` with `If-Match: <its ETag>`, held before its first read of the key's
+    head, its bucket's record loaded; object lock enabled through a fresh record and a legal hold
+    written on the null version; the DELETE let go. It answers 403 and the version stays. Before
+    this task it is removed, 204. The same through DeleteObjects, and with no condition;
   - a bucket that never had object lock: a delete naming a version and an unversioned DeleteObject
     answer as today, with no read past the cache, and the unversioned DeleteObject with no read
     added; an attr write between the store's read and the removal of a named version answers the
@@ -5770,7 +5779,7 @@ overlap, and nothing removes the object later.
 - **Layer:** driver and op. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/delete.go` (`deleteObject`), `internal/driver/delete_null.go` (`removeNullOnce`),
   `internal/driver/delete_versioned.go` (`refusedRemoval`), `internal/driver/olh_cond.go` (`errNullWriteInFlight`),
-  `internal/op/objectlock.go` (`deleteChecked`), specs; `docs/differences.md`.
+  `internal/op/objectlock.go` (`deleteUnderLock`), specs; `docs/differences.md`.
 - **Security boundary:** yes, the request path: it removes a head. Adversarial review applies (PP-14).
 - **Why.** On a bucket never versioned:
   1. A DELETE reads the head and prepares its index entry.
@@ -5801,12 +5810,12 @@ overlap, and nothing removes the object later.
     wrong is to take every refusal for another write that won. V44 mended the same mistake for a PUT.
 - **Decision:** a refused removal reads the head again. While the head holds the data that the DELETE judged, by V44's
   test (`replacedData`), no write won, and the DELETE begins again on the head as it is now. The loop is the store's,
-  below `deleteChecked`, for a delete that its caller holds to no state (neither `AssertEpoch` nor `Expect`), on a bucket
-  of any versioning state. One that is held keeps the loop it has: `deleteChecked`'s for a lock or a policy's tags, the
+  below `deleteUnderLock`, for a delete that its caller holds to no state (neither `AssertEpoch` nor `Expect`), on a bucket
+  of any versioning state. One that is held keeps the loop it has: `deleteUnderLock`'s for a lock or a policy's tags, the
   next pass for lifecycle.
-  - So each delete has one loop. The store never tries a held one again, and `deleteChecked` returns at once from one
+  - So each delete has one loop. The store never tries a held one again, and `deleteUnderLock` returns at once from one
     it does not hold.
-  - Not `deleteChecked` widened to every DELETE: it would have to read the object first to hold the removal to it, one
+  - Not `deleteUnderLock` widened to every DELETE: it would have to read the object first to hold the removal to it, one
     read more for each DELETE that nothing races. The store has read the head already, and its refusal hands the loop
     the head that the round judged.
   - V44's test takes a write of the same bytes for the same data where it is not told an ETag of the asker's own. That
@@ -5816,14 +5825,14 @@ overlap, and nothing removes the object later.
      ran. Then it answers 204 as today and the replacement stands.
   2. Each round judges everything again that the first one judged:
      - `If-Match`, the size and both times, on the head as that round read it: 412 where one no longer holds;
-     - a policy's tags, a retention and a legal hold in `deleteChecked`, as today: one that lands during the DELETE
+     - a policy's tags, a retention and a legal hold in `deleteUnderLock`, as today: one that lands during the DELETE
        refuses it;
      - the bucket's record, read past the cache before the store's second round, as `deleteUnderOLH` reads it. A bucket
        whose versioning has been set since answers `ErrVersioningSet`, on which `deleteUnderLock` begins again under
        the new record, with its MFA and lock checks. A lock that the DELETE's own record does not show can only have
        landed on such a bucket.
-  3. The rounds are bounded, the store's by `olhAttempts` as V44's are, `deleteChecked`'s by `removalRetries`. Past
-     them the answer is SlowDown and the object is whole, never 204. Today `deleteChecked` answers a delete held for a
+  3. The rounds are bounded, the store's by `olhAttempts` as V44's are, `deleteUnderLock`'s by `removalRetries`. Past
+     them the answer is SlowDown and the object is whole, never 204. Today `deleteUnderLock` answers a delete held for a
      lock the refusal itself, which is 204 for DeleteObject.
   4. DeleteObjects takes the same path. The key's error goes with the race. It stays for a head that another write
      replaced, and is SlowDown past the rounds.
@@ -6261,7 +6270,7 @@ T-12 then held the steps in order on a cluster of each release. Main has it.
   - By reading, `If-Match` on the key is judged on v1. No NoncurrentVersionExpiration removes v2 while the state lasts,
     since it keeps the first version that is listed.
 - **V71 does not end it.** Its loop is for deletes that are held to no state, and none of those meets this order. A held
-  one keeps `deleteChecked`'s loop, which already removes v2 on its next try. V71 only turns the answer past that loop's
+  one keeps `deleteUnderLock`'s loop, which already removes v2 on its next try. V71 only turns the answer past that loop's
   rounds into SlowDown. The state is left where no try follows: the client has given up, a retention, a legal hold or a tag
   that landed meanwhile refuses the next try, the rounds are used up, or the delete is lifecycle's, which has one try. Seed
   78 has a client that gave up, and the order held by hand a delete with one try; the others are by reading.
@@ -6508,6 +6517,199 @@ Found on 2026-12-25 by V75's review, on a cluster of each release. Main has it, 
 - **Exclusions and registry:** `docs/differences.md`, "A versioned write to a key whose OLH head is gone takes the key
   over": its first open state goes, and the null write's difference from radosgw comes.
 - Without V79's rule Behaviour 2 can lose the null data. **PR:** one. **Brief:** about 20 lines.
+
+### Task V81: a write beside several replays that clear a key's OLH is answered truly and can be read
+
+Found on 2026-12-26 by V71's run of `make check-schedules`, in the family "several replays that clear the key's OLH", on a
+cluster of each release. Main has it, without V71. V75's own specs pass (`internal/driver/olh_gone_integration_test.go`), so
+they do not hold this.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/olh.go` (`takeEntryTag`, `setOLH`, `repairRefused`), by the trace below;
+  `internal/driver/schedule_known_integration_test.go`, specs; `docs/differences.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **The requests,** all by rgw-go, on a suspended bucket and a key whose only version is the null one. A DELETE of `null`
+  has logged its removal and died. Then three overlap: G0, a GET; N1, a DELETE of `null`; W2, a PUT of the key.
+- **The two faults,** one schedule each in 5,000, alike on v19.2.7 and v20.2.4:
+
+  | Seed | What it shows | Before V75 (f6897cfb337) |
+  |---|---|---|
+  | 4063 | `KEY-SERVES-ANOTHER-VERSION`: W2 is answered 200, stored whole and listed as current, and a read of the key finds nothing. A read of its version `null` finds the data | the same seed is green, and so is the family over 5,000 |
+  | 3648 | `WRONG-ANSWER`: W2 is answered NoSuchKey, "repairing the olh of plain/k: reading its index entry". At the end nothing is stored or listed | the same answer at the same seed, which the schedules excused as V46's (`refusedForDelete`), as they did in four of the 5,000 |
+
+  Both were run on main at 8828bb44334, over 5,000 seeds, and at cde91c6a2bc, each seed alone:
+
+  ```sh
+  make cluster-shared RELEASE=squid    # once in a checkout; the same with tentacle
+  make check-schedules RELEASE=squid SCHEDULES=1 SEED=4063 FOCUS="several replays that clear the key's OLH"
+  make check-schedules RELEASE=squid SCHEDULES=1 SEED=3648 FOCUS="several replays that clear the key's OLH"
+  make check-schedules RELEASE=squid FOCUS="several replays that clear the key's OLH"
+  ```
+
+  The first two print the steps, which the numbers below are of. Until this task lands `make check-schedules` fails in this
+  family on both releases.
+- **What the trace of seed 4063 shows.** Nobody has proven the cause. The steps are as printed, the names of functions
+  are by reading, and no head was dumped.
+  1. G0 carries out the dead DELETE's removal: it takes the old data (43) and removes the key's OLH head (51).
+  2. W2, which read the head before that, writes its data as a new head (52) and completes its entry (53).
+  3. N1's own removal is refused by W2's write tag (54), and its read of the OLH log is refused too (57). To here the steps
+     are those from before V75, where N1 then read the entry once more and ended.
+  4. Now N1 reads the head and the OLH entry (58, 59) and writes the head (60). That is `takeEntryTag`, which gives the head
+     the entry's OLH tag. By reading, a head that is a plain object passes both of its cases: it asks nothing of the head
+     where the entry has the tag N1 linked under, and `unwrittenOLH` accepts one without any OLH attribute. N1 then
+     replays the log on that head (61 to 64) and trims it (65).
+  5. G0 removes the OLH entry (69). W2's head would then have an OLH's attributes and no OLH entry in the index, which
+     fits a key that reads as nothing.
+- **What the trace of seed 3648 shows,** read in the same way:
+  1. W2's data is on the head (28) and its entry is completed (29) when G0 removes the key's OLH entry (38).
+  2. W2's link is refused (43). `repairRefused` reads the OLH entry, finds none (45), and that is W2's answer.
+  3. N1 takes W2's data only after that (62), and the V46 excuse asks for a removal before the answer. So it no longer
+     matches.
+  4. Before V75 the cancel came before the repair and took the head with W2's data on it (46 there), and the answer was the
+     same. V75 changed the order of the steps here and not the answer.
+- **Why:** until this lands a client meets one of two things.
+  - A PUT that was answered 200 reads 404 by its key, though a listing shows it. How long that lasts, what the key's next
+    write or DELETE does, and what a radosgw reads there were not looked at.
+  - A PUT is answered 404 NoSuchKey, which says nothing about whether it was stored. The DELETE beside it has taken the
+    object in the end, so no acknowledged write is lost by that.
+- **To settle first:**
+  1. The cause of each, by the order held step by step, with the head and the entry dumped after each step.
+  2. Whether requests that all finish can bring either, a slow DELETE in the dead one's place. Every schedule of this
+     family starts from the dead one.
+  3. Whether the second fault is this task's or V46's. V46's Behaviour 3 keeps 404 for a write whose entry is gone while its
+     data is on the head. Here the entry that W2 missed is the key's OLH entry, not its own. The two tasks have to give
+     one answer.
+- **Behaviour:**
+  1. A null write answered 200 reads as written, by its key and by its version, until another write or a DELETE that
+     overlapped it or came later takes its place, whichever replays run beside it.
+  2. No write is answered NoSuchKey because a replay cleared the key's OLH beside it. It is answered success where its data
+     was stored, though a DELETE has taken it since, or SlowDown where it was not.
+  3. What V75 mended stays so: a key whose OLH head is gone while its entry stands takes writes.
+  4. A write or a DELETE that nothing races sends the ops it sends today.
+- **Specs,** on a cluster of each release:
+  - The family green at seeds 4063 and 3648, at the default 5,000, and over 20,000 seeds (`SCHEDULES=20000`): each fault
+    came once in 5,000, so fewer say little. No line of `knownDefects` is widened for either.
+  - Once the order is understood, a plain spec of each with its steps held, which reads the key and its version `null`
+    through both gateways and lists the bucket.
+  - V75's specs, unchanged.
+  - **Breaks:** `takeEntryTag` giving the entry's tag to a head that another write made since; the NoSuchKey of
+    `repairRefused` handed up as the write's answer.
+- **s3-tests (PP-19):** none: the order needs a DELETE that died and steps held apart.
+- **Exclusions and registry:** `docs/differences.md`, "A versioned write to a key whose OLH head is gone takes the key
+  over", where the mend changes what it says of `takeEntryTag`.
+- **PR:** one. **Brief:** about 25 lines.
+
+### Task V82: a DELETE held by object lock gets as many rounds as any other before it answers SlowDown
+
+Found on 2026-12-26 by V71's second review, on a cluster of each release. Main has the same bound, and answers worse past it.
+
+- **Layer:** op. **Cluster:** yes, both releases.
+- **Files:** `internal/op/objectlock.go` (`removalRetries`, `deleteUnderLock`), specs; `docs/differences.md`.
+- **Security boundary:** yes, the request path: who can stop a DELETE, and under what it is judged. Adversarial review applies
+  (PP-14).
+- **The state.** A DELETE that object lock or a policy on the object's tags holds to the version it read is refused by any
+  write of the version's attributes that lands before its removal. `deleteUnderLock` then reads the version, the bucket's
+  record and the requester's again, judges on them, and sends the delete again, three times at most. A delete that nothing
+  holds has its rounds in the store, 100 of them (`olhAttempts`).
+- **Where the 4 comes from:** the first check of object lock on a DELETE (965413ae79e, 2026-11-05) allowed three checks more,
+  and gave no reason for the number. The checks of tags (7574234efe9, 2026-12-23) and V71's later rounds took it over.
+- **What a round costs,** counted on 2026-12-26 in process, in RADOS ops, alike on both releases:
+
+  | DELETE | With no refusal | Each refused round adds |
+  |---|---|---|
+  | object lock, the null version by its id | 25 | 46 to 48 |
+  | object lock, a named version | 18 | 44 to 45 |
+  | no object lock, the null version by its id | 17 | 7 to 9 |
+  | a plain object under a policy on tags | 6 | 8 |
+  | a plain object | 5 | 6 |
+
+  A held round took 10 to 25 ms there. It logs the version's removal, has it refused, records the version as unlisted and
+  links it again before it begins anew. Its long way from the read to the removal is also why one loop hits it so often.
+- **Why:** until this lands, whoever may write a version's tags, and may not delete it, can keep it from its owner's DELETE on
+  a bucket with object lock.
+  - Beside one loop of tag writes that pauses 3 ms, 40 of 60 DELETEs of the null version on v19.2.7, and 34 of 60 on v20.2.4,
+    were answered 503 SlowDown, with the version kept. A second run had 46 and 29. Of a named version it was 37 and 20.
+  - Beside the same loop every DELETE of a plain object removed it, and every one under a policy on tags. Beside 16 loops 40
+    and 20 of 60 under such a policy were refused.
+  - Main has the same four tries. Past them it answers DeleteObject 204 with the version still there, which V71 mends.
+  - radosgw compares no write tag and removes the version at once (`docs/differences.md`, "On a bucket with object lock, one
+    loop of tag writes can keep a version from a DELETE").
+- **Decision, proposed:** as many rounds as the others get, by one bound for both loops. Each round is judged whole already
+  (`judgeAgain`), so more of them let nothing past a lock or a policy.
+  - What speaks against it is the cost. 100 rounds of a named version are some 4,500 ops and one to two seconds for one
+    request, and DeleteObjects pays that for each key. The task gives that a limit, in time or for a request's keys
+    together, or says why none is needed.
+  - It ends one loop's hold and not that of several. By the runs above one round in 6 to 16 gets through beside one loop,
+    so 100 rounds nearly always do. Beside four loops on v19.2.7 one DELETE of 60 got through in its four rounds, so many
+    would still fail after 100. That is reckoned, not run.
+- **To settle first:** whether a held round can cost less. The same null version costs 8 ops a round where nothing locks
+  it. A shorter way from the read to the removal is hit less often, which helps against several loops too.
+- **Behaviour:**
+  1. A held DELETE beside one loop of attribute writes removes the version, or is refused by what the loop wrote.
+  2. Each round is judged as V71 has it, on the version and then on the bucket's record, both read again.
+  3. Past the last round the answer is 503 SlowDown and the version is whole, never 204.
+  4. A DELETE that nothing races sends the ops it sends today.
+- **Specs,** on a cluster of each release, for the null version and a named one, through DeleteObject and DeleteObjects:
+  - ten attribute writes, one before each removal: the version goes, and the RADOS ops are counted;
+  - a legal hold, a Deny of the delete, and a Deny of the governance bypass that land before the tenth: 403, kept;
+  - a write before every removal: SlowDown after the last round, the version whole and listed once;
+  - V71's specs of a later round, unchanged.
+  - **Breaks:** the bound back at 3; a round past the third sent without `judgeAgain`.
+- **s3-tests (PP-19):** none that is sure: the refusals need writes at a pace that a client cannot promise.
+- **Exclusions and registry:** `docs/differences.md`, the entry named above, which this task shortens to what is left.
+- **PR:** one. **Brief:** about 20 lines.
+
+### Task V83: an upload answered 200 on a suspended bucket is listed with its size
+
+Found on 2026-12-26 by V71's second review, by a run of `make check-schedules` over 800 seeds a family from 100001, on
+v19.2.7. The seed shows it on both releases. Main has it, without V71: no DELETE is refused in it.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** not known before the cause is; `internal/driver/schedule_known_integration_test.go`, specs;
+  `docs/differences.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **The requests,** all by rgw-go, by two gateways, on a suspended bucket and a key that is a plain object: a PUT, two writes
+  of the key's tags, a DELETE of `null` and a CompleteMultipartUpload. All five are answered with success. None of them
+  dies, and no op is refused by the harness.
+- **How to see it,** run on main at 8f0d6da73bb and at cde91c6a2bc:
+
+  ```sh
+  make cluster-shared RELEASE=squid    # once in a checkout; the same with tentacle
+  make check-schedules RELEASE=squid SCHEDULES=1 SEED=100471 FOCUS="keeps every write answered 200, or a later one: suspended plain"
+  ```
+
+  It prints the steps, which are the same on both releases, and the one fault `ENTRY-OF-ANOTHER`.
+- **What is known:**
+  1. The upload is the null version. Its head has its ETag and its 110 bytes.
+  2. It reads back whole: a read of the key and one of its version `null`, both through rgw-go in process, give all of its
+     data.
+  3. The bucket lists it once, as current, with 0 bytes and an empty ETag. The entry's tag is
+     `_g000000000000000000000000000003`; whose that is was not looked up.
+  4. That stays through three passes over the bucket's record of unlisted versions, with more than two minutes of the
+     gateways' clock before each, and a read of the key after them.
+  5. The family's default 5,000 seeds meet the same fault 12 times, the first at 465, on both releases. The harness
+     excuses those as [tracker #80894](https://tracker.ceph.com/issues/80894)'s, the class's cancel that writes an entry's
+     old epoch back (`entryWentBackInTwo`). That excuse does not match this seed.
+  6. The DELETE clears the key's OLH while the completion runs. It removes the key's head after the second tag write's last
+     step and before the completion writes its own.
+- **What is not known:** the cause, and which of the requests it needs; whether it is #80894 again, in an order that the
+  excuse is too narrow for; how often it comes, beyond one in the 800 seeds; whether a PUT or a copy in the completion's
+  place does the same; whether the bucket's stats and quota count 0 bytes too; what ends it; what a radosgw lists there.
+  Nobody has read further than the steps.
+- **Why:** until this lands a client that was answered 200 finds its upload listed as empty and without an ETag. A client that
+  compares listings, as a sync does, may take it for another object. The data is whole.
+- **Behaviour:**
+  1. A write answered 200 is listed with its own size, ETag and time, whichever tag writes and DELETEs overlap it.
+  2. A write or a DELETE that nothing races sends the ops it sends today.
+- **Specs,** on a cluster of each release:
+  - The family green at seed 100471, at the default 5,000, and over 20,000 seeds from 100001 (`SEED=100001
+    SCHEDULES=20000`). No line of `knownDefects` is widened for it, unless the cause is shown to be #80894's.
+  - Once the cause is understood, a plain spec with its steps held, which lists the bucket through both gateways and reads the
+    key.
+  - **Break:** the mend taken out.
+- **s3-tests (PP-19):** none: the order needs steps held apart.
+- **Exclusions and registry:** none is known yet. If radosgw's class or gateway does it too, the registry gains an entry.
+- **PR:** one. **Brief:** about 20 lines.
 
 ## Defects
 

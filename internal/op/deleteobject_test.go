@@ -25,13 +25,11 @@ var _ = Describe("DeleteObject", cephtest.CheckCluster, func() {
 	var f *writeFixture
 	BeforeEach(func(ctx SpecContext) { f = newWriteSite(ctx) })
 	small := func(instance string) meta.ObjKey { return meta.ObjKey{Name: "small", Instance: instance} }
-	// loseRace has another gateway change small's attrs ahead of its removal.
+	// loseRace has another gateway replace small ahead of its removal.
 	loseRace := func(ctx context.Context) {
 		GinkgoHelper()
 		other := f.rival(ctx)
-		f.loseRaces(1, f.headOf(small("")), func(ctx context.Context) {
-			f.setHeadAttrs(ctx, other, "small", map[string][]byte{meta.AttrPrefix + "x-amz-meta-a": []byte("b")})
-		})
+		f.loseRaces(1, f.headOf(small("")), func(ctx context.Context) { f.replace(ctx, other, "small") })
 	}
 	// watch has f's requests delete through a deleteWatch.
 	watch := func() *deleteWatch {
@@ -398,7 +396,10 @@ var _ = Describe("DeleteObject", cephtest.CheckCluster, func() {
 	It("passes the parsed conditions to the store, an absent one as unset", func(ctx SpecContext) {
 		w := watch()
 		Expect(op.Run(ctx, &op.DeleteObject{}, f.req(http.MethodDelete, "plain", "small"))).To(Succeed())
-		Expect(w.removed()[0].p).To(Equal(op.DeleteParams{MarkerOwner: f.alice.Owner, MarkerOwnerDisplayName: "Alice"}))
+		unset := w.removed()[0].p
+		Expect(unset.Again).NotTo(BeNil(), "a later round is judged")
+		unset.Again = nil
+		Expect(unset).To(Equal(op.DeleteParams{MarkerOwner: f.alice.Owner, MarkerOwnerDisplayName: "Alice"}))
 		f.put(ctx, "small", payload(1024))
 
 		o := &op.DeleteObject{

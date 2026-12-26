@@ -337,6 +337,7 @@ func (e *schedEnv) keyOf(kind string) {
 	switch kind {
 	case "suspended plain":
 		e.rec.Info.Flags |= meta.BucketVersioned | meta.BucketVersionsSuspended
+		e.storeRecord()
 		e.old()
 	case "suspended":
 		e.suspended()

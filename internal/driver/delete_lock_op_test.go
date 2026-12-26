@@ -82,7 +82,7 @@ var _ = Describe("DeleteObject and DeleteObjects over the RADOS store on a bucke
 		env.Now = now
 		u := meta.NewUserInfo()
 		u.UserID, u.DisplayName = meta.UserID{ID: "alice"}, "Alice"
-		alice = op.Identity{User: &u, Owner: initiator, OpMask: op.OpTypeAll}
+		alice = storedIdentity(ctx, s, u)
 
 		rec, err = s.CreateBucket(ctx, op.CreateBucketParams{
 			Name: "locked", Owner: initiator, Zonegroup: zgID,
@@ -408,11 +408,7 @@ var _ = Describe("DeleteObject and DeleteObjects over the RADOS store on a bucke
 				atUnlinks(4, func() { aclWrite(ctx, instance) })
 				c.ResetCounters()
 				err := deleteVia(ctx, viaMulti, version(instance), false)
-				if viaMulti {
-					Expect(err).To(MatchError(op.ErrConcurrentModification), "a key's lost race is its error")
-				} else {
-					Expect(err).NotTo(HaveOccurred(), "radosgw's lost race, 204")
-				}
+				Expect(err).To(MatchError(op.ErrSlowDown))
 				Expect(unlinks()).To(Equal(4), "the first try and its three re-checks")
 				expectKept(ctx, instance, instance == "v2")
 			},
@@ -590,22 +586,19 @@ var _ = Describe("DeleteObject and DeleteObjects over the RADOS store on a bucke
 		})
 		// An admin removal unlinked the version, another replay kept it for its
 		// hold, and a writer linked it again before the removal's check. The
-		// check cannot tell that link from a relist's, so the delete answers
-		// what a removal its lock kept answers: ConcurrentModification, the
-		// version left as the link listed it.
-		It("answers ConcurrentModification, leaving a version linked again since another replay kept it, for a delete with no expected state", func(ctx SpecContext) {
+		// check cannot tell that link from a relist's, so the delete begins
+		// again. The admin API is not held to a version's lock.
+		It("removes a version linked again since another replay kept it, for a delete with no expected state", func(ctx SpecContext) {
 			legalHold(ctx, version("v1"))
 			atUnlink(func() {
 				getFirst(ctx, "k")
 				Expect(s.SetOLHForTest(ctx, rec, version("v1"), driver.OLHLink{})).To(Succeed(), "a writer links the version again")
 			})
-			_, err := s.DeleteObject(ctx, rec, version("v1"), op.DeleteParams{})
-			Expect(err).To(MatchError(op.ErrConcurrentModification))
-			Expect(err).To(MatchError(driver.ErrKeptStored), "the check's answer for a removal a replay kept")
+			Expect(s.DeleteObject(ctx, rec, version("v1"), op.DeleteParams{Unjudged: true})).Error().NotTo(HaveOccurred())
 			settle(s)
-			Expect(head("v1")).NotTo(BeNil(), "the version's head")
-			Expect(instanceEntry("v1")).To(BeTrue(), "its instance entry")
-			Expect(listed()).To(ContainElement("v1"), "listed by the later link")
+			Expect(head("v1")).To(BeNil(), "the version's head")
+			Expect(instanceEntry("v1")).To(BeFalse(), "its instance entry")
+			Expect(listed()).To(Equal([]string{"v2"}))
 		})
 	})
 
@@ -906,7 +899,7 @@ var _ = Describe("a delete naming null over the null data a refused null delete 
 		env.Now = now
 		u := meta.NewUserInfo()
 		u.UserID, u.DisplayName = meta.UserID{ID: "alice"}, "Alice"
-		alice = op.Identity{User: &u, Owner: initiator, OpMask: op.OpTypeAll}
+		alice = storedIdentity(ctx, s, u)
 		rec, err = s.CreateBucket(ctx, op.CreateBucketParams{
 			Name: "locked", Owner: initiator, Zonegroup: "zg-ceph-objectstore",
 			Placement: meta.PlacementRule{Name: "default-placement"},

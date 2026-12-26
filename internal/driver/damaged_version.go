@@ -66,7 +66,7 @@ func (s *Store) RemoveDamagedVersions(ctx context.Context, rec *op.BucketRecord,
 		}
 		if !orphan {
 			v := meta.ObjKey{Name: key.Name, NS: key.NS, Instance: d.en.Key.Instance}
-			if _, err := s.removeVersion(ctx, rec, v, op.DeleteParams{}, nil); err != nil && !errors.Is(err, op.ErrNoSuchKey) {
+			if _, err := s.removeVersion(ctx, rec, v, op.DeleteParams{Unjudged: true}, nil); err != nil && !errors.Is(err, op.ErrNoSuchKey) {
 				return removed, err
 			}
 			if err := idx.dropWritten(ctx, d); err != nil && !errors.Is(err, radosclient.ErrCanceled) {

@@ -159,6 +159,7 @@ func (e *contested) has(digits string) {
 	if strings.Contains(digits, "0") {
 		e.rec.Info.Flags |= meta.BucketVersionsSuspended
 	}
+	e.storeRecord()
 	e.settled()
 }
 
@@ -169,7 +170,7 @@ func (e *contested) removes(ctx context.Context, g int, d *deletion, key meta.Ob
 	d.err = func() error {
 		s, tries := e.gateways[g], 1
 		if !guarded {
-			_, err := s.DeleteObject(ctx, e.rec, key, op.DeleteParams{SkipOLHUpdate: skip})
+			_, err := s.DeleteObject(ctx, e.rec, key, op.DeleteParams{SkipOLHUpdate: skip, Again: permitted})
 			return err
 		}
 		if lock {

@@ -208,7 +208,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 		}
 	}
 	del := func(ctx context.Context, instance string) error {
-		_, err := s.DeleteObject(ctx, rec, key(instance), op.DeleteParams{})
+		_, err := s.DeleteObject(ctx, rec, key(instance), op.DeleteParams{Again: permitted})
 		settle(s)
 		return err
 	}
@@ -390,7 +390,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 								noRemovalLogged()
 								dying := mortal(ctx)
 								death := diesAfter(dying, n)
-								_, err := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
+								_, err := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{Again: permitted})
 								settle(dying.Store.Store)
 								if death.Hits() == 0 {
 									Expect(err).NotTo(HaveOccurred())
@@ -508,7 +508,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 								w := theirs.begin(ctx, theirs.aPut(instance), step)
 								dying := mortal(ctx)
 								death := diesAfter(dying, n)
-								_, err := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
+								_, err := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{Again: permitted})
 								settle(dying.Store.Store)
 								_, werr := w.end(ctx)
 								expectOLHWhole()
@@ -543,7 +543,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 							start(ctx, versions...)
 							g := mortal(ctx)
 							lost := losesRaw(g, c, shard, n)
-							_, derr := g.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
+							_, derr := g.DeleteObject(ctx, rec, plainKey, op.DeleteParams{Again: permitted})
 							settle(g.Store.Store)
 							if lost.Hits() == 0 {
 								Expect(derr).NotTo(HaveOccurred())
@@ -649,7 +649,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 						noRemovalLogged()
 						dying := mortal(ctx)
 						death := diesAfter(dying, n)
-						_, err := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
+						_, err := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{Again: permitted})
 						settle(dying.Store.Store)
 						if death.Hits() == 0 {
 							Expect(err).NotTo(HaveOccurred())
@@ -691,7 +691,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 				logDataOn(c)
 				g := gateway(ctx)
 				Expect(g.Zone().LogData).To(BeTrue())
-				Expect(g.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})).Error().NotTo(HaveOccurred())
+				Expect(g.DeleteObject(ctx, rec, plainKey, op.DeleteParams{Again: permitted})).Error().NotTo(HaveOccurred())
 				settle(g)
 				expectDeleted(ctx, true)
 				sent := suggestionsTo(c, shard)
@@ -998,7 +998,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 									var w *kBegun
 									var reads atomic.Int64
 									rival := func() {
-										_, rerr := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
+										_, rerr := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{Again: permitted})
 										settle(dying.Store.Store)
 										GinkgoWriter.Println("the other delete:", rerr, "stopped:", death.Hits() > 0)
 										c.BeforeWrite(testDataPool, "", olhHeadOID(plainKey), func(*cephstate.Object) {
@@ -1376,7 +1376,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 
 			It("logs no removal when the key's other version goes before the marker's unlink", func(ctx SpecContext) {
 				start(ctx, "v1", "")
-				_, err := s.DeleteObject(ctx, rec, meta.ObjKey{Name: "k", Instance: "v1"}, op.DeleteParams{})
+				_, err := s.DeleteObject(ctx, rec, meta.ObjKey{Name: "k", Instance: "v1"}, op.DeleteParams{Again: permitted})
 				Expect(err).NotTo(HaveOccurred())
 				settle(s)
 				Expect(listed()).To(ConsistOf("", "v1"), "a named version's own removal leaves it listed (plan task V37)")
@@ -1437,7 +1437,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 						var perr error
 						raced := c.On(cephtap.Writes, c.At(rookIndexPool, "", shard)).Skip(n - 1).MayTakeNone().
 							After(func(context.Context, cephtap.Op) { perr = putAs(ctx, s, instance, "new") }).Send()
-						_, derr := s.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
+						_, derr := s.DeleteObject(ctx, rec, plainKey, op.DeleteParams{Again: permitted})
 						settle(s)
 						if raced.Hits() == 0 {
 							Expect(derr).NotTo(HaveOccurred())
@@ -1511,7 +1511,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 						return
 					}
 					raced = true
-					_, err := s.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
+					_, err := s.DeleteObject(ctx, rec, plainKey, op.DeleteParams{Again: permitted})
 					Expect(err).NotTo(HaveOccurred())
 				})
 				Expect(putAs(ctx, s, "null", "new")).To(Succeed())
@@ -1640,7 +1640,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 						return
 					}
 					Expect(plain().PendingMap).To(HaveLen(1))
-					Expect(rival.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})).Error().NotTo(HaveOccurred())
+					Expect(rival.DeleteObject(ctx, rec, plainKey, op.DeleteParams{Again: permitted})).Error().NotTo(HaveOccurred())
 					settle(rival)
 					Expect(head()).To(BeNil())
 					Expect(putAs(ctx, rival, "", "new")).To(Succeed())
@@ -1787,7 +1787,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 							return
 						}
 						c.BeforeWrite(rookIndexPool, "", shard, nil)
-						Expect(rival.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})).Error().NotTo(HaveOccurred())
+						Expect(rival.DeleteObject(ctx, rec, plainKey, op.DeleteParams{Again: permitted})).Error().NotTo(HaveOccurred())
 						finished = true
 					})
 					Expect(del(ctx, "")).To(Succeed())
@@ -1965,7 +1965,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 								writes = 2 // a plain object's delete
 							}
 							death := diesAfter(dying, writes)
-							_, err := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})
+							_, err := dying.DeleteObject(ctx, rec, plainKey, op.DeleteParams{Again: permitted})
 							settle(dying.Store.Store)
 							Expect(death.Hits()).To(Equal(1), "%v", err)
 							Expect(head()).To(Or(BeNil(), HaveField("Data", BeEmpty())))

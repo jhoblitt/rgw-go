@@ -45,7 +45,7 @@ var _ = Describe("a versioned PutObject whose version a delete removes before it
 		env.Authz = op.OwnerOnly{}
 		u := meta.NewUserInfo()
 		u.UserID, u.DisplayName = meta.UserID{ID: "alice"}, "Alice"
-		alice = op.Identity{User: &u, Owner: initiator, OpMask: op.OpTypeAll}
+		alice = storedIdentity(ctx, s, u)
 
 		var err error
 		rec, err = s.CreateBucket(ctx, op.CreateBucketParams{
@@ -305,47 +305,35 @@ var _ = Describe("a versioned PutObject whose version a delete removes before it
 			writeStood(ctx)
 		})
 
-		// The store's ConcurrentModification is a lost race, which
-		// RGWDeleteObj answers 204 with neither header
-		// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5305-L5307 at v19.2.7,
-		// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5701-L5703 at v20.2.4).
-		It("loses its race, writing nothing, once its wait has passed with the write still in flight", func(ctx SpecContext) {
+		It("answers SlowDown, writing nothing, once its wait has passed with the write still in flight", func(ctx SpecContext) {
 			driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error { return nil })
-			var (
-				derr error
-				d    *op.DeleteObject
-			)
+			var derr error
 			afterCompletion(func() {
-				d = &op.DeleteObject{IfMatch: new(md5hex("one"))}
+				d := &op.DeleteObject{IfMatch: new(md5hex("one"))}
 				derr = op.Run(ctx, d, reqOnB(http.MethodDelete, meta.ObjKey{Name: "k"}, alice, env))
 			})
 			putBody(ctx)
-			Expect(derr).NotTo(HaveOccurred())
-			Expect([]any{d.VersionID, d.DeleteMarker}).To(Equal([]any{"", false}), "a lost race's 204, with no marker written")
+			Expect(derr).To(MatchError(op.ErrSlowDown))
 			writeStood(ctx)
 		})
 
-		It("loses a delete of versionId=null its race when the OLH head holds a newer write's data than the entry it checked", func(ctx SpecContext) {
+		It("answers a delete of versionId=null SlowDown, removing nothing, when the OLH head holds a newer write's data than the entry it checked", func(ctx SpecContext) {
 			Expect(op.Run(ctx, &op.PutObject{Body: strings.NewReader("n1"), Size: 2}, reqOnB(http.MethodPut, meta.ObjKey{Name: "k"}, alice, env))).To(Succeed())
 			settle(s)
-			var (
-				derr error
-				d    *op.DeleteObject
-			)
+			var derr error
 			deleted := false
 			c.AfterWrite(testDataPool, "", olhOID(), func() {
 				if o := c.Object(testDataPool, "", olhOID()); o == nil || !bytes.HasPrefix(o.Data, []byte("nn")) {
 					return
 				}
 				c.AfterWrite(testDataPool, "", olhOID(), nil)
-				d = &op.DeleteObject{IfMatch: new(md5hex("n1"))}
+				d := &op.DeleteObject{IfMatch: new(md5hex("n1"))}
 				derr = op.Run(ctx, d, reqOnB(http.MethodDelete, meta.ObjKey{Name: "k", Instance: meta.NullInstance}, alice, env))
 				deleted = true
 			})
 			putBody(ctx)
 			Expect(deleted).To(BeTrue(), "the delete ran between the write's head write and its index completion")
-			Expect(derr).NotTo(HaveOccurred())
-			Expect([]any{d.VersionID, d.DeleteMarker}).To(Equal([]any{"", false}), "a lost race's 204, with nothing removed")
+			Expect(derr).To(MatchError(op.ErrSlowDown))
 			writeStood(ctx)
 		})
 

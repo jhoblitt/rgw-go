@@ -84,7 +84,7 @@ var _ = Describe("a null write beside the clear of its key's OLH", cephtest.Chec
 		return err
 	}
 	remove := func(ctx context.Context) error {
-		_, err := s.DeleteObject(ctx, rec, null, op.DeleteParams{})
+		_, err := s.DeleteObject(ctx, rec, null, op.DeleteParams{Again: permitted})
 		return err
 	}
 	// omap is a copy of what the shard holds; setRaw changes it.

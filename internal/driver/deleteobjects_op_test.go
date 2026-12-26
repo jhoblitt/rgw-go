@@ -71,7 +71,7 @@ var _ = Describe("DeleteObjects over the RADOS store on a versioned bucket", cep
 		env.Authz = op.OwnerOnly{}
 		u := meta.NewUserInfo()
 		u.UserID, u.DisplayName = meta.UserID{ID: "alice"}, "Alice"
-		alice = op.Identity{User: &u, Owner: initiator, OpMask: op.OpTypeAll}
+		alice = storedIdentity(ctx, s, u)
 	})
 	AfterEach(func() { settle(s) })
 

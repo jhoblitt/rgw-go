@@ -513,7 +513,7 @@ var _ = Describe("a key whose olh entry a failed clear took", cephtest.CheckClus
 					}
 				}, cephtap.Calls("bucket_unlink_instance"))
 			}
-			It("answers a delete ConcurrentModification where it left the version stored, one listed beside another", func(ctx SpecContext) {
+			It("deletes again a version that another replay kept, one listed beside another", func(ctx SpecContext) {
 				fresh(ctx, r, versioned)
 				lostLink(ctx, "v2")
 				writer("v1a").Run(ctx)
@@ -525,11 +525,8 @@ var _ = Describe("a key whose olh entry a failed clear took", cephtest.CheckClus
 					w.InitRetrying(ctx)
 					w.Link(ctx)
 				})
-				_, err := other.DeleteObject(ctx, rec, version("v2"), op.DeleteParams{MarkerOwner: alice})
+				Expect(other.DeleteObject(ctx, rec, version("v2"), op.DeleteParams{Again: permitted, MarkerOwner: alice})).Error().NotTo(HaveOccurred())
 				settle(other)
-				Expect(err).To(MatchError(op.ErrConcurrentModification), "which S3 answers 204")
-				Expect(current(ctx, other)).To(Equal("v2"))
-				del(ctx, other, "v2")
 				Expect(c.Object(testDataPool, "", instanceHeadOID(version("v2")))).To(BeNil())
 			})
 
@@ -1096,20 +1093,26 @@ var _ = Describe("a key whose olh entry a failed clear took", cephtest.CheckClus
 				name           string
 				unlinked       bool
 				before, replay func(ctx context.Context)
+				// again is set for a delete that begins again on a version
+				// kept for its new link, and removes it.
+				again bool
 			}{
 				{"radosgw's unlink, a read's replay", true, func(ctx context.Context) {
 					for _, step := range writer("v2").DeleteSteps()[:3] {
 						step(ctx)
 					}
-				}, func(ctx context.Context) { current(ctx, other) }},
+				}, func(ctx context.Context) { current(ctx, other) }, false},
 				{"rgw-go's delete", false, func(ctx context.Context) {
 					writer("v1a").Run(ctx)
 					radosgwClear(ctx)
 				}, func(ctx context.Context) {
-					_, err := other.DeleteObject(ctx, rec, version("v2"), op.DeleteParams{MarkerOwner: alice})
-					GinkgoWriter.Println("delete:", err)
-				}},
+					Expect(other.DeleteObject(ctx, rec, version("v2"), op.DeleteParams{Again: permitted, MarkerOwner: alice})).Error().NotTo(HaveOccurred())
+				}, true},
 			} {
+				does := "keeps"
+				if scene.again {
+					does = "keeps, and then deletes again,"
+				}
 				for _, again := range []struct {
 					name string
 					link func(ctx context.Context)
@@ -1120,7 +1123,7 @@ var _ = Describe("a key whose olh entry a failed clear took", cephtest.CheckClus
 					{"rgw-go's PUT", func(ctx context.Context) { put(ctx, s, "v2") }},
 				} {
 					for _, sh := range shares(3) {
-						It(fmt.Sprintf("keeps a version linked again at any op of the replay of its logged removal up to the prepare: %s, %s, %s", scene.name, again.name, sh), func(ctx SpecContext) {
+						It(fmt.Sprintf("%s a version linked again at any op of the replay of its logged removal up to the prepare: %s, %s, %s", does, scene.name, again.name, sh), func(ctx SpecContext) {
 							for n := sh.first; ; n += sh.of {
 								what := fmt.Sprintf("%s, %s before op %d", scene.name, again.name, n)
 								fresh(ctx, r, versioned)
@@ -1149,6 +1152,11 @@ var _ = Describe("a key whose olh entry a failed clear took", cephtest.CheckClus
 									Expect(prepared).To(BeTrue(), what)
 									Expect(n).To(BeNumerically(">", 5), what)
 									break
+								}
+								if scene.again {
+									Expect(c.Object(testDataPool, "", instanceHeadOID(version("v2")))).To(BeNil(), "%s: the head", what)
+									Expect(listed()).NotTo(ContainElement("v2"), what)
+									continue
 								}
 								Expect(c.Object(testDataPool, "", instanceHeadOID(version("v2")))).NotTo(BeNil(), "%s: the head", what)
 								Expect(listedAt()).NotTo(BeZero(), "%s: the instance entry", what)

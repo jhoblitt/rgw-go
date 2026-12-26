@@ -75,7 +75,7 @@ var _ = Describe("the lifecycle pass on a version written since it was linked", 
 				h = s.LCHarnessForTest(clk.Now)
 				u := meta.NewUserInfo()
 				u.UserID, u.DisplayName = meta.UserID{ID: "alice"}, "Alice"
-				alice = op.Identity{User: &u, Owner: initiator, OpMask: op.OpTypeAll}
+				alice = storedIdentity(ctx, s, u)
 			})
 			// A listing sends its suggestions to the index past its end.
 			AfterEach(func() {
