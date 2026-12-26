@@ -28,10 +28,12 @@ const holderDir = "RGWPAUSE_TEST_HOLDER"
 
 const holderSpec = "has a slot for a process that outlives it"
 
-// freePort is a port nobody listens on, on a slot's address.
+// freePort is a port that no socket has, on any address of the host. One found
+// free on a slot's address can be another process's on 127.0.0.1, and no server
+// can then have it on every address.
 func freePort(ctx context.Context) string {
 	GinkgoHelper()
-	l, err := new(net.ListenConfig).Listen(ctx, "tcp", "127.0.1.1:0")
+	l, err := new(net.ListenConfig).Listen(ctx, "tcp4", "0.0.0.0:0")
 	Expect(err).NotTo(HaveOccurred())
 	_, port, err := net.SplitHostPort(l.Addr().String())
 	Expect(err).NotTo(HaveOccurred())
