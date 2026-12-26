@@ -66,6 +66,14 @@ var _ = BeforeEach(func() {
 // specs of the run's cluster have to do at their end.
 var _ = AfterSuite(func() {
 	cephtest.RemoveRGWGoBuilds()
+	End()
+})
+
+// End shuts down the clients that the process shares, and fails when it leaves
+// another open. A suite's end calls it. A process that uses the cluster and
+// runs no suite, as a fuzz test's does, calls it last.
+func End() {
+	GinkgoHelper()
 	opened.Lock()
 	shut := opened.shut
 	opened.Unlock()
@@ -86,7 +94,7 @@ var _ = AfterSuite(func() {
 	}
 	Expect(specs).To(BeEmpty(), "a client of librados is open that no spec will close. Each is named by the first spec that was over while it was: "+
 		"close it in that spec, or in its container's AfterAll")
-})
+}
 
 // clients are the clients of librados that the process has open, each by the
 // thread its messenger dispatches on.
