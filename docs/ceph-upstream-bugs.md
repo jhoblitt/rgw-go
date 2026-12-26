@@ -442,6 +442,10 @@ its checks against the source at a named tag.
 | [cls_rgw's start-key delimiter test reads a null version's list key as a common prefix](#cls_rgws-start-key-delimiter-test-reads-a-null-versions-list-key-as-a-common-prefix) | pending | pending | ✓ |
 | [radosgw's bucket removal with purge leaves a key's older versions behind when a page ends on one of its versions](#radosgws-bucket-removal-with-purge-leaves-a-keys-older-versions-behind-when-a-page-ends-on-one-of-its-versions) | pending | pending | ✓ |
 | [cls_otp checks a code at the low 32 bits of the OSD's clock](#cls_otp-checks-a-code-at-the-low-32-bits-of-the-osds-clock) | pending | pending | ✓ |
+| [radosgw answers a partNumber read with 200 and no Content-Range](#radosgw-answers-a-partnumber-read-with-200-and-no-content-range) | [#83398](https://tracker.ceph.com/issues/83398), [#85520](https://tracker.ceph.com/issues/85520) | [ceph/ceph#74191](https://github.com/ceph/ceph/pull/74191), [ceph/ceph#75807](https://github.com/ceph/ceph/pull/75807) |  |
+| [radosgw looks for a part's head in the bucket's own pool alone](#radosgw-looks-for-a-parts-head-in-the-buckets-own-pool-alone) | [#81780](https://tracker.ceph.com/issues/81780) | [ceph/ceph#72710](https://github.com/ceph/ceph/pull/72710), [ceph/ceph#73219](https://github.com/ceph/ceph/pull/73219), [ceph/ceph#73218](https://github.com/ceph/ceph/pull/73218) |  |
+| [radosgw gives the stored size for a compressed part of another storage class](#radosgw-gives-the-stored-size-for-a-compressed-part-of-another-storage-class) | [#81780](https://tracker.ceph.com/issues/81780) | [ceph/ceph#72710](https://github.com/ceph/ceph/pull/72710), [ceph/ceph#73219](https://github.com/ceph/ceph/pull/73219), [ceph/ceph#73218](https://github.com/ceph/ceph/pull/73218) |  |
+| [radosgw takes a part's head it cannot read for a missing part, or for the end of the parts](#radosgw-takes-a-parts-head-it-cannot-read-for-a-missing-part-or-for-the-end-of-the-parts) | [#82487](https://tracker.ceph.com/issues/82487) | [ceph/ceph#73971](https://github.com/ceph/ceph/pull/73971) | ✓ |
 | [radosgw reports a partNumber read's checksum as the multipart object's composite](#radosgw-reports-a-partnumber-reads-checksum-as-the-multipart-objects-composite) | none | [ceph/ceph#66042](https://github.com/ceph/ceph/pull/66042) |  |
 | [radosgw's ListParts never reports its upload's checksum algorithm](#radosgws-listparts-never-reports-its-uploads-checksum-algorithm) | [#74071](https://tracker.ceph.com/issues/74071), [#72998](https://tracker.ceph.com/issues/72998) | [ceph/ceph#74651](https://github.com/ceph/ceph/pull/74651) |  |
 | [radosgw's bucket delete drops the lifecycle entry of a bucket it then fails to remove](#radosgws-bucket-delete-drops-the-lifecycle-entry-of-a-bucket-it-then-fails-to-remove) | pending | pending | ✓ |
@@ -27590,6 +27594,151 @@ Every new entry adds its row to this table, in document order.
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 task V13b, 2026-10-20, emulating `otp_check`; checked
   at v19.2.7 and v20.2.4, derived from the source, not reproduced.
+
+## radosgw answers a partNumber read with 200 and no Content-Range
+
+- **Kind:** defect, S3-correctness: a GET or HEAD with `partNumber` does not say
+  where in the object the bytes it sends lie. No stored data is damaged. Not
+  security-relevant. Fixed on main only, checked at 8274733cec9 (2026-12-23).
+- **Evidence:**
+  - `send_response_data` takes the status 206 and `Content-Range` from the
+    `Range` header alone
+    ([rgw_rest_s3.cc:402-415](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L402-L415),
+    [rgw_rest_s3.cc:405-418](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L405-L418)).
+  - The read knows where the part starts and hands it to nobody
+    ([rgw_rados.cc:6980](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6980),
+    [rgw_rados.cc:7630](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7630)).
+  - Measured on Squid 19.2.7 and Tentacle 20.2.4 by rgw-go's "a read by
+    partNumber of what rgw-go and radosgw store"
+    (`internal/driver/partrange_radosgw_test.go`), 2026-12-26.
+- **Impact:** a client that downloads an object by its parts and places each by
+  its `Content-Range` cannot. The AWS SDK for Ruby's `download_file` is one,
+  says the issue.
+- **Releases:** v19.2.7 and v20.2.4. No release has the fix.
+- **rgw-go:** does as main at 8274733cec9 on both releases
+  (`GetObject.resolvePartRange`, `internal/op/getobject.go`;
+  `docs/differences.md`, "A read by partNumber answers 206 and where its part
+  lies").
+- **Upstream:** [#83398](https://tracker.ceph.com/issues/83398) (Backporting),
+  fixed by [ceph/ceph#74191](https://github.com/ceph/ceph/pull/74191) (merge
+  8274733cec9, 2026-12-23). Its one backport is to umbrella,
+  [#85520](https://tracker.ceph.com/issues/85520), by the open
+  [ceph/ceph#75807](https://github.com/ceph/ceph/pull/75807).
+- **Found:** upstream had it before us; recorded by phase 2 task WP-62,
+  2026-12-26.
+
+## radosgw looks for a part's head in the bucket's own pool alone
+
+- **Kind:** defect, S3-correctness: a read by `partNumber` of an object uploaded
+  in parts to a storage class with a pool of its own is refused, though the part
+  is there. No stored data is damaged. Not security-relevant. Fixed on main,
+  checked at 8274733cec9 (2026-12-23), and on the tentacle branch, in no
+  release of it.
+- **Evidence:**
+  - `get_part_obj_state` reads the part's head by the bucket's placement rule
+    ([rgw_rados.cc:6982-6992](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6982-L6992),
+    [rgw_rados.cc:7632-7642](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7632-L7642)).
+    Since v16.2.8 an UploadPart writes it in the pool of the upload's storage
+    class ([#49128](https://tracker.ceph.com/issues/49128)).
+  - Before v16.2.8 the part's attrs went to an empty object of the same name in
+    the bucket's own pool. The fix therefore looks there too, when the
+    class's pool has no head, or one without an ETag
+    ([rgw_rados.cc:8286-8306](https://github.com/ceph/ceph/blob/a1775f91a7f31f0459deb99f3241aa4cf5aefe69/src/rgw/driver/rados/rgw_rados.cc#L8286-L8306)).
+  - Measured on Squid 19.2.7 and Tentacle 20.2.4 by the spec that the entry
+    above names, 2026-12-26: 400 InvalidPart for every part of an object in
+    another class, whichever gateway wrote it.
+- **Impact:** an SDK that downloads by parts fails on such an object.
+  GetObjectAttributes lists each of its parts without its checksum and, where
+  the class compresses, with a wrong size ("[radosgw gives the stored size for a
+  compressed part of another storage class](#radosgw-gives-the-stored-size-for-a-compressed-part-of-another-storage-class)").
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** does as the fix on both releases (`readPartHead`,
+  `internal/op/getobject.go`; `docs/differences.md`, "A read by partNumber
+  answers 206 and where its part lies").
+- **Upstream:** [#81780](https://tracker.ceph.com/issues/81780) (Backporting),
+  fixed by [ceph/ceph#72710](https://github.com/ceph/ceph/pull/72710) (merge
+  3e9359fd97c, 2026-10-28). The backport to tentacle,
+  [ceph/ceph#73219](https://github.com/ceph/ceph/pull/73219), merged on
+  2026-11-25 (1098a1f7c22), after v20.2.4; the one to umbrella,
+  [ceph/ceph#73218](https://github.com/ceph/ceph/pull/73218), is open.
+- **Found:** upstream had it before us; recorded by phase 2 task WP-62,
+  2026-12-26.
+
+## radosgw gives the stored size for a compressed part of another storage class
+
+- **Kind:** defect, S3-correctness: GetObjectAttributes answers with false part
+  sizes. No stored data is damaged. Not security-relevant. Fixed on main,
+  checked at 8274733cec9 (2026-12-23), and on the tentacle branch, in no
+  release of it.
+- **Evidence:** v20.2.4's; v19.2.7 has no GetObjectAttributes.
+  - ObjectParts gives each part the size that `get_part_obj_state` leaves in
+    `accounted_size`
+    ([rgw_sal_rados.cc:2902-2910](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L2902-L2910)).
+    That function looks for the part's head in the bucket's own pool alone (the
+    entry above). For a head it does not find it takes the part's extent in the
+    object's manifest, which is in stored bytes, since it sees no compression
+    attribute
+    ([rgw_rados.cc:7676-7680](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7676-L7680)).
+  - Measured on Tentacle 20.2.4, 2026-12-26, on an object uploaded in parts of
+    10, 1 and 5000 bytes to a class with zlib and a pool of its own: radosgw
+    lists 18, 9 and 1897 for the one it wrote, and 7, 4 and 2008 for the one
+    rgw-go wrote. Without compression, or in the bucket's own class, it lists
+    the parts' own sizes. The spec "a read by partNumber of what rgw-go and
+    radosgw store" (`internal/driver/partrange_radosgw_test.go`) checks each
+    size radosgw lists against the part's extent. That no checksum is listed
+    is read from the source.
+- **Impact:** the sizes do not add up to the ObjectSize of the same answer, and a
+  client that plans its ranges by them asks for the wrong bytes.
+- **Releases:** v20.2.4.
+- **rgw-go:** lists the sizes as uploaded, on both releases (`readPartHead`,
+  `internal/op/getobject.go`; `docs/differences.md`, "A read by partNumber
+  answers 206 and where its part lies").
+- **Upstream:** [#81780](https://tracker.ceph.com/issues/81780) (Backporting)
+  names it beside the refused reads: "reports compressed part sizes for uploads
+  in a compressed storage class". Its fix, by finding the head, is
+  [ceph/ceph#72710](https://github.com/ceph/ceph/pull/72710), with the backports
+  of the entry above. A search on 2026-12-26 of tracker.ceph.com's full text
+  ("GetObjectAttributes", "ObjectParts size", "part_size compressed",
+  `get_part_obj_state`) and of ceph/ceph's pull requests found no other report.
+- **Found:** phase 2 task WP-62, 2026-12-26, by the review of its first pull
+  request.
+
+## radosgw takes a part's head it cannot read for a missing part, or for the end of the parts
+
+- **Kind:** defect, S3-correctness: a failure of Ceph is answered as a fault of
+  the request, or as a success. No stored data is damaged. Not
+  security-relevant. Unfixed on main at 8274733cec9 (2026-12-23), one half of it
+  with a fix in review.
+- **Evidence:**
+  - A GET or HEAD with `partNumber` answers 400 InvalidPart whatever the read of
+    the part's head failed with
+    ([rgw_rados.cc:7085-7088](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7085-L7088),
+    [rgw_rados.cc:7747-7750](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7747-L7750)).
+    For part 1, only the InvalidPart that the lookup itself gives makes it the
+    whole object.
+  - GetObjectAttributes sends its 200 before it reads the parts, and then only
+    logs a failure, so ObjectParts holds the parts read before it, with the count
+    of all and `IsTruncated` false
+    ([rgw_sal_rados.cc:2902-2907](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L2902-L2907),
+    [rgw_rest_s3.cc:4099-4107](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L4099-L4107)).
+- **Impact:** a client is told that its request is wrong, and does not send it
+  again, when a later try would succeed; or it takes a list of some of the parts
+  for all of them.
+- **Releases:** v19.2.7 and v20.2.4 for GET and HEAD, v20.2.4 for
+  GetObjectAttributes, which v19.2.7 does not have.
+- **rgw-go:** fails the request in both cases (`GetObject.redirectToPart`,
+  `internal/op/getobject.go`; `GetObjectAttributes.listParts`,
+  `internal/op/objectread.go`; `docs/differences.md`, "A read by partNumber
+  answers 206 and where its part lies").
+- **Upstream:** GetObjectAttributes is
+  [#82487](https://tracker.ceph.com/issues/82487) (Fix Under Review), filed by us
+  on 2026-11-01 and reproduced there on v20.2.4, with
+  [ceph/ceph#73971](https://github.com/ceph/ceph/pull/73971) open. No issue or
+  pull request for GET and HEAD: searches of tracker.ceph.com's full text and of
+  ceph/ceph's pull requests for `get_part_obj_state`, `partNumber` and
+  `failed to read part`, which find the issues above, found none (2026-12-26).
+- **Found:** phase 2 task WP-62, 2026-12-26, for GET and HEAD, derived from the
+  source.
 
 ## radosgw reports a partNumber read's checksum as the multipart object's composite
 
