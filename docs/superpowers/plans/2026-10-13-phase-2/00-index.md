@@ -41,7 +41,7 @@ The set's files:
 | `B-bucket-config.md` | CORS, website, encryption configuration, ownership controls, public access block, policy status, POST object | BC-2 to BC-35 |
 | `WP-write-path.md` | checksums, compression and placement on writes, `?layout`, admin otp | WP-1 to WP-21, WP-24 to WP-50, WP-52 to WP-62 |
 | `T-gate-tooling.md` | the s3-tests selection in Go, the include list, the harness, the removal of the in-memory stand-ins, the phase 2 gate | T-tasks, with WP-22 and WP-23 |
-| `F-floor-19.2.7.md` | the floor bump to Squid v19.2.7: phase 1 maintenance that lands before phase 2, and F21 to F38, phase 1 maintenance numbered from the sweeps of 2026-11-21 and 2026-11-28 and the fuzz runs of 2026-11-28 and 2026-11-29 | F1-F38 |
+| `F-floor-19.2.7.md` | the floor bump to Squid v19.2.7: phase 1 maintenance that lands before phase 2, and F21 to F38, phase 1 maintenance numbered from the sweeps of 2026-11-21 and 2026-11-28 and the fuzz runs of 2026-11-28 and 2026-11-29, and F39 to F91, numbered since | F1-F59, F61-F91 |
 | `CL-citation-links.md` | Ceph citations as clickable links, in the docs and in Go comments | CL1-CL6 |
 | `SM-service-map.md` | rgw-go's registration in the manager's service map: the go-ceph binding, the harness's radosgw readers, the gateway's metadata and status | SM1-SM6 |
 
@@ -2510,7 +2510,7 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
    - F61, numbered on 2026-12-22 from F33's adversarial review, waits for F33.
    - F71, numbered on 2026-12-23 from T-12's work on a flaky spec, waits for nothing, and goes before other new work. Until it lands a gateway can serve a user for 15 minutes after the suspension.
    - F72, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for nothing. Until it lands a bucket creation that fails at one index shard can leave empty shards that no bucket names.
-   - F73, F74 and F75, numbered on 2026-12-24 from specs that T-12 moved to a real cluster, wait for nothing. F73 and WP-58 mend the same fault, so they are not side by side.
+   - F73, F74 and F75, numbered on 2026-12-24 from specs that T-12 moved to a real cluster. F73 and F74 wait for nothing. F73 and WP-58 mend the same fault, so they are not side by side. F75, widened on 2026-12-25, waits for T-12's group 15 and is low priority. Until it lands a failed read in the admin API's usage, listings, bucket stats or stats sync is answered 500 InternalError whatever the error.
    - F76, numbered on 2026-12-24 from F66's review, waits for the owner's decision: whether the removal of a user is refused while a bucket that was unlinked still names the user. Until it lands a user made again with the uid owns that bucket.
    - F77, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for nothing. Until it lands a bypass-gc purge whose delete fails goes on with every delete that was waiting for room, up to a page of 1000 keys.
    - F78, numbered on 2026-12-24 from T-12's work on the op's specs, waits for nothing, and goes before other new work. Until it lands an S3 DeleteBucket that parts of an upload overtake 15 times answers 204 and leaves the bucket.

@@ -492,6 +492,20 @@ review and verified against the tree.
   response there with the document unclosed, under the 200 already sent, as
   radosgw's does. A client that goes away ends the listing. The bytes of a
   document that completes are radosgw's, whatever the framing.
+- **A failed read of the admin API can answer 500 InternalError whatever
+  the error.** The usage listing and trim, the metadata listings, the
+  listings of buckets and of users, one bucket's stats and the sync of a
+  user's stats do. radosgw's trim, metadata listings and sync give the code
+  of its table: 500 UnknownError for EIO, 408 RequestTimeout for ETIMEDOUT,
+  403 AccessDenied for EPERM and 400 InvalidArgument for EINVAL
+  ([rgw_common.cc:322-354](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L322-L354),
+  [rgw_common.cc:332-367](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L332-L367)).
+  Its usage, bucket and user listings and its bucket stats have sent a 200
+  before such a read can fail, as "Admin responses carry a Content-Type on
+  every body" above says.
+  Seen on both releases beside a radosgw, with a usage record that does not
+  decode: rgw-go's trim answers 500 InternalError and radosgw's 400
+  InvalidArgument. Task F75 mends it.
 - **A member's name is escaped in JSON and an element's is an XML name.**
   radosgw's formatters write a name as it stands, where they escape a value:
   `JSONFormatter::print_name` writes the name between two quotes

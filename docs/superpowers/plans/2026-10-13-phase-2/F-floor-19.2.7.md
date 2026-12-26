@@ -2071,7 +2071,7 @@ both releases and neither exists, and that neither is reachable from a `Cluster:
 (`internal/op/adminbucket.go`), which `dumpBucketInfo` (`internal/admin/bucket.go`) renders at the end. Only
 an admin with the `buckets` cap reaches it, and what it costs is memory. The usage route's `Page`
 (`ShowUsage`, `internal/op/adminusage.go`) is the pattern. `truncated`, `count` and `marker` come after the
-array, so they need nothing kept. A failure on the first page stays an error answer. Line numbers below are
+array, so they need nothing kept. A failure on the first page stays an error answer, whose code F75 mends. Line numbers below are
 those of the day the section was written; go by the function's name.
 
 F27 and F29's task review found, outside both briefs, that `internal/op/adminbucket.go:295-409`
@@ -3696,27 +3696,73 @@ Found on 2026-12-24 by T-12, on a cluster of each release.
   rgw-go line.
 - **Depends on:** nothing left: F66 is merged. Not beside F67, F69, F70 and F76, which change the same file. **PR:** one. **Brief:** about 10 lines.
 
-### Task F75: driver, an admin listing Ceph refuses answers the code the other admin routes answer
+### Task F75: driver, a failed read of the admin API answers with the code of its error
 
-Found on 2026-12-24 by T-12, on a cluster of each release.
+Found by T-12 on a cluster of each release: the listings on 2026-12-24, the rest on 2026-12-25 by its group
+15. Low priority: a request that should fail does fail, with the wrong code.
 
-- **Layer:** driver. **Cluster:** yes.
-- **Files:** `listErr` (`internal/driver/metadata.go`); its specs.
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `Store.List` and `listErr` (`internal/driver/metadata.go`), `ReadUsage` and `TrimUsage`
+  (`internal/driver/usageadmin.go`), `IndexStats` and `SyncOwnerStats` (`internal/driver/bucketadmin.go`),
+  `ListUserBuckets` (`internal/driver/ownerbuckets.go`), their specs; `internal/admin/usage_test.go`; an
+  integration spec in `internal/admin`; `docs/differences.md`.
 - **Security boundary:** no. Standard review.
-- **Why.** A listing of metadata keys or users that an OSD refuses with EIO answers 500 with the code InternalError. The other
-  admin routes answer UnknownError for the same refusal, as they map the client's error and this one hands it on.
-- **Behaviour:** the listing maps the error as the reads beside it do. By source, at both tags, radosgw hands the errno of
-  either listing to its error table: EIO is not in it, so 500 UnknownError
-  ([rgw_common.cc:353](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L353),
-  [rgw_common.cc:366](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L366)), and a timeout is 408
-  RequestTimeout ([rgw_common.cc:112](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L112),
-  [rgw_common.cc:113](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L113)). These are the answers.
-  A marker this gateway did not issue is refused as today.
-- **Specs, on a cluster of each release:** both listings refused with EIO and with a timeout. Deliberate break: the error
-  handed on.
+- **Why:** these hand on the client's error, where the reads beside them map it (`op.FromRADOS`), so each is
+  answered 500 InternalError whatever its errno. Run on both releases, with `cephtap` refusing the reads:
+
+  | Method | Routes |
+  |---|---|
+  | `Store.List` | `GET /admin/metadata/<section>` without a key, `GET /admin/bucket` for all buckets, `GET /admin/user?list` |
+  | `ReadUsage`, `TrimUsage` | `GET` and `DELETE /admin/usage` |
+  | `IndexStats` | `GET /admin/bucket?bucket=` |
+  | `ListUserBuckets` | `GET /admin/bucket?uid=`; S3's ListBuckets maps the error itself |
+  | `SyncOwnerStats` | `GET /admin/user?uid=&stats=true&sync=true` |
+
+  The other admin reads have no such gap. Not looked at: the admin writes but the trim, and an account on
+  Squid.
+- **What radosgw answers:**
+  - The trim, the metadata listings and the stats sync answer from its error table. For these errors this is
+    read from the source:
+
+  | Error | Answer | v19.2.7 | v20.2.4 |
+  |---|---|---|---|
+  | EIO, not in the table | 500 UnknownError | [rgw_common.cc:352-353](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L352-L353) | [rgw_common.cc:365-366](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L365-L366) |
+  | ETIMEDOUT | 408 RequestTimeout | [rgw_common.cc:112](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L112) | [rgw_common.cc:113](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L113) |
+  | EPERM | 403 AccessDenied | [rgw_common.cc:89](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L89) | [rgw_common.cc:90](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L90) |
+
+  - The usage, bucket and user listings and one bucket's stats have sent a 200 before such a read
+    ([rgw_usage.cc:48](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_usage.cc#L48),
+    [rgw_usage.cc:48](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_usage.cc#L48);
+    [rgw_bucket.cc:1650](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1650),
+    [rgw_bucket.cc:1816](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1816);
+    [rgw_user.cc:2293](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L2293),
+    [rgw_user.cc:2299](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L2299)).
+    rgw-go answers these with an error document on purpose (`docs/differences.md`, "Admin responses carry a
+    Content-Type on every body"). Only its code is wrong.
+- **First step:** the spec that asks rgw-go and a radosgw on one site (`rgwpause`, as
+  `internal/admin/tagkey_integration_test.go` does) over a usage record that does not decode, for which the
+  class answers EINVAL. Run on both releases: the trim answers 500 InternalError here and 400
+  InvalidArgument there; radosgw's `GET` answers 200 with a body that ends at `{"entries":[`.
+- **Behaviour,** on both releases:
+  1. Each method maps its error, so every route above answers with the table's code, for its first read, a
+     later one and the trim's removal.
+  2. Once a page of the usage listing has been sent, the status stays 200 and the document ends there,
+     unclosed, as today. The same holds for the bucket listing once F40 has landed.
+  3. A usage object that does not exist holds no records, as today. A usage pool that does not exist stays a
+     500 InternalError with the pool's name in the log: the mapping must not make it a 404.
+  4. As today: a marker this gateway did not issue is 400 InvalidArgument (`listErr`); a listing with stats
+     leaves out a bucket whose stats fail; a missing index shard answers what it does, unless radosgw's
+     answer is found to be another.
+- **Specs, on a cluster of each release:** the first step's; each method refused with EIO, ETIMEDOUT and
+  EPERM, through a route that reaches it; the trim's removal and the read after it; a usage listing's second
+  page; a usage object, a usage pool and an index shard that do not exist; a marker from elsewhere. "answers
+  the error document when the first page fails" (`internal/admin/usage_test.go`) changes to UnknownError.
+  Deliberate breaks: the error handed on, in each method; the missing pool answered 404.
 - **s3-tests (PP-19):** none: the state needs a failing OSD request.
-- **Exclusions and registry:** none.
-- **Depends on:** nothing left: T-12's wrapper is on main. **PR:** one. **Brief:** about 4 lines.
+- **Exclusions and registry:** the entry "A failed read of the admin API can answer 500 InternalError whatever
+  the error" leaves `docs/differences.md`.
+- **Depends on:** T-12's group 15 merged, whose spec it changes. **Not beside:** F88. **PR:** one. **Brief:**
+  about 10 lines.
 
 ### Task F76: op and driver, a user's removal and a bucket an unlink took off the user's list
 
@@ -4765,7 +4811,7 @@ Found on 2026-12-25 by WP-59's spec of a bucket resharded in a zone that logs da
 | late sweep, between the two of F68 | F70 | F68's first pull request merged; not beside F67, F69, F74 and F76, which change the same files |
 | next, before other new work | F71 | nothing left |
 | late sweep | F72 | nothing left; not beside F59, F68 and F70, which change the same file |
-| late sweep | F73, F75 | nothing left; F73 not beside WP-58, which mends the same fault |
+| late sweep | F73 | nothing left; not beside WP-58, which mends the same fault |
 | late sweep | F74 | nothing left; not beside F67, F69, F70 and F76 |
 | late sweep, once the owner has decided | F76 | the decision; not beside F67, F69, F70 and F74, which change the same file |
 | late sweep | F77 | nothing left; not beside V37, F58 and F59, which change the same removal |
@@ -4776,6 +4822,7 @@ Found on 2026-12-25 by WP-59's spec of a bucket resharded in a zone that logs da
 | after F81 | F82 | nothing |
 | late sweep | F91 | nothing left; not beside F79, which changes the same file |
 | any time, low priority | F83 | nothing |
+| any time, low priority | F75 | T-12's group 15 merged, whose spec it changes; not beside F88 |
 
 F11 is the plan's only cluster task in this unit; it takes the one-at-a-time cluster slot and the
 controller's recording slot. F4 gets an adversarial review; no F task is an OLH driver task, so
@@ -4818,6 +4865,7 @@ review.
 F83 was numbered on 2026-12-25 from F38's audit, and gets the standard review.
 F59 was numbered on 2026-12-22 from V42's, and gets adversarial review.
 F91 was numbered on 2026-12-25 from WP-59's work, and gets adversarial review.
+F75 was widened the same day from T-12's group 15.
 
 ## Defects
 
