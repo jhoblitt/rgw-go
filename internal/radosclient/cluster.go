@@ -41,8 +41,6 @@ type StatsReporter interface {
 	Stats() Stats
 }
 
-//counterfeiter:generate . ServiceRegistrar
-
 // ServiceRegistrar is satisfied by a Cluster that can register in the
 // manager's service map; serve type-asserts it.
 type ServiceRegistrar interface {
