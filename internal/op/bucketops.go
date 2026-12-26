@@ -160,9 +160,9 @@ func (o *CreateBucket) VerifyPermission(ctx context.Context, r *Request) error {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3398-L3441):
 // the limit is the account's max_buckets for an account's identity and the
 // user's otherwise. A negative limit refuses every bucket and zero none;
-// otherwise the owner's buckets are counted, in pages of
-// rgw_list_buckets_max_chunk or of what the limit leaves when that is more,
-// until the limit is reached, TooManyBuckets, or the list ends.
+// otherwise one page of the owner's buckets is counted, of
+// rgw_list_buckets_max_chunk or of the limit when that is more, and holds as
+// many as the limit, TooManyBuckets, or every bucket there is.
 func checkOwnerMaxBuckets(ctx context.Context, r *Request) error {
 	owner := r.Identity.Owner
 	var remaining int64
@@ -191,21 +191,14 @@ func checkOwnerMaxBuckets(ctx context.Context, r *Request) error {
 			chunk = ListBucketsChunk(v)
 		}
 	}
-	marker := ""
-	for {
-		ents, next, more, err := r.Env.Users.ListUserBuckets(ctx, owner, marker, max(chunk, int(remaining)))
-		if err != nil {
-			return FromRADOS(err, ScopeService)
-		}
-		remaining -= int64(len(ents))
-		if remaining <= 0 {
-			return ErrTooManyBuckets
-		}
-		if !more || len(ents) == 0 {
-			return nil
-		}
-		marker = next
+	ents, _, _, err := r.Env.Users.ListUserBuckets(ctx, owner, "", max(chunk, int(remaining)))
+	if err != nil {
+		return FromRADOS(err, ScopeService)
 	}
+	if int64(len(ents)) >= remaining {
+		return ErrTooManyBuckets
+	}
+	return nil
 }
 
 // Execute is RGWCreateBucket::execute

@@ -262,6 +262,8 @@ var _ = Describe("bucket ops", cephtest.CheckCluster, func() {
 				_, _, err := create(ctx, bob, "third")
 				Expect(err).NotTo(HaveOccurred())
 				Expect(list.Ops()).To(HaveLen(1), "max(chunk, remaining), rgw_op.cc:3198")
+				_, _, err = create(ctx, bob, "fourth")
+				Expect(err).To(MatchError(op.ErrTooManyBuckets), "a page of the chunk alone would count one bucket of three")
 			})
 			It("refuses every bucket at a negative max_buckets", func(ctx SpecContext) {
 				alice.Info.MaxBuckets = -1
