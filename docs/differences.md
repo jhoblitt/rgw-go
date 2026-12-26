@@ -10551,6 +10551,63 @@ rgw-go does the following.
   `test_bucket_policy_deny_unsigned_payload`,
   `test_bucket_policy_deny_storage_class` and
   `test_bucket_policy_deny_version_id` check the Deny on each key.
+- **A trusted proxy's scheme is read as RFC 7239 writes it.** With
+  `rgw_trust_forwarded_https` on, radosgw takes a request for secure where the
+  text `proto=https` stands anywhere in its `Forwarded` header, or its
+  `X-Forwarded-Proto` is `https`, letter for letter
+  ([rgw_common.cc:1071-1094](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L1071-L1094),
+  [rgw_common.cc:1084-1107](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1084-L1107)).
+  rgw-go reads the `proto` parameter of each element of `Forwarded`, whose
+  value may be a quoted string and whose name is "case-insensitive"
+  ([RFC 7239, section 4](https://www.rfc-editor.org/rfc/rfc7239#section-4)),
+  and compares the scheme in either header without regard to case, as a URI's
+  is ([RFC 3986, section 3.1](https://www.rfc-editor.org/rfc/rfc3986#section-3.1))
+  (`op.ForwardedHTTPS`). So:
+  - `Forwarded: proto="https"`, `Proto=HTTPS`, `X-Forwarded-Proto: HTTPS` and
+    an `X-Forwarded-Proto` of several values that are all `https` are secure,
+    which radosgw takes for plain HTTP. `aws:SecureTransport` is then `true`,
+    for an Allow too, and an SSE-C request is served.
+  - `Forwarded: host="a;proto=https";proto=http` and `proto=httpsx` are not,
+    which radosgw takes for https: the first text is the client's `Host`, not
+    the proxy's word.
+  - A `Forwarded` with a pair whose name is no token, or whose value is neither
+    a token nor one whole quoted string, as the RFC has them, is not read at
+    all, and does not make the request secure. By its source radosgw takes each
+    of these for https, since the text is there: `for=1.2.3.4 proto=https`, and
+    the same with a tab, `&`, `|`, `:` or `/` for the space; and
+    `for=[2001:db8::1]:80;proto=https`, whose address the RFC has quoted. A
+    proxy that writes one of them names the scheme in `X-Forwarded-Proto`
+    instead, or has its SSE-C requests and those under a Deny on
+    `aws:SecureTransport` `false` refused. White space around a pair, its name
+    or its value is passed over.
+  - An element of any proxy on the way counts in `Forwarded`, as on radosgw. An
+    `X-Forwarded-Proto` whose values differ, such as `https, http`, is not https
+    on either: a proxy that appends to what the client sent would otherwise let
+    a client on plain HTTP name itself secure.
+  - Of a header sent twice both read the last line alone
+    ([rgw_env.cc:22-25](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_env.cc#L22-L25),
+    [rgw_env.cc:22-25](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_env.cc#L22-L25)).
+
+  A Deny on `s3:TlsVersion` does not go by this reading but by whether the
+  headers leave https open ("A Deny reads the condition keys Amazon S3 sets",
+  above). A `Forwarded` that names no scheme is refused under that Deny,
+  but a `Forwarded: proto=http` that reaches the gateway, the proxy's own or a
+  client's that the proxy passes on, is served as plain HTTP, which is no wider
+  than sending neither header. A trusted proxy must therefore replace, not
+  append to, a client's `Forwarded` and `X-Forwarded-Proto`.
+
+  What common proxies send by default is not refused for its form. nginx
+  [sends neither header](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_set_header).
+  HAProxy sends `Forwarded` only under `option forwarded`, which by default
+  gives [`proto` and `for`](https://github.com/haproxy/haproxy/blob/v3.2.0/doc/configuration.txt#L9448-L9453),
+  with [an IPv6 address quoted](https://github.com/haproxy/haproxy/blob/v3.2.0/src/http_ext.c#L498-L508).
+  Envoy sends [`X-Forwarded-Proto`, `http` or `https`](https://github.com/envoyproxy/envoy/blob/v1.35.0/docs/root/configuration/http/http_conn_man/headers.rst#L468-L474).
+  A `Forwarded` written by hand with an unquoted IPv6 address is not read, and
+  one of HAProxy's `option forwarded for`, which names no scheme, is not https;
+  under a Deny on `s3:TlsVersion` both are refused.
+
+  Neither gateway reads another header, such as `X-Forwarded-Ssl` or
+  `Front-End-Https`: a request whose proxy sends one alone is plain HTTP to both.
 
 ### Bucket metadata differences
 

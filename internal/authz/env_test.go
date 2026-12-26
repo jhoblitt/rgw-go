@@ -246,7 +246,9 @@ var _ = Describe("BuildEnv", func() {
 			},
 			Entry("X-Forwarded-Proto trusted", true, []string{"X-Forwarded-Proto", "https"}, []string{"true"}),
 			Entry("X-Forwarded-Proto untrusted", false, []string{"X-Forwarded-Proto", "https"}, nil),
-			Entry("X-Forwarded-Proto in capitals", true, []string{"X-Forwarded-Proto", "HTTPS"}, nil),
+			Entry("X-Forwarded-Proto in capitals", true, []string{"X-Forwarded-Proto", "HTTPS"}, []string{"true"}),
+			Entry("Forwarded quoted", true, []string{"Forwarded", `for=1.2.3.4;proto="https"`}, []string{"true"}),
+			Entry("Forwarded quoted, untrusted", false, []string{"Forwarded", `for=1.2.3.4;proto="https"`}, nil),
 			Entry("Forwarded trusted", true, []string{"Forwarded", "for=1.2.3.4;proto=https"}, []string{"true"}),
 			Entry("Forwarded with http", true, []string{"Forwarded", "proto=http"}, nil),
 		)

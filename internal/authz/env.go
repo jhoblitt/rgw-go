@@ -578,17 +578,7 @@ func baseKeys(cfg Config, r *op.Request, now time.Time) []envPair {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_common.cc#L1071-L1094 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1084-L1107 at v20.2.4).
 func secureTransport(cfg Config, r *op.Request) bool {
-	if r.TLS {
-		return true
-	}
-	if !cfg.TrustForwardedHTTPS {
-		return false
-	}
-	if v, ok := op.HeaderValue(r.Header, "Forwarded"); ok && strings.Contains(v, "proto=https") {
-		return true
-	}
-	v, ok := op.HeaderValue(r.Header, "X-Forwarded-Proto")
-	return ok && v == "https"
+	return r.TLS || cfg.TrustForwardedHTTPS && op.ForwardedHTTPS(r.Header)
 }
 
 // sourceIP is aws:SourceIp: the CGI variable rgw_remote_addr_param names,
