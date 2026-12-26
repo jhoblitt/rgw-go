@@ -29,6 +29,10 @@ const (
 	laterSpec  = "is over after it"
 )
 
+// left is the client of leavesSpec. It is reachable until the process is over,
+// since go-ceph has the garbage collector shut down one that is not.
+var left radosclient.Cluster
+
 var _ = Describe("the end of a spec process", cephtest.CheckCluster, func() {
 	run := func(ctx context.Context, focus string) *gexec.Session {
 		GinkgoHelper()
@@ -76,7 +80,8 @@ var _ = Describe("a process that ends", Ordered, func() {
 		}
 	})
 	It(leavesSpec, func(ctx SpecContext) {
-		_, err := goceph.Connect(ctx, cephlink.Config())
+		var err error
+		left, err = goceph.Connect(ctx, cephlink.Config())
 		Expect(err).NotTo(HaveOccurred())
 	})
 	It(laterSpec, func() {})
