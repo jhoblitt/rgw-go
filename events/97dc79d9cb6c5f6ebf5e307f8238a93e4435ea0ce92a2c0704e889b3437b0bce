@@ -1,0 +1,1 @@
+{"v":4,"task":"F90","kind":"conflicted","actor":"phase2-controller","reason":"both change the lifecycle transition (docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md:4739)","parent":"33f14a12d001141a725647e97396625ea0a97e0f","conflicts":["WP-61"]}
