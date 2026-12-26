@@ -1,0 +1,1 @@
+{"v":4,"task":"V28","kind":"conflicted","actor":"phase2-controller","reason":"V28's write side and V80 change null writes (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:6572)","parent":"7854e0386aea19218da0f853dea629b1b2cafccd","conflicts":["V80"]}
