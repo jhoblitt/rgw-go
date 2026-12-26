@@ -129,7 +129,7 @@ func (f *removalSite) loader(ctx context.Context, rec *op.BucketRecord, name str
 }
 
 // createAgain is the old owner's CreateBucket of b, through the gateway that
-// made it, as the emulator's two gateways would give two buckets one id.
+// made it.
 func (f *removalSite) createAgain(ctx context.Context) error {
 	_, err := f.s.CreateBucket(ctx, op.CreateBucketParams{
 		Name: "b", Owner: aliceOwner, Zonegroup: "zg-ceph-objectstore", Placement: meta.PlacementRule{Name: "default-placement"},

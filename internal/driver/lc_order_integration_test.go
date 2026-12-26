@@ -19,9 +19,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// The class on the OSDs decides here what the emulator's is written to
-// decide: an unlink whose OLH entry moved is refused whole, and one whose
-// entry did not is carried out.
+// The class on the OSDs decides here: an unlink whose OLH entry moved is
+// refused whole, and one whose entry did not is carried out.
 var _ = Describe("the lifecycle removal of a noncurrent version on a cluster", cephtest.CheckCluster, func() {
 	DescribeTable("compares the key's OLH entry in its unlink",
 		func(ctx SpecContext, change bool, wantLeft []string, wantTries int) {

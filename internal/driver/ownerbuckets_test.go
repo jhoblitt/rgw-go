@@ -654,7 +654,7 @@ var _ = Describe("the owner's bucket list", cephtest.CheckCluster, func() {
 		})
 	})
 
-	Describe("the class emulators the specs run on", func() {
+	Describe("the classes the specs run on", func() {
 		// list runs the user class's list_buckets on alice's bucket list.
 		list := func(ctx context.Context, marker, end string, n int32) user.ListBucketsRet {
 			GinkgoHelper()
