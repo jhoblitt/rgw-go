@@ -1,0 +1,1 @@
+{"v":4,"task":"WP-53","kind":"conflicted","actor":"phase2-controller","reason":"both change how a part is written (docs/superpowers/plans/2026-10-13-phase-2/WP-write-path.md on origin/s39-multipart-tags, section WP-63, last item)","parent":"f9d9ed72ec6ed75acdceb5447e3348e48f85fc86","conflicts":["WP-63"]}
