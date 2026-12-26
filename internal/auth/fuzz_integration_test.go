@@ -53,10 +53,10 @@ var _ = Describe("a request of any bytes", cephtest.CheckCluster, cephfuzz.Turns
 		cephfuzz.Run(ctx, "FuzzAuthenticate", vectors()+3)
 	})
 	It("is served as the request its SigV4 signature signed (FuzzSigV4Agreement)", func(ctx SpecContext) {
-		cephfuzz.Run(ctx, "FuzzSigV4Agreement", 5)
+		cephfuzz.Run(ctx, "FuzzSigV4Agreement", 7)
 	})
 	It("is served as the request its SigV2 signature signed (FuzzSigV2Agreement)", func(ctx SpecContext) {
-		cephfuzz.Run(ctx, "FuzzSigV2Agreement", 5)
+		cephfuzz.Run(ctx, "FuzzSigV2Agreement", 6)
 	})
 })
 
@@ -484,6 +484,10 @@ func FuzzSigV4Agreement(f *testing.F) {
 	f.Add(uint8(3), "bkt", "key", uint8(0xf3), "", "", "", []byte(nil), uint8(0x03), uint16(9), uint8(0), []byte("%"))
 	f.Add(uint8(0), "bucket", "key", uint8(0x7a), "text/plain", "a&b=c", "", []byte(nil), uint8(0x01), uint16(40), uint8(2), []byte("%2f"))
 	f.Add(uint8(2), "bucket", "key", uint8(0xf5), "", "", "v", []byte("body"), uint8(0x04), uint16(200), uint8(0), []byte("\r\nX-Amz-Meta-Fz: w"))
+	// GET /bucket/key, signed in its Authorization header and then presigned,
+	// sent on as GET /bucket/Key: only the comparison of the signatures refuses it.
+	f.Add(uint8(0), "bucket", "key", uint8(0xff), "", "", "", []byte(nil), uint8(0), uint16(len("GET /bucket/")), uint8(1), []byte("K"))
+	f.Add(uint8(0), "bucket", "key", uint8(0xff), "", "", "", []byte(nil), uint8(0x01), uint16(len("GET /bucket/")), uint8(1), []byte("K"))
 	f.Fuzz(func(t *testing.T, method uint8, bucket, key string, params uint8, v1, v2, metaValue string, body []byte, flags uint8, pos uint16, del uint8, ins []byte) {
 		defer g.try(t)()
 		if len(bucket) > 63 || len(key) > 256 || len(v1) > 128 || len(v2) > 128 || len(metaValue) > 128 || len(body) > 1024 || len(ins) > 48 {
@@ -629,6 +633,9 @@ func FuzzSigV2Agreement(f *testing.F) {
 	f.Add(uint8(0), "bkt", "key", uint8(0xfb), "text/plain", "", "", "", uint8(0x03), uint16(30), uint8(0), []byte("%"))
 	f.Add(uint8(3), "bucket", "key", uint8(0xfc), "", "", "", "v", uint8(0x00), uint16(22), uint8(0), []byte("&versions"))
 	f.Add(uint8(0), "bucket", "key", uint8(0xf0), "", "", "", "", uint8(0), uint16(len("GET /bucket/key?acl=")), uint8(0), []byte("&key&policy"))
+	// GET /bucket/key, presigned, sent on as GET /bucket/Key: only the
+	// comparison of the signatures refuses it.
+	f.Add(uint8(0), "bucket", "key", uint8(0xff), "", "", "", "", uint8(0x01), uint16(len("GET /bucket/")), uint8(1), []byte("K"))
 	f.Fuzz(func(t *testing.T, method uint8, bucket, key string, params uint8, v1, v2, contentType, metaValue string, flags uint8, pos uint16, del uint8, ins []byte) {
 		defer g.try(t)()
 		if len(bucket) > 63 || len(key) > 256 || len(v1) > 128 || len(v2) > 128 || len(contentType) > 64 || len(metaValue) > 128 || len(ins) > 48 {
