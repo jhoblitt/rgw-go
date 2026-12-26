@@ -2,7 +2,8 @@ package lifecycle_test
 
 import (
 	"context"
-	"errors"
+	"fmt"
+	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -13,6 +14,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/lifecycle/lifecyclefakes"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/objectlock"
+	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/tags"
 )
 
@@ -121,6 +124,12 @@ func tagAttr(ts ...tags.Tag) []byte {
 	return encode(tags.Set{Tags: ts}, tags.Set.Encode, denc.Squid)
 }
 
+// errRead is a failed read of the version's head, as the driver's Probe answers
+// it.
+func errRead() error {
+	return fmt.Errorf("%w: %w", op.ErrUnknown, &radosclient.Error{Errno: int32(syscall.EIO), Op: `read "o"`})
+}
+
 func errLocked() error { return &objectlock.Error{Err: objectlock.ErrLocked, Detail: "legal hold ON"} }
 
 // fourVersions is a key's current version and three noncurrent ones, each
@@ -200,6 +209,8 @@ var _ = Describe("Op.Applies", func() {
 	})
 })
 
+// Every answer the fake gives here is one that the driver's Probe gives of an
+// object on a cluster, in internal/driver/lc_probe_integration_test.go.
 var _ = Describe("Decide", func() {
 	var probe *lifecyclefakes.FakeProbe
 
@@ -411,11 +422,12 @@ var _ = Describe("Decide", func() {
 		})
 
 		It("skips an object whose size cannot be read, with the error", func() {
-			probe.SizeReturns(0, errors.New("EIO"))
+			failed := errRead()
+			probe.SizeReturns(0, failed)
 			op := opOf(lifecycle.Rule{ID: "r", Expiration: lifecycle.Expiration{Days: "1"}, Filter: lifecycle.Filter{SizeGT: "0"}})
 			rs := walk(op, bucket(0), utcClock(), probe, last(cur("k", "", daysAgo(2))))
 			Expect(rs).To(HaveLen(1))
-			Expect(rs[0].err).To(MatchError(ContainSubstring("EIO")))
+			Expect(rs[0].err).To(MatchError(failed))
 			Expect(rs[0].d).To(Equal(lifecycle.Decision{}))
 		})
 	})
@@ -445,7 +457,7 @@ var _ = Describe("Decide", func() {
 			Entry("no tags, a skip", nil, lifecycle.EffectNone),
 			Entry("a repeated key standing in for a missing tag, which radosgw's count takes",
 				tagAttr(tags.Tag{Key: "k", Value: "v"}, tags.Tag{Key: "k", Value: "v"}), lifecycle.EffectNone),
-			Entry("the URL-encoded text older objects store", []byte("k=v&z=1"), lifecycle.EffectRemove),
+			Entry("the URL-encoded text radosgw's CopyObject stores", []byte("k=v&z=1\x00"), lifecycle.EffectRemove),
 		)
 
 		It("skips an object whose tags do not decode, with the error", func() {
@@ -456,9 +468,10 @@ var _ = Describe("Decide", func() {
 		})
 
 		It("skips an object whose tags cannot be read, with the error", func() {
-			probe.TagsReturns(nil, errors.New("EIO"))
+			failed := errRead()
+			probe.TagsReturns(nil, failed)
 			rs := walk(op, bucket(0), utcClock(), probe, last(cur("o", "", daysAgo(2))))
-			Expect(rs[0].err).To(MatchError(ContainSubstring("EIO")))
+			Expect(rs[0].err).To(MatchError(failed))
 			Expect(rs[0].d).To(Equal(lifecycle.Decision{}))
 		})
 
