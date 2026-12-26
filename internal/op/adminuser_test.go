@@ -403,6 +403,22 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rec.Info.Flags & meta.BucketSuspended).To(BeZero())
 		})
+		It("ends the listing of the user's buckets when the request's context does", func(ctx SpecContext) {
+			env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "1"})
+			create(ctx, "leseb", "", "", "")
+			// Three, as with two the listing ends at its second page anyway.
+			for _, name := range []string{"b1", "b2", "b3"} {
+				bucket(ctx, name, user("leseb"))
+			}
+			c, cancel := context.WithCancel(ctx)
+			DeferCleanup(cancel)
+			lists := &bucketPages{UserStore: store, after: cancel}
+			env.Users = lists
+			m := modify("leseb")
+			m.Suspended = new(true)
+			Expect(run(c, m)).To(MatchError(context.Canceled))
+			Expect(lists.asked).To(HaveLen(2), "the second is refused")
+		})
 		It("suspends the buckets of every page of the user's list", func(ctx SpecContext) {
 			env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "1"})
 			create(ctx, "leseb", "", "", "")
@@ -659,6 +675,23 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 	})
 
 	Describe("remove", func() {
+		DescribeTable("removes a user whose list names no bucket, without purge-data",
+			func(ctx SpecContext, listed func(ctx context.Context)) {
+				create(ctx, "leseb", "", "", "")
+				listed(ctx)
+				Expect(run(ctx, removeUser("leseb"))).To(Succeed())
+				_, err := store.GetUser(ctx, meta.UserID{ID: "leseb"})
+				Expect(err).To(MatchError(op.ErrNoSuchUser))
+			},
+			Entry("who never had one", func(context.Context) {}),
+			Entry("whose last one is gone", func(ctx context.Context) {
+				Expect(store.DeleteBucket(ctx, bucket(ctx, "b1", user("leseb")))).To(Succeed())
+			}),
+			Entry("whose list holds an entry that does not decode", func(ctx context.Context) {
+				Expect(store.DeleteBucket(ctx, bucket(ctx, "b1", user("leseb")))).To(Succeed())
+				relist(user("leseb"), "b2", []byte{1})
+			}),
+		)
 		It("removes a user, refusing when buckets remain unless purging", func(ctx SpecContext) {
 			create(ctx, "leseb", "", "", "")
 			b := bucket(ctx, "b1", user("leseb"))
@@ -827,6 +860,62 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 	})
 
 	Describe("list", func() {
+		DescribeTable("asks once for its limit, then for none to tell whether a user follows",
+			func(ctx SpecContext, users int, maxEntries uint32, listed int, truncated bool) {
+				pool, ns, _ := store.User(meta.UserID{ID: "u"})
+				// Objects that are no user, so that the pool goes on past the last.
+				names := make([]string, 0, users+30)
+				for i := range 30 {
+					names = append(names, fmt.Sprintf("x%02d.buckets", i))
+				}
+				for i := range users - 1 { // admin is one
+					names = append(names, fmt.Sprintf("u%04d", i))
+				}
+				atOnce(names, func(name string) { store.Site.Put(pool, ns, name, nil) })
+				pages := &metadataPages{MetadataStore: store}
+				env.Metadata = pages
+				l := op.NewListUsers()
+				l.MaxEntries = maxEntries
+				Expect(run(ctx, l)).To(Succeed())
+				Expect(l.Keys).To(HaveLen(listed))
+				Expect(l.Count).To(BeEquivalentTo(listed))
+				Expect(l.Truncated).To(Equal(truncated))
+				first := pages.pages[0]
+				Expect(first.maxEntries).To(Equal(int(min(maxEntries, 1000))))
+				if first.more && maxEntries > 0 {
+					Expect(pages.pages).To(HaveLen(2))
+					Expect(pages.pages[1].maxEntries).To(BeZero())
+					Expect(pages.pages[1].marker).To(Equal(first.next))
+				} else {
+					Expect(pages.pages).To(HaveLen(1))
+				}
+				if !truncated {
+					Expect(l.NextMarker).To(BeEmpty())
+					return
+				}
+				Expect(l.NextMarker).To(Equal(first.next))
+				rest := op.NewListUsers()
+				rest.Marker = l.NextMarker
+				Expect(run(ctx, rest)).To(Succeed())
+				Expect(slices.Compact(slices.Sorted(slices.Values(append(rest.Keys, l.Keys...))))).To(HaveLen(users))
+			},
+			Entry("fewer than there are", 4, uint32(3), 3, true),
+			Entry("exactly as many as there are", 4, uint32(4), 4, false),
+			Entry("more than there are", 4, uint32(5), 4, false),
+			Entry("none", 4, uint32(0), 0, true),
+			Entry("past the cap, of as many users as the cap", 1000, uint32(5000), 1000, false),
+			Entry("past the cap, of one user more", 1001, uint32(5000), 1000, true),
+		)
+		It("ends when the request's context does", func(ctx SpecContext) {
+			create(ctx, "a", "", "", "")
+			c, cancel := context.WithCancel(ctx)
+			DeferCleanup(cancel)
+			pages := &metadataPages{MetadataStore: store, after: cancel}
+			env.Metadata = pages
+			l := op.NewListUsers()
+			l.MaxEntries = 1
+			Expect(run(c, l)).To(MatchError(context.Canceled))
+		})
 		It("lists users through the metadata section with a 1000 cap", func(ctx SpecContext) {
 			create(ctx, "a", "", "", "")
 			create(ctx, "b", "", "", "")

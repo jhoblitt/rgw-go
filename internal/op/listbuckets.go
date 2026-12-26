@@ -70,8 +70,8 @@ func (o *ListBuckets) VerifyPermission(ctx context.Context, r *Request) error {
 // until Limit is reached or the listing ends, calling Begin once the first
 // page is read and Page with every page. A zero Limit and an anonymous
 // identity list nothing, and the scope guard still begins the response. A
-// page that lists nothing ends the listing: radosgw loops only while the
-// page leaves a marker to continue from.
+// chunk of 0 reads one page that lists nothing and has no more, as radosgw
+// loops only while the page leaves a marker to continue from.
 func (o *ListBuckets) Execute(ctx context.Context, r *Request) error {
 	if o.Limit == 0 || r.Identity.Anonymous {
 		return o.Begin()
@@ -104,7 +104,7 @@ func (o *ListBuckets) Execute(ctx context.Context, r *Request) error {
 		if err := o.Page(ents); err != nil {
 			return err
 		}
-		if !more || len(ents) == 0 || (o.Limit > 0 && total >= o.Limit) {
+		if !more || (o.Limit > 0 && total >= o.Limit) {
 			return nil
 		}
 		marker = next

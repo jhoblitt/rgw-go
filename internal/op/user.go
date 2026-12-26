@@ -103,11 +103,12 @@ type UserStore interface {
 	// ListUserBuckets pages the owner's bucket list from marker, maxEntries
 	// entries, which must not be negative. A page holds fewer only when the
 	// list has ended, so more, which reports whether entries remain past
-	// next, comes only with a full page. A maxEntries
-	// of 0 lists nothing, and more need not report what remains: radosgw's
-	// listing then ends with an empty next marker
+	// next, comes only with a full page, and next is then not empty and past
+	// marker. What remains may be entries that do not decode, which no page
+	// holds, so a last page can be empty. A maxEntries of 0 lists nothing and
+	// more is false, whatever remains: radosgw's listing then ends with an
+	// empty next marker
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L2604 at v19.2.6,
-	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L2836 at v20.2.4),
-	// so a caller stops on an empty page.
+	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L2836 at v20.2.4).
 	ListUserBuckets(ctx context.Context, owner meta.Owner, marker string, maxEntries int) (ents []meta.BucketEnt, next string, more bool, err error)
 }

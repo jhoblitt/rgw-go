@@ -1407,23 +1407,41 @@ var _ = Describe("MetadataStore", cephtest.CheckCluster, func() {
 		})
 	})
 
-	// The pool holds ten objects that are no user for each that is, so nearly
-	// every raw read of n objects is short of n users.
-	DescribeTable("fills a page of users while a user follows, whatever else the pool holds, and tells truthfully whether one does",
-		func(ctx SpecContext, n int) {
-			want := []string{"alice", "bob"}
-			for i := range 6 {
-				want = append(want, fmt.Sprintf("u%d", i))
-				c.Put(rookMetaPool, "users.uid", want[len(want)-1], nil)
+	// Beside the otp section's, the pool holds ten objects that are no key of
+	// the section for each that is, so nearly every raw read of n objects is
+	// short of n keys.
+	DescribeTable("fills a page of a section while a key follows, whatever else the pool holds, and tells truthfully whether one does",
+		func(ctx SpecContext, section string, n int) {
+			var want []string // eight keys
+			var ns, key, other string
+			switch section {
+			case "user":
+				want, ns, key, other = []string{"alice", "bob"}, "users.uid", "u%d", "x%02d.buckets"
+			case "bucket":
+				want, ns, key, other = []string{"plain"}, rookRoot, "u%d", ".bucket.meta.x%02d:id"
+			case "bucket.instance":
+				want, ns, key, other = []string{"plain:" + plain.Info.Bucket.ID}, rookRoot, "u%d:id", "x%02d"
+			case "otp":
+				ns, key = rookOTPNS, "u%d"
 			}
-			for i := range 80 {
-				c.Put(rookMetaPool, "users.uid", fmt.Sprintf("x%02d.buckets", i), nil)
+			for i := range 8 - len(want) {
+				k := fmt.Sprintf(key, i)
+				want = append(want, k)
+				if section == "bucket.instance" {
+					k = ".bucket.meta." + k
+				}
+				c.Put(rookMetaPool, ns, k, nil)
+			}
+			if other != "" {
+				for i := range 80 {
+					c.Put(rookMetaPool, ns, fmt.Sprintf(other, i), nil)
+				}
 			}
 			var all []string
 			marker, ended := "", false
 			for page := 0; !ended; page++ {
 				Expect(page).To(BeNumerically("<=", len(want)), "the listing ends")
-				keys, next, more, err := s.List(ctx, "user", marker, n)
+				keys, next, more, err := s.List(ctx, section, marker, n)
 				Expect(err).NotTo(HaveOccurred())
 				all = append(all, keys...)
 				if len(all) < len(want) {
@@ -1432,9 +1450,11 @@ var _ = Describe("MetadataStore", cephtest.CheckCluster, func() {
 				}
 				follows := false
 				if more {
-					// What follows the page may hold no user, which a listing of none tells.
+					Expect(next).NotTo(Or(BeEmpty(), Equal(marker)), "page %d", page)
+					Expect(keys).To(HaveLen(n), "page %d", page)
+					// What follows the page may hold no key, which a listing of none tells.
 					var none []string
-					none, _, follows, err = s.List(ctx, "user", next, 0)
+					none, _, follows, err = s.List(ctx, section, next, 0)
 					Expect(err).NotTo(HaveOccurred())
 					Expect(none).To(BeEmpty())
 				}
@@ -1443,12 +1463,18 @@ var _ = Describe("MetadataStore", cephtest.CheckCluster, func() {
 			}
 			Expect(all).To(ConsistOf(want))
 		},
-		Entry("one a page", 1),
-		Entry("three a page", 3),
-		Entry("four a page, the second ending exactly at the last user", 4),
-		Entry("seven a page, one user left over", 7),
-		Entry("every user in one page", 8),
-		Entry("more a page than there are users", 9),
+		Entry("one user a page", "user", 1),
+		Entry("three users a page", "user", 3),
+		Entry("four users a page, the second ending exactly at the last", "user", 4),
+		Entry("seven users a page, one left over", "user", 7),
+		Entry("every user in one page", "user", 8),
+		Entry("more a page than there are users", "user", 9),
+		Entry("three buckets a page", "bucket", 3),
+		Entry("every bucket in one page", "bucket", 8),
+		Entry("three bucket instances a page", "bucket.instance", 3),
+		Entry("every bucket instance in one page", "bucket.instance", 8),
+		Entry("three otp entries a page", "otp", 3),
+		Entry("every otp entry in one page", "otp", 8),
 	)
 
 	It("pages listings with the seam's tokens and rejects a foreign marker", func(ctx SpecContext) {
