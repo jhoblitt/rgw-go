@@ -66,7 +66,7 @@ var _ = Describe("a delete naming no version of a key with versions, on a bucket
 		Expect(err).NotTo(HaveOccurred())
 		u := meta.NewUserInfo()
 		u.UserID, u.DisplayName = meta.UserID{ID: "alice"}, "Alice"
-		alice = op.Identity{User: &u, Owner: initiator, OpMask: op.OpTypeAll}
+		alice = storedIdentity(ctx, s, u)
 	}
 	put := func(ctx context.Context, rec *op.BucketRecord, instance string, body []byte) {
 		GinkgoHelper()
@@ -549,7 +549,8 @@ var _ = Describe("a delete naming no version of a key with versions, on a bucket
 				put(ctx, rec, "", []byte("null"))
 				giveOLHAttrs(headOID())
 				c.BeforeWrite(testDataPool, "", headOID(), func(o *cephstate.Object) {
-					o.Data, o.Xattrs[meta.AttrIDTag] = []byte("newer"), []byte("another-write")
+					o.Data, o.Xattrs[meta.AttrIDTag], o.Xattrs[meta.AttrETag] = []byte("newer"), []byte("another-write"), []byte(md5hex("newer"))
+					o.Mtime = o.Mtime.Add(time.Second)
 				})
 				Expect(s.DeleteObject(ctx, rec, plainKey, op.DeleteParams{})).Error().To(MatchError(op.ErrConcurrentModification))
 				Expect(string(head().Data)).To(Equal("newer"))

@@ -45,7 +45,7 @@ var _ = Describe("the lifecycle removal of a noncurrent version on a cluster", c
 			}
 			del := func(ctx context.Context, key meta.ObjKey) {
 				GinkgoHelper()
-				_, derr := s.DeleteObject(ctx, rec, key, op.DeleteParams{})
+				_, derr := s.DeleteObject(ctx, rec, key, op.DeleteParams{Again: permitted})
 				Expect(derr).NotTo(HaveOccurred())
 			}
 			rec.Info.Flags |= meta.BucketVersioned

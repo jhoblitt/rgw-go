@@ -92,7 +92,10 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 		attrs = map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(alice, "Alice"))}
 	})
 
-	suspend := func() { rec.Info.Flags |= meta.BucketVersionsSuspended }
+	suspend := func() {
+		rec.Info.Flags |= meta.BucketVersionsSuspended
+		seedRecordInstance(c, rec) // a delete that begins again reads it
+	}
 	// write is a versioned write of version instance up to its link, its head
 	// carrying versionWriteTag's tag.
 	write := func(ctx context.Context, instance string) meta.ObjKey {
@@ -2602,7 +2605,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 		// has the ETag the entry has, and only its mtime tells it from the
 		// version the condition checked. The write's init stands on the head
 		// from its head write, which is what marks it in flight (headShows).
-		It("answers a conditional delete by last-modified time ConcurrentModification when the same bytes were written again, keeping the write", func(ctx SpecContext) {
+		It("answers a conditional delete by last-modified time SlowDown while the same bytes are being written again, keeping the write", func(ctx SpecContext) {
 			put(ctx, "v1")
 			suspend()
 			nullPut(ctx, "tag-old", "old")
@@ -2622,7 +2625,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 			nullPut(ctx, "tag-new", "old")
 			Expect(ran).To(BeTrue(), "the delete ran after the write's head write")
 			Expect(res).To(BeNil())
-			concurrent(derr)
+			Expect(derr).To(MatchError(op.ErrSlowDown), "the write has not taken the version's entry")
 			settle(s)
 			Expect(olhHead().Data).To(Equal([]byte("old")), "the new null version's data")
 			en, ok := instanceEntry("")
@@ -2695,7 +2698,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 
 		// Only the size differs between the head and the entry here, which no
 		// writer produces under one ETag, so the head is written under it.
-		It("answers a conditional delete by size ConcurrentModification when the head holds another size under the entry's ETag", func(ctx SpecContext) {
+		It("answers a conditional delete by size SlowDown when the head holds another size under the entry's ETag", func(ctx SpecContext) {
 			put(ctx, "v1")
 			suspend()
 			put(ctx, "")
@@ -2709,7 +2712,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 			_, err = p.Write(ctx, olhOID, w, radosclient.OpFlagNone)
 			Expect(err).NotTo(HaveOccurred())
 			_, err = del(ctx, "null", op.DeleteParams{IfMatchSize: new(versionMeta(version("")).Size)})
-			concurrent(err)
+			Expect(err).To(MatchError(op.ErrSlowDown))
 			settle(s)
 			Expect(olhHead().Data).To(Equal([]byte("data-longer")))
 			Expect(listed()).To(Equal([]string{"", "v1"}))
@@ -3717,7 +3720,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 					settle(s)
 				})
 				want := &op.DeleteObjectResult{VersionID: "null", DeleteMarker: writer == "marker"}
-				Expect(del(ctx, "null", op.DeleteParams{})).To(Equal(want), "the delete takes what replaced the marker")
+				Expect(del(ctx, "null", op.DeleteParams{Again: permitted})).To(Equal(want), "the delete takes what replaced the marker")
 				settle(s)
 				Expect(nullMarker()).To(BeFalse(), "no null delete marker")
 				_, ok := instanceEntry("")
@@ -3748,8 +3751,8 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 		// leaves one, then an OLH clear and a suspended bucket's plain write:
 		// the class resolves null to the plain entry, and a delete naming null
 		// without Expect compares the marker's entry as absent, which refuses
-		// every try. It answers ConcurrentModification and removes nothing.
-		DescribeTable("a delete naming null whose compare of the null marker refuses every try answers ConcurrentModification, removing nothing",
+		// every try. It answers SlowDown and removes nothing.
+		DescribeTable("a delete naming null whose compare of the null marker refuses every try answers SlowDown, removing nothing",
 			func(ctx SpecContext, r denc.Release) {
 				open(ctx, r)
 				suspend()
@@ -3760,7 +3763,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 				orphan := rgwcls.DirEntry{Key: rgwcls.ObjKey{Name: "k"}, Flags: rgwcls.FlagVer | rgwcls.FlagDeleteMarker, VersionedEpoch: 3}
 				c.PutEntry(rookIndexPool, "", shard, rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, true), orphan)
 				_, err := del(ctx, "null", op.DeleteParams{})
-				Expect(err).To(MatchError(op.ErrConcurrentModification))
+				Expect(err).To(MatchError(op.ErrSlowDown))
 				Expect(err).NotTo(MatchError(op.ErrUnknown), "never UnknownError, 500")
 				settle(s)
 				Expect(olhHead()).NotTo(BeNil(), "the null data's head")
@@ -3795,7 +3798,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 					concurrent(err)
 					driver.SetRelistBackstopForTest(s, 0)
 				})
-				Expect(del(ctx, "null", op.DeleteParams{})).To(Equal(&op.DeleteObjectResult{VersionID: "null", DeleteMarker: true}))
+				Expect(del(ctx, "null", op.DeleteParams{Again: permitted})).To(Equal(&op.DeleteObjectResult{VersionID: "null", DeleteMarker: true}))
 				settle(s)
 				Expect(nullMarker()).To(BeFalse(), "the marker taken")
 				Expect(olhHead().Data).To(Equal([]byte("null-body")), "the null data, kept whole")
@@ -4476,10 +4479,9 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 		// delete's replay keeps the first delete's removal for the hold and
 		// refuses its own, and its relist lists v3 again. The first delete's
 		// check finds v3 listed and its record naming that delete's removal:
-		// no replay removed v3 for it, and v3 is still stored, so it answers
-		// ConcurrentModification, not success, and takes its removal out of
-		// the record.
-		DescribeTable("answer ConcurrentModification to a delete whose removal a replay kept for its lock and a relist listed again",
+		// no replay removed v3 for it, and v3 is still stored. It is held to
+		// no state, so it begins again and removes v3.
+		DescribeTable("begin a delete again whose removal a replay kept for its lock and a relist listed again",
 			func(ctx SpecContext, r denc.Release) {
 				open(ctx, r)
 				put(ctx, "v1")
@@ -4495,16 +4497,14 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 					Expect(ok).To(BeTrue())
 					Expect(rm).To(ConsistOf(driver.RemovalPending, driver.RemovalRefused), "the first delete's removal kept, the guarded one's refused")
 				})
-				_, err := del(ctx, "v3", op.DeleteParams{})
-				concurrent(err)
+				_, err := del(ctx, "v3", op.DeleteParams{Again: permitted})
+				Expect(err).NotTo(HaveOccurred())
 				concurrent(errW)
 				settle(s)
-				stored("v1", "v2", "v3")
-				Expect(listed()).To(Equal([]string{"v3", "v2", "v1"}))
-				settledOn(ctx, "v3")
-				reads(ctx, "v3")
-				rm, _ := s.UnlistedRemovalsForTest(ctx, rec, version("v3"))
-				Expect(rm).To(ConsistOf(driver.RemovalRefused), "the first delete's removal, taken out by its check")
+				stored("v1", "v2")
+				Expect(listed()).To(Equal([]string{"v2", "v1"}))
+				settledOn(ctx, "v2")
+				reads(ctx, "v2")
 			},
 			Entry("on squid", cephtest.On(denc.Squid), denc.Squid),
 			Entry("on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),

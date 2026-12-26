@@ -221,6 +221,14 @@ type olhMarkerCmp struct {
 	en rgw.DirEntry
 }
 
+// errHeadTagMoved ends an unlink of the null version, with nothing written,
+// whose head no longer carries the write tag expected (olhUnlink.ExpectTag).
+var errHeadTagMoved = fmt.Errorf("%w: the head's write tag is not the one expected", op.ErrConcurrentModification)
+
+// errUnlinkContended ends an unlink that carries a compare of the null delete
+// marker and was refused at every attempt, with nothing unlinked.
+var errUnlinkContended = fmt.Errorf("%w: every attempt was refused, the compare of the null delete marker among the guards", op.ErrSlowDown)
+
 // errMarkerGone ends an unlink whose null delete marker is no longer the one
 // its caller read.
 var errMarkerGone = fmt.Errorf("%w: the null delete marker is not the one expected", op.ErrConcurrentModification)
@@ -490,7 +498,8 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 			if chooses && p.Relink == nil {
 				linked = &olhLinked{key: key, conditional: p.Cond != nil}
 			}
-			return s.finishOLHModification(ctx, idx, head, opTag, p.SkipUpdate, p.Relink == nil, linked, expect, rm)
+			judged := judgedNull(key, head)
+			return keptOver(judged, s.finishOLHModification(ctx, idx, head, opTag, p.SkipUpdate, p.Relink == nil, linked, expect, rm))
 		}
 		if errors.Is(err, radosclient.ErrCanceled) {
 			// An entry that is gone needs no repair: a link above its epochs
@@ -634,9 +643,9 @@ func takeInitedTag(head *op.ObjectState, inited **olhInited) string {
 // null version again: a marker is errMarkerLinked with nothing unlinked, and
 // anything else is tried again. With p.OLH any refusal of the op is
 // errOLHEntryMoved at once, with nothing unlinked. An unlink that carries
-// one of these compares and runs out of attempts answers
-// ConcurrentModification, nothing unlinked, where one without them answers
-// EIO, as unlink_obj_instance does.
+// one of these compares and runs out of attempts answers SlowDown
+// (errUnlinkContended), nothing unlinked, where one without them answers EIO, as
+// unlink_obj_instance does.
 //
 // The null version's unlink over a head without an OLH tag, a plain object's,
 // has the op compare that the name has no OLH entry. One there is what a
@@ -695,7 +704,7 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 		var initTag []byte
 		if key.Instance == "" && p.ExpectTag != nil && !p.Marker {
 			if !bytes.Equal(head.Attrs[meta.AttrIDTag], p.ExpectTag) {
-				return unlinkNotSent, nil, fmt.Errorf("%w: unlinking %s: the head's write tag is not the one expected", op.ErrConcurrentModification, what)
+				return unlinkNotSent, nil, fmt.Errorf("unlinking %s: %w", what, errHeadTagMoved)
 			}
 			initTag = p.ExpectTag
 		}
@@ -746,11 +755,12 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 			if p.Epoch == 0 {
 				after = &olhLinked{conditional: true}
 			}
+			judged := judgedNull(key, head)
 			err = s.finishOLHModification(ctx, idx, head, opTag, p.SkipUpdate, false, after, expect, rm)
 			if err == nil && lost && !p.Marker && !p.SkipUpdate {
 				err = s.stillStored(ctx, rec, key)
 			}
-			return unlinkLanded, slices.Clone(head.Attrs[meta.AttrOLHIDTag]), err
+			return unlinkLanded, slices.Clone(head.Attrs[meta.AttrOLHIDTag]), keptOver(judged, err)
 		}
 		unknown := outcomeUnknown(err)
 		if !unknown {
@@ -792,15 +802,14 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 		return unlinkNotSent, nil, unlinkError(what, err)
 	}
 	if p.NoMarker || p.MarkerCmp != nil {
-		return unlinkNotSent, nil, fmt.Errorf("%w: unlinking %s: every one of %d attempts was refused, its compare of the null delete marker among the guards", op.ErrConcurrentModification, what, olhAttempts)
+		return unlinkNotSent, nil, fmt.Errorf("%w: unlinking %s: %d attempts", errUnlinkContended, what, olhAttempts)
 	}
 	return unlinkNotSent, nil, fmt.Errorf("%w: unlinking %s: every one of %d attempts lost to another writer", op.ErrUnknown, what, olhAttempts)
 }
 
 // stillStored fails a delete of key's version whose unlink found the name's
 // OLH entry lost, and its replay then kept the version, one it could not tell
-// from a version listed again: errKeptStored, which S3 answers 204, as a
-// delete that lost a race (op.DeleteObject).
+// from a version listed again: errKeptStored.
 func (s *Store) stillStored(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) error {
 	stored, err := s.versionStored(ctx, rec, key)
 	switch {
@@ -1966,10 +1975,9 @@ func (s *Store) unlistedVersion(ctx context.Context, rec *op.BucketRecord, key m
 }
 
 // errKeptStored marks a removal that its writer's check found still stored
-// after another replay kept or refused it. The driver answers
-// ConcurrentModification, as keptUnderLock does, and op.DeleteObject turns
-// that into S3's 204, as radosgw answers a delete that lost a race, though the
-// version stayed.
+// after another replay kept or refused it. deleteVersioned begins such a delete
+// again, or its caller does one that is held to a state
+// (op.DeleteParams.Expect), while no other write replaced the version's data.
 var errKeptStored = fmt.Errorf("%w: another replay kept the version's removal, and the version is still stored", op.ErrConcurrentModification)
 
 // checkRemoval finishes rm, the removal a writer's link or unlink logged

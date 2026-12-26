@@ -110,13 +110,13 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 			whole(e, e.writes(0, "W", op.PutParams{}))
 			whole(e, d)
 		}),
-		Entry("a DELETE is refused for a tag write and answered 204", map[string]int{"V71 " + deleteKept: 1}, func(e *schedEnv) {
+		Entry("nothing, where a DELETE is refused for a tag write and begins again", map[string]int{}, func(e *schedEnv) {
 			refusedFor(e, func() *request { return e.tagsKey(0, "O").request })
 		}),
-		Entry("a DELETE is refused for a copy of the key onto itself and answered 204", map[string]int{"V71 " + deleteKept: 1}, func(e *schedEnv) {
+		Entry("nothing, where a DELETE is refused for a copy of the key onto itself and begins again", map[string]int{}, func(e *schedEnv) {
 			refusedFor(e, func() *request { return e.copiesItself(0, "O") })
 		}),
-		Entry("a DELETE is refused for a transition and answered 204", map[string]int{"V71 " + deleteKept: 1}, func(e *schedEnv) {
+		Entry("nothing, where a DELETE is refused for a transition and begins again", map[string]int{}, func(e *schedEnv) {
 			refusedFor(e, func() *request { return e.transitions(0, "O") })
 		}),
 		Entry("a pass removes the record that a write answered 503 counts on", map[string]int{"V76 " + refusedNotListed: 1}, func(e *schedEnv) {
@@ -299,7 +299,6 @@ var knownDefects = []defect{
 	{"V70", []string{tailsLeft}, (*schedEnv).clearedWithData},
 	{"V70", []string{entryStuck}, (*schedEnv).clearedBeforeEntry},
 	{"V70", []string{stats}, (*schedEnv).clearedBeforeCount},
-	{"V71", []string{deleteKept}, (*schedEnv).refusedForRewrite},
 	{"V76", []string{refusedNotListed}, (*schedEnv).recordRemovedLate},
 	{"V77", []string{refusedNotListed, keyServes, logLeft}, (*schedEnv).heldForUpload},
 	{"V78", []string{olderCurrent}, (*schedEnv).linkedAtOldEpoch},
@@ -609,25 +608,6 @@ func (e *schedEnv) relisted(f *found) bool {
 		}
 		return false
 	})
-}
-
-// refusedForRewrite: Ceph refused the DELETE's removal of the head, on which
-// nothing had landed since the DELETE read it but writes of the same object.
-func (e *schedEnv) refusedForRewrite(f *found) bool {
-	at := 0
-	for _, st := range e.Taken() {
-		if st.Who == f.about && st.Refused != "" && cephsched.Sends(e.on(schedData, e.headOID("")), cephtap.Calls("obj_remove"))(st) {
-			at = st.At
-		}
-	}
-	read := 0
-	for _, st := range e.headReads() {
-		if st.Who == f.about && st.At < at {
-			read = st.At
-		}
-	}
-	since := slices.DeleteFunc(e.headSteps(), func(h headStep) bool { return h.At < read || h.At > at })
-	return read > 0 && len(since) > 0 && !slices.ContainsFunc(since, func(h headStep) bool { return !e.request(h.Who).rewrites })
 }
 
 // completedOverCancel: a write that had prepared the version's entry before a

@@ -13143,17 +13143,112 @@ does the following.
     tails unreferenced (`docs/ceph-upstream-bugs.md`, "[radosgw's
     DeleteObject removes the head without checking its write
     tag](ceph-upstream-bugs.md#radosgws-deleteobject-removes-the-head-without-checking-its-write-tag)").
-  - A known gap: the removal fails the same way when a request wrote only the
-    object's attributes in between, a PutObjectTagging or PutObjectAcl, a copy
-    of the object onto itself or a lifecycle transition, since each gives the
-    head a fresh write tag. The delete answers 204, and the object stays
-    stored, listed and served with the data the delete read, until another
-    delete. DeleteObjects names the key among its errors. It is met on a
-    bucket never versioned, by a DELETE that names no condition too, and on a
-    suspended one by a DELETE of the null version with a condition. v19.2.7
-    and v20.2.4 remove the object. Phase 2 Task V71 has rgw-go remove it.
+  - The removal fails the same way when a request wrote only the object's
+    attributes in between, a PutObjectTagging or PutObjectAcl, a copy of the
+    object onto itself or a lifecycle transition, since each gives the head a
+    fresh write tag. rgw-go then reads the head again, and while it holds the
+    data the delete read, its modification time or its ETag the same, deletes
+    again, up to 100 rounds, each judged anew ("A delete that begins again is
+    judged again", below): every condition is checked on the head as it is
+    then, so a last-modified condition fails with 412 after a copy onto
+    itself. Past the rounds DeleteObject, and the key of a DeleteObjects, is
+    503 SlowDown, with the object kept. v19.2.7 and v20.2.4 remove the object
+    at once. Of the conditions they check the two on its modification time in
+    the removal op,
+    `x-amz-delete-if-unmodified-since`
+    ([rgw_rados.cc:5995-6010](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5995-L6010),
+    [rgw_rados.cc:6609-6624](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6609-L6624))
+    and `x-amz-if-match-last-modified-time`
+    ([rgw_rados.cc:6051-6054](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6051-L6054),
+    [rgw_rados.cc:6665-6668](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6665-L6668)),
+    and If-Match and the size on the head they read before it alone.
+    - For the null version of a key with versions the modification time does
+      not suffice, since radosgw's link of a null version can set it back to
+      the replaced version's
+      ([ceph-upstream-bugs.md](ceph-upstream-bugs.md#radosgws-olh-init-replay-and-repair-set-back-the-mtime-of-a-null-write-landing-after-their-read)):
+      another ETag is another write's data there, but on a head that carries
+      a Tentacle cloud restore's status (`otherData`,
+      `internal/driver/delete.go`).
+    - A delete whose bucket has had its versioning, MFA delete or object lock
+      changed since the request loaded its record begins again under the stored
+      one (`deleteUnderLock`, `internal/op/objectlock.go`), where radosgw goes
+      on under the record it loaded. One that finds them changed at each of
+      three more rounds is SlowDown.
+    - A delete held to the version its caller read is not repeated by the
+      store: under object lock or a policy on tags the version is read and
+      checked again, up to three times ("DeleteObjects checks
+      s3:BypassGovernanceRetention for each key, on the key's ARN"), and
+      lifecycle leaves the object to its next pass.
 
   The removal op carries the `cmpxattr` step neither sends.
+- **A delete that begins again is judged again.** What permitted a DELETE's
+  first round permits no later one, since each input of the permission may have
+  changed in between. A policy that denies the delete of objects tagged
+  `class=protected`, and then that tag on the object, may both land during a
+  DELETE; the tag has the removal refused, and the round that follows is
+  403. Each later round, whichever loop makes it, reads the version it is to
+  remove, then the bucket's record past the cache, and judges on the two
+  (`judgeAgain`, `internal/op/objectlock.go`; `judgeRound`,
+  `internal/driver/delete.go`). It is held to the version it read, so a write
+  after that refuses it too. An input that was in place when the version came
+  to be as the round finds it is therefore in what the round judges:
+  - the bucket's policy, public-access block, ACL, object ownership, owner,
+    requester-pays setting and suspension come from that record, and the whole
+    permission check is made on it;
+  - the object's tags are read again, of the version removed and of the
+    current one where the first round judged both;
+  - a retention and a legal hold are checked on the version read, and the
+    governance bypass on that record. A bucket whose object lock, versioning or
+    MFA delete is not as before has the round begun again under the new record,
+    with the version that the delete then removes read anew;
+  - MFA delete asks for the owner's code by that record. The request's code was
+    verified as it authenticated, and is not used up by another round;
+  - If-Match, the size and both times are checked on the version read;
+  - the requester's own policies, keys and MFA devices are in the user's record.
+    One that is not as the request authenticated with is 503 SlowDown: the
+    request sent again authenticates as the user is then;
+  - an object's ACL permits no delete, and an account gives a request nothing
+    but its id, so neither can change the answer.
+
+  A round that cannot be judged, or held to what it judged, is SlowDown with
+  nothing removed. An S3 admin, whom no policy stops, is asked for the MFA code
+  and checked for a lock alone. The admin API's removal of an object and a purge
+  have no requester whom the bucket permits anything: they say so in the
+  store's parameters (`DeleteParams.Unjudged`), which no part of a request
+  reaches. The store sets it for one removal of its own: of a version that the
+  index lists though its head and its instance entry are both gone
+  (`RemoveDamagedVersions`, `internal/driver/damaged_version.go`). A purge
+  brings that about, and so can a client's DELETE of the key on a bucket never
+  versioned. It gets past no policy and no lock, since the version's tags,
+  retention and legal hold went with its head, and there is no data left to
+  keep. radosgw deletes in one round, on the permission checked before it.
+- **On a bucket with object lock, one loop of tag writes can keep a version
+  from a DELETE.** A DELETE by version id there is held to the version it read,
+  so that no lock written since is passed over, and any write of the version's
+  attributes that lands before its removal refuses it. It is read, judged and
+  sent again three times (`removalRetries`, `internal/op/objectlock.go`), where
+  a DELETE that its caller holds to nothing gets 100 rounds (`olhAttempts`).
+  Past the fourth refusal it is 503 SlowDown, with the version kept. Seen on
+  2026-12-26 on a cluster of each release: 60 DELETEs, run in process, each
+  beside one loop that writes the version's tags and pauses 3 ms before each
+  write.
+
+  | DELETEs of 60 answered SlowDown | v19.2.7 | v20.2.4 |
+  |---|---|---|
+  | the null version on a bucket with object lock, two runs | 40 and 46 | 34 and 29 |
+  | a named version on a bucket with object lock | 37 | 20 |
+  | a plain object, with or without a policy on its tags | 0 | 0 |
+
+  Four such loops had 59 and 46 of 60 of the null version's refused, and 16 had
+  all 60. So whoever may write a version's tags, and may not delete it, can keep
+  it from its owner's DELETE. A DELETE under a policy that names the object's
+  tags has the same four tries, and met it only beside 16 loops (40 and 20 of
+  60). radosgw's removal compares no write tag, so its DELETE removes the
+  version at once
+  ([rgw_rados.cc:8529-8541](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8529-L8541),
+  [rgw_rados.cc:9275-9287](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9275-L9287)),
+  whatever lock was written since its check. Phase 2 Task V82 gives such a
+  DELETE more rounds.
 - **DeleteObjectTagging keeps the object's mtime on Squid too.** rgw-go
   removes an object's tags as v20.2.4's `RGWDeleteObjTags::execute` does,
   with the object's attrs loaded first, so the head and its index entry
@@ -13378,8 +13473,8 @@ does the following.
   below). rgw-go then reads the version again and checks it again, up to
   three times: a version locked by then is 403 AccessDenied, "forbidden by
   object lock", and one that is not is removed under the state read again.
-  Past the third the refusal stands as radosgw's lost race: 204 for
-  DeleteObject, and the key's ConcurrentModification for DeleteObjects.
+  Past the third DeleteObject, and the key of a DeleteObjects, is 503
+  SlowDown, with the version kept.
   radosgw checks once and removes the version whatever is written after its
   check. Another request's replay of the unlink, which does not know the
   state the check read, keeps a version under a legal hold or a COMPLIANCE
@@ -17551,7 +17646,7 @@ does the following.
   - Known gap, until V72: a DELETE of `versionId=null` removes nothing where
     the key's OLH head is lost, and the null version's data with it, while the
     OLH entry holds a version. The unlink compares that there is no OLH entry
-    and is refused at each of its 100 attempts, the client is answered 204,
+    and is refused at each of its 100 attempts, the client is answered 503,
     and the version stays listed. radosgw's compares nothing and removes it.
   - This holds on a suspended bucket and on one never versioned, where a
     radosgw's write naming a `versionId` gives a key its OLH. There the DELETE
@@ -17663,9 +17758,8 @@ does the following.
     bucket check orphan`, at main 88a4e9aae9b
     ([ceph/ceph#67864](https://github.com/ceph/ceph/pull/67864)), does. When
     another writer links the version again before the delete's replay, the
-    version stays stored and the driver reports a lost race. DeleteObject
-    answers that 204, as any delete that lost one, and DeleteObjects names
-    the key among its errors.
+    replay keeps the version, and the delete begins again ("Delete conditions
+    are Tentacle's, and a delete is guarded, on both releases").
   - `DELETE versionId=null` of a lost null version answers 204 and the
     version stays: the class finds no null version without the version marker
     the clear took, and S3 answers 204 for a version that is not there.
@@ -18331,7 +18425,7 @@ does the following.
   - a relist after a refused removal (`relistVersion` and `relistBelow`,
     `internal/driver/delete_versioned.go`), whose own removal another
     request's replay read before the refused replay trimmed it. The delete
-    answers ConcurrentModification, so no delete was acknowledged. The
+    begins again or answers an error, so none was acknowledged. The
     version stays listed when the relist links before that other replay's
     removal begins, and the relist gives way to that removal once its
     prepare has landed (the window below);
@@ -18433,7 +18527,7 @@ does the following.
   before its link succeeds").
 
   A linker that gives way answers as its give-way to a logged removal does:
-  the relist links nothing and its delete answers ConcurrentModification;
+  the relist links nothing and its delete is a refused one all the same;
   the retry answers InternalError with the upload's meta object kept, since
   success would answer for a version a delete is removing and would retire
   the record of parts a stopped remover may have left stored; the transition
@@ -18827,13 +18921,11 @@ does the following.
     follows such a head write waits on that pending attr within the bound
     and checks its conditions on the write once it links, as a delete after
     the write would. One whose wait is spent with the write still in flight
-    answers ConcurrentModification with nothing written
-    (`nullWriteInFlight`, `internal/driver/olh_cond.go`): DeleteObject
-    renders it as a lost race, 204 with neither header
-    ([rgw_op.cc:5305-5307](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5305-L5307),
-    [rgw_op.cc:5701-5703](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5701-L5703)),
-    a DeleteObjects key reports it as the key's error, and lifecycle skips
-    the key. A marker whose init came before the write's head write waits
+    answers 503 SlowDown with nothing written
+    (`nullWriteInFlight`, `internal/driver/olh_cond.go`), since that write
+    may have stopped for good, with the version the conditions passed on
+    still current: a DeleteObjects key reports it as the key's error, and
+    lifecycle skips the key. A marker whose init came before the write's head write waits
     on nothing; its own replay removes the null data only under the write
     tag of the head its attempt followed, so the write is kept unless
     another request's replay applies the removal first (the first window,
@@ -18849,11 +18941,14 @@ does the following.
     `x-amz-if-match-last-modified-time`. A write of the same bytes whose
     head write has landed before its index completion has the ETag and the
     size and not the mtime, and carries its init (above), so the mtime
-    catches it. It answers ConcurrentModification with nothing written when
-    the head shows other data (`nullDataJudged` and `headShows`,
+    catches it. When the head shows other data it writes nothing, and
+    answers ConcurrentModification if another write has the null version's
+    index entry by then, and SlowDown while the entry is still the one it
+    checked, since the write may have stopped before it took the entry
+    (`nullDataJudged`, `otherDataShown` and `headShows`,
     `internal/driver/delete_versioned.go`). The head's write tag then
-    guards the unlink and its replay's removal, so a write landing after
-    that read is refused the same way.
+    guards the unlink and its replay's removal, so the delete takes nothing
+    that a write landing after that read left there.
     - The mtime is compared no other time because the head's mtime moves
       without a write of data. radosgw's cancel of a modification and its removal
       of an expired pending attr remove an attr with an op that sets no
@@ -19309,15 +19404,17 @@ does the following.
   attempts follows, the head its condition was evaluated on (`ExpectHead`):
   a write that reached the head after the attempt read it, an attr-only
   write included, refuses the init or the replay's removal, and what it
-  wrote stands. The delete then answers ConcurrentModification, which
-  DeleteObject renders as radosgw's lost race, 204 with neither header
+  wrote stands. After a write of other data the delete answers
+  ConcurrentModification, which DeleteObject renders as radosgw's lost race,
+  204 with neither header
   ([rgw_op.cc:5305-5307](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5305-L5307),
   [rgw_op.cc:5701-5703](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5701-L5703)),
-  with no marker left and, for an attr-only write, the object still
-  present. The same answer follows when the marker's wait is spent and any
-  writer's young pending attr stands over null data in the head that the
-  condition did not rest on, a named version's writer's included, with no
-  null write in flight (`nullWriteInFlight`,
+  with no marker left. After an attr-only write it begins again, its
+  conditions checked anew ("Delete conditions are Tentacle's, and a delete is
+  guarded, on both releases"). It is 503 SlowDown when the marker's wait is
+  spent and any writer's young pending attr stands over null data in the head
+  that the condition did not rest on, a named version's writer's included,
+  with no null write in flight (`nullWriteInFlight`,
   `internal/driver/olh_cond.go`). On a bucket whose versioning is enabled
   the marker removes nothing and `Expect` is not read. The windows that
   entry names stay. The object store's delete does this;
@@ -19409,9 +19506,8 @@ does the following.
   radosgw's class reaches the same end state. The delete starts again up
   to 100 times, and its unlink retries a refusal that leaves the null
   version as read up to 100 times. Past either bound
-  it answers ConcurrentModification with nothing unlinked, 204 with
-  neither header for DeleteObject and that key's error in DeleteObjects,
-  where an unlink without these compares answers radosgw's EIO, 500. One
+  it answers 503 SlowDown with nothing unlinked, where an unlink without
+  these compares answers radosgw's EIO, 500. One
   state refuses every try: a null delete marker's instance entry left
   under a plain entry that is no version marker, which the class never
   resolves `null` to, so the delete answers so and removes nothing, where
@@ -19427,8 +19523,11 @@ does the following.
   retention, an ACL or a new null write, the replay refuses the removal,
   and the version would stay readable by its id but absent from
   ListObjectVersions and from the lifecycle's listings. rgw-go lists it
-  again and answers 409 ConcurrentModification (`refusedRemoval`,
-  `relistVersion` and `relistNull`, `internal/driver/delete_versioned.go`).
+  again (`refusedRemoval`, `relistVersion` and `relistNull`,
+  `internal/driver/delete_versioned.go`) and answers 409
+  ConcurrentModification, or, for a delete with no `Expect`, begins again
+  while no other write replaced the version's data ("Delete conditions are
+  Tentacle's, and a delete is guarded, on both releases").
   - Only a final refusal is acted on. One returned with a trim, an index
     clear or a clear expiry that failed, or with the writer's entries kept
     in the log of an OLH entry another writer re-tagged, leaves the removal
@@ -19956,8 +20055,8 @@ does the following.
   acknowledged delete, the version left listed and current after the
   delete's 204, so the check answers 409 in both, though a later write may
   have linked the version since. Nothing is lost by it: the version stays
-  stored and listed as the link left it, and a client that retries the
-  delete removes the version as that link left it. Where nothing linked
+  stored and listed as the link left it, and a delete with no `Expect`
+  begins again and removes the version as that link left it. Where nothing linked
   the version again, the check finds it stored and unlisted under its lock
   and removes it, and a writer with no `Expect` answers success. The check
   takes its removal out of the record, or marks it refused when it refused
@@ -22610,7 +22709,7 @@ the correct S3 result, in RADOS state radosgw reads as its own.
     ("A versioned write whose version a delete removes before its link
     succeeds"): the marker waits on it and checks its conditions, the listed
     version's ETag among them, on the write once it links, and answers
-    ConcurrentModification, a skip, once its wait is spent with the write
+    SlowDown, a skip, once its wait is spent with the write
     still in flight. Two windows stay (entry "A versioned write whose
     version a delete removes before its link succeeds"): a write whose
     pending attr is older than `olhCondStale` when the marker first reads it

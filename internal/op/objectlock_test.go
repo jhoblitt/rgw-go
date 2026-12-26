@@ -792,18 +792,19 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", ceph
 				Entry("DeleteObject", false),
 				Entry("DeleteObjects", true),
 			)
-			It("gives up past the bound, answering DeleteObject's lost race as radosgw does, 204", func(ctx SpecContext) {
+			It("gives up past the bound with SlowDown, and never as if it had removed the version", func(ctx SpecContext) {
 				w.beforeRemoval = func(ctx context.Context, n int) { touch(ctx, "v1", strconv.Itoa(n)) }
 				o, err := del(ctx, f.alice, small("v1"), false)
-				Expect(err).NotTo(HaveOccurred())
+				Expect(err).To(MatchError(op.ErrSlowDown))
+				Expect(err).NotTo(MatchError(op.ErrConcurrentModification), "which DeleteObject answers as a success")
 				Expect(o.VersionID).To(BeEmpty())
 				Expect(w.removed()).To(HaveLen(lockedDeleteAttempts))
 				expectRefused(lockedDeleteAttempts)
 				Expect(exists(ctx, small("v1"))).To(BeTrue())
 			})
-			It("gives up past the bound, answering a DeleteObjects key's lost race as its error", func(ctx SpecContext) {
+			It("gives up past the bound, answering a DeleteObjects key SlowDown", func(ctx SpecContext) {
 				w.beforeRemoval = func(ctx context.Context, n int) { touch(ctx, "v1", strconv.Itoa(n)) }
-				Expect(multi(ctx, f.alice, false, small("v1"))["small"]).To(MatchError(op.ErrConcurrentModification))
+				Expect(multi(ctx, f.alice, false, small("v1"))["small"]).To(MatchError(op.ErrSlowDown))
 				Expect(w.removed()).To(HaveLen(lockedDeleteAttempts))
 				expectRefused(lockedDeleteAttempts)
 				Expect(exists(ctx, small("v1"))).To(BeTrue())

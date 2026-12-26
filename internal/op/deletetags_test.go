@@ -146,7 +146,9 @@ var _ = Describe("the tags a delete is checked with", cephtest.CheckCluster, fun
 					Expect(null.Key.Instance).To(Equal(meta.NullInstance))
 					Expect(judged).To(HaveExactElements(BeIdenticalTo(current), BeIdenticalTo(null)))
 					if flags == 0 {
-						Expect(held(0)).To(Equal(op.DeleteParams{AssertEpoch: null.Epoch, MarkerOwner: held(0).MarkerOwner, MarkerOwnerDisplayName: held(0).MarkerOwnerDisplayName}))
+						p := held(0)
+						p.Again = nil // which no two of are equal
+						Expect(p).To(Equal(op.DeleteParams{AssertEpoch: null.Epoch, MarkerOwner: p.MarkerOwner, MarkerOwnerDisplayName: p.MarkerOwnerDisplayName}))
 					} else {
 						Expect(held(0).Expect).To(BeIdenticalTo(null))
 						Expect(held(0).AssertEpoch).To(BeZero())
@@ -195,10 +197,10 @@ var _ = Describe("the tags a delete is checked with", cephtest.CheckCluster, fun
 				Expect(del(ctx, f.alice, "")).To(Succeed())
 				Expect(w.removed()).To(HaveLen(2))
 				Expect(w.removed()[0].err).To(MatchError(op.ErrConcurrentModification))
-				Expect(w.states()).To(HaveLen(3))
+				Expect(w.states()).To(HaveLen(5), "the version removed, then the check's own two")
 				gone := w.states()[2]
 				Expect(gone.Exists).To(BeFalse())
-				Expect(judged).To(HaveLen(2), "a policy that allows by a tag would refuse a version that is not there")
+				Expect(judged).To(HaveLen(3), "the current version again: a policy that allows by a tag would refuse a version that is not there")
 				Expect(held(1).Expect).To(BeIdenticalTo(gone))
 			})
 			It("are the current version's alone on an enabled bucket, where a delete naming none removes nothing and is not held", func(ctx SpecContext) {
@@ -225,10 +227,12 @@ var _ = Describe("the tags a delete is checked with", cephtest.CheckCluster, fun
 					Expect(failed.Hits()).To(Equal(1))
 				})
 				Expect(del(ctx, f.alice, meta.NullInstance)).To(MatchError(op.ErrAccessDenied))
-				marker := w.states()[len(w.states())-1]
+				marker := w.states()[1]
 				Expect(marker.DeleteMarker).To(BeTrue())
 				Expect(marker.NullData).NotTo(BeNil())
-				Expect(judged[len(judged)-1]).To(BeIdenticalTo(marker.NullData))
+				last := judged[len(judged)-1]
+				Expect(last.Exists).To(BeTrue())
+				Expect(last.Attrs).To(HaveKeyWithValue(tags.Attr, tagged(refusedTag)[tags.Attr]))
 				Expect(w.removed()).To(HaveLen(1))
 			})
 			// The id is one only radosgw writes, on a versionId it is asked for:
@@ -244,9 +248,10 @@ var _ = Describe("the tags a delete is checked with", cephtest.CheckCluster, fun
 					Expect(f.store.StatObject(ctx, f.rec, k(""))).Error().To(MatchError(op.ErrNoSuchKey))
 
 					err := del(ctx, f.alice, "")
-					Expect(judged).To(HaveLen(2))
+					Expect(judged).To(HaveLen(3))
 					Expect(judged[0].Exists).To(BeFalse())
-					Expect(judged[1].Key.Instance).To(Equal(meta.NullInstance))
+					Expect(judged[1].Exists).To(BeFalse(), "the current version, judged again")
+					Expect(judged[2].Key.Instance).To(Equal(meta.NullInstance))
 					Expect(w.removed()[0].p.Expect).To(BeIdenticalTo(judged[0]))
 					Expect(w.removed()[0].err).To(MatchError(op.ErrConcurrentModification), "the null version is there")
 					st, serr := f.store.StatObject(ctx, f.rec, k(meta.NullInstance))
@@ -272,13 +277,13 @@ var _ = Describe("the tags a delete is checked with", cephtest.CheckCluster, fun
 					Expect(op.AsError(err).Status).To(Equal(http.StatusServiceUnavailable))
 					Expect(err).NotTo(MatchError(op.ErrConcurrentModification), "which DeleteObject answers as a success")
 					Expect(w.removed()).To(HaveLen(lockedDeleteAttempts))
-					Expect(judged).To(HaveLen(checks), "each try is judged")
+					Expect(judged).To(HaveLen(checks), "each try is judged, a later one on the check's own read too")
 					st, err := f.store.StatObject(ctx, f.rec, k("v1"))
 					Expect(err).NotTo(HaveOccurred())
 					Expect(st.Exists).To(BeTrue(), "the version is kept")
 				},
-				Entry("on a versioned bucket", uint32(meta.BucketVersioned), lockedDeleteAttempts),
-				Entry("under object lock, whose own read is judged too", uint32(meta.BucketVersioned|meta.BucketObjLockEnabled), 1+lockedDeleteAttempts),
+				Entry("on a versioned bucket", uint32(meta.BucketVersioned), 2*lockedDeleteAttempts-1),
+				Entry("under object lock, whose own read is judged too", uint32(meta.BucketVersioned|meta.BucketObjLockEnabled), 2*lockedDeleteAttempts),
 			)
 
 			Describe("under object lock", func() {
@@ -356,8 +361,8 @@ var _ = Describe("the tags a delete is checked with", cephtest.CheckCluster, fun
 					race(ctx, suspended, "other")
 					Expect(del(ctx, f.alice, "")).To(Succeed())
 					Expect(w.removed()[0].err).To(MatchError(op.ErrVersioningSet))
-					Expect(w.states()).To(HaveLen(4))
-					Expect(held(1).Expect).To(BeIdenticalTo(w.states()[3]))
+					Expect(w.states()).To(HaveLen(5))
+					Expect(held(1).Expect).To(BeIdenticalTo(w.states()[2]))
 				})
 				It("do not hold a delete that writes a marker on the bucket enabled since", func(ctx SpecContext) {
 					race(ctx, meta.BucketVersioned, refusedTag)

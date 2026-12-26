@@ -52,7 +52,7 @@ func newTaggedDeletes(ctx context.Context, rel denc.Release) *taggedDeletes {
 	identity := func(id string) op.Identity {
 		u := meta.NewUserInfo()
 		u.UserID, u.DisplayName = meta.UserID{ID: id}, id
-		return op.Identity{User: &u, Owner: meta.UserOwner(u.UserID), OpMask: op.OpTypeAll}
+		return storedIdentity(ctx, d.s, u)
 	}
 	d.alice, d.bob = identity("alice"), identity("bob")
 	d.rec, err = d.s.CreateBucket(ctx, op.CreateBucketParams{
@@ -61,6 +61,15 @@ func newTaggedDeletes(ctx context.Context, rel denc.Release) *taggedDeletes {
 	})
 	Expect(err).NotTo(HaveOccurred())
 	return d
+}
+
+// storedIdentity stores the user u and is what a request it signed carries.
+func storedIdentity(ctx context.Context, s *driver.Store, u meta.UserInfo) op.Identity {
+	GinkgoHelper()
+	Expect(s.PutUser(ctx, &op.UserRecord{Info: u}, op.PutUserOptions{})).To(Succeed())
+	rec, err := s.GetUser(ctx, u.UserID)
+	Expect(err).NotTo(HaveOccurred())
+	return op.Identity{User: &rec.Info, Attrs: rec.Attrs, Owner: meta.UserOwner(u.UserID), OpMask: op.OpTypeAll}
 }
 
 // store writes the bucket's record as edit leaves it.

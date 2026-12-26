@@ -226,10 +226,7 @@ func (l *schedLane) open(s *cephsched.Sched, gateways int) *schedEnv {
 		rgwcls.BucketInitIndex(shard)
 		schedMust("storing an index", e.write(schedIndex, schedShard(rec), shard))
 	}
-	instance := radosclient.NewWriteOp()
-	instance.WriteFull(encodeAt(e.rec.Info, release))
-	instance.SetXattr(version.XattrName, encodeAt(meta.ObjVersion{Ver: 1, Tag: "instance"}, release))
-	schedMust("storing the instance", e.write(schedRoot, e.rec.Info.Bucket.InstanceOID(), instance))
+	e.storeRecord()
 
 	kv := maps.Clone(l.conf)
 	kv["rgw_max_chunk_size"], kv["rgw_obj_stripe_size"] = "64", "64"
@@ -250,6 +247,16 @@ func (l *schedLane) open(s *cephsched.Sched, gateways int) *schedEnv {
 		e.gateways = append(e.gateways, st)
 	}
 	return e
+}
+
+// storeRecord stores the bucket's record as it is in the gateways' hands: a
+// delete that begins again reads it.
+func (e *schedEnv) storeRecord() {
+	release := cephlink.Release()
+	instance := radosclient.NewWriteOp()
+	instance.WriteFull(encodeAt(e.rec.Info, release))
+	instance.SetXattr(version.XattrName, encodeAt(meta.ObjVersion{Ver: 1, Tag: "instance"}, release))
+	schedMust("storing the instance", e.write(schedRoot, e.rec.Info.Bucket.InstanceOID(), instance))
 }
 
 // write stores what no gateway does, past the tap.
@@ -292,7 +299,7 @@ func (e *schedEnv) put(ctx context.Context, gateway int, instance, data string, 
 }
 
 func (e *schedEnv) remove(ctx context.Context, gateway int, instance string) error {
-	_, err := e.gateways[gateway].DeleteObject(ctx, e.rec, schedKey(instance), op.DeleteParams{})
+	_, err := e.gateways[gateway].DeleteObject(ctx, e.rec, schedKey(instance), op.DeleteParams{Again: permitted})
 	return err
 }
 
@@ -303,6 +310,7 @@ func (e *schedEnv) suspended() {
 	schedMust("putting v1", e.put(context.Background(), 0, "v1", e.body("one"), op.PutParams{}))
 	e.keeps = true
 	e.rec.Info.Flags |= meta.BucketVersionsSuspended
+	e.storeRecord()
 	e.old()
 }
 

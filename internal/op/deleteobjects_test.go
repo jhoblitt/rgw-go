@@ -459,9 +459,7 @@ var _ = Describe("DeleteObjects", cephtest.CheckCluster, func() {
 	It("reports a lost race and any other failure as that key's error", func(ctx SpecContext) {
 		fill(ctx, "race", "boom")
 		other := f.rival(ctx)
-		f.loseRaces(1, f.headOf(meta.ObjKey{Name: "race"}), func(ctx context.Context) {
-			f.setHeadAttrs(ctx, other, "race", map[string][]byte{meta.AttrPrefix + "x-amz-meta-a": []byte("b")})
-		})
+		f.loseRaces(1, f.headOf(meta.ObjKey{Name: "race"}), func(ctx context.Context) { f.replace(ctx, other, "race") })
 		unreadable("boom")
 		w := watch()
 		Expect(op.Run(ctx, m.op(entriesOf("race", "gone", "boom"), nil), f.multiReq("x"))).To(Succeed())

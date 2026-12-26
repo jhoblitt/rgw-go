@@ -213,10 +213,12 @@ var _ = Describe("DeleteObject", cephtest.CheckCluster, func() {
 		Expect(driver.CachedBucketStatsForTest(s, rec).NumObjects).To(BeZero())
 	})
 
-	It("cancels with radosgw's -1:0 and reports the race when the tag changed underneath", func(ctx SpecContext) {
+	It("cancels with radosgw's -1:0 and reports the race when another write replaced the data underneath", func(ctx SpecContext) {
 		setup(ctx)
 		s.ForgetOrdersForTest()
-		c.BeforeWrite(testDataPool, "", headOID, func(o *cephstate.Object) { o.Xattrs["user.rgw.idtag"] = []byte("tx-racer\x00") })
+		c.BeforeWrite(testDataPool, "", headOID, func(o *cephstate.Object) {
+			o.Xattrs[meta.AttrIDTag], o.Xattrs[meta.AttrETag], o.Mtime = []byte("tx-racer\x00"), []byte("racer"), mtime.Add(time.Second)
+		})
 		_, err := s.DeleteObject(ctx, rec, key, op.DeleteParams{})
 		Expect(err).To(MatchError(op.ErrConcurrentModification), "ECANCELED; the op answers 204 (rgw_op.cc:5302-5304)")
 		writes := indexWrites()
@@ -233,8 +235,8 @@ var _ = Describe("DeleteObject", cephtest.CheckCluster, func() {
 	It("keeps Squid's guard on Tentacle, so a replacement made after the read stands", func(ctx SpecContext) {
 		setup(ctx)
 		c.BeforeWrite(testDataPool, "", headOID, func(o *cephstate.Object) {
-			o.Xattrs["user.rgw.idtag"] = []byte("tx-racer\x00")
-			o.Data = []byte("replacement")
+			o.Xattrs[meta.AttrIDTag], o.Xattrs[meta.AttrETag] = []byte("tx-racer\x00"), []byte(md5hex("replacement"))
+			o.Data, o.Mtime = []byte("replacement"), mtime.Add(time.Second)
 		})
 		_, err := s.DeleteObject(ctx, rec, key, op.DeleteParams{IfMatch: `"` + md5hex(body) + `"`})
 		Expect(err).To(MatchError(op.ErrConcurrentModification), "v20.2.4 sends no guard and would remove the replacement (docs/differences.md)")
@@ -292,11 +294,11 @@ var _ = Describe("DeleteObject", cephtest.CheckCluster, func() {
 		execIn(w, 2, "obj_remove", rgwcls.DecodeObjRemoveOp)
 	})
 
-	It("cancels when the object changed after the stat under x-amz-delete-if-unmodified-since", func(ctx SpecContext) {
+	It("cancels when the object changed after the stat under x-amz-delete-if-unmodified-since, and answers for its new time", func(ctx SpecContext) {
 		setup(ctx)
 		c.BeforeWrite(testDataPool, "", headOID, func(o *cephstate.Object) { o.Mtime = mtime.Add(time.Hour) })
-		_, err := s.DeleteObject(ctx, rec, key, op.DeleteParams{UnmodifiedSince: mtime})
-		Expect(err).To(MatchError(op.ErrConcurrentModification), "obj_check_mtime's ECANCELED")
+		_, err := s.DeleteObject(ctx, rec, key, op.DeleteParams{Again: permitted, UnmodifiedSince: mtime})
+		Expect(err).To(MatchError(op.ErrPreconditionFailed), "after obj_check_mtime's ECANCELED")
 		Expect(c.Object(testDataPool, "", headOID)).NotTo(BeNil())
 		Expect(execIn(indexWrites()[1], 2, "bucket_complete_op", rgwcls.DecodeCompleteOp).Op).To(Equal(rgwcls.OpCancel))
 	})

@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -33,8 +34,10 @@ import (
 // and the quota adjustment. The conditions are v20.2.4's on both releases,
 // and the guard is v19.2.6's on both (docs/differences.md, "Delete conditions
 // are Tentacle's, and a delete is guarded, on both releases"). A missing key
-// is ErrNoSuchKey; a lost race is ErrConcurrentModification, which the op
-// answers 204 as radosgw does
+// is ErrNoSuchKey. A removal refused for a head that still holds the data
+// judged is tried again (deleteUnversioned). One that lost to another write of
+// the data is ErrConcurrentModification, which the op answers 204 as radosgw
+// does
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5302-L5304).
 // A head that is the key's OLH head goes to deleteUnderOLH. A nonzero
 // p.AssertEpoch goes first on the removal's op, librados's assert_version,
@@ -73,10 +76,104 @@ func (s *Store) deleteObject(ctx context.Context, rec *op.BucketRecord, key meta
 	if key.Instance == meta.NullInstance {
 		key.Instance = "" // https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5844-L5846
 	}
+	return s.deleteUnversioned(ctx, rec, key, p)
+}
+
+// deleteUnversioned removes key from rec's bucket, whose versioning was never
+// set. The head's write tag, which guards the removal, moves without a write of
+// data: a write of tags or an ACL, a copy of the object onto itself, a lifecycle
+// transition and the first version of the key each give the head a fresh one. So
+// a refused removal reads the head again. While that holds the data judged
+// (otherData) no write won, and the delete begins again on the head just
+// read, its conditions checked anew, up to olhAttempts times, then SlowDown.
+//
+// A round that begins again is judged on the head it is held to (judgeRound).
+//
+// A delete its caller holds to a state it read has one round: the caller judges
+// that state, and the next, itself.
+func (s *Store) deleteUnversioned(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams) (*op.DeleteObjectResult, error) {
 	st, err := s.readOLHHead(ctx, rec, key)
 	if err != nil {
 		return nil, err
 	}
+	for range olhAttempts {
+		res, derr := s.deleteHead(ctx, rec, key, st, p)
+		if p.AssertEpoch != 0 || p.Expect != nil || !errors.Is(derr, op.ErrConcurrentModification) || errors.Is(derr, op.ErrVersioningSet) {
+			return res, derr
+		}
+		now, err := s.readOLHHead(ctx, rec, key)
+		if err != nil {
+			return nil, err
+		}
+		if otherData(st, now) {
+			return nil, derr
+		}
+		if now.Exists && len(now.Attrs[meta.AttrIDTag]) == 0 && !isOLHHead(now) {
+			return nil, fmt.Errorf("%w: deleting %s: its head has no write tag to hold another round to", op.ErrSlowDown, versionName(rec, key))
+		}
+		if rec, err = s.judgeRound(ctx, rec, key, p, now, derr); err != nil {
+			return nil, err
+		}
+		st = now
+	}
+	return nil, errDeleteRounds(rec, key)
+}
+
+// otherData reports whether now, a key's head, holds data another write put there
+// since a delete judged it as was: replacedData, and for the null version of a
+// key with versions the ETag too. radosgw's own link of a null version sets the
+// head's mtime back to that of the version it replaced
+// (docs/ceph-upstream-bugs.md, "radosgw's OLH init, replay and repair set back
+// the mtime of a null write landing after their read"), so an equal mtime does
+// not show the same data there. A Tentacle cloud restore is the one write that
+// changes the ETag of data it keeps, and leaves its status.
+func otherData(was, now *op.ObjectState) bool {
+	if replacedData(was, now, nil) {
+		return true
+	}
+	_, restored := now.Attrs[meta.AttrRestoreStatus]
+	return isOLHHead(now) && holdsNullData(now) && !restored && !bytes.Equal(was.Attrs[meta.AttrETag], now.Attrs[meta.AttrETag])
+}
+
+// judgeRound has p judge a later round of a delete of key, the last one refused
+// with refusal, and answers the bucket's record for it. st is the version the
+// round removes and is held to, nil for none, as read since that refusal
+// (op.DeleteParams.Again).
+//
+// The record is read here, past the cache and so after st: a policy, a
+// retention or a legal hold that protects st was written under a record at
+// least as new as the one st's last write found, and a write of st after this
+// refuses the round. One whose versioning, MFA delete or object lock is not as
+// in rec is op.ErrVersioningSet: the caller makes other checks for it.
+func (s *Store) judgeRound(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams, st *op.ObjectState, refusal error) (*op.BucketRecord, error) {
+	if p.Again == nil && !p.Unjudged {
+		return nil, fmt.Errorf("%w: deleting %s: nothing judges another round of it: %s", op.ErrSlowDown, versionName(rec, key), refusal.Error())
+	}
+	now, err := s.GetBucketInstanceUncached(ctx, rec.Info.Bucket)
+	if err != nil {
+		return nil, fmt.Errorf("reading the bucket of %s again: %w", key.Name, err)
+	}
+	if !op.SameDeleteRules(now, rec) {
+		return nil, fmt.Errorf("deleting %s: %w", versionName(rec, key), op.ErrVersioningSet)
+	}
+	if !p.Unjudged {
+		if err := p.Again(ctx, now, st); err != nil {
+			return nil, err
+		}
+	}
+	slog.DebugContext(ctx, "a delete's removal was refused and the data it judged is still there; deleting again",
+		slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name), slog.String("instance", key.Instance), slog.Any("error", refusal))
+	return now, nil
+}
+
+// errDeleteRounds ends a delete of key whose every round was refused, with
+// the version in place.
+func errDeleteRounds(rec *op.BucketRecord, key meta.ObjKey) error {
+	return fmt.Errorf("%w: deleting %s: other requests changed it under every one of %d rounds", op.ErrSlowDown, versionName(rec, key), olhAttempts)
+}
+
+// deleteHead is one round of deleteUnversioned on st, key's head as read.
+func (s *Store) deleteHead(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, st *op.ObjectState, p op.DeleteParams) (*op.DeleteObjectResult, error) {
 	if isOLHHead(st) {
 		return s.deleteUnderOLH(ctx, rec, key, st, p)
 	}

@@ -335,7 +335,8 @@ func (b *lcBucket) markCurrent(ctx context.Context, rec *op.BucketRecord, rule *
 	}
 	_, err = s.DeleteObject(ctx, cur, key, p)
 	switch {
-	case errors.Is(err, op.ErrPreconditionFailed), errors.Is(err, op.ErrConcurrentModification), errors.Is(err, op.ErrNoSuchKey):
+	case errors.Is(err, op.ErrPreconditionFailed), errors.Is(err, op.ErrConcurrentModification), errors.Is(err, op.ErrNoSuchKey),
+		errors.Is(err, errNullWriteInFlight):
 		slog.DebugContext(ctx, "lifecycle skips an object written since its read", append(attrs, slog.Any("error", err))...)
 		return
 	case err != nil:
@@ -688,7 +689,8 @@ func (b *lcBucket) tryRemoveVersion(ctx context.Context, rec *op.BucketRecord, r
 	switch {
 	case errors.Is(err, errOLHEntryMoved):
 		return true
-	case errors.Is(err, op.ErrPreconditionFailed), errors.Is(err, op.ErrConcurrentModification), errors.Is(err, op.ErrNoSuchKey):
+	case errors.Is(err, op.ErrPreconditionFailed), errors.Is(err, op.ErrConcurrentModification), errors.Is(err, op.ErrNoSuchKey),
+		errors.Is(err, errUnlinkContended):
 		slog.DebugContext(ctx, "lifecycle skips a version changed since its read", append(attrs, slog.Any("error", err))...)
 		return false
 	case err != nil:

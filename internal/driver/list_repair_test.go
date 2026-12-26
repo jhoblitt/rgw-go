@@ -73,6 +73,7 @@ var _ = Describe("a listing's repair of a plain entry", cephtest.CheckCluster, f
 	}
 	remove := func(ctx context.Context, st *driver.Store, key meta.ObjKey, p op.DeleteParams) *op.DeleteObjectResult {
 		GinkgoHelper()
+		p.Again = permitted
 		res, err := st.DeleteObject(ctx, rec, key, p)
 		Expect(err).NotTo(HaveOccurred())
 		settle(st)
@@ -660,7 +661,7 @@ var _ = Describe("a listing's repair of a plain entry", cephtest.CheckCluster, f
 	})
 	It("answers a DELETE of the null version whose condition only the entry without data met 412, with the entry gone", func(ctx SpecContext) {
 		overMarker(ctx)
-		_, err := f.s.DeleteObject(ctx, rec, null, op.DeleteParams{IfMatch: `"` + md5hex("new") + `"`})
+		_, err := f.s.DeleteObject(ctx, rec, null, op.DeleteParams{Again: permitted, IfMatch: `"` + md5hex("new") + `"`})
 		Expect(err).To(MatchError(op.ErrPreconditionFailed))
 		Expect(f.listed(ctx)).To(HaveLen(1), "the null delete marker is what is left")
 		_, stats := shard()
@@ -755,7 +756,7 @@ var _ = Describe("a listing's repair of a plain entry", cephtest.CheckCluster, f
 		met := false
 		before(writesDataOp, func() {
 			met = true
-			_, err := f.other.DeleteObject(ctx, rec, null, op.DeleteParams{})
+			_, err := f.other.DeleteObject(ctx, rec, null, op.DeleteParams{Again: permitted})
 			Expect(err).NotTo(HaveOccurred())
 		})
 		put(ctx, gw, "k", "newer")

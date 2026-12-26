@@ -190,12 +190,13 @@ var ErrNoSuchReplication = &Error{
 // It is an InternalError by message only, so it matches ErrInternalError.
 var ErrCompletionInProgress = ErrInternalError.WithMessage("This multipart completion is already in progress")
 
-// ErrVersioningSet is a delete's answer, with nothing written, when its
-// record says the bucket was never versioned and the bucket's stored record,
-// read again because the key's head is an OLH head, says it is. It is an
+// ErrVersioningSet is a delete's answer, with nothing removed, when the
+// bucket's stored record, read again because the key's head is an OLH head or a
+// removal was refused, has versioning, MFA delete or object lock set otherwise
+// than the record the delete was given. It is an
 // ErrConcurrentModification to a caller that goes no further, and
 // deleteUnderLock makes the delete again under the stored record.
-var ErrVersioningSet = fmt.Errorf("%w: the bucket's versioning was set since its record was read", ErrConcurrentModification)
+var ErrVersioningSet = fmt.Errorf("%w: the bucket's versioning or object lock was set since its record was read", ErrConcurrentModification)
 
 // Errors returns every sentinel above, for tests and for the ops log's table.
 func Errors() []*Error { return slices.Clone(errorSet) }

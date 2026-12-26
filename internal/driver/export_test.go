@@ -482,9 +482,6 @@ func (s *Store) UnlistedRemovalsForTest(ctx context.Context, rec *op.BucketRecor
 	return out, true
 }
 
-// ErrKeptStored is errKeptStored for the external specs.
-var ErrKeptStored = errKeptStored
-
 // RemovalRefused, RemovalPending and RemovalStalled are the states a record
 // names a removal in, and UnknownRemoval the op tag a record written before records named
 // their removals stands for, for the external specs.

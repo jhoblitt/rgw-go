@@ -154,7 +154,7 @@ type olhCondWait struct {
 //     https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1853-L1872 at v20.2.4),
 //     so no unlink can restore what the link replaced. A null delete marker
 //     whose wait passed its bound with such a write still in flight answers
-//     ConcurrentModification (nullWriteInFlight), and its own replay removes
+//     SlowDown (nullWriteInFlight), and its own replay removes
 //     the null data only if the head still holds the write tag the attempt
 //     followed (olhLink.ExpectHead), so that replay keeps a write that
 //     reaches the head after the init.
@@ -275,8 +275,10 @@ func unloggedRaise(e rgw.OLHEntry, head, cur *op.ObjectState) bool {
 var errCondVoid = fmt.Errorf("%w: another writer changed the key between the condition's check and the link", op.ErrPreconditionFailed)
 
 // errNullWriteInFlight ends a conditional null delete marker that would
-// remove a null write in flight (nullWriteInFlight).
-var errNullWriteInFlight = fmt.Errorf("%w: a write of the null version is in flight, which the condition was not checked on", op.ErrConcurrentModification)
+// remove a null write in flight (nullWriteInFlight). It is SlowDown: the write
+// may have stopped for good, with the version the condition passed on still
+// current, and the delete has waited for it already.
+var errNullWriteInFlight = fmt.Errorf("%w: a write of the null version is in flight, which the condition was not checked on", op.ErrSlowDown)
 
 // nullWriteInFlight reports whether a conditional null delete marker's
 // attempt, its condition passed as e says on head, would remove a null write
@@ -289,8 +291,8 @@ var errNullWriteInFlight = fmt.Errorf("%w: a write of the null version is in fli
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1712-L1731 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1853-L1872 at v20.2.4).
 // A condition checked without the write orders the marker first, which
-// leaves the write to stand over it, so the marker answers
-// ConcurrentModification with nothing written rather than link unchecked.
+// leaves the write to stand over it, so the marker answers SlowDown with
+// nothing written rather than link unchecked.
 func (s *Store) nullWriteInFlight(ctx context.Context, head *op.ObjectState, e olhCondEval, w *olhCondWait) bool {
 	if !w.pastBound || e.pass.Null || e.cur.Exists && !e.cur.DeleteMarker && e.cur.Key.Instance == "" {
 		return false

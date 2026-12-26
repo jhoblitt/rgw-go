@@ -28,7 +28,133 @@ import (
 // a key without an instance gets a delete marker, and one with an instance,
 // "null" included, loses that version, olh being removeVersion's, and never
 // gets a marker.
+//
+// A removal that another request's change of the version kept (keptRemoval), or
+// that met another null version than it read (movedNull), begins again, unless
+// another write replaced the data judged, up to olhAttempts times, then
+// SlowDown. A later round is judged on the version as it is by then
+// (nextVersioned). A delete its caller holds to a state it read, p.Expect or
+// olh, has one round: the caller judges the next one itself.
 func (s *Store) deleteVersioned(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams, olh *rgw.BIEntry) (*op.DeleteObjectResult, error) {
+	var (
+		q       = p
+		judged  *op.ObjectState // the null version's head as the last round judged it
+		dropped bool
+	)
+	for range olhAttempts {
+		res, derr := s.deleteVersionedOnce(ctx, rec, key, q, olh)
+		dropped = dropped || errors.As(derr, new(*droppedEntry))
+		if dropped && errors.Is(derr, op.ErrNoSuchKey) {
+			return &op.DeleteObjectResult{VersionID: key.Instance}, nil
+		}
+		kept, isKept := errors.AsType[*keptRemoval](derr)
+		isMoved := errors.As(derr, new(*movedNull))
+		if p.Expect != nil || olh != nil || !isMoved && !errors.Is(derr, op.ErrConcurrentModification) || errors.Is(derr, op.ErrVersioningSet) {
+			return res, derr
+		}
+		switch {
+		case isKept && kept.judged != nil:
+			judged = kept.judged
+		case !isKept && !isMoved && q.Expect == nil:
+			return res, derr
+		}
+		var err error
+		if rec, q, judged, err = s.nextVersioned(ctx, rec, key, p, judged, derr); err != nil {
+			return nil, err
+		}
+	}
+	return nil, errDeleteRounds(rec, key)
+}
+
+// nextVersioned judges another round of a versioned delete of key with p, which
+// refusal refused, and answers what the round goes on: the bucket's record, p,
+// held to the version the round removes as it was judged (op.DeleteParams.Expect)
+// unless p is Unjudged, and, for a null version, the key's head, which holds the
+// data judged. was is that of the last round, nil when it judged none, and
+// refusal stands when another write has replaced its data.
+func (s *Store) nextVersioned(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams, was *op.ObjectState, refusal error) (*op.BucketRecord, op.DeleteParams, *op.ObjectState, error) {
+	var st *op.ObjectState
+	var err error
+	null := key.Instance == meta.NullInstance || key.Instance == "" && !rec.Info.VersioningEnabled()
+	switch {
+	case p.Unjudged:
+	case key.Instance != "":
+		st, err = s.StatForRemoval(ctx, rec, key)
+	case null:
+		st, err = s.StatObject(ctx, rec, meta.ObjKey{Name: key.Name, NS: key.NS, Instance: meta.NullInstance})
+	}
+	if err != nil {
+		return nil, p, nil, fmt.Errorf("reading %s again: %w", versionName(rec, key), err)
+	}
+	var now *op.ObjectState
+	if null && (st != nil || was != nil) {
+		if now, err = s.readOLHHead(ctx, rec, olhHeadKey(key)); err != nil {
+			return nil, p, nil, fmt.Errorf("reading the head of %s again: %w", versionName(rec, key), err)
+		}
+		if was != nil && otherData(was, now) {
+			return nil, p, nil, refusal
+		}
+	}
+	if rec, err = s.judgeRound(ctx, rec, key, p, st, refusal); err != nil {
+		return nil, p, nil, err
+	}
+	p.Expect = st
+	return rec, p, now, nil
+}
+
+// movedNull is a removal of the null version, held to no state, that met
+// another one than it read, with err: a delete marker linked or replaced, or an
+// entry whose data is gone.
+type movedNull struct{ err error }
+
+func (e *movedNull) Error() string { return e.err.Error() }
+
+func (e *movedNull) Unwrap() error { return e.err }
+
+// droppedEntry is a removal of the null version that failed with err once it had
+// taken an index entry without data (dropDataless).
+type droppedEntry struct{ err error }
+
+func (e *droppedEntry) Error() string { return e.err.Error() }
+
+func (e *droppedEntry) Unwrap() error { return e.err }
+
+// keptRemoval is a removal of a version that failed with err, a refusal of its
+// write tag or another replay's keeping of it, and left the version stored.
+// judged is the key's OLH head as the removal was decided on it, for the null
+// version, whose data another write can replace, and nil for a named version,
+// whose data none can.
+type keptRemoval struct {
+	judged *op.ObjectState
+	err    error
+}
+
+func (e *keptRemoval) Error() string { return e.err.Error() }
+
+func (e *keptRemoval) Unwrap() error { return e.err }
+
+// judgedNull is what a removal of key keeps of head, the key's OLH head as it
+// was decided on, for a keptRemoval: a copy, since a replay edits head.
+func judgedNull(key meta.ObjKey, head *op.ObjectState) *op.ObjectState {
+	if key.Instance != "" {
+		return nil
+	}
+	st := *head
+	st.Attrs = maps.Clone(head.Attrs)
+	return &st
+}
+
+// keptOver is err, the end of a replay of a removal decided on judged, as a
+// keptRemoval when it says that the version was kept.
+func keptOver(judged *op.ObjectState, err error) error {
+	if errors.Is(err, errRemovalRefused) || errors.Is(err, errKeptStored) {
+		return &keptRemoval{judged: judged, err: err}
+	}
+	return err
+}
+
+// deleteVersionedOnce is one round of deleteVersioned.
+func (s *Store) deleteVersionedOnce(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams, olh *rgw.BIEntry) (*op.DeleteObjectResult, error) {
 	if key.Instance == "" {
 		return s.writeDeleteMarker(ctx, rec, key, p)
 	}
@@ -182,7 +308,8 @@ func expectTag(e *op.ObjectState) []byte {
 // removal of key's version for good, refusal being that answer: the class
 // has taken the version's list entry and left its instance entry and head
 // (errRemovalRefused), so relist lists the version again (runRelist), and
-// the delete is ConcurrentModification whatever relist does. A relist that
+// the delete is ConcurrentModification whatever relist does, on which
+// deleteVersioned may begin it again. A relist that
 // finds the version gone, its record or its instance entry removed since by
 // another replay, has nothing to list; one that fails otherwise, or that
 // other writers kept refusing until one of its bounds (relistBackoff), leaves
@@ -358,9 +485,11 @@ func headNullData(head *op.ObjectState, p op.DeleteParams) bool {
 // data since the read, which the class's unlink would take in its place
 // (read_key_entry order), refuses the unlink. Either refusal of a delete
 // without p.Expect starts it again from a fresh read, which finds what is
-// then the null version and takes it, up to olhAttempts times; one given
-// p.Expect, which a replaced version no longer matches, answers the refusal,
-// ConcurrentModification.
+// then the null version and takes it, up to olhAttempts times, then SlowDown:
+// here when p is Unjudged, and otherwise by its caller, which has that version
+// judged first (movedNull);
+// one given p.Expect, which a replaced version no longer matches, answers the
+// refusal, ConcurrentModification.
 //
 // A null version read from a settled plain entry (settledPlain) whose head
 // stores no data is none: a listing's late repair put the entry there
@@ -388,8 +517,16 @@ func (s *Store) removeVersion(ctx context.Context, rec *op.BucketRecord, key met
 		case dropped && errors.Is(err, op.ErrNoSuchKey):
 			return &op.DeleteObjectResult{VersionID: key.Instance}, nil
 		}
-		if !restart || tries >= olhAttempts {
+		if dropped && err != nil {
+			err = &droppedEntry{err}
+		}
+		switch {
+		case !restart:
 			return res, err
+		case p.Expect == nil && !p.Unjudged:
+			return nil, &movedNull{err}
+		case tries >= olhAttempts:
+			return nil, errDeleteRounds(rec, key)
 		}
 	}
 }
@@ -429,6 +566,7 @@ func (s *Store) removeVersionOnce(ctx context.Context, rec *op.BucketRecord, key
 	if cerr := versionConditions(en.Meta, p); cerr != nil {
 		return nil, bi, fmt.Errorf("deleting %s: %w", versionName(rec, key), cerr)
 	}
+	var judged *op.ObjectState
 	u := olhUnlink{NullVersion: null, SkipUpdate: p.SkipOLHUpdate, Marker: en.Flags&rgw.FlagDeleteMarker != 0, OLH: olh, Plain: null && settledPlain(en, bi)}
 	if u.Marker && v.Instance == "" {
 		u.MarkerCmp = &olhMarkerCmp{bi: bi, en: en}
@@ -440,11 +578,11 @@ func (s *Store) removeVersionOnce(ctx context.Context, rec *op.BucketRecord, key
 		}
 		u.ExpectTag, u.SkipUpdate = tag, false
 	} else if null && !u.Marker && comparesData(p) {
-		tag, jerr := s.nullDataJudged(ctx, rec, v, en, p, u.Plain)
+		head, jerr := s.nullDataJudged(ctx, rec, v, en, p, u.Plain)
 		if jerr != nil {
 			return nil, bi, fmt.Errorf("deleting %s: %w", versionName(rec, key), jerr)
 		}
-		u.ExpectTag, u.SkipUpdate = tag, false
+		judged, u.ExpectTag, u.SkipUpdate = head, expectTag(head), false
 	}
 	u.NoMarker = null && !u.Marker && u.ExpectTag == nil
 	_, olhTag, err := s.unlinkVersion(ctx, rec, v, u)
@@ -464,6 +602,8 @@ func (s *Store) removeVersionOnce(ctx context.Context, rec *op.BucketRecord, key
 			relist = s.relistNull
 		}
 		return nil, bi, s.refusedRemoval(ctx, rec, key, err, relist)
+	case judged != nil && errors.Is(err, errHeadTagMoved):
+		return nil, bi, &keptRemoval{judged: judged, err: err}
 	}
 	return nil, bi, err
 }
@@ -586,10 +726,10 @@ func (b *bucketOLHIndex) putMarker(w *radosclient.WriteOp) {
 //     OLH head for the null version, must carry e's write tag (expectTag),
 //     which then guards the removal. An e that found no version, a delete
 //     marker whose list entry is gone among them (namedVersion), carries no
-//     tag, which expectTag reads as empty, as it reads a head's absent one:
-//     a head that holds data, the OLH head's null data for the null
-//     version, judged by its manifest as headState judges it, refuses it
-//     whatever its tag, as the check e records read no data.
+//     tag. A head that holds data, the OLH head's null data for the null
+//     version (storesNull), refuses it, as the check e records read no data.
+//     One that holds none is expected as read, by the tag an attribute write
+//     may have given it, so data written after this read refuses the removal.
 func (s *Store) expectRemoval(ctx context.Context, rec *op.BucketRecord, v meta.ObjKey, en rgw.DirEntry, e *op.ObjectState) ([]byte, error) {
 	marker := en.Flags&rgw.FlagDeleteMarker != 0
 	switch {
@@ -608,10 +748,14 @@ func (s *Store) expectRemoval(ctx context.Context, rec *op.BucketRecord, v meta.
 	}
 	stored := head.Exists
 	if v.Instance == "" {
-		stored = head.Exists && head.Manifest != nil
+		stored = storesNull(head)
 	}
-	if !e.Exists && stored {
+	switch {
+	case e.Exists:
+	case stored:
 		return nil, fmt.Errorf("%w: the version was read as none, and its head holds data", op.ErrConcurrentModification)
+	default:
+		return expectTag(head), nil
 	}
 	tag := expectTag(e)
 	if !bytes.Equal(head.Attrs[meta.AttrIDTag], tag) {
@@ -660,8 +804,8 @@ func comparesData(p op.DeleteParams) bool {
 
 // nullDataJudged checks, for a delete of v, the null version of rec's
 // bucket, whose conditions p passed on en, its index entry, that the key's
-// OLH head shows what they judged (headShows), and returns the head's write
-// tag, which the unlink then compares on the head and the replay's removal is
+// OLH head shows what they judged (headShows), and returns the head, whose
+// write tag the unlink then compares on the head and the replay's removal is
 // guarded on (olhUnlink.ExpectTag). A null write's head write lands on the
 // OLH head before its index completion, so in between the entry is the
 // previous null version's while the head holds the write's data, which the
@@ -669,10 +813,10 @@ func comparesData(p op.DeleteParams) bool {
 // class then cancels the write's completion as older than the removal's
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1082-L1109 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1217-L1244 at v20.2.4).
-// A head that shows other data is ConcurrentModification with nothing
-// written, as an Expect the head no longer matches is (expectRemoval). plain is
-// olhUnlink's.
-func (s *Store) nullDataJudged(ctx context.Context, rec *op.BucketRecord, v meta.ObjKey, en rgw.DirEntry, p op.DeleteParams, plain bool) ([]byte, error) {
+// A head that shows other data ends the delete with nothing written
+// (otherDataShown), and one that holds none is ConcurrentModification: another
+// delete took it. plain is olhUnlink's.
+func (s *Store) nullDataJudged(ctx context.Context, rec *op.BucketRecord, v meta.ObjKey, en rgw.DirEntry, p op.DeleteParams, plain bool) (*op.ObjectState, error) {
 	head, err := s.readOLHHead(ctx, rec, v)
 	if err != nil {
 		return nil, fmt.Errorf("reading its head: %w", err)
@@ -681,10 +825,30 @@ func (s *Store) nullDataJudged(ctx context.Context, rec *op.BucketRecord, v meta
 		return nil, errDataless
 	}
 	_, pending := s.checkPendingOLHEntries(ctx, head)
-	if !head.Exists || !headShows(head, en.Meta, p, len(pending) > 0) {
-		return nil, fmt.Errorf("%w: the key's head does not show the null version its conditions were checked on", op.ErrConcurrentModification)
+	switch {
+	case !storesNull(head):
+		return nil, fmt.Errorf("%w: the null version its conditions were checked on is gone from the key's head", op.ErrConcurrentModification)
+	case !headShows(head, en.Meta, p, len(pending) > 0):
+		return nil, s.otherDataShown(ctx, rec, v, en)
 	}
-	return expectTag(head), nil
+	return head, nil
+}
+
+// otherDataShown is the answer of a conditional delete of v, the null version,
+// whose conditions passed on en, its index entry, while the key's head shows
+// other data: ConcurrentModification when the entry is another write's by now,
+// one that replaced the version during the delete. While the entry stays, that
+// write has not completed it, and may have stopped for good, so the delete is
+// SlowDown: nothing says that it was overtaken.
+func (s *Store) otherDataShown(ctx context.Context, rec *op.BucketRecord, v meta.ObjKey, en rgw.DirEntry) error {
+	now, err := s.getInstanceEntry(ctx, rec, v)
+	switch {
+	case err != nil && !errors.Is(err, radosclient.ErrNotFound):
+		return fmt.Errorf("reading its index entry again: %w", err)
+	case err != nil, now.Meta.ETag != en.Meta.ETag, !now.Meta.Mtime.Equal(en.Meta.Mtime):
+		return fmt.Errorf("%w: the null version its conditions were checked on was replaced", op.ErrConcurrentModification)
+	}
+	return fmt.Errorf("%w: the key's head does not show the null version its conditions were checked on", op.ErrSlowDown)
 }
 
 // headShows reports whether head, a key's OLH head, shows what p's conditions

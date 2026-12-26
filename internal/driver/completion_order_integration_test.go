@@ -142,7 +142,7 @@ var _ = Describe("a write of a key that other requests race for, on a cluster", 
 	}
 	del := func(ctx context.Context, s *driver.Store) {
 		GinkgoHelper()
-		_, err := s.DeleteObject(ctx, rec, key, op.DeleteParams{})
+		_, err := s.DeleteObject(ctx, rec, key, op.DeleteParams{Again: permitted})
 		Expect(err).NotTo(HaveOccurred())
 	}
 	BeforeEach(func(ctx SpecContext) {

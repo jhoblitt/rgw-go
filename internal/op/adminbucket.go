@@ -999,7 +999,7 @@ func (o *RemoveObjectAdmin) Execute(ctx context.Context, r *Request) error {
 	if !validAdminObjectName(o.Object) {
 		return ErrNoSuchKey
 	}
-	if _, err := r.Env.Objects.DeleteObject(ctx, rec, meta.ObjKey{Name: o.Object}, DeleteParams{}); err != nil {
+	if _, err := r.Env.Objects.DeleteObject(ctx, rec, meta.ObjKey{Name: o.Object}, DeleteParams{Unjudged: true}); err != nil {
 		return err
 	}
 	return nil

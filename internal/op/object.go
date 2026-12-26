@@ -294,6 +294,24 @@ type DeleteParams struct {
 	// it finds, with ErrConcurrentModification: AssertEpoch holds it to one
 	// that exists, for which it answers ErrNotImplemented.
 	Expect *ObjectState
+	// Again judges a later round of the delete, which the store begins when a
+	// request that changed the version, and not its data, had the removal
+	// refused. The first round's permission is none for it: st is the version the
+	// round removes, read since that refusal, nil for a delete marker that
+	// removes none, and rec the bucket's record, read past the cache after st.
+	// The round is held to st, and an error ends the delete with nothing
+	// removed. A delete held to a state its caller read (AssertEpoch, Expect) has
+	// no later round. One with neither Again nor Unjudged is SlowDown in its
+	// place.
+	Again func(ctx context.Context, rec *BucketRecord, st *ObjectState) error
+	// Unjudged is a removal that nothing of the bucket or the object permits, so
+	// that its later rounds have nothing to judge: the admin API's of an object, a
+	// purge's, and the store's own of a version that is listed though its head and
+	// its instance entry are gone (BucketStore.RemoveDamagedVersions). A client's
+	// DELETE can bring the last about too, on a bucket never versioned. It takes
+	// nothing from a policy or a lock: the tags and the lock of such a version went
+	// with its head. No part of a request sets the field.
+	Unjudged bool
 }
 
 // DeleteObjectResult is Delete::delete_obj's result: the version a versioned

@@ -160,7 +160,7 @@ func (o *DeleteObject) VerifyPermission(ctx context.Context, r *Request) error {
 // into
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3485-L3500 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3735-L3750 at v20.2.4),
-// and a lost race is success
+// and a race lost to another write of the object's data is success
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5305-L5307 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5701-L5703 at v20.2.4),
 // each with neither header. radosgw's execute reads the object's state,
