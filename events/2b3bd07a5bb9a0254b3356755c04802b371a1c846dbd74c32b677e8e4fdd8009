@@ -1,0 +1,1 @@
+{"v":2,"task":"V73","kind":"depended","actor":"phase2-controller","reason":"the plan says V74 loses more and goes first; the board lacked the edge","dependencies":["V74"],"parent":"789f6764d0c3fc7eea34f7ce494a7e7da080fddc"}
