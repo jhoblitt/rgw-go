@@ -15,6 +15,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
+	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
@@ -218,6 +219,49 @@ var _ = Describe("admin bucket ops", cephtest.CheckCluster, func() {
 			o.UID = uid("nosuch")
 			o.UIDGiven = true
 			Expect(run(ctx, o)).To(MatchError(op.ErrNoSuchKey))
+		})
+		DescribeTable("pages a user's buckets by the chunk and by what max-entries leaves",
+			func(ctx SpecContext, maxEntries uint32, listed int, truncated bool, pages []int) {
+				names := []string{"b1", "b2", "b3", "b4", "b5"}
+				for _, n := range names {
+					createBucket(ctx, n, "test-user1")
+				}
+				env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "2"})
+				lists := &bucketPages{UserStore: store}
+				env.Users = lists
+				o := op.NewBucketInfo()
+				o.UID, o.UIDGiven, o.MaxEntries = uid("test-user1"), true, maxEntries
+				Expect(run(ctx, o)).To(Succeed())
+				Expect(o.Names).To(Equal(names[:listed]))
+				Expect(o.Count).To(BeEquivalentTo(listed))
+				Expect(o.Truncated).To(Equal(truncated))
+				if truncated {
+					Expect(o.NextMarker).To(Equal(names[listed-1]))
+				} else {
+					Expect(o.NextMarker).To(BeEmpty())
+				}
+				Expect(lists.asked).To(Equal(pages))
+			},
+			Entry("without max-entries", uint32(0), 5, false, []int{2, 2, 2}),
+			Entry("fewer than a chunk", uint32(1), 1, true, []int{1}),
+			Entry("a chunk", uint32(2), 2, true, []int{2}),
+			Entry("a chunk and one", uint32(3), 3, true, []int{2, 1}),
+			Entry("two chunks", uint32(4), 4, true, []int{2, 2}),
+			Entry("exactly as many as there are", uint32(5), 5, false, []int{2, 2, 1}),
+			Entry("more than there are", uint32(6), 5, false, []int{2, 2, 2}),
+		)
+		It("ends the listing of a user's buckets when the request's context does", func(ctx SpecContext) {
+			createBucket(ctx, "b1", "test-user1")
+			createBucket(ctx, "b2", "test-user1")
+			env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "1"})
+			c, cancel := context.WithCancel(ctx)
+			DeferCleanup(cancel)
+			lists := &bucketPages{UserStore: store, after: cancel}
+			env.Users = lists
+			o := op.NewBucketInfo()
+			o.UID, o.UIDGiven = uid("test-user1"), true
+			Expect(run(c, o)).To(MatchError(context.Canceled))
+			Expect(lists.asked).To(HaveLen(2), "the second is refused")
 		})
 		It("lists every bucket with stats, the tenanted ones split at the slash", func(ctx SpecContext) {
 			_, err := store.CreateBucket(ctx, op.CreateBucketParams{Tenant: "t1", Name: "tb", Owner: meta.UserOwner(uid("admin")), Zonegroup: store.ZoneGroup().ID})

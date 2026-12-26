@@ -396,17 +396,12 @@ func (o *BucketInfo) listOwner(ctx context.Context, env *Env) error {
 		if err != nil {
 			return err
 		}
-		done := false
 		for i := range ents {
 			o.add(ctx, env, meta.BucketID{Tenant: o.UID.Tenant, Name: ents[i].Bucket.Name}, ents[i].Bucket.Name)
 			o.Count++
-			if o.Paged && o.Count >= uint64(o.MaxEntries) {
-				done = true
-				break
-			}
 		}
-		o.Truncated, marker = more && next != "", next
-		if !o.Truncated || done {
+		o.Truncated, marker = more, next
+		if !more || (o.Paged && o.Count >= uint64(o.MaxEntries)) {
 			break
 		}
 	}
