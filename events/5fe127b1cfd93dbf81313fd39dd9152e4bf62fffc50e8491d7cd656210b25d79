@@ -1,0 +1,1 @@
+{"v":4,"task":"V51","kind":"conflicted","actor":"phase2-controller","reason":"both change CopyObject in copy.go (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:4740)","parent":"235cae067a502731d296645721b4fc21072dc698","conflicts":["WP-61"]}
