@@ -1,0 +1,1 @@
+{"v":4,"task":"V68","kind":"conflicted","actor":"phase2-controller","reason":"V68 changes what a null removal is held to (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:6287)","parent":"e95882963b9fdcd1fc9d7b7950972b2723708aac","conflicts":["V77"]}
