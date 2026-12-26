@@ -288,6 +288,21 @@ The defects are listed with their steps in
 `internal/driver/schedule_known_integration_test.go`. A task that mends one takes
 it out of the list, and the same schedules then fail if they still meet it.
 
+`FuzzUsageTrimQuery` holds `DELETE /admin/usage` to removing no usage of a user
+whom its query does not name. One of the specs above runs it on its written
+queries, once a release. `make fuzz-usage-trim` has it try others:
+
+```sh
+make fuzz-usage-trim RELEASE=squid                      # for a minute, with 4 workers
+make fuzz-usage-trim RELEASE=squid FUZZTIME=30m PROCS=8
+```
+
+Each worker has a site of its own, usage log included, so a `remove-all` reaches
+no other worker's records and no other run's. A query that fails is written to
+`internal/admin/testdata/fuzz/`; committed there, every run sends it from then
+on. A run of an hour or more needs a longer `CHECKCLUSTER_TIMEOUT` too, such as
+`CHECKCLUSTER_TIMEOUT=3h`.
+
 What needs more than a namespace stays in `make integration`, on a cluster of
 its own: a spec that reads the populated data, runs `radosgw-admin`, or
 changes a setting of the cluster.

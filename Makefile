@@ -339,7 +339,7 @@ CLUSTER_START_WITH ?=
 # or make without $(value), would act on. make gives its commands a variable of
 # its command line too, and expands it for them unless it is unexported.
 unexport PKGS FOCUS PART PROCS REPLACE CLUSTER_START_WITH CLUSTER_DISK CLUSTER_DISK_GB
-CHECKCLUSTER_TARGETS = check-cluster check-cluster-build check-cluster-run check-schedules cluster-shared
+CHECKCLUSTER_TARGETS = check-cluster check-cluster-build check-cluster-run check-schedules fuzz-usage-trim cluster-shared
 $(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_RELEASE = $(value RELEASE)
 $(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_TAGS = $(SPEC_TAGS)
 $(CHECKCLUSTER_TARGETS): export CHECKCLUSTER_PACKAGES = $(value PKGS)
@@ -379,6 +379,15 @@ check-schedules: export CHECKCLUSTER_FOCUS = $(or $(value FOCUS),a schedule of t
 check-schedules: need-release ## Run SCHEDULES schedules of concurrent requests a family, from SEED, as check-cluster runs its specs
 	$(CGO_RUN_RELEASE) env "RGW_GO_SCHEDULES=$(SCHEDULES)" "RGW_GO_SCHEDULES_FIRST=$(SEED)" \
 	  go run "-tags=$(GO_TAGS)" ./hack/checkcluster run
+
+# How long to fuzz, as go test's -fuzztime takes it. PROCS is how many workers.
+FUZZTIME ?= 1m
+
+.PHONY: fuzz-usage-trim
+fuzz-usage-trim: export CHECKCLUSTER_PACKAGES = ./internal/admin
+fuzz-usage-trim: export CHECKCLUSTER_FOCUS = FuzzUsageTrimQuery
+fuzz-usage-trim: need-release ## Fuzz the query of DELETE /admin/usage for FUZZTIME on the RELEASE cluster, as check-cluster runs its specs
+	$(CGO_RUN_RELEASE) env "RGW_GO_FUZZTIME=$(FUZZTIME)" go run "-tags=$(GO_TAGS)" ./hack/checkcluster run
 
 .PHONY: cluster-shared
 cluster-shared: export RGW_GO_OSD_DISK = $(or $(value CLUSTER_DISK),memory)
