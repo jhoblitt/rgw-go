@@ -2,7 +2,8 @@ package authz_test
 
 import (
 	"context"
-	"errors"
+	"fmt"
+	"syscall"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -12,6 +13,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/tags"
 )
 
@@ -58,7 +60,8 @@ var _ = Describe("a DeleteObjects key judged with its tags", func() {
 				Expect(reads).To(Equal(2), "one a check")
 				st.Exists = false
 				Expect(check()).To(Succeed(), "a state that does not exist holds no tag, whatever attrs it carries")
-				fails = errors.New("rados: input/output error")
+				// The error of a StatObject whose read of the head fails with EIO.
+				fails = fmt.Errorf("%w: %w", op.ErrUnknown, &radosclient.Error{Errno: int32(syscall.EIO), Op: `read "_bare"`})
 				Expect(check()).To(MatchError(op.ErrInternalError))
 			})
 		})
