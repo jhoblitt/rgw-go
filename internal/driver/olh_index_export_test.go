@@ -9,31 +9,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 )
 
-// olhIndexCheck holds bucketOLHIndex's methods to olhIndex's signatures. A
-// method bucketOLHIndex lacks comes from noRemoval, two embeddings down, so a
-// method of bucketOLHIndex's own, one down, takes its place: a
-// removeInstance added to bucketOLHIndex is checked with the other four, and
-// the check needs no change. The fallback is named in the checks below, so
-// that once the stub is shadowed the unused linter still sees it used.
-type olhIndexCheck struct {
-	*bucketOLHIndex
-	olhIndexFallback
-}
-
-// olhIndexFallback holds noRemoval one embedding below olhIndexCheck's
-// fields.
-type olhIndexFallback struct{ noRemoval }
-
-// noRemoval stands in for the removeInstance bucketOLHIndex does not have.
-type noRemoval struct{}
-
-func (noRemoval) removeInstance(context.Context, meta.ObjKey, []byte, bool) error { return nil }
-
-var (
-	_ olhIndex = olhIndexCheck{olhIndexFallback: olhIndexFallback{}}
-	_          = olhIndexFallback.removeInstance
-)
-
 // OLHIndex is bucketOLHIndex for the external specs.
 type OLHIndex = bucketOLHIndex
 

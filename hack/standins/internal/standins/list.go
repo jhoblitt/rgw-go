@@ -16,10 +16,9 @@ type Fake struct {
 // it: section 10 of docs/superpowers/specs/2026-09-25-rgw-go-design.md, and
 // PP-73 in docs/porting-process.md. A fake that goes takes its line with it.
 //
-// The check finds generated fakes alone. One stand-in written by hand is
-// known: FakeOLHIndex, in internal/driver/olh_head_export_test.go, which the
-// last group of task T-12 removes. No other is allowed without the owner's
-// yes either.
+// The check finds generated fakes alone. The stand-ins written by hand that
+// are known are the clusters of the tools' specs, which unruled's comment names
+// and which go with its fakes. None is allowed without the owner's yes either.
 
 // approved are the fakes the owner approved, which stand for rgw-go's own
 // parts.
@@ -37,7 +36,7 @@ var approved = []Fake{
 	{"internal/lifecycle", "FakeProbe"},
 }
 
-// unruled are the fakes the owner has not approved, listed so that the check
+// unruled are the fakes the owner did not approve, listed so that the check
 // passes on the tree as it is.
 var unruled = []Fake{
 	// The tooling's command runner and process launcher. The specs of the
@@ -45,7 +44,7 @@ var unruled = []Fake{
 	// them, some from hand-written clusters: world_test.go in
 	// hack/bench/gateway/internal/gateway, hack/bench/seam/internal/seam and
 	// hack/s3tests/internal/clusterconf. No product code runs against them.
-	// The owner was asked about them on 2026-12-26.
+	// The owner ruled on 2026-12-26 that they are removed, by task T-17.
 	{"hack/internal/harness", "FakeExecer"},
 	{"hack/bench/seam/internal/seam", "FakeLauncher"},
 }

@@ -444,13 +444,12 @@ encrypted is stored in the clear and no ciphertext is served.
 | Rook end to end | kind, Rook, the derived image | the object suite, both TLS passes | nightly and at gates |
 
 The two packages that stood in for Ceph are gone, and no other stand-in is
-added without the owner's yes (`docs/porting-process.md`, PP-73). One fake of
-the store remains until T-12's last piece removes it: `FakeOLHIndex`, written
-by hand. A spec runs on real clusters of both releases, or has no store. It
-may write RADOS directly for its setup and read it for the outcome. A wrapper
-round the real client (`internal/testutil/cephtap`) may record, hold, delay,
-repeat or refuse a request, or lose its answer; it never answers with data,
-or with a success Ceph did not give. Where rgw-go must meet radosgw, a real one serves whole
+added without the owner's yes (`docs/porting-process.md`, PP-73). No fake of
+the store remains. A spec runs on real clusters of both releases, or has no
+store. It may write RADOS directly for its setup and read it for the outcome.
+A wrapper round the real client (`internal/testutil/cephtap`) may record, hold,
+delay, repeat or refuse a request, or lose its answer; it never answers with
+data, or with a success Ceph did not give. Where rgw-go must meet radosgw, a real one serves whole
 requests, held if need be by `internal/testutil/rgwpause`; where two rgw-gos
 must meet, a spec opens a second one.
 
@@ -461,8 +460,8 @@ now, `FakeProbe`, if every answer it gives has a real-cluster spec of the real
 code giving it, an external review to follow. Two more, `FakeExecer` and
 `FakeLauncher`, run commands and start processes for the specs of the tooling
 under `hack/`. They answer for `ceph`, `radosgw-admin` and `rados` there, and
-no product code runs against them; the owner was asked about them on
-2026-12-26 and has not ruled. `make standins-check`, part of `make check`,
+no product code runs against them; the owner ruled on 2026-12-26 that they
+are removed, by task T-17. `make standins-check`, part of `make check`,
 fails when a deleted stand-in is back or imported, or a generated fake is not
 on its list (`hack/standins`). Any further test no cluster can run goes to the
 owner by name first.
