@@ -33,8 +33,6 @@ type UsageIter struct {
 	ReadIter string
 }
 
-//counterfeiter:generate . UsageReader
-
 // UsageReader reads and trims the usage log; the admin API's usage ops.
 type UsageReader interface {
 	// ReadUsage is RGWRados::read_usage
@@ -64,8 +62,6 @@ type BucketIndexStats struct {
 	Categories                map[string]CategoryStats // keyed by to_string(RGWObjCategory): "rgw.main", ...
 	Ver, MasterVer, MaxMarker string
 }
-
-//counterfeiter:generate . BucketAdminStore
 
 // BucketAdminStore is what the admin bucket ops need of the driver and no S3
 // op does.

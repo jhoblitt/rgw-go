@@ -249,8 +249,6 @@ func CompleteETag(parts []CompletePart) (string, error) {
 	return MultipartETag(etags)
 }
 
-//counterfeiter:generate . MultipartStore
-
 // MultipartStore implements the seven multipart operations over radosgw's layout.
 type MultipartStore interface {
 	CreateUpload(ctx context.Context, rec *BucketRecord, key meta.ObjKey, p UploadParams) (*Upload, error)

@@ -6,7 +6,7 @@
 // The S3 and admin protocol layers parse HTTP into a Request, authenticate
 // it, and hand it to an Op through Run, which drives radosgw's lifecycle
 // (rgw_process_authenticated) in its order. Ops reach RADOS only through the
-// store interfaces in Env; counterfeiter fakes of each live in opfakes.
+// store interfaces in Env; opfakes holds counterfeiter fakes of some.
 package op
 
 //go:generate go tool counterfeiter -generate

@@ -32,8 +32,6 @@ type PutMetadataOptions struct {
 	IfVersion *meta.ObjVersion
 }
 
-//counterfeiter:generate . MetadataStore
-
 // MetadataStore is the admin API's metadata sections, which Sections names.
 type MetadataStore interface {
 	// Sections names the sections the store serves, sorted, each once.
