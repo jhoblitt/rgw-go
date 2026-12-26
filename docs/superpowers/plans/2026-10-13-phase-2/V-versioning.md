@@ -4596,7 +4596,7 @@ leaks its parts"), on main, and left open by V44. No task carried it.
 - **Exclusions and registry:** the registry entry's rgw-go line; a new difference.
 - **Depends on:** V44, merged; V43 for `completeLocked`, whose text it changes; WP-57, without which
   `completedUpload` does not know a radosgw's head, and this task would free the parts of a live object, merged; WP-59, which lets a second completion of an upload link
-  or remove what the first wrote, and so changes which parts a lost completion may free. Not beside V50 or V51. **PR:** one. **Brief:** about 20 lines.
+  or remove what the first wrote, and so changes which parts a lost completion may free. Not beside V26, V50 or V51. **PR:** one. **Brief:** about 20 lines.
 
 ### Task V49: an acknowledged null write is in no listing when a delete of the null version clears the key's OLH
 
@@ -4699,7 +4699,7 @@ success. With the write sent once, none of 4,133 did.
 - **s3-tests (PP-19):** none: it needs a lost reply.
 - **Exclusions and registry:** a registry entry for radosgw's form.
 - **Depends on:** V47, whose read of a refused head it extends; not beside V48, which changes the same step of a
-  completion. **PR:** one. **Brief:** about 25 lines.
+  completion, or V51. **PR:** one. **Brief:** about 25 lines.
 
 ### Task V51: a copy whose source names `versionId=null` lands old bytes over a newer write
 
@@ -5723,7 +5723,7 @@ Found on 2026-12-23 by T-12's schedules, on a cluster of each release. Their rev
   read".
 - **Depends on:** nothing open: T-12's tools and schedules are on main, and so is V49, which gives `nullSeen` the OLH that the log was read
   under. V53 changes other parts of the same files: either order, the later rebases. V65's guard reads the same log and
-  has to judge such a removal alike: whichever of the two merges second does it. V46 changes other parts too. **PR:**
+  has to judge such a removal alike: whichever of the two merges second does it. V46 changes other parts too. Not beside V52. **PR:**
   one. **Brief:** about 25 lines.
 
 ### Task V69: two null writes over an OLH head without data leave the first one's tails

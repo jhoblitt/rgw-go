@@ -1546,7 +1546,7 @@ Found by C18's second review on 2026-12-22 (F1), on the emulator, and numbered b
   line of the registry entry.
 - **Who else needs the removal:** V58, where a link is refused for the dead entry of the current version; V62, on a bucket
   never versioned; V59, for the null version's. Give it one function that each can call.
-- **Depends on:** C18, C20, V42 and V45, merged. Not beside V56, V57, V59, V62, V75 or WP-49. **PR:** one. **Brief:** about 35 lines.
+- **Depends on:** C18, C20, V42 and V45, merged. Not beside C28, V56, V57, V59, V62, V75 or WP-49. **PR:** one. **Brief:** about 35 lines.
 
 ### Task C22: a DELETE that leaves its version stored does not answer 204
 
@@ -1641,7 +1641,7 @@ merged (PP-12).
   - every spec of "keeps a write the listing did not show" passes unchanged.
 - **s3-tests (PP-19):** none: the state needs a reshard that refuses a gateway's completion, which
   no client can time.
-- **Depends on:** C16, V43, which lists null versions again, and V44, all merged. Not beside V28. **PR:** one. **Brief:** about 40
+- **Depends on:** C16, V43, which lists null versions again, and V44, all merged. Not beside C28 or V28. **PR:** one. **Brief:** about 40
   lines.
 
 ### Task C24: a lock that times out and lands is released by the lifecycle put and the gc pass
@@ -1808,7 +1808,7 @@ C20 merged (PP-12). It loses the read of an acknowledged write, so it goes befor
 - **C25 does not do it:** its second link ends at a key without an OLH entry (`liftLink`,
   `internal/driver/olh_behind.go`).
 - **Depends on:** C20, C25 and V49, merged; V75, which acts at the same point, a replay that finds its log gone
-  (`replayAndCheck`, `internal/driver/olh.go`). Not beside C26, V72, V73 or V74.
+  (`replayAndCheck`, `internal/driver/olh.go`). Not beside C26, C28, V72, V73 or V74.
   **PR:** one. **Brief:** about 35 lines.
 
 ### Task C28: lifecycle leaves a key alone whose index entries contradict each other
@@ -1948,8 +1948,8 @@ dependencies allow; none of them waits on versioning.
 | sweep | C23 | C16, V43 and V44 |
 | sweep | C29 with C24 | nothing open |
 | sweep, ahead of C26 and other new work | C25 | C20. It loses the read of an acknowledged write |
-| sweep, beside C25 but not at once | C27 | C20 and V49. It loses the read of an acknowledged write too |
-| sweep | C26 | C20 and C25, which changes the same link |
+| sweep, beside C25 but not at once | C27 | C20, V49 and V75. It loses the read of an acknowledged write too |
+| sweep | C26 | C25, which changes the same link, and V75 and C27, which lose more |
 
 - C12 and C13 are this unit's cluster tasks. They run one at a time with every other unit's
   cluster tasks, and C12's recordings land one at a time through the controller. C12 (b) can

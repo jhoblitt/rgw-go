@@ -881,7 +881,7 @@ Found by S14's task review (Important 2), and numbered here before S14 merged (P
   requests" names the keys set.
 - **Depends on:** S14. **PR split:** (a), (b) and (c), each with its specs, its s3-test and pin
   move, and its differences and registry edits: (a) first, (c) last. **Not beside:** another task that
-  changes `internal/authz/env.go` (S19, S24, S26, F45). **Brief:** about 110 lines.
+  changes `internal/authz/env.go` (S18, S19, S24, S26, S42, F45). **Brief:** about 110 lines.
 
 ### Task S18: a Date Deny reads every W3C time form
 
@@ -1493,7 +1493,7 @@ it does not wait on Amazon's exact form.
   keys Amazon S3 sets"; a `docs/ceph-upstream-bugs.md` entry for radosgw's side, mechanism only,
   possibly security-relevant and sent to rgw-bug-reproduction (PP-4), unless the registry sweep
   has added it.
-- **Depends on:** S14, which is on main. **Not beside:** S17, S19, S24 and F45, which change the same file.
+- **Depends on:** S14, which is on main. **Not beside:** S17, S19, S24, S42 and F45, which change the same file.
   **PR:** one. **Brief:** about 35 lines.
 
 ### Task S27: UploadPart and UploadPartCopy take no ACL header
@@ -2021,7 +2021,7 @@ Found by S31's review on 2026-12-23, on main, and numbered here (PP-12). Mechani
 - **Exclusions and registry:** `docs/differences.md`, the entry on an Allow's key in another case,
   whose exception for this variable stays, and a new entry for the Deny; `docs/ceph-upstream-bugs.md`,
   the entry named above.
-- **Depends on:** nothing left: S31 is merged. **Not beside:** S39, which changes `tagrule.go` too. **PR:** one. **Brief:** about 40 lines.
+- **Depends on:** nothing left: S31 is merged. **Not beside:** S39, which changes `tagrule.go` too, and S41. **PR:** one. **Brief:** about 40 lines.
 
 ### Task S34: an anonymous request holds no aws:username
 
@@ -2108,7 +2108,7 @@ than S33 and S34.
   plain HTTP. The runs decide the known-differences lines.
 - **Exclusions and registry:** `docs/differences.md`, the entries on an Allow's condition;
   `docs/ceph-upstream-bugs.md`, an entry for each key the task shows radosgw to grant by.
-- **Depends on:** nothing left: S31 and S34 are merged. **Not beside:** S36, which changes `env.go` too. **PRs:** two, the keys not sent and
+- **Depends on:** nothing left: S31 and S34 are merged. **Not beside:** S36 and S42, which change `env.go` too, and S41. **PRs:** two, the keys not sent and
   `aws:SecureTransport` (PP-13). **Brief:** about 45 lines.
 
 ### Task S36: a request holds the aws:userid of its user
@@ -2156,7 +2156,7 @@ Found by S34's review on 2026-12-23, on main, and numbered here (PP-12). Mechani
   on the condition keys Amazon S3 sets, and what the public access blocks say of `aws:UserId`; a new entry
   for the key, which Squid and Tentacle do not set; `docs/ceph-upstream-bugs.md`, "radosgw gives an
   anonymous request no aws:userid".
-- **Depends on:** nothing left: S34 is merged. **Not beside:** S35, which changes `env.go` too. **PR:** one.
+- **Depends on:** nothing left: S34 is merged. **Not beside:** S35 and S42, which change `env.go` too. **PR:** one.
   **Brief:** about 45 lines.
 
 ### Task S38: a subuser's access level limits what ownership decides
@@ -2555,7 +2555,7 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
    - WP-56, numbered on 2026-12-24 from a spec that T-12 moved to a real cluster, waits for nothing. T-12's moved spec of the upload's owners fails until it lands.
    - WP-58, numbered on 2026-12-24 from BC-32's review, waits for nothing. Until it lands a system user's PutObject, POST object or part into a bucket whose quota is full is refused.
    - WP-60, numbered on 2026-12-25 from the review of T-12's schedules, waits for WP-59, not beside WP-47 or WP-50. Until it lands an upload whose meta object outlived its completion can be ended by neither a retry nor an abort through rgw-go, once a tag write or a first versioned PUT moved the head's tag. rgw-go loses nothing by it, so it goes ahead of nothing but V77.
-   - C25, C26 and C27, numbered on 2026-12-23 from C20's review, wait for C20 and V49, merged. C27 follows V75, which acts at the same point of a replay. C25 and C27 each lose the read of an acknowledged write, so they go before other new work, one after the other, since both change the same code. C26 follows C25, whose link it changes too.
+   - C25, C26 and C27, numbered on 2026-12-23 from C20's review, wait for C20 and V49, merged. C27 follows V75, which acts at the same point of a replay. C25 and C27 each lose the read of an acknowledged write, so they go before other new work, one after the other, since both change the same code. C26 follows C25, whose link it changes too, and V75 and C27, which lose more.
    - V62, numbered on 2026-12-23 from V53's review, waits for C21, whose removal of a dead list entry it calls. V37 waits for V62.
    - V63, numbered on 2026-12-23 from V49, waits for nothing open. Its two states each hide acknowledged writes, and V62 makes the first ordinary, so it goes before V62 or beside it.
    - V60 and V64, numbered on 2026-12-23 from V54's reviews, wait for V54, merged. The orders both give need a cancel that lowers an entry, which V26 ends, so each begins by running its own again: V60 in V26's pull request, V64 after it.

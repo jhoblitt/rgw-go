@@ -3337,7 +3337,8 @@ the task's first step is to run them there.
 - **s3-tests (PP-19):** none: the state needs a second gateway whose notify is lost.
 - **Exclusions and registry:** `docs/differences.md`.
 - **Depends on:** nothing left: F63, F65 and F66 are merged, and T-12's fixture and wrapper are on main. Not beside
-  F69, which changes `PutUser` too, nor F68, F70 and F76, which change the same files. **PR:** one. **Brief:** about 25 lines.
+  F69, which changes `PutUser` too, nor F68, F70 and F76, which change the same files, nor F88, which
+  changes the account ops. **PR:** one. **Brief:** about 25 lines.
 
 ### Task F68: op, a bucket created as its user is suspended is suspended too
 
@@ -3509,7 +3510,7 @@ Found on 2026-12-23 by F66's second review, and run on the emulator on both rele
   entries that name this task.
 - **Depends on:** F72, which lets a create outlive its client. F66, whose check it completes, is
   merged, and T-12's fixture is on main. Before F68, which adds to the same end of a create; not beside
-  F67, F69 and F76, which change the same files. **PR:** one, or two with 4 on its own. **Brief:** about 30 lines.
+  F67, F69, F76 and F86, which change the same files. **PR:** one, or two with 4 on its own. **Brief:** about 30 lines.
 
 ### Task F71: driver, a read under way when its record is invalidated is not cached
 
@@ -4836,7 +4837,7 @@ Found on 2026-12-25 by WP-59's spec of a bucket resharded in a zone that logs da
 | late sweep | F64 | nothing |
 | late sweep, next | F66 | nothing |
 | late sweep | F65 | F57 merged; not beside F64, which changes the same files |
-| late sweep | F67 | nothing left; not beside F68, F69, F70 and F76 |
+| late sweep | F67 | nothing left; not beside F68, F69, F70, F76 and F88 |
 | after F70 | F68 | F65 merged, whose order it rests on, and F70; not beside F59, F67, which adds the same read, and F86 |
 | late sweep | F69 with F74 | nothing left; not beside F67, F70 and F76 |
 | after F72 | F70 | F72 merged; not beside F67, F69 and F76, which change the same files, or F86 |
