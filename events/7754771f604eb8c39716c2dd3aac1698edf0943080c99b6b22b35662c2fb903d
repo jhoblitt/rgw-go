@@ -1,0 +1,1 @@
+{"v":4,"task":"WP-50","kind":"conflicted","actor":"phase2-controller","reason":"both change replayRecorded (docs/superpowers/plans/2026-10-13-phase-2/WP-write-path.md:3142)","parent":"95bd94695bfe43e243a392dd64a2fd7b53049635","conflicts":["WP-60"]}
