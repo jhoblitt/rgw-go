@@ -1,0 +1,1 @@
+{"v":4,"task":"WP-35","kind":"conflicted","actor":"phase2-controller","reason":"both change the completion of an upload in internal/driver/mp_complete.go (their Files lines; the order planned on 2026-12-25 put WP-35 after WP-59)","parent":"717732c7259b93dc32095f2c7705efb396c85c70","conflicts":["WP-59"]}
