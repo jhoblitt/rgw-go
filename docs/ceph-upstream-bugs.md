@@ -687,6 +687,7 @@ its checks against the source at a named tag.
 | [radosgw's cancelled link removes an OLH head the index still names, and every later PUT of the key is 404](#radosgws-cancelled-link-removes-an-olh-head-the-index-still-names-and-every-later-put-of-the-key-is-404) | none | none | ✓ |
 | [radosgw 20 and later keeps its data log outside the namespace of its log pool](#radosgw-20-and-later-keeps-its-data-log-outside-the-namespace-of-its-log-pool) | none | none | ✓ |
 | [radosgw with an old cached bucket record reopens the index a reshard left behind](#radosgw-with-an-old-cached-bucket-record-reopens-the-index-a-reshard-left-behind) | none | none | ✓ |
+| [Ceph's main swaps the meaning of a max_buckets of 0 and of a negative one and converts no stored value](#cephs-main-swaps-the-meaning-of-a-max_buckets-of-0-and-of-a-negative-one-and-converts-no-stored-value) | [#82622](https://tracker.ceph.com/issues/82622) | [ceph/ceph#73449](https://github.com/ceph/ceph/pull/73449) | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -45127,3 +45128,54 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#74686](https://github.com/ceph/ceph/pull/74686), open, a stale
   record from during the reshard whose revert removes the new index.
 - **Found:** while Task F91 was planned, 2026-12-25.
+
+## Ceph's main swaps the meaning of a max_buckets of 0 and of a negative one and converts no stored value
+
+- **Kind:** defect, on main only, read at main e8604705a49. Unreproduced: read,
+  not run.
+- **Evidence:**
+  - At both releases a user's or an account's `max_buckets` of 0 is no limit,
+    and a negative one refuses every bucket creation
+    ([rgw_op.cc:3186-3191](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3186-L3191),
+    [rgw_op.cc:3414-3419](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3414-L3419)).
+  - On main it is the other way round, for users and accounts alike, since
+    af45a5288b6
+    ([rgw_op.cc:3823-3828](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/rgw/rgw_op.cc#L3823-L3828)).
+  - Nothing converts a value that was stored under the old meaning, at main
+    e8604705a49: the commit changes the check alone, and no later one touches
+    the stored records.
+  - Main still states the old meaning in the text of `rgw_user_max_buckets`
+    ([rgw.yaml.in:2797-2799](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/common/options/rgw.yaml.in#L2797-L2799)),
+    in radosgw-admin's manual page
+    ([radosgw-admin.rst:941](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/doc/man/8/radosgw-admin.rst#L941))
+    and in the dashboard's user form, which stores -1 for "disabled" and 0 for
+    "unlimited"
+    ([rgw-user-form.component.ts:815-820](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/pybind/mgr/dashboard/frontend/src/app/ceph/rgw/rgw-user-form/rgw-user-form.component.ts#L815-L820)).
+    Swift's bulk upload on main still refuses a negative value
+    ([rgw_op.cc:8990-8992](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/rgw/rgw_op.cc#L8990-L8992)).
+- **Impact:** after an upgrade to a release with the swap, a user or account
+  that was stored with 0, no limit, can create no bucket. One that was stored
+  with -1, forbidden to create any, creates them without limit, and so does
+  one that an administrator forbids by the manual or in the dashboard. While
+  gateways of both kinds serve one zone, each reads the same record its own
+  way.
+- **Releases:** none yet: main at e8604705a49. v19.2.7 and v20.2.4 have the old
+  meaning, and so do the heads of the squid, tentacle and umbrella branches
+  (2026-12-25). The change is marked for backport to tentacle and umbrella.
+- **rgw-go:** follows v20.2.4 on both releases (`checkOwnerMaxBuckets`,
+  `internal/op/bucketops.go`), and changes only when a Tentacle release does
+  (the owner, 2026-12-26). The other account limits already read a negative
+  value as no limit
+  ([rgw_rest_iam_user.cc:175](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_iam_user.cc#L175)).
+- **Upstream:** the swap is
+  [#82622](https://tracker.ceph.com/issues/82622), pending backport, by
+  [ceph/ceph#73449](https://github.com/ceph/ceph/pull/73449). Its backport
+  issues, [#83469](https://tracker.ceph.com/issues/83469) for tentacle and
+  [#83470](https://tracker.ceph.com/issues/83470) for umbrella, are new and have
+  no pull request. A QA test that set 0 for "unlimited" broke on the swap and
+  was changed ([#83663](https://tracker.ceph.com/issues/83663)). Searches of
+  tracker.ceph.com's full text and of ceph/ceph's pull requests for
+  `max_buckets` and `check_owner_max_buckets`, which find the issues above,
+  found no report of the missing conversion (2026-12-25).
+- **Found:** while the owner's decision on `max_buckets` was prepared,
+  2026-12-25.
