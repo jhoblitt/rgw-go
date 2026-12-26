@@ -1,0 +1,1 @@
+{"v":4,"task":"V28","kind":"conflicted","actor":"phase2-controller","reason":"V28's write side and V63 change writeMeta (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:5453)","parent":"5ef7d94932d6e4c9471e1253d8397ec8cb9b9367","conflicts":["V63"]}
