@@ -74,16 +74,20 @@ func lockReadSpecs(rel denc.Release) {
 		deny, asked = map[policy.Action]bool{}, 0
 		w.env.Authz = lockReadAuthz{Authorizer: w.env.Authz, deny: deny, asked: &asked}
 	})
-	// lockHeadersOf is the lock headers of a read of target by method,
-	// which succeeded, each "" when absent.
-	lockHeadersOf := func(method, target string, hdr ...string) [3]string {
+	// lockHeadersWith is the lock headers of a read of target by method,
+	// which answered status, each "" when absent.
+	lockHeadersWith := func(status int, method, target string) [3]string {
 		GinkgoHelper()
-		rec := w.send(w.alice, method, target, "", hdr...)
-		Expect(rec.Code).To(Equal(200), rec.Body.String())
+		rec := w.send(w.alice, method, target, "")
+		Expect(rec.Code).To(Equal(status), rec.Body.String())
 		for _, name := range []string{hdrLockMode, hdrLockUntil, hdrLockHold} {
 			Expect(rec.Header()[http.CanonicalHeaderKey(name)]).To(BeEmpty(), "the header goes out as radosgw spells it")
 		}
 		return [3]string{exactHeader(rec.Header(), hdrLockMode), exactHeader(rec.Header(), hdrLockUntil), exactHeader(rec.Header(), hdrLockHold)}
+	}
+	lockHeadersOf := func(method, target string) [3]string {
+		GinkgoHelper()
+		return lockHeadersWith(http.StatusOK, method, target)
 	}
 
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
@@ -167,7 +171,7 @@ func lockReadSpecs(rel denc.Release) {
 		setXattrs(w.store, plain, k.Manifest.StripeObj(2, 0).Key, map[string][]byte{meta.AttrObjectRetention: retentionAttr, meta.AttrObjectLegalHold: holdAttr})
 		want := [3]string{"GOVERNANCE", "2031-01-01T00:00:00.000000000Z", ""}
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
-			Expect(lockHeadersOf(method, "/plain/k?partNumber=2")).To(Equal(want), method)
+			Expect(lockHeadersWith(http.StatusPartialContent, method, "/plain/k?partNumber=2")).To(Equal(want), method)
 			Expect(lockHeadersOf(method, "/plain/k")).To(Equal(want), method)
 		}
 	})

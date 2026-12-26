@@ -61,8 +61,14 @@ func (f *objectReadFixture) put(key, data string) *op.ObjectState {
 // without it one after the other from 1.
 func (f *objectReadFixture) complete(ctx context.Context, key meta.ObjKey, parts []string, numbers ...int) *op.ObjectState {
 	GinkgoHelper()
+	return f.completeIn(ctx, f.rec.Info.PlacementRule, key, parts, numbers...)
+}
+
+// completeIn is complete of an upload to the placement rule.
+func (f *objectReadFixture) completeIn(ctx context.Context, rule meta.PlacementRule, key meta.ObjKey, parts []string, numbers ...int) *op.ObjectState {
+	GinkgoHelper()
 	s := f.site()
-	up := s.AddUpload(f.rec, meta.ObjKey{Name: key.Name}, op.UploadParams{Placement: f.rec.Info.PlacementRule, Attrs: f.aliceACL()})
+	up := s.AddUpload(f.rec, meta.ObjKey{Name: key.Name}, op.UploadParams{Placement: rule, Attrs: f.aliceACL()})
 	chosen := make([]op.CompletePart, len(parts))
 	for i, data := range parts {
 		n := i + 1
@@ -91,7 +97,9 @@ func (f *objectReadFixture) copyToOther(ctx context.Context, st *op.ObjectState)
 		Name: "other", Owner: f.alice.Owner, Placement: f.rec.Info.PlacementRule, Attrs: f.aliceACL(),
 	})
 	Expect(err).NotTo(HaveOccurred())
-	_, err = f.store.CopyObject(ctx, st, other, st.Key, op.CopyParams{Attrs: f.aliceACL()})
+	_, err = f.store.CopyObject(ctx, st, other, st.Key, op.CopyParams{
+		Attrs: f.aliceACL(), StorageClass: st.Manifest.TailPlacement.PlacementRule.StorageClass,
+	})
 	Expect(err).NotTo(HaveOccurred())
 	return other
 }

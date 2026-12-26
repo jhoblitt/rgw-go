@@ -23,7 +23,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
-	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -490,16 +489,12 @@ var _ = Describe("GetObject of a stored head", cephtest.CheckCluster, func() {
 			Expect(ops[1].OID).To(Equal(f.headOf(partOf(st, 2)).oid), "a copy's parts live in its source bucket")
 			Expect(ops[1].Pool).To(Equal(ops[0].Pool), "under the request bucket's placement")
 		})
-		It("answers InvalidPart past the count, for part 2 of a single-part object, and for a missing or unreadable part head", func(ctx SpecContext) {
+		It("answers InvalidPart past the count, for part 2 of a single-part object, and for a missing part head", func(ctx SpecContext) {
 			second := partOf(multipart(ctx, false), 2)
 			_, _, err := f.get(ctx, "k", part(5))
 			Expect(err).To(MatchError(op.ErrInvalidPart))
 			_, _, err = f.get(ctx, "small", part(2))
 			Expect(err).To(MatchError(op.ErrInvalidPart))
-			f.site().Site.On(cephtap.Reads, f.at(second)).Refuse(cephtap.EIO)
-			_, _, err = f.get(ctx, "k", part(2))
-			Expect(err).To(MatchError(op.ErrInvalidPart))
-			Expect(errors.Is(err, op.ErrUnknown)).To(BeFalse(), "radosgw answers InvalidPart whatever the read failed with")
 			p := f.headOf(second)
 			f.site().Site.Remove(p.pool, p.ns, p.oid)
 			_, _, err = f.get(ctx, "k", part(2))

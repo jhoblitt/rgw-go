@@ -195,15 +195,12 @@ var _ = Describe("GetObjectAttributes of stored parts and records", cephtest.Che
 		Expect(op.Run(ctx, o, f.req("k"))).To(Succeed())
 		Expect(o.Parts).To(Equal(threeListed()))
 	})
-	It("stops at a part head it cannot read, keeping the parts listed so far", func(ctx SpecContext) {
+	It("fails at a part head it cannot read, where radosgw answers the parts listed so far", func(ctx SpecContext) {
 		st := f.complete(ctx, k, threeParts())
 		f.site().Site.On(cephtap.Reads, f.at(partOf(st, 2))).Refuse(cephtap.EIO)
 		reads := f.objectReads()
 		o := &op.GetObjectAttributes{Requested: op.AttrObjectParts}
-		Expect(op.Run(ctx, o, f.req("k"))).To(Succeed())
-		Expect(o.Parts).To(Equal([]op.ObjectPart{{Number: 1, Size: 8 << 10}}))
-		Expect(o.PartsTruncated).To(BeFalse())
-		Expect(o.NextPartMarker).To(Equal(1))
+		Expect(op.Run(ctx, o, f.req("k"))).To(MatchError(op.ErrUnknown))
 		Expect(f.readOf(reads)).To(Equal(append([]string{"k"}, partHeads(st, 1, 2)...)), "part 3's head is not read")
 	})
 	It("fails where the manifest walk does not move forward, where radosgw's never ends", func(ctx SpecContext) {
@@ -231,7 +228,7 @@ var _ = Describe("GetObjectAttributes of stored parts and records", cephtest.Che
 		Expect(err).To(MatchError(meta.ErrTooManyStripes))
 		Expect(f.readOf(reads)).To(Equal([]string{"k"}), "the object's head alone")
 	})
-	It("returns a canceled request's error rather than ending the list as a failed part head does", func(ctx SpecContext) {
+	It("returns a canceled request's error", func(ctx SpecContext) {
 		st := f.complete(ctx, k, threeParts())
 		cctx, cancel := context.WithCancel(ctx)
 		defer cancel()

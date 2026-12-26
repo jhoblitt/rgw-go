@@ -457,11 +457,12 @@ func (o *GetObjectAttributes) Execute(ctx context.Context, r *Request) error {
 // (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L2834-L2933).
 // From the part after the marker, which must exist, it lists up to
 // max-parts parts in manifest order, each with a stat of its head through
-// get_part_obj_state
-// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7595-L7684),
-// and truncates where a part is left over. The next marker counts the parts
-// listed on from the marker. A part head that cannot be read ends the list
-// without an error, as list_parts' failure only reaches radosgw's log. One
+// get_part_obj_state (readPartHead), and truncates where a part is left over.
+// The next marker counts the parts listed on from the marker. A part head that
+// cannot be read fails the request, where list_parts' failure only reaches
+// radosgw's log and the parts listed so far are answered as all there are
+// (docs/differences.md, "A read by partNumber answers 206 and where its part
+// lies"). One
 // walk of the manifest serves every part, where get_part_obj_state walks it
 // again from the start for each.
 func (o *GetObjectAttributes) listParts(ctx context.Context, r *Request) error {
@@ -496,14 +497,9 @@ func (o *GetObjectAttributes) listParts(ctx context.Context, r *Request) error {
 			return nil
 		}
 		n, _, head := w.Part()
-		st, err := r.Env.Objects.StatObject(ctx, partBucket(r.BucketRec, head.Bucket), head.Key)
+		st, err := readPartHead(ctx, r.BucketRec, o.State.Manifest, head, r.Env.Objects.StatObject)
 		if err != nil {
-			if cerr := ctx.Err(); cerr != nil {
-				return fmt.Errorf("listing the parts of %s: %w", r.Object.Name, cerr)
-			}
-			slog.ErrorContext(ctx, "listing the parts of an object stopped at a part head that could not be read",
-				slog.String("bucket", r.Bucket), slog.String("key", r.Object.Name), slog.Int("part", n), slog.Any("error", err))
-			return nil
+			return fmt.Errorf("listing the parts of %s: reading the head of part %d: %w", r.Object.Name, n, err)
 		}
 		extent, err := w.Skip()
 		if err != nil {
