@@ -25,6 +25,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -88,6 +89,14 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 		}
 		st.WriteTag = string(st.Attrs[meta.AttrIDTag])
 		return st
+	}
+	// errnoOf is the error number of the RADOS failure err wraps, 0 for none.
+	errnoOf := func(err error) syscall.Errno {
+		re, ok := errors.AsType[*radosclient.Error](err)
+		if !ok {
+			return 0
+		}
+		return syscall.Errno(re.Errno)
 	}
 	info := func(instance string, removed bool) []byte {
 		return encode(meta.OLHInfo{Target: meta.Obj{Bucket: rec.Info.Bucket, Key: meta.ObjKey{Name: "k", Instance: instance}}, Removed: removed})
@@ -977,13 +986,16 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 		// finds the entry gone (checkRemoval), so the replay that kept it
 		// reports nothing.
 		DescribeTable("passes over another writer's removal of a version whose lock holds, reporting nothing",
-			func(ctx SpecContext, log map[uint64][]rgwcls.OLHLogEntry, instance string, after []string, cleared bool) {
-				olhHead("2", info("v1", false), withPending(tagQ))
-				fake.RemoveErr = map[string]error{instance: fmt.Errorf("version %q: %w", instance, driver.ErrRemovalLocked)}
-				last, err := s.ApplyOLHLogForTest(ctx, fake, state(), log, "", nil)
+			func(ctx SpecContext, instance string, others []olhStep, log map[uint64][]rgwcls.OLHLogEntry, after []string, cleared bool) {
+				olhHead("2", info(instance, false), withPending(tagQ))
+				idx.past(ctx, append(others, links(instance, "").at(2))...)
+				idx.logs(ctx, log, unlinks(instance, tagQ))
+				idx.lock(instance)
+				last, err := replay(ctx, state(), "", nil)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(last).To(BeEquivalentTo(3), "the replay landed")
-				Expect(fake.Methods()).To(Equal(after))
+				Expect(idx.methods()).To(Equal(after))
+				Expect(idx.stored(instance)).To(BeTrue(), "the version")
 				if cleared {
 					Expect(head()).To(BeNil())
 					return
@@ -991,28 +1003,38 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 				Expect(head().Xattrs).To(HaveKeyWithValue(meta.AttrOLHVer, []byte("3")))
 				Expect(head().Xattrs).NotTo(HaveKey(meta.AttrOLHPendingPrefix + tagQ))
 			},
-			Entry("a named version, then the trim",
-				map[uint64][]rgwcls.OLHLogEntry{3: {link("v2", tagQ), removal("v1", tagQ)}}, "v1",
+			Entry("a named version, then the trim", "v1", []olhStep{links("v2", "").at(1)},
+				map[uint64][]rgwcls.OLHLogEntry{3: {link("v2", tagQ), removal("v1", tagQ)}},
 				[]string{"removeInstance", "recordUnlisted", "trimLog", "pruneUnlisted"}, false),
-			Entry("a named version whose unlink left no version, then the clear",
-				map[uint64][]rgwcls.OLHLogEntry{3: {removal("v1", tagQ), unlink(tagQ)}}, "v1",
+			Entry("a named version whose unlink left no version, then the clear", "v1", nil,
+				map[uint64][]rgwcls.OLHLogEntry{3: {unlink(tagQ), removal("v1", tagQ)}},
 				[]string{"removeInstance", "recordUnlisted", "clear", "pruneUnlisted"}, true),
-			Entry("the null version whose unlink left no version, then the trim in the clear's place, the OLH head holding its data",
-				map[uint64][]rgwcls.OLHLogEntry{3: {unlink(tagQ), removal("", tagQ)}}, "",
+			Entry("the null version whose unlink left no version, then the trim in the clear's place, the OLH head holding its data", "", nil,
+				map[uint64][]rgwcls.OLHLogEntry{3: {unlink(tagQ), removal("", tagQ)}},
 				[]string{"removeInstance", "recordUnlisted", "trimLog", "pruneUnlisted"}, false),
 		)
 
 		// A link of the version landed after the replay read the log, so the
 		// index kept the version: the replay lands as it does for a removal a
-		// later link in the log drops, whosever removal it was.
+		// later link in the log drops, whosever removal it was. The linker's
+		// pending attr is no longer on the head, as once it has expired: with
+		// it there the clear would be refused.
 		DescribeTable("passes over a removal of a version a link listed again, reporting nothing",
-			func(ctx SpecContext, log map[uint64][]rgwcls.OLHLogEntry, instance, opTag string, expect []byte, after []string, cleared bool) {
-				olhHead("2", info("v1", false), withPending(tagQ))
-				fake.RemoveErr = map[string]error{instance: fmt.Errorf("version %q: %w", instance, driver.ErrRemovalRelisted)}
-				last, err := s.ApplyOLHLogForTest(ctx, fake, state(), log, opTag, expect)
+			func(ctx SpecContext, instance string, others []olhStep, log map[uint64][]rgwcls.OLHLogEntry, opTag string, expect []byte, after []string, cleared bool) {
+				olhHead("2", info(instance, false), withPending(tagQ))
+				idx.past(ctx, append(others, links(instance, "").at(2))...)
+				if expect != nil {
+					idx.change(instance, meta.AttrIDTag, expect)
+				}
+				idx.logs(ctx, log, unlinks(instance, tagQ))
+				st := state()
+				read := idx.read(ctx, s, st)
+				idx.meanwhile(func() { idx.run(ctx, links(instance, tagP)) })
+				last, err := s.ApplyOLHLogForTest(ctx, idx.index(s), st, read, opTag, expect)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(last).To(BeEquivalentTo(3), "the replay landed")
-				Expect(fake.Methods()).To(Equal(after))
+				Expect(idx.methods()).To(Equal(after))
+				Expect(idx.stored(instance)).To(BeTrue(), "the version")
 				if cleared {
 					Expect(head()).To(BeNil())
 					return
@@ -1020,17 +1042,17 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 				Expect(head().Xattrs).To(HaveKeyWithValue(meta.AttrOLHVer, []byte("3")))
 				Expect(head().Xattrs).NotTo(HaveKey(meta.AttrOLHPendingPrefix + tagQ))
 			},
-			Entry("another writer's named version, then the trim",
-				map[uint64][]rgwcls.OLHLogEntry{3: {link("v2", tagQ), removal("v1", tagQ)}}, "v1", "", nil,
+			Entry("another writer's named version, then the trim", "v1", []olhStep{links("v2", "").at(1)},
+				map[uint64][]rgwcls.OLHLogEntry{3: {link("v2", tagQ), removal("v1", tagQ)}}, "", nil,
 				[]string{"removeInstance", "trimLog"}, false),
-			Entry("the writer's own guarded removal, then the trim",
-				map[uint64][]rgwcls.OLHLogEntry{3: {link("v2", tagQ), removal("v1", tagQ)}}, "v1", tagQ, []byte("tx-own\x00"),
+			Entry("the writer's own guarded removal, then the trim", "v1", []olhStep{links("v2", "").at(1)},
+				map[uint64][]rgwcls.OLHLogEntry{3: {link("v2", tagQ), removal("v1", tagQ)}}, tagQ, []byte("tx-own\x00"),
 				[]string{"removeInstance", "trimLog"}, false),
-			Entry("a named version whose unlink left no version, then the clear",
-				map[uint64][]rgwcls.OLHLogEntry{3: {removal("v1", tagQ), unlink(tagQ)}}, "v1", "", nil,
+			Entry("a named version whose unlink left no version, then the clear", "v1", nil,
+				map[uint64][]rgwcls.OLHLogEntry{3: {unlink(tagQ), removal("v1", tagQ)}}, "", nil,
 				[]string{"removeInstance", "clear"}, true),
-			Entry("the null version whose unlink left no version, then the trim in the clear's place, the OLH head holding its data",
-				map[uint64][]rgwcls.OLHLogEntry{3: {unlink(tagQ), removal("", tagQ)}}, "", "", nil,
+			Entry("the null version whose unlink left no version, then the trim in the clear's place, the OLH head holding its data", "", nil,
+				map[uint64][]rgwcls.OLHLogEntry{3: {unlink(tagQ), removal("", tagQ)}}, "", nil,
 				[]string{"removeInstance", "trimLog"}, false),
 		)
 
@@ -1038,65 +1060,81 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 		// from the OLH log, which then names it nowhere: the replay records it
 		// first, before its head op, under the OLH tag it read the log under.
 		Describe("a version it refuses or keeps", func() {
-			refused := func() error { return fmt.Errorf("removing version %q: %w", "v1", driver.ErrRemovalRefused) }
-			locked := func() error { return fmt.Errorf("version %q: %w", "v0", driver.ErrRemovalLocked) }
-			relisted := func() error { return fmt.Errorf("version %q: %w", "v1", driver.ErrRemovalRelisted) }
-			log := func() map[uint64][]rgwcls.OLHLogEntry {
-				return map[uint64][]rgwcls.OLHLogEntry{3: {link("v2", tagP), removal("v1", tagP)}, 4: {removal("v0", tagQ)}}
-			}
-
 			DescribeTable("is recorded before the head op, with why",
-				func(ctx SpecContext, opTag string, expect []byte, removeErr map[string]error, want, removals []string) {
+				func(ctx SpecContext, opTag string, expect []byte, stage func(ctx context.Context), refusal bool, want, removals []string) {
 					olhHead("2", info("v1", false), withPending(tagP, tagQ))
-					fake.RemoveErr = removeErr
-					last, err := s.ApplyOLHLogForTest(ctx, fake, state(), log(), opTag, expect)
-					refusal := errors.Is(removeErr["v1"], driver.ErrRemovalRefused)
+					idx.past(ctx, v1(), links("v2", "").at(1), links("v9", "").at(1))
+					idx.change("v1", meta.AttrIDTag, []byte("tx-v1\x00"))
+					idx.logs(ctx, map[uint64][]rgwcls.OLHLogEntry{3: {link("v2", tagP), removal("v1", tagP)}, 4: {removal("v9", tagQ)}},
+						unlinks("v1", tagP), unlinks("v9", tagQ))
+					st := state()
+					read := idx.read(ctx, s, st)
+					idx.meanwhile(func() { stage(ctx) })
+					// The caller's end, once the replay has landed.
+					caller, end := context.WithCancel(ctx)
+					defer end()
+					c.On(cephtap.Writes, cephtap.Calls("bucket_trim_olh_log")).After(func(context.Context, cephtap.Op) { end() }).Send()
+					last, err := s.ApplyOLHLogForTest(caller, idx.index(s), st, read, opTag, expect)
 					Expect(err != nil).To(Equal(refusal), "only the writer's own refusal comes back")
 					Expect(errors.Is(err, driver.ErrRemovalRefused)).To(Equal(refusal))
 					Expect(last).To(BeEquivalentTo(4), "the replay landed")
-					var got []string
-					for _, k := range fake.Unlisted {
-						Expect(k.Name).To(Equal("k"))
-						got = append(got, k.Instance)
+					var got, why []string
+					for _, instance := range []string{"v1", "v9"} {
+						key := meta.ObjKey{Name: "k", Instance: instance}
+						states, ok := s.UnlistedRemovalsForTest(ctx, rec, key)
+						if !ok {
+							continue
+						}
+						got = append(got, instance)
+						for _, tag := range slices.Sorted(maps.Keys(states)) {
+							why = append(why, tag+"="+states[tag])
+						}
+						tag, _ := s.UnlistedOLHTagForTest(ctx, rec, key)
+						Expect(tag).To(Equal([]byte(olhTag)), "under the OLH tag the log was read under")
 					}
-					Expect(got).To(Equal(want))
-					Expect(fake.UnlistedRemovals).To(Equal(removals), "refused, its writer's own removal; pending, another writer's; each under its writer's op tag")
-					for _, call := range fake.Calls {
+					Expect(got).To(Equal(want), "the records, which the prune leaves")
+					Expect(why).To(Equal(removals), "refused, its writer's own removal; pending, another writer's; each under its writer's op tag")
+					asked := idx.asked()
+					for _, call := range asked {
 						if call.Method == "recordUnlisted" {
 							Expect(call.Writes).To(BeZero(), "before the head op")
-							Expect(call.Head.Attrs[meta.AttrOLHIDTag]).To(Equal([]byte(olhTag)), "under the OLH tag the log was read under")
 						}
 					}
+					ms := idx.methods()
 					if want == nil {
-						Expect(fake.Pruned).To(BeEmpty(), "nothing recorded, nothing pruned")
+						Expect(ms).NotTo(ContainElement("pruneUnlisted"), "nothing recorded, nothing pruned")
 						return
 					}
-					Expect(fake.Pruned).To(Equal([][]meta.ObjKey{fake.Unlisted}), "the prune takes the versions recorded")
-					Expect(fake.PrunedDetached).To(Equal([]bool{true}), "on a context no cancellation reaches")
-					ms := fake.Methods()
 					Expect(ms[len(ms)-2:]).To(Equal([]string{"trimLog", "pruneUnlisted"}), "after the head op and the trim")
+					Expect(asked[len(asked)-1].Page).To(BeEquivalentTo(2*len(want)), "the prune takes the versions recorded, two records for each")
+					o := c.Object(rookIndexPool, "", driver.UnlistedOIDForTest(&rec.Info))
+					Expect(o.Xattrs).To(HaveKeyWithValue("rgw-go.prune-cursor", []byte(driver.UnlistedKeyForTest(meta.ObjKey{Name: "k", Instance: want[len(want)-1]}))),
+						"to its end, on a context no cancellation reaches")
 				},
 				Entry("the writer's own removal its expected tag refused", tagP, []byte("tx-own\x00"),
-					map[string]error{"v1": refused()}, []string{"v1"}, []string{tagP + "=" + driver.RemovalRefused}),
-				Entry("another writer's removal kept for its lock", tagP, []byte("tx-own\x00"),
-					map[string]error{"v0": locked()}, []string{"v0"}, []string{tagQ + "=" + driver.RemovalPending}),
+					func(context.Context) {}, true, []string{"v1"}, []string{tagP + "=" + driver.RemovalRefused}),
+				Entry("another writer's removal kept for its lock", tagP, []byte("tx-v1\x00"),
+					func(context.Context) { idx.lock("v9") }, false, []string{"v9"}, []string{tagQ + "=" + driver.RemovalPending}),
 				Entry("one of each, in one record", tagP, []byte("tx-own\x00"),
-					map[string]error{"v1": refused(), "v0": locked()}, []string{"v1", "v0"}, []string{tagP + "=" + driver.RemovalRefused, tagQ + "=" + driver.RemovalPending}),
+					func(context.Context) { idx.lock("v9") }, true, []string{"v1", "v9"}, []string{tagP + "=" + driver.RemovalRefused, tagQ + "=" + driver.RemovalPending}),
 				Entry("none for a removal a link listed again", "", nil,
-					map[string]error{"v1": relisted()}, []string(nil), []string(nil)),
-				Entry("none for removals that land", "", nil, nil, []string(nil), []string(nil)),
+					func(ctx context.Context) { idx.run(ctx, links("v1", "s")) }, false, []string(nil), []string(nil)),
+				Entry("none for removals that land", "", nil, func(context.Context) {}, false, []string(nil), []string(nil)),
 			)
 
 			It("stops the replay before its head op when the record fails, leaving the log", func(ctx SpecContext) {
 				olhHead("2", info("v1", false), withPending(tagQ))
-				boom := errors.New("boom")
-				fake.RecordErr = boom
-				fake.RemoveErr = map[string]error{"v0": locked()}
-				last, err := s.ApplyOLHLogForTest(ctx, fake, state(), map[uint64][]rgwcls.OLHLogEntry{3: {removal("v0", tagQ)}}, "", nil)
-				Expect(err).To(MatchError(boom))
+				idx.past(ctx, v1(), links("v9", "").at(1))
+				log := map[uint64][]rgwcls.OLHLogEntry{3: {removal("v9", tagQ)}}
+				idx.logs(ctx, log, unlinks("v9", tagQ))
+				idx.lock("v9")
+				c.On(cephtap.Writes, cephtap.Object(driver.UnlistedOIDForTest(&rec.Info))).Refuse(cephtap.EIO)
+				last, err := replay(ctx, state(), "", nil)
+				Expect(errnoOf(err)).To(Equal(syscall.EIO), "%v", err)
 				Expect(last).To(BeZero())
 				Expect(nWrites()).To(BeZero(), "no head op")
-				Expect(fake.Methods()).To(Equal([]string{"removeInstance", "recordUnlisted"}), "no trim")
+				Expect(idx.methods()).To(Equal([]string{"removeInstance", "recordUnlisted"}), "no trim")
+				Expect(idx.log()).To(Equal(log))
 				Expect(head().Xattrs).To(HaveKey(meta.AttrOLHPendingPrefix+tagQ), "the entry's pending attr stays for the next replay")
 			})
 		})
