@@ -58,8 +58,10 @@ type chunkedParams struct {
 	// decoded is x-amz-decoded-content-length, the payload's length, as
 	// RGWPutObj_ObjStore::get_data takes it
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest.cc#L1068-L1101 at v19.2.6,
-	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1073-L1106 at v20.2.4).
-	decoded uint64
+	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1073-L1106 at v20.2.4),
+	// or nil when the request does not send it: the payload is then as long
+	// as its chunks, and only its final chunk says that it is whole.
+	decoded *uint64
 }
 
 // chunkedReader is AWSv4ComplMulti as an io.Reader, read as PutObject reads
@@ -81,7 +83,13 @@ type chunkedParams struct {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L1607-L1608 at v20.2.4).
 // That Read then reads what follows, as complete describes, and reports the
 // verdict in place of io.EOF; only a Read that returns io.EOF makes the
-// trailers it kept answer through Trailer. Every error is sticky. Memory is
+// trailers it kept answer through Trailer.
+//
+// Without a decoded length the chunks are delivered up to the final one, each
+// verified as one short of the length is, and io.EOF answers only a payload
+// whose final chunk and trailers are there, as nextChunk describes.
+//
+// Every error is sticky. Memory is
 // O(1): a fixed bufio buffer, chunk headers sliced from it, one SHA-256 state
 // and, once the final chunk line is read, a maxTrailerSection+1-byte array
 // for the trailer section, from a copy of which the kept trailer values are
@@ -94,7 +102,7 @@ type chunkedReader struct {
 	// declared is the signature the chunk in progress declares.
 	declared string
 	// remaining counts the chunk in progress's bytes not yet delivered, and
-	// left those of the decoded length.
+	// left those of the decoded length, when there is one.
 	remaining, left uint64
 	// pending marks a signed chunk whose data is hashed but not yet verified.
 	pending bool
@@ -108,11 +116,19 @@ type chunkedReader struct {
 }
 
 func newChunkedReader(src io.Reader, p chunkedParams) *chunkedReader {
-	return &chunkedReader{
+	r := &chunkedReader{
 		br: bufio.NewReaderSize(src, chunkedBufferSize), p: p, prevSig: p.seedSignature,
-		left: p.decoded, first: true, h: sha256.New(),
+		first: true, h: sha256.New(),
 	}
+	if p.decoded != nil {
+		r.left = *p.decoded
+	}
+	return r
 }
+
+// atLength reports that a payload whose decoded length is known has delivered
+// it. One of unknown length never has.
+func (r *chunkedReader) atLength() bool { return r.p.decoded != nil && r.left == 0 }
 
 // chunkStringToSign is calc_chunk_signature's string to sign
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth_s3.cc#L1210-L1228 at v19.2.6,
@@ -140,20 +156,29 @@ func (r *chunkedReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if r.remaining == 0 && r.left > 0 {
-		if err := r.nextChunk(); err != nil {
-			return r.fail(err)
-		}
+	var (
+		values map[string]string
+		err    error
+	)
+	ended := r.atLength()
+	switch {
+	case ended:
+		values, err = r.complete()
+	case r.remaining == 0:
+		values, ended, err = r.nextChunk()
 	}
-	if r.left == 0 {
-		values, err := r.complete()
-		if err != nil {
-			return r.fail(err)
-		}
+	if err != nil {
+		return r.fail(err)
+	}
+	if ended {
 		r.values, r.done = values, true
 		return 0, io.EOF
 	}
-	if want := min(r.remaining, r.left); uint64(len(p)) > want {
+	want := r.remaining
+	if r.p.decoded != nil {
+		want = min(want, r.left)
+	}
+	if uint64(len(p)) > want {
 		p = p[:want]
 	}
 	n, err := r.br.Read(p)
@@ -162,7 +187,9 @@ func (r *chunkedReader) Read(p []byte) (int, error) {
 	}
 	delivered := uint64(n) //nolint:gosec // bufio.Reader panics rather than return a negative count
 	r.remaining -= delivered
-	r.left -= delivered
+	if r.p.decoded != nil {
+		r.left -= delivered
+	}
 	// A net/http request body returns its last bytes together with io.EOF,
 	// and answers io.EOF again on the next Read, which then judges the end.
 	if err != nil && (n == 0 || !errors.Is(err, io.EOF)) {
@@ -172,34 +199,40 @@ func (r *chunkedReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// nextChunk ends the chunk just delivered, short of the decoded length: it
-// verifies the chunk and parses the next header. A zero-size chunk is the
-// final one, and a payload that ends with it before the decoded length is
-// refused as radosgw refuses it when the op reads on: SignatureDoesNotMatch
-// when the chunk's signature is wrong, else InvalidArgument (recv_chunk and
-// create_next,
+// nextChunk ends the chunk just delivered, short of the decoded length or
+// with none known: it verifies the chunk and parses the next header. A
+// zero-size chunk is the final one, whose signature is compared, since here
+// it alone says that no chunk after the last one read was cut off. It ends a
+// payload of unknown length once finish has read its trailers. One that ends
+// with it before the decoded length is refused as radosgw refuses it when
+// the op reads on: SignatureDoesNotMatch when the chunk's signature is wrong,
+// else InvalidArgument (recv_chunk and create_next,
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth_s3.cc#L1284-L1336
 // and
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth_s3.cc#L1111-L1208 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L1261-L1313
 // and
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L1088-L1185 at v20.2.4).
-func (r *chunkedReader) nextChunk() error {
+func (r *chunkedReader) nextChunk() (values map[string]string, ended bool, err error) {
 	if !r.verifyPending() {
-		return fmt.Errorf("%w: aws-chunked chunk signature mismatch", op.ErrSignatureDoesNotMatch)
+		return nil, false, fmt.Errorf("%w: aws-chunked chunk signature mismatch", op.ErrSignatureDoesNotMatch)
 	}
-	size, declared, _, err := r.nextHeader()
+	size, declared, consumed, err := r.nextHeader()
 	if err != nil {
-		return unexpected(err)
+		return nil, false, unexpected(err)
 	}
-	if size == 0 {
-		if !r.p.class.unsignedChunked && !sigEqual(declared, r.chunkSignature(emptyPayloadHash)) {
-			return fmt.Errorf("%w: aws-chunked final chunk signature mismatch", op.ErrSignatureDoesNotMatch)
-		}
-		return fmt.Errorf("%w: aws-chunked payload ends before %s", op.ErrInvalidArgument, decodedContentLengthHeader)
+	if size > 0 {
+		r.remaining, r.declared, r.pending = size, declared, !r.p.class.unsignedChunked
+		return nil, false, nil
 	}
-	r.remaining, r.declared, r.pending = size, declared, !r.p.class.unsignedChunked
-	return nil
+	if !r.p.class.unsignedChunked && !sigEqual(declared, r.chunkSignature(emptyPayloadHash)) {
+		return nil, false, fmt.Errorf("%w: aws-chunked final chunk signature mismatch", op.ErrSignatureDoesNotMatch)
+	}
+	if r.p.decoded != nil {
+		return nil, false, fmt.Errorf("%w: aws-chunked payload ends before %s", op.ErrInvalidArgument, decodedContentLengthHeader)
+	}
+	values, err = r.finish(consumed)
+	return values, err == nil, err
 }
 
 // complete is AWSv4ComplMulti::complete as PutObject reaches it, once the
@@ -453,6 +486,13 @@ func trailerStringToSign(date, scope, finalChunkSig, canonicalTrailers string) s
 // signature that is missing or differs from the one computed over the
 // trailers is SignatureDoesNotMatch, and no trailer is returned. The checksum
 // values are kept, not validated.
+//
+// A payload of unknown length without a line for every name x-amz-trailer
+// lists is InvalidArgument: it was cut after its final chunk line, where the
+// checksum that would tell its data from another's is gone. One of a known
+// length is whole without its trailers, so it ends here without an error; the
+// write then refuses it as BadDigest when the missing name is a checksum's
+// (op's checksumValue.expected), and stores it when it is any other.
 func (r *chunkedReader) trailers(section []byte, finalChunkSig string) (map[string]string, error) {
 	if !r.p.class.trailingChecksum && !r.p.class.trailerSignature {
 		return nil, nil
@@ -492,6 +532,13 @@ func (r *chunkedReader) trailers(section []byte, finalChunkSig string) (map[stri
 		want := signatureV4(r.p.signingKey, trailerStringToSign(r.p.date, r.p.scope, finalChunkSig, canonical.String()))
 		if !sigEqual(declared, want) {
 			return nil, fmt.Errorf("%w: aws-chunked trailer signature mismatch", op.ErrSignatureDoesNotMatch)
+		}
+	}
+	if r.p.decoded == nil {
+		for _, name := range r.p.trailerNames {
+			if _, ok := listed[name]; !ok {
+				return nil, fmt.Errorf("%w: aws-chunked payload ends before a trailer %s lists", op.ErrInvalidArgument, trailerListHeader)
+			}
 		}
 	}
 	return foldTrailers(r.p.trailerNames, listed), nil

@@ -97,7 +97,7 @@ func dataIndex(stream []byte, chunk string) int {
 func chunkedFor(src io.Reader, class payloadClass, decoded uint64, trailer string) *chunkedReader {
 	p := chunkedParams{
 		date: streamDate, scope: streamScope, seedSignature: streamSeed,
-		signingKey: signingKeyV4(testSecret, streamScope), class: class, decoded: decoded,
+		signingKey: signingKeyV4(testSecret, streamScope), class: class, decoded: &decoded,
 	}
 	if trailer != "" {
 		// The names the authenticator would read. TrailerNames refuses only

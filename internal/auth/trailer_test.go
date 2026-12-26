@@ -629,7 +629,7 @@ var _ = Describe("chunkedReader, trailer vectors", func() {
 			r := newChunkedReader(strings.NewReader(stream), chunkedParams{
 				date: streamDate, scope: streamScope, signingKey: signingKeyV4(amazonSecret, streamScope),
 				seedSignature: "106e2a8a18243abcf37539882f36619c00e2dfc72633413f02d3b74544bfeb8e",
-				class:         trailerSignedClass, trailerNames: []string{crc32c}, decoded: uint64(len(payload)),
+				class:         trailerSignedClass, trailerNames: []string{crc32c}, decoded: new(uint64(len(payload))),
 			})
 			got, err := io.ReadAll(r)
 			Expect(err).NotTo(HaveOccurred())
