@@ -6865,7 +6865,8 @@ Every new entry adds its row to this table, in document order.
 ## radosgw answers GetObjectTagging with 200 and no body when the tags do not decode
 
 - **Kind:** defect, unfixed through main at 8aa24c51928 (2026-10-30).
-  Unreproduced: derived from the source.
+  Reproduced for an object on running radosgw v19.2.7 and v20.2.4,
+  2026-12-26; a bucket's tags are derived from the source.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is v19.2.6's,
   then v20.2.4's, and a single one holds at both.
   - `RGWGetObjTags::execute` reads the object's attrs and hands its
@@ -6891,14 +6892,21 @@ Every new entry adds its row to this table, in document order.
     (`BufferingFilter`, `rgw_client_io_filters.h:208-252`).
   - So by code reading the client gets 200, a Content-Type of
     `application/xml`, a Content-Length of 0 and no body.
+  - Running radosgw v19.2.7 and v20.2.4 answered so, 2026-12-26: a raw GET of
+    `?tagging` on an object whose attr was the one byte `\x00` got `200 OK`,
+    `application/xml`, Content-Length 0 and no byte of body. The object was
+    radosgw's own CopyObject under `x-amz-metadata-directive: REPLACE` with an
+    empty `x-amz-tagging` ("[radosgw's CopyObject stores an x-amz-tagging
+    header it does not
+    validate](#radosgws-copyobject-stores-an-x-amz-tagging-header-it-does-not-validate)").
   - `RGWGetBucketTags_ObjStore_S3::send_response_data` renders a bucket's
     tag set the same way and fails the same way (`rgw_rest_s3.cc:839-866`,
     `:921-948`).
 - **Impact:** a client reading the tags of an object, or of a bucket, whose
-  tag attr does not decode gets an empty 200, which an S3 SDK cannot parse
-  as a Tagging document, instead of an error. radosgw's own writes store a
-  tag set that decodes, so only a corrupted attr, or one set by a writer
-  with access to the data pool, meets it.
+  tag attr does not decode gets an empty 200 instead of an error. The AWS SDK
+  for Go v2 took the object's, run above, for a success with no tags. For an
+  object, radosgw's own CopyObject can store such an attr; for a bucket, only
+  a corrupted attr, or one set by a writer with access to the pool, meets it.
 - **Releases:** v19.2.6, v20.2.4 and main (8aa24c51928, 2026-10-30,
   [rgw_rest_s3.cc:863](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_rest_s3.cc#L863)
   and [rgw_rest_s3.cc:955](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_rest_s3.cc#L955),
@@ -6922,7 +6930,8 @@ Every new entry adds its row to this table, in document order.
   at v19.2.6 and v20.2.4. A report must distinguish this defect from
   #74917 and ceph/ceph#67336. It is unfiled while filing is paused.
 - **Found:** phase 1 unit R, Task 6, 2026-10-02, implementing
-  GetObjectTagging; derived from the source, not reproduced.
+  GetObjectTagging; derived from the source, and reproduced for an object
+  2026-12-26.
 
 ## radosgw counts and pages a multipart object's parts as if their numbers had no gaps
 
@@ -39933,7 +39942,8 @@ Every new entry adds its row to this table, in document order.
   under the REPLACE metadata directive can create an object whose tag attr
   no tag reader decodes, so a policy, lifecycle rule or replication rule
   conditioned on the object's tags evaluates it without them.
-  Unreproduced: derived from the source.
+  Reproduced on running radosgw v19.2.7 and v20.2.4, 2026-12-26, for an
+  empty header; the other headers below are derived from the source.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - PutObject's get_params parses `x-amz-tagging` and refuses a header
     that does not parse
@@ -39971,6 +39981,17 @@ Every new entry adds its row to this table, in document order.
     it fails to
     read](#radosgw-evaluates-a-tag-conditioned-policy-without-the-tags-it-fails-to-read)"
     records.
+  - Reproduced on running radosgw v19.2.7 and v20.2.4, 2026-12-26, by a
+    CopyObject with `x-amz-metadata-directive: REPLACE`. An empty
+    `x-amz-tagging` was served, and the copy's `user.rgw.x-amz-tagging` was
+    the one byte `\x00`, which is no tag set; `k=v&z=1` was stored as that
+    text and a NUL (`internal/driver/lc_probe_integration_test.go:130-142`).
+    In a run by hand, which the spec does not repeat, the same radosgw's
+    GetObjectTagging then answered both with 200: the first with an empty
+    body, Content-Length 0 ("[radosgw answers GetObjectTagging with 200 and
+    no body when the tags do not
+    decode](#radosgw-answers-getobjecttagging-with-200-and-no-body-when-the-tags-do-not-decode)"),
+    the second with a Tagging document of both tags.
 - **Releases:** v19.2.7 and v20.2.4; older releases not checked.
 - **rgw-go:** does not reproduce it: a CopyObject under the REPLACE
   tagging directive, the one under which it stores its tag header, refuses,
@@ -39988,7 +40009,7 @@ Every new entry adds its row to this table, in document order.
   nor v20.2.4 has it. Sent for reproduction and disclosure.
 - **Found:** phase 2 task S13's review and adversarial review, 2026-11-20,
   checking what a copy stores of its tag header; derived from the source,
-  not reproduced on a cluster.
+  and reproduced on a cluster 2026-12-26.
 
 ## radosgw's typed condition operators read one value of a repeated tag key
 
