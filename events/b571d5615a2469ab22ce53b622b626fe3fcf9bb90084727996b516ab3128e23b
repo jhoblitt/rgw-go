@@ -1,0 +1,1 @@
+{"v":4,"task":"F67","kind":"conflicted","actor":"phase2-controller","reason":"both add the same read of a user, in the same files (docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md:3340)","parent":"b937a8bf41bcc50bc173285d0322fd17d5c743dd","conflicts":["F68"]}
