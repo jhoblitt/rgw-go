@@ -232,9 +232,12 @@ func baseEnvFor(cfg Config, r *op.Request, a policy.Action, v objectVersion) pol
 		env.SetForDeny(p.key, p.value)
 	}
 	for _, o := range others {
-		if o.absent {
+		switch {
+		case o.unknown:
+			env.SetForDenyUnknown(o.key)
+		case o.absent:
 			env.SetForDenyOrAbsent(o.key)
-		} else {
+		default:
 			env.SetForDenyOr(o.key, o.value)
 		}
 	}
@@ -297,25 +300,27 @@ func stateVersion(st *op.ObjectState) objectVersion {
 // Keys whose value no Amazon text cited there gives, and those whose value
 // rgw-go does not hold when it authorizes, are left as radosgw leaves them:
 // absent. others are the second readings of the keys whose value Amazon's
-// texts leave open, which a Deny also reads.
+// texts leave open, which a Deny also reads, and the keys whose value the
+// request leaves untold, which meet every condition of a Deny.
 func amazonKeys(cfg Config, r *op.Request, a policy.Action, v objectVersion, now time.Time) (ps []envPair, others []otherReading) {
-	ps = []envPair{
+	// The capacity is room for every key below, so appending allocates once.
+	ps = append(make([]envPair, 0, 10),
 		// "Use this key to compare the date and time of the request" with
 		// "date operators"
 		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L128-L134),
 		// which take "one of the W3C implementations of the ISO 8601 date
 		// formats"
 		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L131).
-		{"aws:CurrentTime", now.Format(time.RFC3339)},
+		envPair{"aws:CurrentTime", now.Format(time.RFC3339)},
 		// "the date and time of the request in epoch or Unix time", "the
 		// number of seconds since January 1, 1970"
 		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L232-L238).
-		{"aws:EpochTime", strconv.FormatInt(now.Unix(), 10)},
+		envPair{"aws:EpochTime", strconv.FormatInt(now.Unix(), 10)},
 		// "The request context returns true or false", and "This key is
 		// always included in the request context"
 		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L984-L990).
-		{"aws:SecureTransport", strconv.FormatBool(secureTransport(cfg, r))},
-	}
+		envPair{"aws:SecureTransport", strconv.FormatBool(secureTransport(cfg, r))},
+	)
 	if !strings.HasPrefix(a.String(), "s3:") {
 		return ps, nil
 	}
@@ -324,6 +329,12 @@ func amazonKeys(cfg Config, r *op.Request, a policy.Action, v objectVersion, now
 	}
 	if v, ok := authType(r.AuthRoute); ok {
 		ps = append(ps, envPair{"s3:authType", v})
+	}
+	switch v, state := signatureAge(r, now); state {
+	case keyKnown:
+		ps = append(ps, envPair{"s3:signatureAge", v})
+	case keyUnknown:
+		others = append(others, otherReading{key: "s3:signatureAge", unknown: true})
 	}
 	if v, ok := payloadHash(r); ok && !unsignedContentUnlisted[a] {
 		ps = append(ps, envPair{"s3:x-amz-content-sha256", v})
@@ -339,11 +350,27 @@ func amazonKeys(cfg Config, r *op.Request, a policy.Action, v objectVersion, now
 }
 
 // otherReading is a second reading of a key amazonKeys sets, where Amazon's
-// texts leave its value open: value alone, or no value when absent is set.
+// texts leave its value open: value alone, or no value when absent is set. With
+// unknown set the key is one amazonKeys cannot tell the value of, which a Deny
+// takes to meet every condition on it.
 type otherReading struct {
 	key, value string
 	absent     bool
+	unknown    bool
 }
+
+// keyState is what is known of a key for a request.
+type keyState uint8
+
+const (
+	// keyAbsent is a key the request does not have.
+	keyAbsent keyState = iota
+	// keyKnown is a key whose value is known.
+	keyKnown
+	// keyUnknown is a key the request has with a value that cannot be told. It
+	// is never read as absent, which would let the request past a Deny.
+	keyUnknown
+)
 
 // signatureVersion is s3:signatureversion for r: "AWS" for Signature
 // Version 2 and "AWS4-HMAC-SHA256" for Signature Version 4, in the header,
@@ -384,6 +411,32 @@ func authType(rt op.AuthRoute) (string, bool) {
 		return "POST", true
 	}
 	return "", false
+}
+
+// signatureAge is s3:signatureAge for r at now, "the length of time, in
+// milliseconds, that a signature is valid", which the same page gives for
+// "Presigned URLs" and "Presigned POST" and, "In Signature Version 2," as
+// "always set to 0"
+// (http://web.archive.org/web/20260520053457/https://docs.aws.amazon.com/AmazonS3/latest/API/bucket-policy-s3-sigv4-conditions.html).
+// A signature made ahead of now, which authentication lets a presigned URL and
+// a form carry, counts by its distance from now, so that a bound on the age
+// also bounds how far ahead a URL can be dated. A header-signed request has
+// none, and nor has an anonymous one. A presigned URL's holder cannot shed the
+// age by sending its signature in the header, which authentication refuses. A
+// SigV4 presigned URL or form with no signing
+// time, as a form whose x-amz-date does not parse or whose policy leaves it to
+// the uploader, and a request on no known route have an age that cannot be told
+// (docs/differences.md, "A Deny reads the condition keys Amazon S3 sets").
+func signatureAge(r *op.Request, now time.Time) (string, keyState) {
+	switch {
+	case r.AuthRoute == op.RouteSigV2Query, r.AuthRoute == op.RouteBrowserUpload && !r.FormSigV4:
+		return "0", keyKnown
+	case r.SignedAt != nil:
+		return strconv.FormatInt(now.Sub(*r.SignedAt).Abs().Milliseconds(), 10), keyKnown
+	case r.AuthRoute == op.RouteAnonymous, r.AuthRoute == op.RouteSigV2Header, r.AuthRoute == op.RouteSigV4Header:
+		return "", keyAbsent
+	}
+	return "", keyUnknown
 }
 
 // payloadHash is s3:x-amz-content-sha256 for a request signed by Signature

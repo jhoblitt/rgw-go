@@ -121,7 +121,11 @@ type Request struct {
 	// FormSigV4 is AuthResult.FormSigV4: a browser upload's form signed by
 	// Signature Version 4.
 	FormSigV4 bool
-	Env       *Env
+	// SignedAt is AuthResult.SignedAt, which s3:signatureAge counts from. A
+	// POST object clears it for a form whose signed policy does not fix the
+	// time, so that a form without one has an age that cannot be told.
+	SignedAt *time.Time
+	Env      *Env
 
 	// BucketRec and ObjState are loaded by the op's Init.
 	BucketRec *BucketRecord

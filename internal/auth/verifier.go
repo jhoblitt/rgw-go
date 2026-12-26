@@ -174,6 +174,9 @@ func (v *Verifier) Authenticate(ctx context.Context, req *http.Request, payloads
 	}
 	if d.v4 != nil {
 		res.PayloadSHA256 = d.payloadHash
+		if rt == routeQuery {
+			res.SignedAt = new(d.v4.signedAt)
+		}
 		// The completer's modify_request_state runs once the strategy has
 		// granted
 		// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth.cc#L526-L528 at v19.2.6,

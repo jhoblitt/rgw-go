@@ -9786,8 +9786,8 @@ rgw-go does the following.
   the VPC, organization, MFA, service-chain and EC2-instance keys, which
   Amazon S3 leaves absent too for a request that does not come through
   those services, so there the Deny holds on Amazon S3 as well. Keys Amazon
-  S3 sets on S3 requests that rgw-go does not, `s3:signatureAge`,
-  `s3:TlsVersion` and `s3:LocationConstraint` among them, where Amazon S3
+  S3 sets on S3 requests that rgw-go does not, `s3:TlsVersion` and
+  `s3:LocationConstraint` among them, where Amazon S3
   refuses only the requests whose value fails the condition
   (docs/ceph-upstream-bugs.md, "[radosgw sets few of the condition keys
   Amazon S3 sets on S3
@@ -10343,6 +10343,31 @@ rgw-go does the following.
     REST-HEADER REST-QUERY-STRING POST", where the key restricts "incoming
     requests to use a specific authentication method", such as "only the HTTP
     Authorization header" (the same page). An anonymous request has none.
+  - `s3:signatureAge`: for a presigned URL and a browser upload's form signed by
+    Signature Version 4, the whole milliseconds between the time it was signed,
+    the URL's `X-Amz-Date` or the form's `x-amz-date`, and the time
+    `aws:CurrentTime` holds; for a presigned URL and a form signed by Signature
+    Version 2, `0`. The same page calls it "the length of time, in
+    milliseconds, that a signature is valid in an authenticated request", which
+    "works for" "Presigned URLs" and "Presigned POST", and says "In Signature
+    Version 2, this value is always set to 0". No Amazon text read says what a
+    signing time ahead of the clock gives, which neither gateway refuses on
+    these routes. rgw-go counts its distance from the clock, so that a Deny of
+    signatures past an age also refuses a URL dated further ahead than that,
+    and serves a URL within that age of its date alone. A request signed in its
+    `Authorization` header has none, nor has an anonymous one. The holder of a
+    presigned URL cannot shed the age by sending the signature in the header:
+    that request is refused before any policy is read ("A request that carries
+    a presigned URL's parameters is not authenticated by its Authorization
+    header"). A SigV4 form's
+    signature covers its policy and not its `x-amz-date`, which radosgw does
+    not read, so the age is known only where the policy fixes the field to one
+    value and that value is a time
+    (`postpolicy.Policy.Fixes`). For any other form, such as one whose policy
+    asks `x-amz-date` to start with a prefix, the age cannot be told: every
+    condition of a Deny on the key holds, whatever its operator, and the
+    upload is refused, which Amazon S3 may serve. The AWS SDKs' forms fix the
+    field.
   - `s3:x-amz-content-sha256`: for a request signed by Signature Version 4, in
     its `Authorization` header or presigned, the payload hash its signature
     covers, `x-amz-content-sha256` or `UNSIGNED-PAYLOAD` for a request that
@@ -10449,11 +10474,6 @@ rgw-go does the following.
   rgw-go leaves these keys as radosgw does, absent, and a Deny's negated
   operator on one still holds for every request its statement covers:
 
-  - `s3:signatureAge`, "the age in milliseconds of the request signature"
-    ([list_amazons3.md:76](https://github.com/awsdocs/amazon-s3-developer-guide/blob/e5e6bbd2771d39e8ce3736849548a94b98d5094b/doc_source/list_amazons3.md?plain=1#L76))
-    of a presigned URL
-    ([using-presigned-url.md:48](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/using-presigned-url.md?plain=1#L48)):
-    rgw-go authorizes without the signing time its authentication read.
   - `s3:TlsVersion`
     ([amazon-s3-policy-keys.md:288](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L288)):
     rgw-go authorizes without the connection's TLS version, which a proxy that
@@ -10485,7 +10505,14 @@ rgw-go does the following.
   request, where radosgw's `aws:EpochTime` is no number. One of `StringEquals`
   `s3:signatureversion` `AWS` refuses every request signed by Signature
   Version 2, a browser upload's form included. One of `StringEquals`
-  `s3:authType` `REST-QUERY-STRING` refuses presigned URLs, and one of
+  `s3:authType` `REST-QUERY-STRING` refuses presigned URLs. One of
+  `NumericGreaterThan` `s3:signatureAge` `600000`, Amazon's own example
+  ([using-presigned-url.md:48](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/using-presigned-url.md?plain=1#L48),
+  [:62](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/using-presigned-url.md?plain=1#L62)),
+  refuses the SigV4 presigned URLs and forms signed more than ten minutes ago;
+  one signed by Signature Version 2, however old, it serves, as Amazon's zero
+  has it, so an operator who wants those refused too also denies
+  `s3:signatureversion` `AWS`. One of
   `StringEquals` `s3:x-amz-content-sha256` `UNSIGNED-PAYLOAD` refuses every
   request signed by Signature Version 4 whose payload no signature covers,
   presigned uploads and unsigned aws-chunked uploads among them, which radosgw
@@ -10509,6 +10536,13 @@ rgw-go does the following.
   or radosgw's holds" judges each, so a Deny whose one condition holds on
   Amazon S3's request context alone and whose other holds on radosgw's alone
   refuses, where neither would.
+
+  An Allow does not read `s3:signatureAge`, as on radosgw, which has no such
+  key. One whose condition is met by an absent key therefore
+  grants at any age: every operator
+  with `IfExists`, every `ForAllValues` one, and `Null` `true`. An Allow on
+  `NumericLessThanIfExists` `s3:signatureAge` `600000` grants a presigned URL
+  signed an hour ago. An operator who means to bound it writes a Deny.
 
   The s3-tests `test_bucket_policy_deny_secure_transport_false`,
   `test_bucket_policy_deny_request_time_amazon_forms`,

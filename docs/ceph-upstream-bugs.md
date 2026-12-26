@@ -41091,14 +41091,15 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** reproduces it for an Allow: a condition on one of the keys is
   judged on an absent key, and an Allow so conditioned grants nothing. A Deny
   reads Amazon S3's request context beside radosgw's environment, where
-  `s3:signatureversion`, `s3:authType`, `s3:x-amz-content-sha256`,
-  `s3:x-amz-storage-class` and `s3:VersionId` hold the values Amazon's
+  `s3:signatureversion`, `s3:authType`, `s3:signatureAge`,
+  `s3:x-amz-content-sha256`, `s3:x-amz-storage-class` and `s3:VersionId` hold
+  the values Amazon's
   documentation gives them, for the requests and actions it gives them for
   (`amazonKeys`, `internal/authz/env.go`; `docs/differences.md`, "A Deny
   reads the condition keys Amazon S3 sets"). The other keys stay absent for a
   Deny too, and a Deny's negated operator on one holds for every request
   (`docs/differences.md`, "A Deny's condition holds where Amazon S3's
-  evaluation or radosgw's holds"): `s3:signatureAge`, `s3:TlsVersion` and
+  evaluation or radosgw's holds"): `s3:TlsVersion` and
   `s3:LocationConstraint`, whose values rgw-go does not hold when it
   authorizes; and the global keys.
 - **Upstream:** pending; prior art not searched.

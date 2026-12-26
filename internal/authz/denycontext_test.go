@@ -34,7 +34,12 @@ type contextRequest struct {
 	stateInstance string
 	// formSigV4 marks a browser upload's form signed by Signature Version 4.
 	formSigV4 bool
+	// signed is the request's signing time from the clock's, nil for none.
+	signed *time.Duration
 }
+
+// contextClock is the clock these specs' evaluators read, 1795089600 seconds.
+var contextClock = time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 
 // The aws-chunked forms of x-amz-content-sha256 whose chunks carry no
 // signature and whose chunks are signed.
@@ -52,11 +57,10 @@ var _ = Describe("a policy on the keys Amazon S3's request context sets", func()
 		Describe("on "+rel.String(), func() {
 			var f *fixture
 
-			// The clock stands at noon on 2026-11-20, 1795089600 seconds.
 			BeforeEach(func() {
 				f = newLoadedFixture(rel)
 				cfg := evalConfig(rel)
-				cfg.Now = func() time.Time { return time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC) }
+				cfg.Now = func() time.Time { return contextClock }
 				f.eval = authz.New(cfg)
 				f.env.Authz = f.eval
 			})
@@ -66,6 +70,9 @@ var _ = Describe("a policy on the keys Amazon S3's request context sets", func()
 				GinkgoHelper()
 				r := f.req(id, "priv", "o", q.hdr...)
 				r.AuthRoute, r.TLS, r.FormSigV4 = q.route, q.secure, q.formSigV4
+				if q.signed != nil {
+					r.SignedAt = new(contextClock.Add(*q.signed))
+				}
 				vals, err := url.ParseQuery(q.query)
 				Expect(err).NotTo(HaveOccurred())
 				r.Query = vals
@@ -399,6 +406,97 @@ var _ = Describe("a policy on the keys Amazon S3's request context sets", func()
 					`{"StringNotEquals": {"s3:x-amz-storage-class": ["STANDARD", "STANDARD_IA"]}}`,
 					contextRequest{a: policy.S3PutObject, route: op.RouteSigV4Header, hdr: []string{"X-Amz-Storage-Class", "GLACIER"}},
 					true, false),
+
+				Entry("a bound on s3:signatureAge, for a presigned URL past it",
+					`{"NumericGreaterThan": {"s3:signatureAge": "600000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Query, signed: new(-11 * time.Minute)}, true, false),
+				Entry("a bound on s3:signatureAge, for a presigned URL at it",
+					`{"NumericGreaterThan": {"s3:signatureAge": "600000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Query, signed: new(-10 * time.Minute)}, false, false),
+				Entry("a bound on s3:signatureAge, for a presigned URL a millisecond past it",
+					`{"NumericGreaterThan": {"s3:signatureAge": "600000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Query, signed: new(-10*time.Minute - time.Millisecond)}, true, false),
+				Entry("a bound on s3:signatureAge, for a presigned URL of now",
+					`{"NumericGreaterThan": {"s3:signatureAge": "600000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Query, signed: new(time.Duration(0))}, false, false),
+				Entry("a bound on s3:signatureAge, for a presigned URL dated ahead within it",
+					`{"NumericGreaterThan": {"s3:signatureAge": "600000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Query, signed: new(9 * time.Minute)}, false, false),
+				Entry("a bound on s3:signatureAge, for a presigned URL dated further ahead",
+					`{"NumericGreaterThan": {"s3:signatureAge": "600000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Query, signed: new(11 * time.Minute)}, true, false),
+				Entry("a bound on s3:signatureAge of a second, for a presigned URL 1.5 s old",
+					`{"NumericGreaterThan": {"s3:signatureAge": "1000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Query, signed: new(-1500 * time.Millisecond)}, true, false),
+				Entry("a bound on s3:signatureAge of two seconds, for a presigned URL 1.5 s old",
+					`{"NumericGreaterThan": {"s3:signatureAge": "2000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Query, signed: new(-1500 * time.Millisecond)}, false, false),
+				// radosgw's context has no such key, so what holds on its
+				// absence grants, and refuses, whatever the age.
+				Entry("a bound on s3:signatureAge under IfExists, for a presigned URL of now",
+					`{"NumericGreaterThanIfExists": {"s3:signatureAge": "600000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Query, signed: new(time.Duration(0))}, true, true),
+				Entry("s3:signatureAge null, for a presigned URL",
+					`{"Null": {"s3:signatureAge": "true"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Query, signed: new(time.Duration(0))}, true, true),
+				Entry("s3:signatureAge not null, for a presigned URL",
+					`{"Null": {"s3:signatureAge": "false"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Query, signed: new(time.Duration(0))}, true, false),
+				Entry("a bound on s3:signatureAge written in another case, for a presigned URL past it",
+					`{"NumericGreaterThan": {"S3:SIGNATUREAGE": "600000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Query, signed: new(-11 * time.Minute)}, true, false),
+				Entry("a bound on s3:signatureAge, for a SigV4 form past it",
+					`{"NumericGreaterThan": {"s3:signatureAge": "600000"}}`,
+					contextRequest{a: policy.S3PutObject, route: op.RouteBrowserUpload, formSigV4: true, signed: new(-11 * time.Minute)}, true, false),
+				// A signing time that is not known meets every Deny on it.
+				Entry("a bound on s3:signatureAge, for a SigV4 form whose time is not known",
+					`{"NumericGreaterThan": {"s3:signatureAge": "600000"}}`,
+					contextRequest{a: policy.S3PutObject, route: op.RouteBrowserUpload, formSigV4: true}, true, false),
+				Entry("a least s3:signatureAge, for a SigV4 form whose time is not known",
+					`{"NumericLessThan": {"s3:signatureAge": "600000"}}`,
+					contextRequest{a: policy.S3PutObject, route: op.RouteBrowserUpload, formSigV4: true}, true, false),
+				Entry("s3:signatureAge zero, for a SigV4 form whose time is not known",
+					`{"NumericEquals": {"s3:signatureAge": "0"}}`,
+					contextRequest{a: policy.S3PutObject, route: op.RouteBrowserUpload, formSigV4: true}, true, false),
+				Entry("a bound on s3:signatureAge, for a SigV4 presigned URL whose time is not known",
+					`{"NumericGreaterThan": {"s3:signatureAge": "600000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Query}, true, false),
+				Entry("a bound on s3:signatureAge, for a request on no known route",
+					`{"NumericGreaterThan": {"s3:signatureAge": "600000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteUnknown}, true, false),
+				Entry("another key's condition, for a SigV4 form whose signing time is not known",
+					`{"StringEquals": {"s3:authType": "REST-HEADER"}}`,
+					contextRequest{a: policy.S3PutObject, route: op.RouteBrowserUpload, formSigV4: true}, false, false),
+				Entry("a bound on s3:signatureAge, for a SigV2 presigned URL",
+					`{"NumericGreaterThan": {"s3:signatureAge": "600000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV2Query}, false, false),
+				Entry("a bound on s3:signatureAge, for a SigV2 header-signed request",
+					`{"NumericGreaterThan": {"s3:signatureAge": "600000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV2Header}, false, false),
+				Entry("a bound on s3:signatureAge, for a SigV4 header-signed request",
+					`{"NumericGreaterThan": {"s3:signatureAge": "600000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, false, false),
+				Entry("a bound on s3:signatureAge, for an anonymous request",
+					`{"NumericGreaterThan": {"s3:signatureAge": "600000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteAnonymous}, false, false),
+				Entry("s3:signatureAge zero, for a SigV2 presigned URL",
+					`{"NumericEquals": {"s3:signatureAge": "0"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV2Query}, true, false),
+				Entry("s3:signatureAge zero, for a SigV2 form",
+					`{"NumericEquals": {"s3:signatureAge": "0"}}`,
+					contextRequest{a: policy.S3PutObject, route: op.RouteBrowserUpload}, true, false),
+				Entry("s3:signatureAge zero, for a header-signed request, which has none",
+					`{"NumericEquals": {"s3:signatureAge": "0"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, false, false),
+				Entry("s3:signatureAge not zero, for a SigV2 presigned URL",
+					`{"NumericNotEquals": {"s3:signatureAge": "0"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV2Query}, false, false),
+				Entry("s3:signatureAge not zero, for a header-signed request, which has none",
+					`{"NumericNotEquals": {"s3:signatureAge": "0"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, true, false),
+				Entry("s3:signatureAge not zero, for an anonymous request, which has none",
+					`{"NumericNotEquals": {"s3:signatureAge": "0"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteAnonymous}, true, false),
 			)
 
 			// The unsigned-payload Deny reaches every SigV4 upload whose payload
