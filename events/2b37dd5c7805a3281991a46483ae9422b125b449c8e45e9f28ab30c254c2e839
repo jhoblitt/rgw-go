@@ -1,0 +1,1 @@
+{"v":4,"task":"F69","kind":"conflicted","actor":"phase2-controller","reason":"both change the driver's user.go (docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md:3447)","parent":"c47e144b409abf6a117e86dbe539ae4134a295d5","conflicts":["F76"]}
