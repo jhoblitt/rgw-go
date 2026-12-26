@@ -84,6 +84,13 @@ var _ = Describe("the Makefile's targets", func() {
 			HaveKeyWithValue("CHECKCLUSTER_PACKAGES", "./internal/admin"), HaveKeyWithValue("CHECKCLUSTER_FOCUS", "FuzzUsageTrimQuery")))
 	})
 
+	It("fuzz the requests internal/auth takes, by all of its tests or those of FUZZ", func(ctx SpecContext) {
+		env := given(ctx, GinkgoT().TempDir(), "fuzz-auth", "RELEASE=squid", "CGO_RUN=./builder", "FUZZTIME=7s", "PROCS=3", "PKGS=./other", "FOCUS=other")
+		Expect(env).To(And(HaveKeyWithValue("RGW_GO_FUZZTIME", "7s"), HaveKeyWithValue("CHECKCLUSTER_PROCS", "3"), HaveKeyWithValue("CHECKCLUSTER_RELEASE", "squid"),
+			HaveKeyWithValue("CHECKCLUSTER_PACKAGES", "./internal/auth"), HaveKeyWithValue("CHECKCLUSTER_FOCUS", "Fuzz")))
+		Expect(given(ctx, GinkgoT().TempDir(), "fuzz-auth", "RELEASE=squid", "FUZZ="+nasty)).To(HaveKeyWithValue("CHECKCLUSTER_FOCUS", nasty))
+	})
+
 	It("take no other text for a release, and run none of it", func(ctx SpecContext) {
 		dir := GinkgoT().TempDir()
 		makefile, err := filepath.Abs("../../../../Makefile")

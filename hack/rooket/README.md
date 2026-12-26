@@ -292,19 +292,24 @@ The defects are listed with their steps in
 `internal/driver/schedule_known_integration_test.go`. A task that mends one takes
 it out of the list, and the same schedules then fail if they still meet it.
 
-`FuzzUsageTrimQuery` holds `DELETE /admin/usage` to removing no usage of a user
-whom its query does not name. One of the specs above runs it on its written
-queries, once a release. `make fuzz-usage-trim` has it try others:
+Some of these specs run a fuzz test (`internal/testutil/cephfuzz`), on its
+written inputs, once a release. Two targets have the tests try others:
 
 ```sh
-make fuzz-usage-trim RELEASE=squid                      # for a minute, with 4 workers
-make fuzz-usage-trim RELEASE=squid FUZZTIME=30m PROCS=8
+make fuzz-usage-trim RELEASE=squid                       # for a minute, with 4 workers
+make fuzz-auth RELEASE=squid                             # three tests, a minute each
+make fuzz-auth RELEASE=squid FUZZ=SigV4 FUZZTIME=30m PROCS=6
 ```
 
-Each worker has a site of its own, usage log included, so a `remove-all` reaches
-no other worker's records and no other run's. A query that fails is written to
-`internal/admin/testdata/fuzz/`; committed there, every run sends it from then
-on. A run of an hour or more needs a longer `CHECKCLUSTER_TIMEOUT` too, such as
+`FuzzUsageTrimQuery` holds `DELETE /admin/usage` to removing no usage of a user
+whom its query does not name. `FuzzAuthenticate`, `FuzzSigV4Agreement` and
+`FuzzSigV2Agreement` hold a request that passes the check of its signature to
+being served as the one that was signed.
+
+Each worker has a site of its own, so it meets no other worker and no other
+run. An input that fails is written to the package's `testdata/fuzz/`; committed
+there, every run tries it from then on. A run of an hour or more, of all its
+tests together, needs a longer `CHECKCLUSTER_TIMEOUT` too, such as
 `CHECKCLUSTER_TIMEOUT=3h`.
 
 What needs more than a namespace stays in `make integration`, on a cluster of
