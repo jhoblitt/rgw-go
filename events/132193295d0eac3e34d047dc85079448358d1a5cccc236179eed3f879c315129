@@ -1,0 +1,1 @@
+{"v":4,"task":"F87","kind":"conflicted","actor":"phase2-controller","reason":"both change what the verifier does with trailers (docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md:4566)","parent":"aa5c71f270f22c9e2fa262683fedac57c75d9c4e","conflicts":["WP-41"]}
