@@ -378,7 +378,7 @@ func (s *Store) Complete(ctx context.Context, up *op.Upload, parts []op.Complete
 // lock went with the meta object. first is lockMeta's.
 func (s *Store) completeLocked(ctx context.Context, up *op.Upload, hold *completionHold, first bool, parts []op.CompletePart) (*op.PutResult, bool, error) {
 	rec, key, ref := up.Bucket, up.Key, hold.ref
-	ms, err := s.readMeta(ctx, ref)
+	ms, err := s.readMeta(ctx, rec, ref)
 	if errors.Is(err, radosclient.ErrNotFound) {
 		// get_obj_attrs's -ENOENT reaches the client as it is
 		// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L6448-L6453).
@@ -840,7 +840,7 @@ func (s *Store) retireUpload(ctx context.Context, up *op.Upload, hold *completio
 			}
 			return false
 		}
-		ms2, err := s.readMeta(ctx, ref)
+		ms2, err := s.readMeta(ctx, up.Bucket, ref)
 		if err != nil {
 			if !errors.Is(err, radosclient.ErrNotFound) {
 				slog.ErrorContext(ctx, "failed to remove the multipart meta object", slog.String("oid", ref.oid), slog.Any("error", err))

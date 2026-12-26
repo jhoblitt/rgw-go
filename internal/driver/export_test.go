@@ -99,8 +99,8 @@ type ZoneForTest struct {
 type ReadConfigForTest struct{ Chunk, MaxReq, Window uint64 }
 
 // NewStoreForTest builds a Squid Store over cluster that serves zone with
-// cfg, skipping Open's zone resolution and control objects, so a spec can
-// drive the data path over a counterfeiter cluster.
+// cfg, skipping Open's zone resolution and control objects, for a spec that
+// reaches no cluster.
 func NewStoreForTest(cluster radosclient.Cluster, zone ZoneForTest, cfg ReadConfigForTest) *Store {
 	s := &Store{
 		cluster: cluster,
@@ -881,7 +881,7 @@ func (s *Store) ReadMetaForTest(ctx context.Context, rec *op.BucketRecord, key m
 	if err != nil {
 		return nil, err
 	}
-	st, err := s.readMeta(ctx, r)
+	st, err := s.readMeta(ctx, rec, r)
 	if err != nil {
 		return nil, err
 	}

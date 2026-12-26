@@ -1092,7 +1092,7 @@ func (s *Store) retireStanding(ctx context.Context, up *op.Upload, hold *complet
 		}
 		logUnanswered(ctx, up, &cleanup, err)
 		if errors.Is(err, radosclient.ErrCanceled) && attempt < maxMetaDeleteRetries {
-			if ms, err = s.readMeta(ctx, ref); err == nil {
+			if ms, err = s.readMeta(ctx, up.Bucket, ref); err == nil {
 				continue
 			}
 		}

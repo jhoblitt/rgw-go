@@ -473,15 +473,13 @@ func (s *Store) statHeadVia(ctx context.Context, refOf headRefOf, rec *op.Bucket
 	if err != nil {
 		return nil, op.FromRADOS(err, op.ScopeObject)
 	}
+	v, err := s.versions.decode(ctx, objv, versionHolder{rec: rec, key: key})
+	if err != nil {
+		return nil, err
+	}
 	st.Exists = true
 	st.Epoch = ver
-	// cls_version_read's completion leaves the version alone when its reply
-	// does not decode
-	// (https://github.com/ceph/ceph/blob/v19.2.6/src/cls/version/cls_version_client.cc#L66-L77 at v19.2.6
-	// and v20.2.4).
-	if v, verr := objv.Version(); verr == nil {
-		st.Version = meta.ObjVersion(v)
-	}
+	st.Version = fromCls(v)
 	st.Size, st.Mtime = stat.Size, stat.ModTime
 	st.Attrs = filterAttrs(xattrs.Xattrs)
 	handedOff := false

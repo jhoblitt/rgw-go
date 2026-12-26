@@ -172,7 +172,7 @@ func (a *abortState) count(p meta.UploadPartInfo) {
 // remains (lockTermLeft), and one whose reply is not in within abortMargin,
 // or that timed out, may yet land, and queues nothing.
 func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abortState) error {
-	ms, err := s.readMeta(ctx, ref)
+	ms, err := s.readMeta(ctx, up.Bucket, ref)
 	if err != nil {
 		return err
 	}
@@ -506,7 +506,7 @@ func (s *Store) recordedCompletionHeld(ctx context.Context, rec *op.BucketRecord
 				}
 				return false, rerr
 			}
-			ms, merr := s.readMeta(ctx, ref)
+			ms, merr := s.readMeta(ctx, rec, ref)
 			switch {
 			case errors.Is(merr, radosclient.ErrNotFound), errors.Is(merr, op.ErrNoSuchUpload):
 				continue

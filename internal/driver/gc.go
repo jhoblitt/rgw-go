@@ -208,7 +208,10 @@ func (g *gcWorker) shardPass(ctx context.Context, pool radosclient.Pool, idx int
 		var err error
 		if !g.transitioned[idx] {
 			entries, err = g.omapList(ctx, pool, oid, &page, gcListMax, expiredOnly)
-			ver := g.readVersion(ctx, pool, oid)
+			ver, verr := g.readVersion(ctx, pool, oid)
+			if verr != nil { // logged by its read; the shard waits for a later pass
+				return
+			}
 			if ver == 1 && len(entries) == 0 {
 				var pending []rgw.GCObjInfo
 				pending, err = g.omapList(ctx, pool, oid, &page, 1, false)
@@ -326,21 +329,20 @@ func listResult(ctx context.Context, pool radosclient.Pool, oid string, r *rados
 	return ret.Entries, nil
 }
 
-// readVersion is cls_version_read with its result ignored, as RGWGC::process
-// ignores it
+// readVersion is cls_version_read, a failed read's result ignored as
+// RGWGC::process ignores it
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_gc.cc#L596-L597):
-// the shard's version counter, 0 when it cannot be read.
-func (g *gcWorker) readVersion(ctx context.Context, pool radosclient.Pool, oid string) uint64 {
+// the shard's version counter, 0 when it cannot be read. A reply that does
+// not decode is an error (docs/differences.md, "A version reply that does not
+// decode fails the read").
+func (g *gcWorker) readVersion(ctx context.Context, pool radosclient.Pool, oid string) (uint64, error) {
 	r := radosclient.NewReadOp()
 	res := version.Read(r, g.s.release)
 	if _, err := pool.Read(ctx, oid, r, radosclient.OpFlagNone); err != nil {
-		return 0
+		return 0, nil //nolint:nilerr // ignored, as above
 	}
-	v, err := res.Version()
-	if err != nil {
-		return 0
-	}
-	return v.Ver
+	v, err := g.s.versions.decode(ctx, res, versionHolder{shard: oid})
+	return v.Ver, err
 }
 
 // errno is the errno a RADOS failure carries, 0 for none.
