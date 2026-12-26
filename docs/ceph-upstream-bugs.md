@@ -448,6 +448,7 @@ its checks against the source at a named tag.
 | [radosgw looks for a part's head in the bucket's own pool alone](#radosgw-looks-for-a-parts-head-in-the-buckets-own-pool-alone) | [#81780](https://tracker.ceph.com/issues/81780) | [ceph/ceph#72710](https://github.com/ceph/ceph/pull/72710), [ceph/ceph#73219](https://github.com/ceph/ceph/pull/73219), [ceph/ceph#73218](https://github.com/ceph/ceph/pull/73218) |  |
 | [radosgw gives the stored size for a compressed part of another storage class](#radosgw-gives-the-stored-size-for-a-compressed-part-of-another-storage-class) | [#81780](https://tracker.ceph.com/issues/81780) | [ceph/ceph#72710](https://github.com/ceph/ceph/pull/72710), [ceph/ceph#73219](https://github.com/ceph/ceph/pull/73219), [ceph/ceph#73218](https://github.com/ceph/ceph/pull/73218) |  |
 | [radosgw takes a part's head it cannot read for a missing part, or for the end of the parts](#radosgw-takes-a-parts-head-it-cannot-read-for-a-missing-part-or-for-the-end-of-the-parts) | [#82487](https://tracker.ceph.com/issues/82487) | [ceph/ceph#73971](https://github.com/ceph/ceph/pull/73971) | ✓ |
+| [radosgw answers a partNumber read with the part's ETag](#radosgw-answers-a-partnumber-read-with-the-parts-etag) | none | [ceph/ceph#65194](https://github.com/ceph/ceph/pull/65194) |  |
 | [radosgw reports a partNumber read's checksum as the multipart object's composite](#radosgw-reports-a-partnumber-reads-checksum-as-the-multipart-objects-composite) | none | [ceph/ceph#66042](https://github.com/ceph/ceph/pull/66042) |  |
 | [radosgw's ListParts never reports its upload's checksum algorithm](#radosgws-listparts-never-reports-its-uploads-checksum-algorithm) | [#74071](https://tracker.ceph.com/issues/74071), [#72998](https://tracker.ceph.com/issues/72998) | [ceph/ceph#74651](https://github.com/ceph/ceph/pull/74651) |  |
 | [radosgw's bucket delete drops the lifecycle entry of a bucket it then fails to remove](#radosgws-bucket-delete-drops-the-lifecycle-entry-of-a-bucket-it-then-fails-to-remove) | pending | pending | ✓ |
@@ -27859,6 +27860,37 @@ Every new entry adds its row to this table, in document order.
   `failed to read part`, which find the issues above, found none (2026-12-26).
 - **Found:** phase 2 task WP-62, 2026-12-26, for GET and HEAD, derived from the
   source.
+
+## radosgw answers a partNumber read with the part's ETag
+
+- **Kind:** defect, S3-correctness: a GET or HEAD with `partNumber` names the
+  ETag of the part in place of the object's. No stored data is damaged. Not
+  security-relevant. Fixed in v21.0.0.
+- **Evidence:**
+  - A `partNumber` read serves the attrs of the part's head, its ETag among them,
+    and keeps only the object's crypt attrs
+    ([rgw_rados.cc:7066-7119](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7066-L7119),
+    [rgw_rados.cc:7728-7781](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7728-L7781)).
+  - The conditions of the same request are judged by the object's ETag, which
+    `get_attr` reads from the object
+    ([rgw_rados.cc:7156-7174](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7156-L7174),
+    [rgw_rados.cc:7820-7838](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7820-L7838)).
+  - The `radosgw` ledgers of s3-tests have `test_multipart_get_part` and
+    `test_multipart_single_get_part`, which expect the object's ETag, as failed
+    on both releases (`test/s3tests/baseline/`).
+- **Impact:** a client that downloads by parts and sends the first answer's ETag
+  as the `If-Match` of the next request, as the AWS SDK for Go v2's transfer
+  manager does, is refused with 412 from the second part on.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** does as v21.0.0 on both releases (`GetObject.redirectToPart`,
+  `internal/op/getobject.go`; `docs/differences.md`, "A read by partNumber names
+  the object's ETag").
+- **Upstream:** fixed before we met it, by
+  [ceph/ceph#65194](https://github.com/ceph/ceph/pull/65194) (merge 1c1bd1d1fba,
+  2025-12-04), first tagged in v21.0.0 and not backported. The PR names no
+  tracker issue.
+- **Found:** upstream had it before us; recorded by phase 2 task WP-62,
+  2026-12-26.
 
 ## radosgw reports a partNumber read's checksum as the multipart object's composite
 

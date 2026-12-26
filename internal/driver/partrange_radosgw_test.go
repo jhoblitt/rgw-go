@@ -94,6 +94,14 @@ func partSizes(ctx context.Context, g *awss3.Client, key string) []int64 {
 	return sizes
 }
 
+// partETag is the ETag g names for part n of key.
+func partETag(ctx context.Context, g *awss3.Client, key string, n int32) string {
+	GinkgoHelper()
+	out, err := g.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String("mixed"), Key: aws.String(key), PartNumber: aws.Int32(n)})
+	Expect(err).NotTo(HaveOccurred())
+	return aws.ToString(out.ETag)
+}
+
 var _ = Describe("a read by partNumber of what rgw-go and radosgw store", cephtest.CheckCluster, func() {
 	for _, compression := range []string{"", "zlib"} {
 		for _, class := range []string{"", cold} {
@@ -105,7 +113,9 @@ var _ = Describe("a read by partNumber of what rgw-go and radosgw store", cephte
 				}{{"rgw-go", w.rgwGo}, {"radosgw", w.radosgw}} {
 					for _, c := range partedObjects {
 						key := from.name + c.key
-						Expect(begin(ctx, from.g, key, class, c.parts...).complete(ctx, from.g)).Error().NotTo(HaveOccurred())
+						u := begin(ctx, from.g, key, class, c.parts...)
+						done, err := u.complete(ctx, from.g)
+						Expect(err).NotTo(HaveOccurred())
 						Expect(w.stat(ctx, key).Compression != nil).To(Equal(compression != ""), "%s is compressed as its class says", key)
 						total, ofs := len(strings.Join(c.parts, "")), 0
 						for i, body := range c.parts {
@@ -120,6 +130,10 @@ var _ = Describe("a read by partNumber of what rgw-go and radosgw store", cephte
 								want = partAnswer{status: http.StatusBadRequest}
 							}
 							Expect(getPart(ctx, w.radosgw, key, n, body)).To(Equal(want), "part %d of %s, from the release's radosgw", n, key)
+							Expect(partETag(ctx, w.rgwGo, key, n)).To(Equal(aws.ToString(done.ETag)), "part %d of %s names the object's ETag", n, key)
+							if class == "" {
+								Expect(partETag(ctx, w.radosgw, key, n)).To(Equal(aws.ToString(u.parts[i].ETag)), "a release's radosgw names the part's")
+							}
 							ofs += len(body)
 						}
 						sizes, stored := make([]int64, len(c.parts)), make([]int64, len(c.parts))

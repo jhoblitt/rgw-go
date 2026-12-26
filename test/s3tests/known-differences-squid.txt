@@ -442,3 +442,7 @@
 
 # A CreateBucketConfiguration without a LocationConstraint, taken as Tentacle takes it; Squid's radosgw refuses it 400 (differences: "A CreateBucketConfiguration needs no LocationConstraint on Squid")
 ^s3tests\.functional\.test_s3::test_bucket_create_configuration_without_location$
+
+# A read by partNumber answered with the object's ETag; radosgw answers with the part's (differences: "A read by partNumber names the object's ETag")
+^s3tests\.functional\.test_s3::test_multipart_get_part$
+^s3tests\.functional\.test_s3::test_multipart_single_get_part$

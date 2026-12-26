@@ -414,3 +414,7 @@
 # A bucket created again with object lock added or left out, refused 409; radosgw answers 200 and changes nothing (differences: "CreateBucket of a bucket that exists is refused when it asks for another object lock or index")
 ^s3tests\.functional\.test_s3::test_bucket_recreate_object_lock_added$
 ^s3tests\.functional\.test_s3::test_bucket_recreate_object_lock_left_out$
+
+# A read by partNumber answered with the object's ETag; radosgw answers with the part's (differences: "A read by partNumber names the object's ETag")
+^s3tests\.functional\.test_s3::test_multipart_get_part$
+^s3tests\.functional\.test_s3::test_multipart_single_get_part$

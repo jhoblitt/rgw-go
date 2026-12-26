@@ -574,8 +574,10 @@ func (o *GetObject) prepare(ctx context.Context, r *Request, since, unmodSince *
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L6880-L6917 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7728-L7765 at v20.2.4).
 // It reads part n's head (readPartHead) with the request's prefetch and serves
-// it with the object's crypt attrs where the part has none, and returns the
-// parts count.
+// it with the object's crypt attrs where the part has none and the object's
+// ETag for the part's
+// (https://github.com/ceph/ceph/blob/9100fd50c8bcdcc52fb5de821cc15806740ef53c/src/rgw/driver/rados/rgw_rados.cc#L7690-L7694),
+// and returns the parts count.
 // Part 1 of an object that is not multipart, or has no part 1, is the whole
 // object, as "the java sdk's TransferManager.download()" expects, with no
 // count. Any other part that is not there is InvalidPart. A failure to read
@@ -647,6 +649,9 @@ func (o *GetObject) redirectToPart(ctx context.Context, r *Request) (int, error)
 		if _, ok := part.Attrs[k]; !ok && strings.HasPrefix(k, meta.AttrCryptPrefix) {
 			part.Attrs[k] = v
 		}
+	}
+	if etag, ok := head.Attrs[meta.AttrETag]; ok {
+		part.ETag, part.Attrs[meta.AttrETag] = head.ETag, etag
 	}
 	o.State = &part
 	if start, ok := partOffset(head, ofs); ok {

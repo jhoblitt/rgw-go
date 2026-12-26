@@ -392,13 +392,19 @@ var _ = Describe("object reads through rgw-go against radosgw", Label("integrati
 
 	It("serves multipart parts by partNumber with their places, and refuses the rest as radosgw does", func(ctx SpecContext) {
 		// docs/differences.md, "A read by partNumber answers 206 and where its
-		// part lies": the release's radosgw answers 200 without Content-Range.
+		// part lies" and "A read by partNumber names the object's ETag": the
+		// release's radosgw answers 200 without Content-Range, and names the
+		// part's ETag.
+		etag := raw.do(ctx, rgw, http.MethodHead, "/plain/multipart.bin", nil).header.Get("ETag")
 		at := func(place string) func(*response) {
 			return func(r *response) {
 				if place != "" {
 					Expect(r.status).To(Equal(http.StatusOK))
 					r.status = http.StatusPartialContent
 					r.header.Set("Content-Range", place)
+					if r.header.Get("X-Amz-Mp-Parts-Count") != "" {
+						r.header.Set("ETag", etag)
+					}
 				}
 			}
 		}

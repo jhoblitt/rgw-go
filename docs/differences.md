@@ -12828,6 +12828,18 @@ does the following.
     which an SDK does not send again, and ends GetObjectAttributes' list of the
     parts there with 200
     ([rgw_sal_rados.cc:2902-2907](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L2902-L2907)).
+- **A read by partNumber names the object's ETag.** A GET or HEAD with
+  `partNumber` answers with the ETag of the whole object, on both releases, in a
+  304 too, as v21.0.0 does
+  ([rgw_rados.cc:7690-7694](https://github.com/ceph/ceph/blob/9100fd50c8bcdcc52fb5de821cc15806740ef53c/src/rgw/driver/rados/rgw_rados.cc#L7690-L7694)).
+  A release's radosgw answers with the part's own, though it judges
+  `If-Match` and `If-None-Match` by the object's (`docs/ceph-upstream-bugs.md`,
+  "[radosgw answers a partNumber read with the part's
+  ETag](ceph-upstream-bugs.md#radosgw-answers-a-partnumber-read-with-the-parts-etag)").
+  So a client that sends the ETag of one part's answer as the `If-Match` of the
+  next part's request is served by rgw-go, and refused with 412 by a release's
+  radosgw. The dates, metadata and checksum of the answer are still the part's
+  own, as in every radosgw.
 - **A partNumber read shows its part's checksum bare.** A checksum-mode
   GET or HEAD with `partNumber` reports the part head's own
   `user.rgw.cksum` as its armor alone, with

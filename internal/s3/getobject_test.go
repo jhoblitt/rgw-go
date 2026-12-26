@@ -633,15 +633,21 @@ var _ = Describe("get_obj", cephtest.CheckCluster, func() {
 		Expect(exactHeader(rec.Header(), "x-amz-mp-parts-count")).To(Equal("3"))
 	})
 	It("serves a part of a multipart object with its length, range and the parts count", func() {
-		addMultipart(w.store, w.plain, "k")
+		k := addMultipart(w.store, w.plain, "k")
 		rec := do("GET", "/plain/k?partNumber=2", nil)
 		Expect(rec.Code).To(Equal(206))
 		total := partSizes[0] + partSizes[1] + partSizes[2]
 		Expect(exactHeader(rec.Header(), "Content-Range")).To(Equal(fmt.Sprintf("bytes %d-%d/%d", partSizes[0], partSizes[0]+partSizes[1]-1, total)))
 		Expect(rec.Header().Get("Content-Length")).To(Equal(strconv.Itoa(8 << 20)))
 		Expect(exactHeader(rec.Header(), "x-amz-mp-parts-count")).To(Equal("3"))
-		Expect(exactHeader(rec.Header(), "ETag")).To(Equal(`"`+md5Of(make([]byte, partSizes[1]))+`"`), "the part head's attrs")
+		Expect(exactHeader(rec.Header(), "ETag")).To(Equal(`"`+k.ETag+`"`), "the object's, not its part's")
 		Expect(rec.Body.Len()).To(Equal(8 << 20))
+		for _, method := range []string{"GET", "HEAD"} {
+			rec = do(method, "/plain/k?partNumber=2", map[string]string{"If-None-Match": `"` + k.ETag + `"`})
+			Expect(rec.Code).To(Equal(304))
+			Expect(exactHeader(rec.Header(), "ETag")).To(Equal(`"` + k.ETag + `"`))
+			Expect(rec.Body.Len()).To(BeZero())
+		}
 	})
 
 	Describe("on Tentacle, a restored object", cephtest.On(denc.Tentacle), func() {
