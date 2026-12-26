@@ -1,0 +1,1 @@
+{"v":2,"task":"V77","kind":"undepended","actor":"phase2-controller","reason":"the plan asks only for T-12's schedules and their excuses, which are on main (pull requests 940 and 955)","dependencies":["T-12"],"parent":"9b815fa689cc9c905b0e7a34987deefbd4f29301"}
