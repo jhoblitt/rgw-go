@@ -1,0 +1,1 @@
+{"v":4,"task":"F70","kind":"conflicted","actor":"phase2-controller","reason":"both change CreateBucket (docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md:3513)","parent":"92ecff50790f8910f29af7eb114ca5e223dc4361","conflicts":["F86"]}
