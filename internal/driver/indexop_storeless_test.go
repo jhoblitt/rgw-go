@@ -9,11 +9,9 @@ import (
 
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/denc"
-	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
 )
 
 // rookIndexPool is the index pool of the zone seedRookZone seeds for the
@@ -79,11 +77,11 @@ func nextGeneration(c cluster, rec *op.BucketRecord) *op.BucketRecord {
 func commitReshardBefore(c cluster, rec *op.BucketRecord, name string) *op.BucketRecord {
 	next := resharded(rec)
 	oid, nextOID := indexShardOID(rec, name), indexShardOID(next, name)
-	beforeWriteOn(c, rookIndexPool, "", oid, func(old *stored) {
-		beforeWriteOn(c, rookIndexPool, "", oid, nil)
+	c.beforeWrite(rookIndexPool, "", oid, func(old *stored) {
+		c.beforeWrite(rookIndexPool, "", oid, nil)
 		seedShards(c, next)
 		if len(old.Omap) > 0 {
-			editOn(c, rookIndexPool, "", nextOID, func(o *stored) { maps.Copy(o.Omap, old.Omap) })
+			c.edit(rookIndexPool, "", nextOID, func(o *stored) { maps.Copy(o.Omap, old.Omap) })
 		}
 		seedRecordInstance(c, next)
 		c.Remove(rookIndexPool, "", oid)
@@ -115,15 +113,4 @@ func execIn[T any](w written, i int, method string, dec func(*denc.Decoder) T) T
 	v := dec(d)
 	Expect(d.Err()).NotTo(HaveOccurred())
 	return v
-}
-
-// newIndexCluster is a cluster with the classes the index specs need and
-// the zone seedRookZone seeds.
-func newIndexCluster() *fakerados.Cluster {
-	c := driver.NewCluster()
-	c.RegisterClass("version", fakerados.VersionClass(), fakerados.VersionWriteMethods...)
-	c.RegisterClass("user", fakerados.UserClass(), fakerados.UserWriteMethods...)
-	c.RegisterClassMethods("rgw", fakerados.RGWClass(), fakerados.RGWMethods, fakerados.RGWWriteMethods)
-	seedRookZone(c, "ceph-objectstore", true)
-	return c
 }

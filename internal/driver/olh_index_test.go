@@ -657,8 +657,8 @@ func commitReshardBeforeRead(c cluster, rec *op.BucketRecord, name string) *op.B
 	c.BeforeRead(rookIndexPool, "", oid, func() {
 		c.BeforeRead(rookIndexPool, "", oid, nil)
 		seedShards(c, next)
-		if old := storedOn(c, rookIndexPool, "", oid); old != nil && len(old.Omap) > 0 {
-			editOn(c, rookIndexPool, "", nextOID, func(o *stored) { maps.Copy(o.Omap, old.Omap) })
+		if old := c.stored(rookIndexPool, "", oid); old != nil && len(old.Omap) > 0 {
+			c.edit(rookIndexPool, "", nextOID, func(o *stored) { maps.Copy(o.Omap, old.Omap) })
 		}
 		seedRecordInstance(c, next)
 		c.Remove(rookIndexPool, "", oid)

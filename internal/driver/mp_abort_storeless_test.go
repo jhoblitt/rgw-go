@@ -23,7 +23,7 @@ func holdLock(ctx context.Context, c cluster, oid string) {
 	lock.LockExisting(w, "RGWCompleteMultipart", "", "", 10*time.Minute, denc.Squid)
 	_, err = p.Write(ctx, oid, w, radosclient.OpFlagNone)
 	Expect(err).NotTo(HaveOccurred())
-	editOn(c, extraPoolName, "", oid, func(o *stored) {
+	c.edit(extraPoolName, "", oid, func(o *stored) {
 		info := lock.DecodeInfo(denc.NewDecoder(o.Xattrs["lock.RGWCompleteMultipart"]))
 		for id, li := range info.Lockers {
 			delete(info.Lockers, id)
@@ -38,7 +38,7 @@ func holdLock(ctx context.Context, c cluster, oid string) {
 // object oid.
 func releaseLock(c cluster, oid string) {
 	GinkgoHelper()
-	editOn(c, extraPoolName, "", oid, func(o *stored) { delete(o.Xattrs, "lock.RGWCompleteMultipart") })
+	c.edit(extraPoolName, "", oid, func(o *stored) { delete(o.Xattrs, "lock.RGWCompleteMultipart") })
 }
 
 // lockedOnce leaves the meta object oid as a completion or an abort that
@@ -46,5 +46,5 @@ func releaseLock(c cluster, oid string) {
 // lock's xattr, with no holder.
 func lockedOnce(c cluster, oid string) {
 	GinkgoHelper()
-	editOn(c, extraPoolName, "", oid, func(o *stored) { o.Xattrs["lock.RGWCompleteMultipart"] = encode(lock.Info{Type: lock.TypeExclusive}) })
+	c.edit(extraPoolName, "", oid, func(o *stored) { o.Xattrs["lock.RGWCompleteMultipart"] = encode(lock.Info{Type: lock.TypeExclusive}) })
 }

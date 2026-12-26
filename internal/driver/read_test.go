@@ -44,7 +44,7 @@ var _ = Describe("ReadObject", cephtest.CheckCluster, func() {
 		plain *op.BucketRecord
 	)
 	put := func(oid string, data []byte, attrs map[string][]byte) {
-		storeOn(c, dataPool, "", oid, data, attrs)
+		c.store(dataPool, "", oid, &stored{Data: data, Xattrs: attrs})
 	}
 	// largeManifestOfSize is large.bin's layout for an object of n bytes:
 	// a 4 MiB head, then 4 MiB stripes.

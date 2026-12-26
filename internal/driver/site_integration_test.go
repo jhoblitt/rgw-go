@@ -20,14 +20,11 @@ import (
 
 // site is a site of the spec's own on a real cluster, as the driver's
 // fixtures take one. Its own methods, cephstate.Cluster's, are what a spec
-// uses; those below only put them in the types the fixtures share with the
-// in-memory cluster.
+// uses; those below only put them in types a file without the integration tag
+// can name.
 type site struct{ *cephsite.Site }
 
-var (
-	_ cluster     = (*site)(nil)
-	_ realCluster = (*site)(nil)
-)
+var _ cluster = (*site)(nil)
 
 // newSite is a site with nothing stored, for a spec that stores the zone
 // itself, as with seedRookZone.
@@ -36,8 +33,7 @@ func newSite(ctx context.Context) *site {
 	return &site{cephsite.Empty(ctx, cephsite.Config{})}
 }
 
-// newIndexSite is newIndexCluster on a real cluster: the zone seedRookZone
-// stores.
+// newIndexSite is a site with the zone seedRookZone stores.
 func newIndexSite(ctx context.Context) *site {
 	GinkgoHelper()
 	c := newSite(ctx)
@@ -45,8 +41,8 @@ func newIndexSite(ctx context.Context) *site {
 	return c
 }
 
-// newPutSite is newPutCluster on a real cluster, but for the garbage
-// collection shards, which the first store to open stores as radosgw does.
+// newPutSite is a site with the PUT fixture, but for the garbage collection
+// shards, which the first store to open stores as radosgw does.
 func newPutSite(ctx context.Context) *site {
 	GinkgoHelper()
 	return newPutSiteOf(ctx, cephsite.Config{})

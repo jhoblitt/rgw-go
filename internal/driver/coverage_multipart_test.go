@@ -23,7 +23,7 @@ import (
 // UploadPart with 500 InternalError without registering it.
 var _ = Describe("a part whose head write lost a race, as docs/differences.md records it", func() {
 	var (
-		c       *fakerados.Cluster
+		c       memory
 		s       *driver.Store
 		rec     *op.BucketRecord
 		up      *op.Upload
@@ -32,7 +32,7 @@ var _ = Describe("a part whose head write lost a race, as docs/differences.md re
 	)
 	BeforeEach(func(ctx SpecContext) {
 		mtime := time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
-		c = newPutCluster()
+		c = newMemory()
 		c.SetClock(func() time.Time { return mtime })
 		s = openPutStore(ctx, c, denc.Squid, nil, mtime)
 		rec = testBucket(putBucketID, 11)

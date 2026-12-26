@@ -21,7 +21,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/testutil/fakerados"
 )
 
 // encoder is a meta type radosgw stores in RADOS.
@@ -42,14 +41,8 @@ type rookZone struct{ realmID, zgID, zoneID, periodID string }
 // seedRookZone seeds the root pool with a single-zone realm in Rook's zoned
 // shape and returns the ids it chose: realm, zonegroup and zone share the
 // store's name, the zone's pools are namespaces of shared pools, and with
-// withPeriod the realm's period is committed. In memory it registers the
-// rgw_gc and lock classes, which every Open's gc shard initialization and the
-// gc worker's passes call.
+// withPeriod the realm's period is committed.
 func seedRookZone(c cluster, store string, withPeriod bool) rookZone {
-	if m, ok := inMemory(c); ok {
-		m.RegisterClass("rgw_gc", fakerados.GCQueueClass(), fakerados.GCQueueWriteMethods...)
-		m.RegisterClass("lock", fakerados.LockClass(), fakerados.LockWriteMethods...)
-	}
 	ids := rookZone{realmID: "realm-" + store, zgID: "zg-" + store, zoneID: "zone-" + store, periodID: "period-" + store}
 	zone := meta.NewZone()
 	zone.ID, zone.Name = ids.zoneID, store
@@ -93,11 +86,7 @@ func seedRookZone(c cluster, store string, withPeriod bool) rookZone {
 	c.Put(root, "", meta.RealmOID(ids.realmID), encode(realm))
 	c.Put(root, "", meta.DefaultRealmOID(), encode(meta.DefaultSystemMetaObjInfo{DefaultID: ids.realmID}))
 	c.Put(root, "", meta.ZoneNameOID(store), encode(meta.NameToID{ObjID: ids.zoneID}))
-	if _, ok := inMemory(c); ok {
-		c.Put(root, "", meta.ZoneInfoOID(ids.zoneID), encode(params))
-	} else {
-		realOne(c).PutZone(params)
-	}
+	c.PutZone(params)
 	c.Put(root, "", meta.DefaultZoneOID(ids.realmID), encode(meta.DefaultSystemMetaObjInfo{DefaultID: ids.zoneID}))
 	c.Put(root, "", meta.ZoneGroupNameOID(store), encode(meta.NameToID{ObjID: ids.zgID}))
 	c.Put(root, "", meta.ZoneGroupInfoOID(ids.zgID), encode(zg))
@@ -128,7 +117,7 @@ const rookOTPNS = "otp"
 // active access key and for the lower-cased email.
 func seedUser(c cluster, info meta.UserInfo, attrs map[string][]byte, v meta.ObjVersion) {
 	uid := meta.UID(info.UserID.String())
-	storeOn(c, rookMetaPool, "users.uid", string(uid), encode(meta.UserObject{UID: uid, Info: info}), withVersion(attrs, v))
+	c.store(rookMetaPool, "users.uid", string(uid), &stored{Data: encode(meta.UserObject{UID: uid, Info: info}), Xattrs: withVersion(attrs, v)})
 	for id, k := range info.AccessKeys {
 		if k.Active {
 			c.Put(rookMetaPool, "users.keys", id, encode(uid))
@@ -205,7 +194,7 @@ func lcShardOf(key string) string {
 func lcEntries(c cluster) map[string]rgwcls.LCEntry {
 	GinkgoHelper()
 	out := map[string]rgwcls.LCEntry{}
-	for oid, obj := range allStoredOn(c, rookLCPool, rookLCNS) {
+	for oid, obj := range c.storedAll(rookLCPool, rookLCNS) {
 		for k, b := range obj.Omap {
 			d := denc.NewDecoder(b)
 			out[k] = rgwcls.DecodeLCEntry(d)
@@ -218,7 +207,7 @@ func lcEntries(c cluster) map[string]rgwcls.LCEntry {
 // seedVersioned stores data under oid in the domain root with attrs and
 // version v in its cls_version xattr.
 func seedVersioned(c cluster, oid string, data []byte, attrs map[string][]byte, v meta.ObjVersion) {
-	storeOn(c, rookMetaPool, rookRoot, oid, data, withVersion(attrs, v))
+	c.store(rookMetaPool, rookRoot, oid, &stored{Data: data, Xattrs: withVersion(attrs, v)})
 }
 
 // withVersion is attrs and the cls_version xattr that says v.
@@ -232,7 +221,7 @@ func withVersion(attrs map[string][]byte, v meta.ObjVersion) map[string][]byte {
 // storedVersion decodes the cls_version xattr of the domain-root object oid.
 func storedVersion(c cluster, oid string) meta.ObjVersion {
 	GinkgoHelper()
-	obj := storedOn(c, rookMetaPool, rookRoot, oid)
+	obj := c.stored(rookMetaPool, rookRoot, oid)
 	Expect(obj).NotTo(BeNil(), oid)
 	d := denc.NewDecoder(obj.Xattrs[version.XattrName])
 	v := version.DecodeObjVersion(d)
@@ -242,24 +231,15 @@ func storedVersion(c cluster, oid string) meta.ObjVersion {
 
 // seedShardHeader stores hdr as the omap header of the bucket index shard oid
 // in the namespace-less indexPool, creating the shard when it does not exist
-// and keeping its entries when it does. In memory it is encoded at the Squid
-// release; on a real cluster the class writes it (cephstate.PutHeader).
+// and keeping its entries when it does. The class writes it
+// (cephstate.PutHeader).
 func seedShardHeader(c cluster, indexPool, oid string, hdr rgwcls.DirHeader) {
 	GinkgoHelper()
-	m, ok := inMemory(c)
-	if !ok {
-		c := realOne(c)
-		put := c.PutHeader
-		if c.stored(indexPool, "", oid) == nil {
-			put = c.PutShard
-		}
-		put(indexPool, "", oid, hdr)
-		return
+	put := c.PutHeader
+	if c.stored(indexPool, "", oid) == nil {
+		put = c.PutShard
 	}
-	if m.Object(indexPool, "", oid) == nil {
-		m.Put(indexPool, "", oid, nil)
-	}
-	m.Object(indexPool, "", oid).OmapHdr = encode(hdr)
+	put(indexPool, "", oid, hdr)
 }
 
 // indexMtime is the mtime entry gives every index entry.
@@ -291,14 +271,10 @@ func shardOf(rec *op.BucketRecord, name string) uint32 {
 // header when it does not exist.
 func seedIndexEntry(c cluster, indexPool, oid string, ent rgwcls.DirEntry) {
 	GinkgoHelper()
-	if storedOn(c, indexPool, "", oid) == nil {
+	if c.stored(indexPool, "", oid) == nil {
 		seedShardHeader(c, indexPool, oid, rgwcls.DirHeader{Stats: map[uint8]rgwcls.CategoryStats{}})
 	}
-	if m, ok := inMemory(c); ok {
-		m.Object(indexPool, "", oid).Omap[ent.Key.Name] = encode(ent)
-		return
-	}
-	realOne(c).putEntry(indexPool, "", oid, ent.Key.Name, ent)
+	c.putEntry(indexPool, "", oid, ent.Key.Name, ent)
 }
 
 // heldAs is a purge's op.BucketHold that always answers rec.
@@ -333,7 +309,7 @@ func deletePurged(ctx context.Context, s *driver.Store, rec *op.BucketRecord) er
 // given first the entry point and the zonegroup it was seeded without.
 func purgeBucket(ctx context.Context, c cluster, s *driver.Store, rec *op.BucketRecord) error {
 	b := rec.Info.Bucket
-	if storedOn(c, rookMetaPool, rookRoot, b.EntryPointOID()) == nil {
+	if c.stored(rookMetaPool, rookRoot, b.EntryPointOID()) == nil {
 		ep := meta.BucketEntryPoint{Bucket: b, Owner: rec.Info.Owner, CreationTime: rec.Info.CreationTime, Linked: true}
 		seedVersioned(c, b.EntryPointOID(), encode(ep), nil, meta.ObjVersion{Ver: 1, Tag: "ep"})
 	}

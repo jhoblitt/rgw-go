@@ -208,7 +208,7 @@ func (w *rgwWriter) Apply(ctx context.Context) {
 			pending = append(pending, meta.AttrOLHPendingPrefix+e.OpTag)
 		}
 	}
-	stored := slices.Clone(storedOn(w.c, testDataPool, "", olhHeadOID(w.key)).Xattrs[meta.AttrOLHVer])
+	stored := slices.Clone(w.c.stored(testDataPool, "", olhHeadOID(w.key)).Xattrs[meta.AttrOLHVer])
 	if w.last < parseVer(stored) {
 		return // the OSD's GTE refuses it, and set_olh takes the ECANCELED for success
 	}
@@ -283,7 +283,7 @@ func (w *rgwWriter) Unlink(ctx context.Context) {
 func (w *rgwWriter) RemoveHeads(context.Context) {
 	for _, k := range w.removals() {
 		oid := instanceHeadOID(meta.ObjKey{Name: k.Name, Instance: k.Instance})
-		if storedOn(w.c, testDataPool, "", oid) != nil { // another writer's replay may have removed it
+		if w.c.stored(testDataPool, "", oid) != nil { // another writer's replay may have removed it
 			w.c.Remove(testDataPool, "", oid)
 		}
 	}
@@ -323,7 +323,7 @@ func (w *rgwWriter) removals() []rgwcls.ObjKey {
 // the key no version, under the same compares as Apply's.
 func (w *rgwWriter) ApplyUnlink(ctx context.Context) {
 	GinkgoHelper()
-	head := storedOn(w.c, testDataPool, "", olhHeadOID(w.key))
+	head := w.c.stored(testDataPool, "", olhHeadOID(w.key))
 	if len(w.log.Log) == 0 || head == nil {
 		return
 	}
@@ -354,7 +354,7 @@ func (w *rgwWriter) ApplyUnlink(ctx context.Context) {
 // pending attr or a moved olh.ver, then ClearIndex.
 func (w *rgwWriter) Clear(ctx context.Context) {
 	GinkgoHelper()
-	head := storedOn(w.c, testDataPool, "", olhHeadOID(w.key))
+	head := w.c.stored(testDataPool, "", olhHeadOID(w.key))
 	if !w.applied || head == nil || parseVer(head.Xattrs[meta.AttrOLHVer]) != w.last {
 		return
 	}

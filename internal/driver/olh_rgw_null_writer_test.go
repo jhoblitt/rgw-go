@@ -123,7 +123,7 @@ func readAsRadosgw(ctx context.Context, w *rgwWriter) string {
 	if !r.head.Exists {
 		return missing
 	}
-	o := storedOn(r.c, testDataPool, "", olhHeadOID(r.key))
+	o := r.c.stored(testDataPool, "", olhHeadOID(r.key))
 	if _, olh := r.head.Attrs[meta.AttrOLHVer]; !olh {
 		return string(o.Data)
 	}
@@ -148,7 +148,7 @@ func readAsRadosgw(ctx context.Context, w *rgwWriter) string {
 	case info.Removed, in == meta.NullInstance && r.head.Manifest == nil:
 		return missing
 	case !slices.Contains([]string{"", meta.NullInstance}, in):
-		if o = storedOn(r.c, testDataPool, "", instanceHeadOID(info.Target.Key)); o == nil {
+		if o = r.c.stored(testDataPool, "", instanceHeadOID(info.Target.Key)); o == nil {
 			return missing
 		}
 	}

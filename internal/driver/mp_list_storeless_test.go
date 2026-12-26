@@ -27,5 +27,5 @@ func partInfo(n uint32, etag string) []byte {
 // seedPartInfo stores part n's info under omap key k of the meta object oid.
 func seedPartInfo(c cluster, oid, k string, n uint32, etag string) {
 	GinkgoHelper()
-	editOn(c, extraPoolName, "", oid, func(o *stored) { o.Omap[k] = partInfo(n, etag) })
+	c.edit(extraPoolName, "", oid, func(o *stored) { o.Omap[k] = partInfo(n, etag) })
 }
