@@ -31,7 +31,13 @@ import (
 // RGWPutObj::execute takes an empty one for none
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L4214 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4423 at v20.2.4).
-// A PUT naming a copy source that is no copy is not served yet, and an
+// RGWHandler_REST_S3::init parses no copy source beside an
+// x-amz-copy-source-range or an uploadId, so a PUT that sends one with either
+// reaches here. One whose source partCopySource refuses is InvalidArgument
+// where uploadPart answers the same, as init_processing refuses it for every
+// PUT since
+// https://github.com/ceph/ceph/commit/ae5b0216e4d5bb62b87b2e76333f75fe9ec8774d;
+// one that names a source is not served yet (docs/differences.md). An
 // append is refused by the op once the requester is authorized. The op
 // reads the request's parameters through putObjectParams once the bucket is
 // loaded, as init_processing reads them, and makes the checks of stored
@@ -47,11 +53,14 @@ import (
 // rgw_s3_success_create_obj_status names. The checksum request is read from
 // the headers (checksumField).
 func (wr *objectWrites) putObject(ctx context.Context, w http.ResponseWriter, r *op.Request) error {
-	switch {
-	case r.Query.Get("uploadId") != "":
+	if r.Query.Get("uploadId") != "" {
 		return wr.uploadPart(ctx, w, r)
-	case hasHeader(r, "X-Amz-Copy-Source"):
-		return fmt.Errorf("%w: a PUT that names a copy source but is not a copy", op.ErrNotImplemented)
+	}
+	source, sourced := op.HeaderValue(r.Header, "X-Amz-Copy-Source")
+	if sourced {
+		if _, _, _, ok := partCopySource(source, r.Identity.Tenant); ok {
+			return fmt.Errorf("%w: a PUT that names a copy source but is not a copy", op.ErrNotImplemented)
+		}
 	}
 	o := &op.PutObject{
 		Body: r.Body, Size: r.ContentLength,
@@ -59,7 +68,12 @@ func (wr *objectWrites) putObject(ctx context.Context, w http.ResponseWriter, r 
 		IfMatch: headerPtr(r, "If-Match"), IfNoneMatch: headerPtr(r, "If-None-Match"),
 		Append: r.Query.Has("append"), Secure: secure, ChecksumField: checksumField(r),
 	}
-	o.Params = func(_ context.Context, o *op.PutObject) error { return wr.putObjectParams(r, o) }
+	o.Params = func(_ context.Context, o *op.PutObject) error {
+		if sourced {
+			return fmt.Errorf("%w: x-amz-copy-source %q names no source", op.ErrInvalidArgument, source)
+		}
+		return wr.putObjectParams(r, o)
+	}
 	o.Authorized = func(ctx context.Context, o *op.PutObject) error { return putObjectChecks(ctx, r, o) }
 	if err := op.Run(ctx, o, r); err != nil {
 		return err

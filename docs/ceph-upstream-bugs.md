@@ -254,6 +254,7 @@ its checks against the source at a named tag.
 | [radosgw's PutBucketAcl and PutObjectAcl refuse a request without a Content-Length that they mean to accept](#radosgws-putbucketacl-and-putobjectacl-refuse-a-request-without-a-content-length-that-they-mean-to-accept) | [#43148](https://tracker.ceph.com/issues/43148) | [ceph/ceph#31987](https://github.com/ceph/ceph/pull/31987) | ✓ (the dead guard) |
 | [radosgw lets an upload id address another key's multipart upload](#radosgw-lets-an-upload-id-address-another-keys-multipart-upload) | [#83777](https://tracker.ceph.com/issues/83777) | [ceph/ceph#74544](https://github.com/ceph/ceph/pull/74544) | ✓ |
 | [radosgw holds a copy-source range's bounds in an off_t, so a bound past 2^63 reads as a suffix](#radosgw-holds-a-copy-source-ranges-bounds-in-an-off_t-so-a-bound-past-263-reads-as-a-suffix) | [#83776](https://tracker.ceph.com/issues/83776) | [ceph/ceph#74543](https://github.com/ceph/ceph/pull/74543) | ✓ |
+| [radosgw stores the request's body for a part whose x-amz-copy-source decodes to nothing](#radosgw-stores-the-requests-body-for-a-part-whose-x-amz-copy-source-decodes-to-nothing) | [#83150](https://tracker.ceph.com/issues/83150) | [ceph/ceph#73868](https://github.com/ceph/ceph/pull/73868), [ceph/ceph#75841](https://github.com/ceph/ceph/pull/75841), [ceph/ceph#75842](https://github.com/ceph/ceph/pull/75842) |  |
 | [RGWOp::read_all_input ignores its allow_chunked argument](#rgwopread_all_input-ignores-its-allow_chunked-argument) | none | none | ✓ |
 | [Removing an account's root user leaves its name in the account's users index](#removing-an-accounts-root-user-leaves-its-name-in-the-accounts-users-index) | none | none | ✓ |
 | [radosgw cannot remove an account user whose users index entry is gone](#radosgw-cannot-remove-an-account-user-whose-users-index-entry-is-gone) | [#82447](https://tracker.ceph.com/issues/82447) | none | ✓ |
@@ -13564,6 +13565,55 @@ Every new entry adds its row to this table, in document order.
   before the loop, as rgw-go does.
 - **Found:** phase 1 unit P, Task 8, 2026-10-07, transcribing
   init_processing's range parse; derived from the source, not reproduced.
+
+## radosgw stores the request's body for a part whose x-amz-copy-source decodes to nothing
+
+- **Kind:** defect, data loss, fixed on main by 29404a45824 (2026-12-23);
+  unfixed at v19.2.7 and v20.2.4. Reproduced on radosgw 19.2.7 and 20.2.4,
+  2026-12-26. An UploadPart with the header empty, and one with it
+  `/plain/src%ZZ`, answered 200, and the upload listed a part of the body's
+  size. A PUT that is no part, with either header beside
+  `x-amz-copy-source-range`, `?uploadId=` or `?uploadId=&partNumber=1`,
+  answered 200, and a GET returned the body. The s3-tests test
+  `test_multipart_upload_part_empty_copy_source` covers the empty header on a
+  part.
+- **Evidence:** `RGWPutObj::init_processing` URL-decodes the header, an absent
+  one read as the empty string, and parses a copy source only when the result
+  is not empty
+  ([rgw_op.cc:3807-3814](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3807-L3814),
+  [rgw_op.cc:4016-4023](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4016-L4023)).
+  `url_decode` gives the empty string for a malformed escape as well. So a
+  header sent empty, or one such as `/b/k%ZZ`, leaves the request a plain
+  UploadPart, whose body `execute` stores
+  ([rgw_op.cc:4390](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4390),
+  [rgw_op.cc:4622](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4622)).
+  `RGWHandler_REST_S3::init`, which refuses such a source of a CopyObject,
+  parses none when the request has an `uploadId` or a source range
+  ([rgw_rest_s3.cc:5056-5059](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L5056-L5059),
+  [rgw_rest_s3.cc:5586-5589](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5586-L5589)),
+  so a PUT that is no part but has an empty `uploadId` or a source range
+  stores its body as the object the same way.
+- **Impact:** a client that means to copy a part and sends a source it failed
+  to fill in or to encode is answered 200, and the part holds the request's
+  body, mostly nothing. The completed object lacks the source's data, with no
+  error at either step.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** refuses it on both releases, as Ceph's fix does: 400
+  InvalidArgument, and no part or object is stored (`uploadPart`,
+  `internal/s3/multipart.go`, and `putObject`, `internal/s3/putobject.go`;
+  `docs/differences.md`, "A part whose
+  `x-amz-copy-source` names no source is refused").
+- **Upstream:** [#83150](https://tracker.ceph.com/issues/83150), whose fix,
+  [ceph/ceph#73868](https://github.com/ceph/ceph/pull/73868), merged to main on
+  2026-12-23 (29404a45824), parses the source whenever the header is present.
+  Its backports, [ceph/ceph#75841](https://github.com/ceph/ceph/pull/75841)
+  to tentacle and [ceph/ceph#75842](https://github.com/ceph/ceph/pull/75842)
+  to umbrella, are open; none to squid was found. The
+  test for a non-empty value that it replaces dates from
+  [22e3373d22e](https://github.com/ceph/ceph/commit/22e3373d22e5a5911fa48533bf2504338b734f1a)
+  (2019-11-15).
+- **Found:** not by us: #83150 reports it. rgw-go mirrored it for an empty
+  header on a part until task F84, 2026-12-26.
 
 ## RGWOp::read_all_input ignores its allow_chunked argument
 

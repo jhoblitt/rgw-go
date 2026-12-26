@@ -183,7 +183,7 @@ var _ = Describe("Handler", cephtest.CheckCluster, func() {
 			Expect(rec.Code).To(Equal(code), rec.Body.String())
 			Expect(rec.Body.String()).To(ContainSubstring("<Code>" + errCode + "</Code>"))
 		},
-		Entry("not with x-amz-copy-source-range, which init leaves unparsed", http.MethodPut, "/plain/k", 501, "NotImplemented",
+		Entry("not with x-amz-copy-source-range, which init leaves unparsed, so that a missing bucket is found first", http.MethodPut, "/plain/k", 404, "NoSuchBucket",
 			"x-amz-copy-source", "/src", "x-amz-copy-source-range", "bytes=0-1"),
 	)
 	It("records the status and byte counts on the request for metrics", func() {

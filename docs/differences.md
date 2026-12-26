@@ -15125,10 +15125,28 @@ does the following.
 - **Appends and a PUT that names a copy source but is no copy are not
   served.** radosgw serves a PUT with `?append` as an append, and a PUT
   whose `x-amz-copy-source` comes with `x-amz-copy-source-range` and no
-  `uploadId`, or names no bucket, as a PutObject whose data it reads from
-  that source (`RGWPutObj::init_processing` and `execute`, `rgw_op.cc
-  :3806-3918` and `:4297-4336` at v19.2.6, `:4015-4127` at v20.2.4). The
-  PUT route answers the copy with 501 NotImplemented. It answers an append
+  `uploadId` as a PutObject whose data it reads from that source
+  (`RGWPutObj::init_processing` and `execute`, `rgw_op.cc
+  :3806-3918` and `:4297-4336` at v19.2.6, `:4015-4127` at v20.2.4): 200
+  with the source's bytes stored for one without a body, and 400
+  RequestTimeout, nothing stored, for one with a `Content-Length` above 0,
+  which `execute` counts the source's bytes on top of
+  ([rgw_op.cc:4398](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4398)
+  and
+  [rgw_op.cc:4430-4431](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4430-L4431)
+  at v19.2.7,
+  [rgw_op.cc:4630](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4630)
+  and
+  [rgw_op.cc:4662-4663](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4662-L4663)
+  at v20.2.4). Ceph's main does the same
+  ([rgw_op.cc:5250](https://github.com/ceph/ceph/blob/ae5b0216e4d5bb62b87b2e76333f75fe9ec8774d/src/rgw/rgw_op.cc#L5250),
+  [rgw_op.cc:5282-5283](https://github.com/ceph/ceph/blob/ae5b0216e4d5bb62b87b2e76333f75fe9ec8774d/src/rgw/rgw_op.cc#L5282-L5283)).
+  The PUT route answers the copy with 501 NotImplemented, with a body or
+  without, and before it looks at the source, so a missing source, a
+  refused one, a bad range and a source that names no bucket, such as
+  `//src`, answer 501 too, where radosgw answers 404, 403, 416 or 400. A
+  header that names no source is refused, as below ("A part whose
+  `x-amz-copy-source` names no source is refused"). It answers an append
   where radosgw's `execute` reaches its append branch, once the requester
   is authorized and the quota checked: 409 InvalidBucketState on a bucket
   whose versioning was ever enabled, as radosgw refuses one
@@ -16388,6 +16406,31 @@ does the following.
   as a range that starts past any object. A range radosgw's check refuses,
   a last bound that turns negative under a first that does not among them,
   answers 416 InvalidRange from both.
+- **A part whose `x-amz-copy-source` names no source is refused.** radosgw
+  takes an UploadPart for a copy only when the header's URL-decoded value is
+  not empty
+  ([rgw_op.cc:3807-3814](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3807-L3814),
+  [rgw_op.cc:4016-4023](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4016-L4023)),
+  so one sent empty, or with a malformed escape such as `/b/k%ZZ`, which
+  decodes to nothing, is answered 200 and stores the request's body, mostly
+  empty, as the part. The object completed from it lacks the source's data
+  (`docs/ceph-upstream-bugs.md`, "[radosgw stores the request's body for a
+  part whose x-amz-copy-source decodes to
+  nothing](ceph-upstream-bugs.md#radosgw-stores-the-requests-body-for-a-part-whose-x-amz-copy-source-decodes-to-nothing)").
+  Ceph's main takes the header's presence for a copy and refuses both
+  ([ae5b0216e4d](https://github.com/ceph/ceph/commit/ae5b0216e4d5bb62b87b2e76333f75fe9ec8774d)),
+  and rgw-go does as that fix does, on both releases: 400 InvalidArgument
+  before the requester is authorized, as for a source without a key, and no
+  part is stored (`uploadPart`, `internal/s3/multipart.go`). A PUT that is no
+  part and sends such a header beside `x-amz-copy-source-range` or an empty
+  `uploadId` is the same: radosgw answers it 200 and stores its body as the
+  object, and rgw-go, as the fix does, answers 400 InvalidArgument and stores
+  nothing (`putObject`, `internal/s3/putobject.go`). One whose source is
+  valid is not served ("Appends and a PUT that names a copy source but is no
+  copy are not served", above). Amazon S3 requires the header on
+  UploadPartCopy
+  ([api.go:42823-42824](https://github.com/aws/aws-sdk-go/blob/v1.55.8/service/s3/api.go#L42823-L42824));
+  its answer to an empty one was not checked.
 - **An upload id holding a "." is NoSuchUpload.** radosgw names an
   upload's meta object `<key>.<upload id>.meta` and its part prefix
   `<key>.<upload id>` without checking the id (`RGWMPObj::init`,
