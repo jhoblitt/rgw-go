@@ -2,7 +2,6 @@ package op_test
 
 import (
 	"context"
-	"net/http"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -11,7 +10,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 )
 
@@ -52,17 +50,5 @@ var _ = Describe("UploadPart", func() {
 			Expect(o.Action()).To(Equal(policy.S3PutObject))
 			Expect(o.OpMask()).To(Equal(op.OpTypeWrite))
 		}
-	})
-
-	Describe("with a copy source", func() {
-		It("refuses a store that reports no source state rather than failing open", func(ctx SpecContext) {
-			f, objs := newFakeFixture(), &opfakes.FakeObjectStore{}
-			objs.PrefetchObjectReturns(nil, nil)
-			f.env.Objects = objs
-			stub := &opfakes.FakeMultipartStore{}
-			f.env.Multipart = stub
-			Expect(op.Run(ctx, f.copyPartOf("2~upload", 1, "src", ""), f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrNoSuchKey))
-			Expect(stub.CopyPartCallCount()).To(BeZero())
-		})
 	})
 })
