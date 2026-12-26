@@ -179,6 +179,9 @@ func (v *Verifier) Authenticate(ctx context.Context, req *http.Request, payloads
 		if res.Body, res.ContentLength, res.Trailers, err = d.completer(rv, key.Secret); err != nil {
 			return nil, err
 		}
+		if d.payload.kind == payloadSingle {
+			res.BodySHA256 = &d.payloadHash
+		}
 	}
 	return res, nil
 }

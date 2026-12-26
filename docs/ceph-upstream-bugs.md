@@ -215,6 +215,7 @@ its checks against the source at a named tag.
 | [radosgw takes a SigV4 request without x-amz-content-sha256 as UNSIGNED-PAYLOAD](#radosgw-takes-a-sigv4-request-without-x-amz-content-sha256-as-unsigned-payload) | pending | pending |  |
 | [rgw_s3_auth_disable_signature_url denies header-signed requests too](#rgw_s3_auth_disable_signature_url-denies-header-signed-requests-too) | [#82341](https://tracker.ceph.com/issues/82341) | [ceph/ceph#73600](https://github.com/ceph/ceph/pull/73600) | ✓ |
 | [radosgw refuses an aws-chunked upload that sends no x-amz-decoded-content-length](#radosgw-refuses-an-aws-chunked-upload-that-sends-no-x-amz-decoded-content-length) | [#71183](https://tracker.ceph.com/issues/71183) | [ceph/ceph#63326](https://github.com/ceph/ceph/pull/63326) |  |
+| [radosgw refuses a DeleteObject sent with a chunked Transfer-Encoding](#radosgw-refuses-a-deleteobject-sent-with-a-chunked-transfer-encoding) | [#71607](https://tracker.ceph.com/issues/71607) | [ceph/ceph#64569](https://github.com/ceph/ceph/pull/64569) |  |
 | [radosgw keeps repeated SigV4 query keys in arrival order](#radosgw-keeps-repeated-sigv4-query-keys-in-arrival-order) | pending | pending | ✓ |
 | [radosgw never checks a SigV4 credential scope's date, region or service](#radosgw-never-checks-a-sigv4-credential-scopes-date-region-or-service) | pending | pending |  |
 | [radosgw's ListMultipartUploads drops its common prefixes and the uploads under them](#radosgws-listmultipartuploads-drops-its-common-prefixes-and-the-uploads-under-them) | none | none | ✓ |
@@ -45637,3 +45638,27 @@ Every new entry adds its row to this table, in document order.
   2026-12-26 on v19.2.7 and v20.2.4: both answer 400 InvalidArgument to a
   PutObject, an UploadPart and an UploadPartCopy of this form, and store
   nothing, and take the same PutObject with its decoded length.
+
+## radosgw refuses a DeleteObject sent with a chunked Transfer-Encoding
+
+- **Kind:** defect, fixed on main by b9a03d19529 (first in v21.0.0), unfixed at
+  v19.2.7 and v20.2.4: S3 takes the request, and radosgw answers 501. Not
+  security-relevant.
+- **Evidence:** a SigV4 request with a Transfer-Encoding is not one of an empty
+  body, so `get_auth_data_v4` looks its op up in the list of those that take a
+  body's hash. `RGW_OP_DELETE_OBJ` is not on it, and the request is
+  `ERR_NOT_IMPLEMENTED`
+  ([rgw_rest_s3.cc:5899-5969](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L5899-L5969),
+  [rgw_rest_s3.cc:6466-6540](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L6466-L6540)).
+- **Impact:** a client whose HTTP library frames every request as chunked, or
+  that sits behind a proxy that does, deletes no object.
+- **Releases:** v19.2.7 and v20.2.4 have it; v21.0.0 does not.
+- **rgw-go:** serves the delete on both releases when it is signed over the
+  empty body's hash, and refuses any other hash before it deletes
+  (`op.RefuseUnreadBody`, `internal/op/identity.go`; `docs/differences.md`,
+  "DeleteObject takes a body's hash").
+- **Upstream:** [#71607](https://tracker.ceph.com/issues/71607), fixed by
+  [ceph/ceph#64569](https://github.com/ceph/ceph/pull/64569).
+- **Found:** phase 2 task F87, 2026-12-25, from the fix. Reproduced on
+  2026-12-26 on v19.2.7 and v20.2.4: both answer 501 NotImplemented to the
+  delete, signed over the empty body's hash or another's, and delete nothing.

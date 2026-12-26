@@ -535,8 +535,10 @@ var _ = Describe("Verifier through the s3 handler", cephtest.CheckCluster, func(
 			Expect(rec.Code).To(Equal(wantStatus), rec.Body.String())
 			Expect(rec.Body.String()).To(ContainSubstring("<Code>" + wantCode + "</Code>"))
 		},
-		Entry("DELETE object takes no signed body on Squid", cephtest.On(denc.Squid), denc.Squid, http.MethodDelete, "/plain/k", helloSHA256, 501, "NotImplemented"),
-		Entry("DELETE object takes no signed body on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, http.MethodDelete, "/plain/k", helloSHA256, 501, "NotImplemented"),
+		Entry("DELETE object takes a signed body on Squid", cephtest.On(denc.Squid), denc.Squid, http.MethodDelete, "/plain/k", helloSHA256, 403, "InvalidAccessKeyId"),
+		Entry("DELETE object takes no aws-chunked body on Squid", cephtest.On(denc.Squid), denc.Squid, http.MethodDelete, "/plain/k", streamingSigned, 501, "NotImplemented"),
+		Entry("DELETE object takes a signed body on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, http.MethodDelete, "/plain/k", helloSHA256, 403, "InvalidAccessKeyId"),
+		Entry("DELETE object takes no aws-chunked body on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, http.MethodDelete, "/plain/k", streamingSigned, 501, "NotImplemented"),
 		Entry("GET ?logging takes no signed body on Squid", cephtest.On(denc.Squid), denc.Squid, http.MethodGet, "/plain?logging", helloSHA256, 501, "NotImplemented"),
 		Entry("GET ?logging takes one on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, http.MethodGet, "/plain?logging", helloSHA256, 403, "InvalidAccessKeyId"),
 		Entry("POST ?restore is a form upload on Squid and takes no signed body", cephtest.On(denc.Squid), denc.Squid, http.MethodPost, "/plain/k?restore", helloSHA256, 501, "NotImplemented"),

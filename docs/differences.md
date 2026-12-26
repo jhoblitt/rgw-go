@@ -3127,6 +3127,18 @@ review and verified against the tree.
   - An UploadPartCopy sent in this form copies its part and leaves the body
     unread, whatever it holds, where both floors' radosgw answer 400
     InvalidArgument.
+- **DeleteObject takes a body's hash.** A DELETE of an object sent with
+  `Transfer-Encoding: chunked`, or with a Content-Length above zero, and signed
+  with the SHA-256 of its body is served when that hash is the empty body's,
+  and is otherwise 400 XAmzContentSHA256Mismatch before anything is deleted.
+  The body is not read, so one sent behind the empty body's hash is ignored.
+  Both floors' radosgw answer either request 501 NotImplemented
+  ([rgw_rest_s3.cc:5899-5969](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L5899-L5969),
+  [rgw_rest_s3.cc:6466-6540](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L6466-L6540));
+  rgw-go answers as ceph v21.0.0 does
+  ([b9a03d19529](https://github.com/ceph/ceph/commit/b9a03d195290763bf5754c15a7cfd2bf7cb52cdf),
+  `docs/ceph-upstream-bugs.md`, "radosgw refuses a DeleteObject sent with a
+  chunked Transfer-Encoding").
 - **aws-chunked trailer sections are read line by line.** For every
   aws-chunked payload whose `x-amz-content-sha256` ends in `TRAILER`,
   rgw-go reads the trailer section as lines that end in CRLF, in any order,

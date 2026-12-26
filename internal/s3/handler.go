@@ -532,7 +532,8 @@ func LogAuthError(ctx context.Context, err error) {
 // of its form (op.AuthResult.FormSigV4); when the authenticator replaces
 // the request body with a reader that verifies the payload as it is read,
 // that reader and its length; the trailers that reader keeps
-// (op.AuthResult.Trailers); and a SigV2 presigned request's signed query
+// (op.AuthResult.Trailers); the hash the signature holds the body to
+// (op.AuthResult.BodySHA256); and a SigV2 presigned request's signed query
 // meta (op.AuthResult.QueryMeta) as headers of a copy of r's, with every
 // query parameter it was read from gone, so that each read of the request,
 // its stored attrs and sts:authentication among them, takes it as if sent as
@@ -543,6 +544,7 @@ func ApplyAuth(r *op.Request, res *op.AuthResult) {
 	r.AuthRoute = res.Route
 	r.FormSigV4 = res.FormSigV4
 	r.Trailers = res.Trailers
+	r.BodySHA256 = res.BodySHA256
 	if res.Body != nil {
 		r.Body = res.Body
 		r.ContentLength = res.ContentLength

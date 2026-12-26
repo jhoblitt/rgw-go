@@ -87,7 +87,10 @@ func (o *DeleteObject) OpMask() uint32 { return OpTypeDelete }
 // x-amz-delete-if-unmodified-since by utime_t::parse_date,
 // x-amz-if-match-last-modified-time by parse_time and x-amz-if-match-size by
 // strict_strtoll, each that does not parse, an empty one included,
-// InvalidArgument.
+// InvalidArgument. It ends as ceph main's get_params does since v21.0.0, with
+// the check of the payload hash, the body being left unread
+// (RefuseUnreadBody;
+// https://github.com/ceph/ceph/blob/b9a03d195290763bf5754c15a7cfd2bf7cb52cdf/src/rgw/rgw_rest_s3.cc#L3744-L3746 at b9a03d19529).
 func (o *DeleteObject) Init(ctx context.Context, r *Request) error {
 	o.Versioned = r.Object.Instance != ""
 	if err := loadBucket(ctx, r); err != nil {
@@ -115,7 +118,7 @@ func (o *DeleteObject) Init(ctx context.Context, r *Request) error {
 		}
 		o.params.IfMatchSize = new(uint64(v)) //nolint:gosec // size_match = uint64_t(size_tmp)
 	}
-	return nil
+	return RefuseUnreadBody(r)
 }
 
 // VerifyPermission is RGWDeleteObj::verify_permission

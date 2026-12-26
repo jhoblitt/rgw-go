@@ -407,6 +407,10 @@ var payloadTable = map[string]payloadRow{
 	// the three ownership controls ops' types
 	// (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_rest_s3.cc#L6793-L6842 at v21.1.2).
 	"put_bucket_ownership_controls": {op.PayloadSigned, 0},
+	// ceph main lists RGW_OP_DELETE_OBJ since v21.0.0, and judges the hash
+	// with no body read (op.RefuseUnreadBody)
+	// (https://github.com/ceph/ceph/blob/b9a03d195290763bf5754c15a7cfd2bf7cb52cdf/src/rgw/rgw_rest_s3.cc#L6452 at b9a03d19529).
+	"delete_obj": {op.PayloadSigned, 0},
 }
 
 func payloads(name string, rel denc.Release) op.PayloadForms {

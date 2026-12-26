@@ -1,6 +1,8 @@
 package op_test
 
 import (
+	"strings"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -47,4 +49,24 @@ var _ = Describe("AuthRoute", func() {
 			Expect(r.route.ReadsQueryEncryption()).To(Equal(r.encryption), "x-amz-server-side-encryption* on %s", r.name)
 		}
 	})
+})
+
+var _ = Describe("RefuseUnreadBody", func() {
+	hash := func(s string) *string { return &s }
+	const empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+	It("passes a request whose signature holds its body to no hash, or to the empty body's", func() {
+		Expect(op.RefuseUnreadBody(&op.Request{})).To(Succeed())
+		Expect(op.RefuseUnreadBody(&op.Request{BodySHA256: hash(empty)})).To(Succeed())
+	})
+
+	DescribeTable("refuses any other hash",
+		func(h string) {
+			Expect(op.RefuseUnreadBody(&op.Request{BodySHA256: &h})).To(MatchError(op.ErrContentSHA256Mismatch))
+		},
+		Entry("another body's", "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"),
+		Entry("none", ""),
+		Entry("the empty body's in upper case, which radosgw tells apart", strings.ToUpper(empty)),
+		Entry("the empty body's with a byte more", empty+"0"),
+	)
 })
