@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"undepended","actor":"phase2-controller","reason":"F75 is folded into F40; owner approved the coalescence plan on 2026-12-25","dependencies":["F75"],"parent":"171545b994be907b81d0acc27f90b13b7482cc8e"}
