@@ -1,0 +1,1 @@
+{"v":4,"task":"V26","kind":"conflicted","actor":"phase2-controller","reason":"both change the completion in mp_complete.go (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:2600)","parent":"8edb574c0650834bbb35c08157b03be8e9f1dc27","conflicts":["V48"]}
