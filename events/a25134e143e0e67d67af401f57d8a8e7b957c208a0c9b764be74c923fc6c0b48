@@ -1,0 +1,1 @@
+{"v":4,"task":"V39","kind":"conflicted","actor":"phase2-controller","reason":"both change how a read finds its head (docs/superpowers/plans/2026-10-13-phase-2/WP-write-path.md:3284)","parent":"c2ac6655c80edc5c4177e803d6500595e6f0bec9","conflicts":["WP-62"]}
