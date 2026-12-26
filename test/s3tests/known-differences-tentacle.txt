@@ -400,3 +400,9 @@
 ^s3tests\.functional\.test_s3::test_put_obj_tagging_misspelled_root$
 ^s3tests\.functional\.test_s3::test_put_bucket_tagging_misspelled_root$
 ^s3tests\.functional\.test_s3::test_post_object_tags_misspelled_root$
+
+# An aws-chunked upload sent with a chunked Transfer-Encoding and no x-amz-decoded-content-length is taken, and one cut short stores nothing; radosgw refuses it 400 (differences: "An aws-chunked upload may leave its decoded length out")
+^s3tests\.functional\.test_headers::test_sigv4_streamed_upload_without_decoded_length$
+
+# A DeleteObject sent with a chunked Transfer-Encoding is served when it is signed over the empty body's hash; radosgw answers 501 (differences: "DeleteObject takes a body's hash")
+^s3tests\.functional\.test_headers::test_sigv4_delete_with_chunked_transfer_encoding$
