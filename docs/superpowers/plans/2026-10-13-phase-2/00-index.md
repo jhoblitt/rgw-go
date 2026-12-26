@@ -37,7 +37,7 @@ The set's files:
 | `00-index.md` | this index, and the shared tasks S1 to S36 and S38 to S44 | 43 |
 | `V-versioning.md` | the OLH protocol, versioned ops, ListObjectVersions, MFA delete | V0-V80 |
 | `L-object-lock.md` | object lock: configuration, retention, legal hold, enforcement | L1-L5b |
-| `C-lifecycle.md` | lifecycle configuration and the worker | C1-C29 |
+| `C-lifecycle.md` | lifecycle configuration and the worker | C1-C30 |
 | `B-bucket-config.md` | CORS, website, encryption configuration, ownership controls, public access block, policy status, POST object | BC-2 to BC-35 |
 | `WP-write-path.md` | checksums, compression and placement on writes, `?layout`, admin otp | WP-1 to WP-21, WP-24 to WP-50, WP-52 to WP-64 |
 | `T-gate-tooling.md` | the s3-tests selection in Go, the include list, the harness, the removal of the in-memory stand-ins, the phase 2 gate | T-tasks, with WP-22 and WP-23 |
@@ -2683,6 +2683,7 @@ Found on 2026-12-25 by a comparison of rgw-go with the fixes Ceph has merged, an
    - S41 to S44, C28, C29, F84 to F90, WP-61 and WP-62, numbered on 2026-12-25, are fixes Ceph has merged that rgw-go lacks. The owner's rule takes a merged fix on both releases; what it left open in S43 and S44 the owner settled on 2026-12-26.
    - S41 waits for nothing. Until it lands a policy on Squid serves requesters it means to leave out. F84 waits for nothing: until it lands a misspelt tagging body clears an object's tags with 200, and a part with an empty copy source loses its data. WP-61 waits for nothing, not beside V51, WP-49 or F90: a copy of an object that a radosgw appends to shares what each extends, and an append to one that streamed or that lifecycle moved loses its data. F90 waits for nothing, not beside WP-61, C28 or V26: a tag put on an object that a radosgw moved to a cloud lets lifecycle overwrite it later. C28 waits for C26: lifecycle can remove the newest version of a key whose index entries contradict each other. These five go before other new work.
    - F85 to F89, C29 and WP-62 wait for nothing, and S42 for S24. They go ahead of nothing.
+   - C30 was numbered on 2026-12-25 from the review of T-12's owner rows for the driver. What it waits for is on the board alone. Until it lands, a version whose expiry met one failed read stays stored and in no listing until the key's next write or delete. No acknowledged write is lost.
    - F91, numbered on 2026-12-25 from WP-59's work, waits for nothing, not beside F79. Until it lands a write that read its bucket before a reshard, in a zone that logs data, waits 450 s and is answered 500.
    - S43 and S44 no longer wait for the owner. Each decides whom a bucket's policy lets in: until S43 lands a grant to an account lets in all its users, and until S44 lands a policy on Squid can let in everyone but those it names.
    - F92, numbered on 2026-12-25 from F78's work, F93, F94, F96, WP-64 and T-15, numbered on 2026-12-26: what they wait for is on the board alone.
