@@ -492,6 +492,20 @@ review and verified against the tree.
   response there with the document unclosed, under the 200 already sent, as
   radosgw's does. A client that goes away ends the listing. The bytes of a
   document that completes are radosgw's, whatever the framing.
+- **A failed read of the admin API can answer 500 InternalError whatever
+  the error.** The usage listing and trim, the metadata listings, the
+  listings of buckets and of users, one bucket's stats and the sync of a
+  user's stats do. radosgw's trim, metadata listings and sync give the code
+  of its table: 500 UnknownError for EIO, 408 RequestTimeout for ETIMEDOUT,
+  403 AccessDenied for EPERM and 400 InvalidArgument for EINVAL
+  ([rgw_common.cc:322-354](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L322-L354),
+  [rgw_common.cc:332-367](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L332-L367)).
+  Its usage, bucket and user listings and its bucket stats have sent a 200
+  before such a read can fail, as "Admin responses carry a Content-Type on
+  every body" above says.
+  Seen on both releases beside a radosgw, with a usage record that does not
+  decode: rgw-go's trim answers 500 InternalError and radosgw's 400
+  InvalidArgument. Task F75 mends it.
 - **A member's name is escaped in JSON and an element's is an XML name.**
   radosgw's formatters write a name as it stands, where they escape a value:
   `JSONFormatter::print_name` writes the name between two quotes
@@ -1048,7 +1062,7 @@ review and verified against the tree.
       it go. After the second write of a link neither list has the bucket, and
       both users can be removed. A chown, a rename and the adoption of a user's
       buckets into an account stop in such states too (plan task F70), and a
-      create that stops before it writes the list leaves one (plan task F68).
+      create that stops before it writes the list leaves one (plan task F72).
     - An unlink, `POST /admin/bucket`, which takes the bucket off the list and
       leaves the user in both records, as radosgw's does. A removal with
       purge-data then leaves the bucket's objects as well ([radosgw's user removal
@@ -1845,7 +1859,7 @@ review and verified against the tree.
   made. The bucket is there and in no list: ListBuckets does not show it, and others
   use it as its ACL allows, with every suspension answered 200. `radosgw-admin
   metadata list bucket` names it. Link it to its owner, `PUT /admin/bucket` with
-  `bucket` and `uid`, and send the suspension again. Plan task F68 has the create
+  `bucket` and `uid`, and send the suspension again. Plan task F72 has the create
   finish without its client.
 - **Suspending a user leaves another user's bucket alone.** `POST /admin/user`
   with `suspended` sets or clears the suspension of the buckets in the user's
