@@ -46,6 +46,8 @@ type Env struct {
 	// denyOr are the second readings SetForDenyOr and SetForDenyOrAbsent
 	// record, by key.
 	denyOr map[string][]reading
+	// other is what SetOtherForDeny sets, nil when it set nothing.
+	other *otherEnv
 	// budget is what SetBudget sets.
 	budget *Budget
 }
@@ -55,6 +57,13 @@ type Env struct {
 type reading struct {
 	value  string
 	absent bool
+}
+
+// otherEnv is an environment that differs from the one that holds it in keys
+// that begin with prefix alone.
+type otherEnv struct {
+	prefix string
+	env    Env
 }
 
 // envValues are one key's values.
@@ -190,6 +199,9 @@ func (e *Env) Clone() Env {
 	for key, rs := range e.denyOr {
 		c.denyOr[key] = slices.Clone(rs)
 	}
+	if e.other != nil {
+		c.other = &otherEnv{prefix: e.other.prefix, env: e.other.env.Clone()}
+	}
 	return c
 }
 
@@ -255,6 +267,11 @@ func (e *Env) withoutUnsent() (Env, bool) {
 		delete(c.keys, key)
 	}
 	c.unsent = nil
+	if c.other != nil {
+		if other, ok := c.other.env.withoutUnsent(); ok {
+			c.other = &otherEnv{prefix: c.other.prefix, env: other}
+		}
+	}
 	return c, true
 }
 
@@ -359,6 +376,16 @@ func (e *Env) addDenyOr(key string, r reading) {
 	e.denyOr[key] = append(e.denyOr[key], r)
 }
 
+// SetOtherForDeny records an environment a Deny is judged on beside e: each of
+// its conditions also holds where it holds on other, by every reading a Deny
+// has of an environment (Statement.EvalConditions). A statement that allows
+// never reads it. other is e but for keys that begin with prefix, whatever the
+// case of ASCII's letters, so a condition that reads none of those is judged on
+// e alone.
+func (e *Env) SetOtherForDeny(prefix string, other Env) {
+	e.other = &otherEnv{prefix: prefix, env: other}
+}
+
 // setApart are the keys MarkAbsent and SetAlso name, whose readings go
 // together: radosgw's values of them all, or Amazon S3's.
 func (e *Env) setApart() []string {
@@ -387,7 +414,8 @@ func (e *Env) forDenyOr() []denyReading {
 		all = append(all, denyReading{env: Env{keys: keys}, differs: [][]string{apart}})
 	}
 	for key, rs := range e.denyOr {
-		for _, from := range slices.Clone(all) {
+		for i := range all {
+			from := &all[i]
 			for _, r := range rs {
 				keys := maps.Clone(from.env.keys)
 				if keys == nil {
@@ -420,18 +448,29 @@ func (c Condition) readsAny(keys []string) bool {
 	if len(keys) == 0 {
 		return false
 	}
-	return slices.ContainsFunc(keys, func(key string) bool { return rgwtext.EqualFold(c.Key, key) }) ||
-		slices.ContainsFunc(c.Values, func(v string) bool {
-			if !c.IsRuntime && !strings.Contains(v, "$") {
-				return false
-			}
-			c.budget.spend(len(keys) * (valueSteps + foldSteps(v) + strings.Count(v, ":")))
-			return slices.ContainsFunc(keys, func(key string) bool { return containsFold(v, key) })
-		})
+	return slices.ContainsFunc(keys, func(key string) bool { return rgwtext.EqualFold(c.Key, key) }) || c.valueNames(keys)
 }
 
-// containsFold is whether s holds key, a condition key's name, once ASCII
-// letters are folded. It looks for the name's colon, which few texts repeat.
+// readsUnder is readsAny for every key that begins with prefix.
+func (c Condition) readsUnder(prefix string) bool {
+	return len(c.Key) >= len(prefix) && rgwtext.EqualFold(c.Key[:len(prefix)], prefix) || c.valueNames([]string{prefix})
+}
+
+// valueNames is whether one of c's values may name, as a variable, one of keys
+// or a key that begins with one.
+func (c Condition) valueNames(keys []string) bool {
+	return slices.ContainsFunc(c.Values, func(v string) bool {
+		if !c.IsRuntime && !strings.Contains(v, "$") {
+			return false
+		}
+		c.budget.spend(len(keys) * (valueSteps + foldSteps(v) + strings.Count(v, ":")))
+		return slices.ContainsFunc(keys, func(key string) bool { return containsFold(v, key) })
+	})
+}
+
+// containsFold is whether s holds key, a condition key's name or the start of
+// one that holds its colon, once ASCII letters are folded. It looks for that
+// colon, which few texts repeat.
 func containsFold(s, key string) bool {
 	colon := strings.IndexByte(key, ':')
 	for at := 0; ; at++ {
@@ -458,7 +497,10 @@ type readings struct {
 	// bare is the readings of env without the keys MarkUnsent names, nil when
 	// it names none.
 	bare func() *readings
-	// budget is what the evaluation may cost: own, which bare shares.
+	// other is the readings of the environment env.SetOtherForDeny set, nil
+	// when it set none.
+	other func() *readings
+	// budget is what the evaluation may cost: own, which bare and other share.
 	budget *meter
 	own    meter
 }
@@ -478,5 +520,12 @@ func newReadings(env Env) *readings {
 		b.budget = r.budget
 		return b
 	})
+	if env.other != nil {
+		r.other = sync.OnceValue(func() *readings {
+			o := newReadings(r.env.other.env)
+			o.budget = r.budget
+			return o
+		})
+	}
 	return r
 }

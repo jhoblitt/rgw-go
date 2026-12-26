@@ -109,7 +109,7 @@ func (e *Evaluator) VerifyUser(ctx context.Context, r *op.Request, a policy.Acti
 	if createBucketActions[a] {
 		arn = policy.BucketARN(r.Tenant, r.Bucket)
 	}
-	env := buildEnv(e.cfg, r, a, nil, requestVersion(r))
+	env := buildEnv(e.cfg, r, a, envTags{}, requestVersion(r))
 	effect, rule := e.evaluate(ctx, r, env, id, id.IdentityType() == meta.IdentityRoot, a, arn, nil, ids)
 	switch effect {
 	case policy.Deny:
@@ -498,7 +498,7 @@ func (e *Evaluator) verifyBucket(ctx context.Context, r *op.Request, a policy.Ac
 	if key.Name != "" {
 		arn = policy.ObjectARN(bid.Tenant, bid.Name, key.Name)
 	}
-	add, err := e.tagAdder(ctx, r, a, b, key, nil, ids, f)
+	ts, err := e.tagAdder(ctx, r, a, b, key, nil, ids, f)
 	if err != nil {
 		return e.decided(ctx, a, "tags unreadable", tagReadError(ctx, r, err))
 	}
@@ -508,7 +508,7 @@ func (e *Evaluator) verifyBucket(ctx context.Context, r *op.Request, a policy.Ac
 	}
 	c := check{
 		a: a, perm: perm, arn: arn, ids: ids, bucket: b, reqBlock: reqBlock,
-		env: buildEnv(e.cfg, r, a, add, v), ownerOnly: ownerOnly,
+		env: buildEnv(e.cfg, r, a, ts, v), ownerOnly: ownerOnly,
 	}
 	ok, rule := e.permit(ctx, r, &c)
 	return e.decided(ctx, a, rule, denial(ok))
@@ -518,7 +518,7 @@ func (e *Evaluator) verifyObject(ctx context.Context, r *op.Request, a policy.Ac
 	b bucketInputs, reqBlock *acl.PublicAccessBlock, obj *op.ObjectState, oacl acl.Policy, key string,
 	ids []*policy.Policy, f form,
 ) error {
-	add, err := e.tagAdder(ctx, r, a, b, r.Object, obj, ids, f)
+	ts, err := e.tagAdder(ctx, r, a, b, r.Object, obj, ids, f)
 	if err != nil {
 		return e.decided(ctx, a, "tags unreadable", tagReadError(ctx, r, err))
 	}
@@ -530,7 +530,7 @@ func (e *Evaluator) verifyObject(ctx context.Context, r *op.Request, a policy.Ac
 	c := check{
 		a: a, perm: perm, arn: policy.ObjectARN(bid.Tenant, bid.Name, key), ids: ids,
 		bucket: b, reqBlock: reqBlock, object: &oacl,
-		env: buildEnv(e.cfg, r, a, add, v),
+		env: buildEnv(e.cfg, r, a, ts, v),
 	}
 	ok, rule := e.permit(ctx, r, &c)
 	return e.decided(ctx, a, rule, denial(ok))

@@ -227,7 +227,9 @@ func (s *Statement) EvalPrincipal(id Identity) Effect {
 // A Deny statement is also judged on env without the keys env.MarkUnsent
 // names, those radosgw adds for a header the request does not send, and its
 // conditions hold where they all hold on either, so that a Deny written for
-// the header's absence, by Null or an IfExists operator, still refuses.
+// the header's absence, by Null or an IfExists operator, still refuses. Where
+// env.SetOtherForDeny sets another environment, a Deny's condition holds where
+// it holds on either.
 func (s *Statement) EvalConditions(env Env, sem Semantics) Effect {
 	if s.evalConditions(newReadings(env), sem) {
 		return Allow
@@ -259,14 +261,23 @@ func (s *Statement) conditionsHold(env *readings, sem Semantics) bool {
 			}
 			continue
 		}
-		onAmazon := c.onAmazon(sem)
-		holds := func(ctx Env) bool { return c.EvalFor(ctx, onAmazon, Deny) }
-		if !holds(env.forDeny()) && !c.Eval(env.env, sem) &&
-			!slices.ContainsFunc(env.others(), func(r denyReading) bool { return r.answers(c) && holds(r.env) }) {
+		if c.denies(env, sem) {
+			continue
+		}
+		if env.other == nil || !c.readsUnder(env.env.other.prefix) || !c.denies(env.other(), sem) {
 			return false
 		}
 	}
 	return true
+}
+
+// denies is whether c, a condition of a Deny, holds on one of the readings a
+// Deny has of env's own environment.
+func (c Condition) denies(env *readings, sem Semantics) bool {
+	onAmazon := c.onAmazon(sem)
+	holds := func(ctx Env) bool { return c.EvalFor(ctx, onAmazon, Deny) }
+	return holds(env.forDeny()) || c.Eval(env.env, sem) ||
+		slices.ContainsFunc(env.others(), func(r denyReading) bool { return r.answers(c) && holds(r.env) })
 }
 
 // onAmazon is sem for c judged on Amazon S3's request context, where a

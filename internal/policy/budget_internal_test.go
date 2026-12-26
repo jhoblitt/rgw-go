@@ -556,6 +556,38 @@ var _ = Describe("The budget of a request's matching", func() {
 		Expect(r.bare().budget).To(BeIdenticalTo(r.budget))
 	})
 
+	It("is one for an environment and the other a Deny reads", func() {
+		var env Env
+		env.SetOtherForDeny("s3:ResourceTag/", env.Clone())
+		r := newReadings(env)
+		Expect(r.other().budget).To(BeIdenticalTo(r.budget))
+	})
+
+	It("is spent on the other environment a Deny reads by a condition that reads its keys alone", func() {
+		cost := func(cond Condition, with bool) int64 {
+			var env Env
+			env.Add("aws:username", "alice")
+			env.Add("s3:ResourceTag/k", "1")
+			if with {
+				other := env.Clone()
+				other.Remove("s3:ResourceTag/k", "1")
+				other.Add("s3:ResourceTag/k", "2")
+				env.SetOtherForDeny("s3:ResourceTag/", other)
+			}
+			b := newBudget(1 << 20)
+			env.SetBudget(b)
+			s := Statement{Effect: Deny, Conditions: []Condition{cond}}
+			Expect(s.EvalConditions(env, Semantics{})).To(Equal(Deny), "the condition does not hold")
+			return 1<<20 - b.left.Load()
+		}
+		// Long enough to draw on the budget more than once.
+		value := strings.Repeat("a", 1<<18)
+		unread := Condition{Op: OpStringEquals, Key: "aws:username", Values: []string{value}}
+		read := Condition{Op: OpStringEquals, Key: "s3:ResourceTag/k", Values: []string{value}}
+		Expect(cost(unread, true)).To(Equal(cost(unread, false)))
+		Expect(cost(read, true)).To(BeNumerically(">", cost(read, false)))
+	})
+
 	It("is shared by a copy of the environment", func() {
 		var env Env
 		b := newBudget(1)

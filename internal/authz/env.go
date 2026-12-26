@@ -41,38 +41,58 @@ type envPair struct{ key, value string }
 // environment held when each was added (policy.Env), so the keys are added in
 // radosgw's order, and the keys it lacks after all of its own.
 func BuildEnv(cfg Config, r *op.Request, a policy.Action) policy.Env {
-	return buildEnv(cfg, r, a, nil, requestVersion(r))
+	return buildEnv(cfg, r, a, envTags{}, requestVersion(r))
 }
 
-// buildEnv is BuildEnv for a check on version v, with addTags, when non-nil,
-// run where the op for a adds its tag keys: before its own keys for
+// envTags are what add a check's tag keys to its environment, nil for none.
+type envTags struct {
+	add func(*policy.Env)
+	// addForDeny adds those of a second environment, on which a Deny is judged
+	// beside the first (policy.Env.SetOtherForDeny). It may differ from add in
+	// the s3:ResourceTag keys alone.
+	addForDeny func(*policy.Env)
+}
+
+// buildEnv is BuildEnv for a check on version v, with the tag keys ts adds
+// where the op for a adds them: before its own keys for
 // CopyObject's destination check and the two multipart ops that check
 // s3:PutObject, after them for every other op. The s3:PutObject check of an
 // UploadPart or an UploadPartCopy holds no s3:x-amz-acl, which radosgw adds
 // to it empty: a part sets no ACL, so it is judged as its upload's completion
 // is (docs/differences.md, "UploadPart and UploadPartCopy take no ACL
 // header").
-func buildEnv(cfg Config, r *op.Request, a policy.Action, addTags func(*policy.Env), v objectVersion) policy.Env {
+func buildEnv(cfg Config, r *op.Request, a policy.Action, ts envTags, v objectVersion) policy.Env {
 	env := baseEnvFor(cfg, r, a, v)
 	keys, tagsFirst := opKeys(cfg, r, a)
-	if tagsFirst && addTags != nil {
-		addTags(&env)
+	added := append(writeKeys(r, a), lockKeys(cfg, r, a)...)
+	fill := func(env *policy.Env, addTags func(*policy.Env)) {
+		if tagsFirst && addTags != nil {
+			addTags(env)
+		}
+		for _, p := range keys {
+			env.Add(p.key, p.value)
+		}
+		if !tagsFirst && addTags != nil {
+			addTags(env)
+		}
+		if a == policy.S3PutObject && isUploadPart(r) {
+			// Removed once every pair radosgw adds is in, so that each other
+			// key's values keep the order radosgw's environment holds them in.
+			env.Remove("s3:x-amz-acl", "")
+		}
+		for _, p := range added {
+			env.Add(p.key, p.value)
+		}
+		markUnsent(env, r)
 	}
-	for _, p := range keys {
-		env.Add(p.key, p.value)
+	if ts.addForDeny == nil {
+		fill(&env, ts.add)
+		return env
 	}
-	if !tagsFirst && addTags != nil {
-		addTags(&env)
-	}
-	if a == policy.S3PutObject && isUploadPart(r) {
-		// Removed once every pair radosgw adds is in, so that each other
-		// key's values keep the order radosgw's environment holds them in.
-		env.Remove("s3:x-amz-acl", "")
-	}
-	for _, p := range append(writeKeys(r, a), lockKeys(cfg, r, a)...) {
-		env.Add(p.key, p.value)
-	}
-	markUnsent(&env, r)
+	other := env.Clone()
+	fill(&env, ts.add)
+	fill(&other, ts.addForDeny)
+	env.SetOtherForDeny(resourceTagPrefix+"/", other)
 	return env
 }
 

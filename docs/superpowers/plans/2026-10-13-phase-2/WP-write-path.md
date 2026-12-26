@@ -3284,6 +3284,110 @@ pull requests: the part reads, then the conditions.
 - **Depends on:** nothing. **Not beside:** V39 and V52, which change how a read finds its head. **PR:**
   two. **Brief:** about 30 lines.
 
+### Task WP-63: a part's upload takes no versionId for its key
+
+Found on 2026-12-25 by the work on S39, and numbered here (PP-12). The rest of a fix Ceph has merged.
+
+- **Layer:** op. **Cluster:** yes, both releases.
+- **Files:** `execute` (`internal/op/uploadpart.go`), which makes the part's `Upload`, and its specs;
+  `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the request path. Adversarial review applies (PP-14).
+- **What the fix does,** by source: [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901), for
+  [#83184](https://tracker.ceph.com/issues/83184), merged to main on 2026-12-24 and in no tag. The handler
+  gives a request's object the query's `versionId` as its instance; the fix clears it, whatever the
+  bucket's versioning:
+
+  | radosgw's op | The fix | rgw-go today |
+  |---|---|---|
+  | `RGWPutObj`, before anything else ([rgw_op.cc:4530-4533](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L4530-L4533)): PutObject | cleared | mended by V11: `VersionForWrite` |
+  | the same op: UploadPart and UploadPartCopy | cleared | **this task:** the versionId names the part's objects |
+  | the same op: a PUT with `?append` | cleared | no append is served |
+  | `RGWPutObj` and `RGWCompleteMultipart`, before the write on a bucket whose versioning is not enabled ([rgw_op.cc:5041-5047](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L5041-L5047), [rgw_op.cc:8044-8047](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L8044-L8047)): a tag read for a policy or a notification had set the instance to the current version | cleared again | nothing to mend: `VersionForWrite` gives the instance at the write, and a tag read changes no key |
+  | `RGWCopyObj` ([rgw_op.cc:6544-6547](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L6544-L6547)): the destination | cleared | mended by V11 |
+  | `RGWCompleteMultipart` ([rgw_op.cc:7750-7756](https://github.com/ceph/ceph/blob/c163de7e6c1487985f73c98ff0295c381b44670d/src/rgw/rgw_op.cc#L7750-L7756)), before its policy check too | cleared | mended by V11 for the write, by S39 for the check |
+
+  It leaves CreateMultipartUpload, AbortMultipartUpload and ListParts alone. In both gateways the upload's
+  record is named by the key's name and the upload id, so a `versionId` on those three reaches the same
+  upload, and S39 took it out of their policy check.
+- **Why.** Each answer is 200, and the data is lost or the bucket can no longer be deleted. Run on 2026-12-25
+  on v19.2.7 and v20.2.4, on buckets with versioning enabled, suspended and never set, with an id of no
+  version:
+  - radosgw: UploadPart, UploadPartCopy and the completion answer 200, and the GET 404 NoSuchKey. So it is
+    with two parts, whether one or both name an id and whether the ids are equal (tried with versioning
+    enabled and never set). v20.2.6 does the same with a part of 1 MiB: HEAD and the listing show the object
+    at its full length, and its data is never freed.
+  - rgw-go: the object reads whole where every part names the same id. With different ids, or an id on one
+    part of two, the completion answers 200 and the GET breaks off after the first part. A part sent again
+    under another id answers 409 BucketAlreadyExists, where radosgw takes it.
+  - rgw-go, after any part with an id, the upload completed or aborted: DeleteBucket answers 409
+    BucketNotEmpty though every version is gone, and S3 has no request that removes what is left. Any
+    requester who may put an object can do that to a bucket's owner.
+- **How,** by source.
+  - rgw-go's `execute` puts the request's key, instance included, on the part's upload
+    (`internal/op/uploadpart.go:303`). The part's manifest and all its objects take that instance, and an
+    object's manifest holds one, its first part's. The part's entry in the bucket index is filed under
+    the instance too, and a completion and an abort remove the one without it. So it stays, counted in the
+    bucket's stats, and DeleteBucket refuses a bucket whose index still counts an entry
+    (`checkIndexCount`, `internal/driver/bucketops.go`).
+  - radosgw names the part's first object before it gives the manifest the instance, so without it, and
+    the manifest then names an object nobody wrote
+    ([rgw_obj_manifest.cc:266-269](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.cc#L266-L269), [rgw_obj_manifest.cc:266-269](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.cc#L266-L269);
+    [rgw_obj_manifest.cc:253-255](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_manifest.cc#L253-L255), [rgw_obj_manifest.cc:253-255](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_obj_manifest.cc#L253-L255)).
+    The id `null` is never part of an object's name, so it does no harm there.
+- **Decision:** the `versionId` is ignored, as the fix does it. Reason: the owner's rule (design spec §8):
+  where Ceph has merged a fix, rgw-go does all of it on both releases, and no more here. S3's API lists no
+  `versionId` for these requests, and Amazon S3 is reported to refuse one with 400 InvalidArgument, measured
+  by the authors of [s3proxy](https://github.com/gaul/s3proxy/commit/8fd02e26f3b2ca63d96dea33801798ce42244e1b)
+  and not by us. To refuse it would depart from the fix, which is the owner's to decide.
+- **The other writes,** run in the same way on rgw-go: PutObject, CopyObject and CompleteMultipartUpload
+  write what they write without an id, and CreateMultipartUpload and AbortMultipartUpload reach the same
+  upload. A form POST to a bucket's URL with a `versionId` answers 405 on both gateways; by source, a POST
+  object's key comes from the form alone. RestoreObject is not served (`docs/exclusions.md`), and names a
+  version by right.
+- **What a client meets.** Parts that name any `versionId` make the object that parts without one make, and
+  the part's answer is the same.
+- **Behaviour:**
+  1. UploadPart and UploadPartCopy write, record and answer a part as if the query held no `versionId`,
+     whatever its value and the bucket's versioning. The `versionId` in an `x-amz-copy-source` still names
+     the source's version.
+  2. A part sent again with another `versionId`, or without, replaces the one before it.
+  3. The op, not the driver, drops the id, as it does for the other writes.
+  4. Parts and objects stored before this lands, by either gateway, stay as they are, unless the
+     question to settle first, below, is settled otherwise.
+- **Specs,** on a cluster of each release, on buckets with versioning enabled, suspended and never set. Each
+  part by UploadPart and by UploadPartCopy; ids: an existing version's, one of no version, `null`; on the
+  first part, the last, all of them, and different ones. The completed object reads whole through rgw-go and
+  through a radosgw, its parts' RADOS objects carry the names that parts without an id get, and the version
+  written is the one the bucket's versioning gives. A part sent again; an abort and a deleted object after
+  which the bucket's index is empty, the bucket can be deleted and no RADOS object of the parts is left
+  after GC. PutObject, CopyObject, CompleteMultipartUpload and POST object with an id, where a spec of V11
+  does not hold one yet.
+
+  S39's row stays: `UploadPart` in "judges a request by the current version's tags, whatever version it
+  names" (`internal/authz/multiparttags_integration_test.go`) expects 200 with a `versionId` where the policy
+  serves the write. It holds because the id is ignored, and would fail if the id were refused.
+
+  Deliberate breaks: the id kept for UploadPart alone, for UploadPartCopy alone, and on the index entry
+  alone; the copy source's id dropped with it.
+- **s3-tests (PP-19):** Ceph's own of the fix, unmodified:
+  `test_versioning_obj_suspended_write_ignores_version_id`,
+  `test_versioning_obj_unversioned_write_ignores_version_id` and
+  `test_versioning_obj_suspended_multipart_existing_tag_policy`. Added: a part and a copied part that name a
+  `versionId`, completed and read whole, and the bucket deleted, marked `fails_on_rgw`. A known-differences
+  line for each that the radosgw of a release fails. The pin moves in the same task.
+- **Exclusions and registry:** `docs/differences.md`: "A write's versionId is ignored" gains the parts, and
+  the paragraph that says a part keeps its `versionId` goes. The registry's "radosgw loses a multipart upload
+  whose UploadPart names a versionId": its rgw-go line.
+- **To settle first,** before this task is briefed: whether rgw-go reads or frees what a radosgw stored this
+  way, and whether it clears the index entries it left itself. The design spec (§8) leans to reading: rgw-go
+  "reads correctly whatever state the defect leaves behind, or states why it is unaffected". The first RADOS
+  object of each part a radosgw took this way lies under a name that its manifest does not give, so neither
+  gateway reads it or frees it, whichever of them completed or aborted the upload. The index entries rgw-go
+  left keep a bucket until an admin's bucket removal with purge-objects. As written, this task changes
+  neither.
+- **Depends on:** S39. **Not beside:** WP-53 and WP-58, which change how a part is written. **PR:** one.
+  **Brief:** about 25 lines.
+
 ### Task WP-64: a copy honours If-Match and If-None-Match on its destination
 
 Added on 2026-12-26 by the owner, who chose AWS's semantics over Ceph's where the two differ.
@@ -3395,6 +3499,7 @@ Everything starts after the index's deferred benchmark run and the shared tasks 
 | any time | WP-58 with F73 | nothing |
 | after WP-54, before other new work | WP-59 | WP-54 and WP-57 merged |
 | after WP-59 | WP-60, not beside WP-47 or WP-50 | WP-59 merged, which changes the same replay. rgw-go loses nothing by it, so it goes ahead of nothing but V77 |
+| after S39, before other new work | WP-63 | S39 merged; not beside WP-53 or WP-58 |
 
 - Wave 1 is wider than the subagent budget allows at once; the controller starts WP-10 (a),
   WP-1 and WP-16, which unblock the most.

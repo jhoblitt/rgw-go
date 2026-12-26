@@ -13707,13 +13707,34 @@ does the following.
     and removes it.
 
   A request's `versionId` still reaches a RADOS name outside a version's
-  head: `UploadPart` keeps it on the upload's key, so a part's stripes are
-  named `_multipart:<versionId>_<key>.<upload id>.<n>` and `_shadow:…`
-  (`implicitLocation`, `internal/meta/manifest_iter.go`), which the head
-  write reaches without `headRef` (`headWriteRef`,
-  `internal/driver/headwrite.go`). radosgw builds the same names from the
-  same input, so the names match; nothing reads a namespaced object by key
-  and instance.
+  head: `UploadPart` and `UploadPartCopy` keep it on the upload's key, so a
+  part's stripes are named `_multipart:<versionId>_<key>.<upload id>.<n>` and
+  `_shadow:…` (`implicitLocation`, `internal/meta/manifest_iter.go`), which
+  the head write reaches without `headRef` (`headWriteRef`,
+  `internal/driver/headwrite.go`). Nothing reads a namespaced object by key
+  and instance. This is a defect, which plan task WP-63 ends; the next entry
+  gives what a client meets.
+- **A part whose UploadPart names a versionId is answered otherwise than
+  radosgw answers it, until plan task WP-63.** S3 has no such parameter on
+  UploadPart and UploadPartCopy, and neither gateway ignores it. radosgw
+  loses the part ("[radosgw loses a multipart upload whose UploadPart names a
+  versionId](ceph-upstream-bugs.md#radosgw-loses-a-multipart-upload-whose-uploadpart-names-a-versionid)").
+  Seen on v19.2.7 and v20.2.4, 2026-12-25, on buckets with versioning and
+  without:
+  - Every part with the same id: rgw-go's object reads whole, where the GET
+    of radosgw's answers 404 NoSuchKey.
+  - Different ids, or some parts without one: both complete with 200.
+    rgw-go's GET breaks off after the first part, and radosgw's answers 404.
+  - A part sent again under another id, or with one where it had none: 409
+    BucketAlreadyExists, where radosgw answers 200.
+  - After any such part, the upload completed or aborted, DeleteBucket
+    answers 409 BucketNotEmpty though every version is gone, where radosgw's
+    deletes the bucket.
+
+  By source, not run: what keeps the bucket is the part's entry in the bucket
+  index, which neither a completion nor an abort removes, and the admin bucket
+  removal with purge-objects does not check for it (`DeleteBucketPurged`,
+  `internal/driver/bucketops.go`).
 - **A DELETE of a key with versions on a bucket never versioned removes the
   null version.** A radosgw's write naming a `versionId` on a bucket whose
   versioning was never enabled gives the key an OLH head. Both gateways answer
@@ -15670,13 +15691,68 @@ does the following.
   rgw-go judges a form's s3:PutObject, and the s3:PutObjectAcl and
   s3:PutObjectTagging its fields need, with the bucket's tags, as a
   PutObject's (`tagRule`, `internal/authz/tagrule.go`), so one policy gives
-  a form and a PutObject one answer. CreateMultipartUpload and
-  CompleteMultipartUpload, on either gateway, still read the object's tags
-  alone; plan task S39 gives them the bucket's. A tag set that does not decode refuses the
+  a form and a PutObject one answer. A tag set that does not decode refuses the
   form as it does a PutObject ("Tags that cannot be read refuse the request").
   The tags are the bucket record's, already loaded, and are decoded only when a
   policy names the key. The tags of an object the form replaces are not read,
   as for a PutObject.
+- **A multipart upload is created and completed under the bucket's tags.** When
+  a policy names `s3:ResourceTag`, radosgw's CreateMultipartUpload and
+  CompleteMultipartUpload add the tags of the object their key names, and not the
+  bucket's, before they evaluate s3:PutObject
+  ([rgw_op.cc:6274-6289](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6274-L6289),
+  [rgw_op.cc:6348-6363](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6348-L6363),
+  [rgw_op.cc:6941-6956](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6941-L6956),
+  [rgw_op.cc:7021-7036](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7021-L7036)),
+  so a Deny of s3:PutObject on a bucket's tag refuses a PutObject and a part, and
+  neither the creation of an upload nor the completion of one whose parts were put
+  before the Deny, which stores the object (`docs/ceph-upstream-bugs.md`,
+  "[radosgw judges a POST object without the bucket's
+  tags](ceph-upstream-bugs.md#radosgw-judges-a-post-object-without-the-buckets-tags)").
+  rgw-go judges both, and the s3:PutObjectAcl and s3:PutObjectTagging that a
+  creation's headers need, with the bucket's tags, on both releases:
+  - An Allow reads the bucket's tags alone, and answers as for a PutObject of the
+    key. So one on a tag that only the object holds grants neither step, where
+    radosgw's does, and one on the bucket's tag grants both.
+  - A Deny's condition holds where it holds on the bucket's tags, as for a
+    PutObject, or on the object's, as in radosgw. A key the object holds in no
+    case of ASCII's letters is read from the bucket there. Each condition of a
+    statement is judged on its own, so a Deny of two holds where one holds on the
+    bucket's tags and the other on the object's. One of `team` `a` and `env`
+    `prod` refuses both steps in a bucket tagged `team=a`, `env=dev` for an object
+    tagged `team=b`, `env=prod`, though neither set meets both and a PutObject is
+    served.
+  - A Deny that holds in radosgw because the object lacks a key the bucket has
+    does not hold. One on `Null` `true`, written to refuse a bucket without the
+    tag, serves an upload of a new key to a tagged bucket, as it serves a
+    PutObject, where radosgw refuses it.
+
+  A tag set that does not decode, the bucket's or the object's, refuses the
+  request where a policy names the key ("Tags that cannot be read refuse the
+  request"). `s3:ExistingObjectTag` stays the object's, and an
+  AbortMultipartUpload reads the object's tags alone, as in radosgw. The s3-tests
+  test is `test_bucket_policy_deny_resource_tag_multipart`.
+- **A versionId does not choose the tags a multipart upload is judged by.** Where a
+  policy names `s3:ExistingObjectTag` or `s3:ResourceTag`, radosgw judges
+  CreateMultipartUpload, CompleteMultipartUpload, AbortMultipartUpload and
+  ListParts by the tags of the object the request is keyed with
+  ([rgw_op.cc:740-745](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L740-L745),
+  [rgw_op.cc:770-775](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L770-L775)),
+  which a `versionId` in the query names the version of
+  ([rgw_rest_s3.cc:4976-4985](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L4976-L4985),
+  [rgw_rest_s3.cc:5506-5515](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5506-L5515)).
+  None of the four acts on that version. So on a bucket with versioning a Deny on
+  the current version's tag is passed by naming an older version, or one that does
+  not exist, and an Allow on an older version's tag grants the request
+  (`docs/ceph-upstream-bugs.md`, "[radosgw judges a multipart upload by the tags of
+  the version its versionId
+  names](ceph-upstream-bugs.md#radosgw-judges-a-multipart-upload-by-the-tags-of-the-version-its-versionid-names)").
+  S3 defines no `versionId` for them. rgw-go reads the current version's tags
+  whatever the request names (`objectFor`, `internal/authz/tagrule.go`), on both
+  releases, as its writes ignore a `versionId` (entry "A write's versionId is
+  ignored"). A PutObject, a CopyObject's destination, an UploadPart and a POST
+  object are judged by no tag of the object they replace, as in radosgw. The
+  s3-tests test is `test_bucket_policy_existing_tag_multipart_version_id`.
 - **A tag set that names a key twice is refused.** radosgw takes a tag set
   that names a key twice on every write that takes one: `check_and_add_tag`
   refuses only a full set, an empty key and an overlong key or value, and
