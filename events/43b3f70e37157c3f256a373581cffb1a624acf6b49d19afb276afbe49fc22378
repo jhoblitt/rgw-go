@@ -1,0 +1,1 @@
+{"v":4,"task":"F72","kind":"conflicted","actor":"phase2-controller","reason":"both change the driver's bucketops.go (docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md:3663)","parent":"6a38856fdf1d1d2c692a4e65adb4005c3e642a2a","conflicts":["WP-43"]}
