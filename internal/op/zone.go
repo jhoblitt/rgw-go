@@ -20,8 +20,6 @@ type Placement struct {
 	InlineData  bool
 }
 
-//counterfeiter:generate . ZoneInfo
-
 // ZoneInfo is the zone this gateway serves, resolved once at startup.
 type ZoneInfo interface {
 	// Release is the encoding release the cluster's own radosgw writes.

@@ -49,8 +49,6 @@ type PutUserOptions struct {
 	SharedEmail bool
 }
 
-//counterfeiter:generate . UserStore
-
 // UserStore reads and writes users and their index objects.
 type UserStore interface {
 	GetUser(ctx context.Context, id meta.UserID) (*UserRecord, error)
@@ -95,8 +93,8 @@ type UserStore interface {
 	// already removed, and a second removal finishes.
 	RemoveUser(ctx context.Context, rec *UserRecord) error
 	// FindKeyHolder returns the user holding the access key id among its
-	// keys, active or not: the user PutUser claimed it for, else, a store
-	// whose claims do not cover every user, the user radosgw's active-key
+	// keys, active or not: the user PutUser claimed it for, else, since
+	// those claims do not cover every user, the user radosgw's active-key
 	// index names or a stored user whose record holds the key. No holder is
 	// ErrNoSuchUser.
 	FindKeyHolder(ctx context.Context, id string) (meta.UserID, error)

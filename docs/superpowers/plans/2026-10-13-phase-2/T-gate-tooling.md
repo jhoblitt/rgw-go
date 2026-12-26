@@ -769,6 +769,8 @@ here (PP-12).
 The owner's task, 2026-12-23. No mock, fake or stand-in is added to rgw-go without the owner's explicit
 yes, and the two it has go.
 
+**`internal/memstore` was deleted on 2026-12-26,** once no spec used it; `internal/testutil/fakerados` is left.
+
 - **Layer:** every layer's specs. **Cluster:** yes, throughout.
 - **Files:** `internal/testutil/fakerados` and what builds on it: the specs of `internal/driver`,
   `internal/cls/rgw` and `internal/cls/lock`, and `hack/olhsched`; `internal/memstore` and the specs of

@@ -148,11 +148,11 @@ func RefuseEncryptedSource(src *ObjectState) error {
 	return fmt.Errorf("%w: copy source %s is encrypted", ErrNotImplemented, src.Key.Name)
 }
 
-// RefuseEncryptedPartSource is a store's refusal to copy n bytes of a
+// RefuseEncryptedPartSource is the driver's refusal to copy n bytes of a
 // source whose crypt mode is not empty into a part, NotImplemented; a copy
 // of no byte copies no ciphertext. UploadPartCopy decides such a source
 // before it asks the store (UploadPart.refuseEncryptedSource), so this
-// keeps a store from copying ciphertext as a part's data only for a caller
+// keeps the driver from copying ciphertext as a part's data only for a caller
 // that did not.
 func RefuseEncryptedPartSource(src *ObjectState, n uint64) error {
 	if n == 0 || storedCryptMode(src.Attrs) == cryptNone {

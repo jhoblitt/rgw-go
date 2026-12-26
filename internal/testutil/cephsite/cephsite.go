@@ -98,7 +98,7 @@ type Config struct {
 // store's ZoneParams give it. A name the site does not have fails the spec.
 type Site struct {
 	*cephstate.Cluster
-	base    context.Context //nolint:containedctx // the spec's, so that seeding a site reads as it does on a store in memory
+	base    context.Context //nolint:containedctx // the spec's, so that a call that seeds a site takes none
 	cfg     Config
 	names   *namespaces
 	options map[string]string

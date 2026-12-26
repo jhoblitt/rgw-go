@@ -16,9 +16,7 @@ import (
 // https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_otp.cc#L57-L158 at v19.2.7;
 // MetadataHandler,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_otp.cc#L29-L139 at v20.2.4).
-// Each store keeps the devices its own way and serves the section with
-// OTPDocument and DecodeOTPDocument, so the document and its refusals are
-// the same whichever store holds them.
+// The driver serves the section with OTPDocument and DecodeOTPDocument.
 
 // MaxOTPSeedLen is the longest seed, in bytes, an otp put writes. otp_set
 // declares a stack array as long as each seed it parses

@@ -197,7 +197,7 @@ type PutResult struct {
 	// worker's size filter reads, the compression info's orig_size for a
 	// compressed head and Size for any other. Size is the stored size, which
 	// a compressed head's is smaller than. A copy's and a completion's
-	// headers read them; the RADOS driver's PutObject fills them too.
+	// headers read them; PutObject fills them too.
 	Tags     []byte
 	OrigSize uint64
 }
@@ -320,9 +320,9 @@ type CopyParams struct {
 	StorageClass string
 	// IfMatch and IfNoneMatch are the x-amz-copy-source-if-match and
 	// -if-none-match conditions, which copy_obj applies to the source's ETag.
-	// The op checks them against the source state before CopyObject; the
-	// RADOS driver does not check them again. "" is unset, and a header
-	// present with an empty value arrives as a single NUL (storeCondition).
+	// The op checks them against the source state before CopyObject, which does
+	// not check them again. "" is unset, and a header present with an empty
+	// value arrives as a single NUL (storeCondition).
 	IfMatch, IfNoneMatch string
 	// Tag is the write tag: radosgw passes the request id
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5672 at v19.2.6,
@@ -373,7 +373,6 @@ type ObjectStore interface {
 	// gets a marker
 	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5833-L5968 at v19.2.7,
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6445-L6582 at v20.2.4).
-	// A store that keeps no versions answers such a bucket ErrNotImplemented.
 	// On any other bucket a key with versions, which another gateway can
 	// leave there, loses its null version alone, and none is a success; one
 	// whose stored record turns out to be versioned is ErrVersioningSet, with
@@ -383,8 +382,7 @@ type ObjectStore interface {
 	// ignored: the update a versioned delete given DeleteParams.SkipOLHUpdate
 	// leaves to the name's next one, as Object::update_olh does on Ceph main
 	// (https://github.com/ceph/ceph/blob/v22.0.0/src/rgw/driver/rados/rgw_sal_rados.cc#L3198-L3224).
-	// A name without an OLH head is left as it is, and a store that keeps no
-	// versions does nothing.
+	// A name without an OLH head is left as it is.
 	UpdateOLH(ctx context.Context, rec *BucketRecord, key meta.ObjKey) error
 	// CopyObject writes src's data to dstKey in dst with src's ETag.
 	CopyObject(ctx context.Context, src *ObjectState, dst *BucketRecord, dstKey meta.ObjKey, p CopyParams) (*PutResult, error)
