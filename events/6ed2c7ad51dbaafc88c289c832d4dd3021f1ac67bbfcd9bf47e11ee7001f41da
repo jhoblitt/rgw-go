@@ -1,0 +1,1 @@
+{"v":4,"task":"V65","kind":"conflicted","actor":"phase2-controller","reason":"both change how a late link is placed, if V78 changes the transition (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:6359)","parent":"35e42faa18add0ae60f8d8029b9e16d76a8c9c8a","conflicts":["V78"]}
