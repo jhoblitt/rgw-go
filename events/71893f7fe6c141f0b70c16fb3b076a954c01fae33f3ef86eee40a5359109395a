@@ -1,0 +1,1 @@
+{"v":4,"task":"C28","kind":"conflicted","actor":"phase2-controller","reason":"both change the lifecycle's functions in the same files (docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md:4739)","parent":"35678cc4ea4f720bd6fffd97475acf6d8ec32c5b","conflicts":["F90"]}
