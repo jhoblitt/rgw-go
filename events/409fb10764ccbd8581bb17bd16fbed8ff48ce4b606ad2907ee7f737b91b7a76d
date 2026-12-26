@@ -1,0 +1,1 @@
+{"v":4,"task":"V59","kind":"conflicted","actor":"phase2-controller","reason":"both change headwrite.go (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:5181)","parent":"8a35696a71571b1f53aefb0ef97940bdfc5a2d79","conflicts":["V63"]}
