@@ -1,0 +1,1 @@
+{"v":4,"task":"S18","kind":"conflicted","actor":"phase2-controller","reason":"both change how a policy statement is evaluated (docs/superpowers/plans/2026-10-13-phase-2/00-index.md:2564)","parent":"84d3d1b45609717c2e9e4a44e49090f836f12c03","conflicts":["S43"]}
