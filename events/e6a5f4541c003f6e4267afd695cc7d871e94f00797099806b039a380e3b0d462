@@ -1,0 +1,1 @@
+{"v":4,"task":"V55","kind":"conflicted","actor":"phase2-controller","reason":"both change headwrite.go's write path (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:5453)","parent":"733ded59659c16ee9bfa94bb2c2ad143ed7f5382","conflicts":["V63"]}
