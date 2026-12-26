@@ -1,0 +1,1 @@
+{"v":4,"task":"F40","kind":"conflicted","actor":"phase2-controller","reason":"both change the admin API's bucket listing (docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md:2121)","parent":"e842be79807979c0abd4e8454bd6154cb0321481","conflicts":["F88"]}
