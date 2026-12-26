@@ -1,0 +1,1 @@
+{"v":2,"task":"V55","kind":"depended","actor":"phase2-controller","reason":"C22, folded in, waits for it; owner approved the coalescence plan on 2026-12-25","dependencies":["V71"],"parent":"a9a85527e47c4fa58f1b7dc49d421c8d2ed6f526"}
