@@ -174,7 +174,7 @@ func (s *Store) OLHInitModificationExpectingForTest(ctx context.Context, head *o
 // OLHCancelModificationForTest is olhCancelModification for the external
 // specs.
 func (s *Store) OLHCancelModificationForTest(ctx context.Context, head *op.ObjectState, opTag string) {
-	s.olhCancelModification(ctx, head, opTag)
+	s.olhCancelModification(ctx, s.newOLHIndex(head.Bucket, head.Key), head, opTag)
 }
 
 // CheckPendingOLHEntriesForTest is checkPendingOLHEntries for the external
@@ -243,5 +243,6 @@ func (s *Store) ClearOLHHeadForTest(ctx context.Context, idx *FakeOLHIndex, head
 
 // RepairOLHForTest is repairOLH over idx for the external specs.
 func (s *Store) RepairOLHForTest(ctx context.Context, idx *FakeOLHIndex, head *op.ObjectState) error {
-	return s.repairOLH(ctx, idx, head)
+	_, err := s.repairOLH(ctx, idx, head, "")
+	return err
 }

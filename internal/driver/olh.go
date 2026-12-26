@@ -392,7 +392,7 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 	beforeInit := func(err error) error {
 		err = fmt.Errorf("linking %s: %w", what, err)
 		if inited != nil {
-			s.olhCancelModification(context.WithoutCancel(ctx), inited.head, inited.opTag)
+			s.olhCancelModification(context.WithoutCancel(ctx), idx, inited.head, inited.opTag)
 		}
 		refused()
 		if removes {
@@ -457,7 +457,7 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 			if f.hasOLH && errors.Is(err, radosclient.ErrCanceled) {
 				l := s.healOLH(ctx, idx, head, opTag, "")
 				if l.healed {
-					s.olhCancelModification(after, head, opTag)
+					s.olhCancelModification(after, idx, head, opTag)
 					continue
 				}
 				above, gone, lost = chooses, l.lost && chooses, l.lost && !chooses
@@ -470,7 +470,7 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 		if gone {
 			at, aerr := idx.aboveLost(after, head, f)
 			if aerr != nil {
-				s.olhCancelModification(context.WithoutCancel(after), head, opTag)
+				s.olhCancelModification(context.WithoutCancel(after), idx, head, opTag)
 				return beforeInit(aerr)
 			}
 			err = idx.linkOLH(after, head, key, opTag, at)
@@ -492,14 +492,11 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 			}
 			return s.finishOLHModification(ctx, idx, head, opTag, p.SkipUpdate, p.Relink == nil, linked, expect, rm)
 		}
-		if !outcomeUnknown(err) {
-			s.olhCancelModification(after, head, opTag)
-		}
 		if errors.Is(err, radosclient.ErrCanceled) {
 			// An entry that is gone needs no repair: a link above its epochs
 			// takes it as absent, and one cleared since condEntry read it is
 			// read again.
-			rerr := s.repairOLH(ctx, idx, head)
+			rerr := s.repairRefused(after, idx, head, opTag)
 			if (above || a.entry != nil) && errors.Is(rerr, radosclient.ErrNotFound) {
 				rerr = nil
 			}
@@ -513,6 +510,9 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 			}
 			continue
 		}
+		if !outcomeUnknown(err) {
+			s.olhCancelModification(after, idx, head, opTag)
+		}
 		if !p.SkipUpdate {
 			s.updateOLHAfterFailure(ctx, idx, head)
 		}
@@ -525,6 +525,34 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 		return unlinked(fmt.Errorf("linking %s: %w", what, err))
 	}
 	return unlinked(fmt.Errorf("%w: linking %s: every one of %d attempts lost to another writer", op.ErrUnknown, what, olhAttempts))
+}
+
+// repairRefused repairs head, on which opTag's link was refused with ECANCELED,
+// from the index's OLH entry (repairOLH), and removes opTag's pending attr.
+// set_olh cancels the modification first
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8717-L8725 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9463-L9471 at v20.2.4),
+// which removes a head the attempt created, so that a name with an OLH entry and
+// no head refuses every link (docs/differences.md, "A versioned write to a key
+// whose OLH head is gone takes the key over"). ECANCELED says that another writer
+// wrote the head first, whose repair keeps the pending attr under the new tag.
+func (s *Store) repairRefused(ctx context.Context, idx *bucketOLHIndex, head *op.ObjectState, opTag string) error {
+	repaired, err := s.repairOLH(ctx, idx, head, opTag)
+	switch {
+	case repaired:
+		return nil
+	case errors.Is(err, radosclient.ErrCanceled):
+		cur, rerr := s.readOLHHead(ctx, idx.x.rec, head.Key)
+		if rerr != nil {
+			return rerr
+		}
+		if _, left := cur.Attrs[meta.AttrOLHPendingPrefix+opTag]; !left {
+			return err
+		}
+		head = cur
+	}
+	s.olhCancelModification(ctx, idx, head, opTag)
+	return err
 }
 
 // versionTaken reports whether a delete took key's version, of rec's
@@ -693,11 +721,11 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 			l := s.healOLH(ctx, idx, head, opTag, key.Instance)
 			switch {
 			case l.healed, errors.Is(l.err, radosclient.ErrCanceled):
-				s.olhCancelModification(ctx, head, opTag)
+				s.olhCancelModification(ctx, idx, head, opTag)
 				continue
 			case l.err != nil:
 				if !outcomeUnknown(l.err) {
-					s.olhCancelModification(ctx, head, opTag)
+					s.olhCancelModification(ctx, idx, head, opTag)
 				}
 				return unlinkNotSent, nil, fmt.Errorf("unlinking %s, whose name's olh entry may be lost: %w", what, l.err)
 			case l.lost:
@@ -726,7 +754,7 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 		}
 		unknown := outcomeUnknown(err)
 		if !unknown {
-			s.olhCancelModification(ctx, head, opTag)
+			s.olhCancelModification(ctx, idx, head, opTag)
 		}
 		if errors.Is(err, radosclient.ErrCanceled) {
 			if p.OLH != nil {
@@ -889,8 +917,16 @@ func (s *Store) finishOLHModification(ctx context.Context, idx *bucketOLHIndex, 
 // writer r names, and its check of rm after it.
 func (s *Store) replayAndCheck(ctx context.Context, idx *bucketOLHIndex, head *op.ObjectState, r *olhReplay, rm *olhRemoval) error {
 	refused, err := s.replayOLH(ctx, idx, head, r)
+	if r.opTag != "" && r.logGone {
+		if cur := s.takeEntryTag(ctx, idx, head); cur != nil {
+			// r keeps the refusals the first replay met (ownRefused); its floor is of
+			// the head that replay was given.
+			head, r.logGone, r.floor = cur, false, 0
+			refused, err = s.replayOLH(ctx, idx, head, r)
+		}
+	}
 	if r.readAll && !r.own {
-		s.olhCancelModification(ctx, head, r.opTag)
+		s.olhCancelModification(ctx, idx, head, r.opTag)
 	}
 	if errors.Is(err, radosclient.ErrCanceled) {
 		err = nil
@@ -905,6 +941,80 @@ func (s *Store) replayAndCheck(ctx context.Context, idx *bucketOLHIndex, head *o
 		}
 	}
 	return s.checkRemoval(ctx, idx, rm, r.opTag)
+}
+
+// takeEntryTag returns the OLH head of head's name as it is now, for a replay by
+// a writer whose log the class refused under head's OLH tag, or nil where that
+// replay has no log to read. The head has the OLH entry's tag by then, another
+// writer having repaired it, or is given that tag here (tagOLHHead) in two cases:
+//   - The entry carries the tag the writer linked under. The class gives an entry
+//     marked for removal the tag of the next link, and a repair had put its old
+//     tag on the head since the writer read it.
+//   - The writer unlinked a version of a name whose OLH head was gone. The
+//     class's unlink, unlike its link, compares no OLH tag
+//     (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1885-L1916 at v19.2.7,
+//     https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2028-L2063 at v20.2.4),
+//     so it lands. The head stays as it is once a replay has written it, or an
+//     init has given a plain object an OLH, whose null data the replay could
+//     remove, and while it has the pending attr of a writer that the entry's log
+//     does not name: that writer links under the tag it read, and a radosgw does
+//     not look for its log under another. The op's version guard keeps out one
+//     that comes meanwhile.
+//
+// What fails is logged: the write landed, and the key's next one carries it out.
+func (s *Store) takeEntryTag(ctx context.Context, idx *bucketOLHIndex, head *op.ObjectState) *op.ObjectState {
+	var err error
+	for range olhAttempts {
+		var cur *op.ObjectState
+		if cur, err = s.readOLHHead(ctx, idx.x.rec, head.Key); err != nil || !cur.Exists {
+			break
+		}
+		var e rgw.OLHEntry
+		if e, err = idx.getOLH(ctx, cur); err != nil {
+			break
+		}
+		if e.Tag == headOLHTag(cur) {
+			return cur
+		}
+		var guard uint64
+		if e.Tag != headOLHTag(head) {
+			if !unwrittenOLH(cur, e.PendingLog) {
+				return nil
+			}
+			guard = cur.Epoch
+		}
+		if err = s.tagOLHHead(ctx, cur, e, "", guard); err == nil {
+			return cur
+		}
+		if !headMoved(err) && !errors.Is(err, radosclient.ErrCanceled) {
+			break
+		}
+	}
+	if err != nil && !errors.Is(err, radosclient.ErrNotFound) {
+		slog.WarnContext(ctx, "could not give an olh head its olh entry's tag; the key's next write repairs it",
+			slog.String("bucket", idx.x.obj.Bucket.Name), slog.String("key", head.Key.Name), slog.Any("error", err))
+	}
+	return nil
+}
+
+// unwrittenOLH reports whether head has neither an olh.info nor an olh.ver, and
+// each pending attr on it is of a writer that log names.
+func unwrittenOLH(head *op.ObjectState, log map[uint64][]rgw.OLHLogEntry) bool {
+	if _, ok := head.Attrs[meta.AttrOLHInfo]; ok || olhVer(head) > 0 {
+		return false
+	}
+	landed := map[string]bool{}
+	for _, entries := range log {
+		for _, e := range entries {
+			landed[e.OpTag] = true
+		}
+	}
+	for name := range head.Attrs {
+		if tag, ok := strings.CutPrefix(name, meta.AttrOLHPendingPrefix); ok && !landed[tag] {
+			return false
+		}
+	}
+	return true
 }
 
 // ownRefusal answers a writer that would answer success after a pass of its

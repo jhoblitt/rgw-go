@@ -685,6 +685,7 @@ its checks against the source at a named tag.
 | [radosgw matches a bucket policy's patterns however long that takes](#radosgw-matches-a-bucket-policys-patterns-however-long-that-takes) | none | none | ✓ |
 | [radosgw reads the body of a request as the next request unless its Transfer-Encoding holds chunked once, and last](#radosgw-reads-the-body-of-a-request-as-the-next-request-unless-its-transfer-encoding-holds-chunked-once-and-last) | none | [boostorg/beast#3098](https://github.com/boostorg/beast/pull/3098), [boostorg/beast#3100](https://github.com/boostorg/beast/pull/3100) |  |
 | [radosgw's cancelled link removes an OLH head the index still names, and every later PUT of the key is 404](#radosgws-cancelled-link-removes-an-olh-head-the-index-still-names-and-every-later-put-of-the-key-is-404) | none | none | ✓ |
+| [radosgw carries out an old removal of the null version on a null object written after the key's OLH head was lost](#radosgw-carries-out-an-old-removal-of-the-null-version-on-a-null-object-written-after-the-keys-olh-head-was-lost) | none | none | ✓ |
 | [radosgw 20 and later keeps its data log outside the namespace of its log pool](#radosgw-20-and-later-keeps-its-data-log-outside-the-namespace-of-its-log-pool) | none | none | ✓ |
 | [radosgw with an old cached bucket record reopens the index a reshard left behind](#radosgw-with-an-old-cached-bucket-record-reopens-the-index-a-reshard-left-behind) | none | none | ✓ |
 | [Ceph's main swaps the meaning of a max_buckets of 0 and of a negative one and converts no stored value](#cephs-main-swaps-the-meaning-of-a-max_buckets-of-0-and-of-a-negative-one-and-converts-no-stored-value) | [#82622](https://tracker.ceph.com/issues/82622) | [ceph/ceph#73449](https://github.com/ceph/ceph/pull/73449) | ✓ |
@@ -45025,8 +45026,10 @@ Every new entry adds its row to this table, in document order.
   and the same order
   ([rgw_rados.cc:10609-10617](https://github.com/ceph/ceph/blob/95c0b26c378635df3fa308071382a73335e4fd2c/src/rgw/driver/rados/rgw_rados.cc#L10609-L10617)),
   read, not run.
-- **rgw-go:** the same defect today. Phase 2 Task V75 repairs the head before
-  it cancels, which frees such a key.
+- **rgw-go:** unaffected. It repairs the head before it cancels, so its write
+  frees such a key for both gateways, and its own cancel keeps a head whose tag
+  the entry carries (docs/differences.md, "A versioned write to a key whose OLH
+  head is gone takes the key over").
 - **Upstream:** none found. Searches of tracker.ceph.com's full text for
   `olh_cancel_modification`, `repair_olh`, `olh head is missing`, `set_olh
   ECANCELED NoSuchKey` and `bucket_index_link_olh ECANCELED`, and of
@@ -45037,6 +45040,73 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#51700](https://github.com/ceph/ceph/pull/51700).
 - **Found:** phase 2 Task C25's third review, in a sweep of schedules, and
   reduced by Task C25, 2026-12-25.
+
+## radosgw carries out an old removal of the null version on a null object written after the key's OLH head was lost
+
+- **Kind:** defect, data loss: a null object that was acknowledged, and read
+  back, is removed by a later PUT of the key, with no DELETE sent since. No
+  client is known to cause it: it takes a key that has lost its OLH head and a
+  removal left in its log. Run on both releases' radosgw, 19.2.7 and 20.2.4,
+  with a radosgw in every step.
+- **Evidence:** paths are under `src/`.
+  - Two states meet. A removal of the null version stays in the key's OLH log
+    after it was carried out ("[radosgw's null version removal takes the data of
+    a null PutObject that links after
+    it](#radosgws-null-version-removal-takes-the-data-of-a-null-putobject-that-links-after-it)").
+    And the key has lost its OLH head while the index's OLH entry stands
+    ("[radosgw's cancelled link removes an OLH head the index still names, and
+    every later PUT of the key is
+    404](#radosgws-cancelled-link-removes-an-olh-head-the-index-still-names-and-every-later-put-of-the-key-is-404)").
+  - On a suspended bucket a PUT links its version only where the key's head is
+    an OLH's. Over a missing head it writes a plain object and links nothing
+    ([rgw_rados.cc:3315](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3315),
+    [rgw_rados.cc:3436](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3436)).
+    The PUT is answered 200 and the object is served, and no listing shows it.
+  - With versioning enabled again, the next PUT finds that plain object and gives
+    it an OLH, with a new tag, an empty `olh.ver` and an `olh.info` that names
+    itself
+    ([rgw_rados.cc:7828-7865](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7828-L7865),
+    [rgw_rados.cc:8491-8528](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8491-L8528)).
+    The class refuses its link, the entry having another tag. The cancel leaves
+    the head this time, since it has an `olh.info`, and `repair_olh` gives it the
+    entry's tag
+    ([rgw_rados.cc:8717-8725](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8717-L8725),
+    [rgw_rados.cc:9463-9471](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9463-L9471)).
+  - The second link lands, and its replay reads the whole log, which now belongs
+    to the head. It carries out the old removal on whatever the head holds
+    ([rgw_rados.cc:8530-8541](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8530-L8541),
+    [rgw_rados.cc:9275-9287](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9275-L9287)).
+  - Steps, on one key:
+    1. versioning enabled, a PUT, its gateway killed after the link;
+    2. versioning suspended, a PUT killed likewise;
+    3. a DELETE of `versionId=null`, its gateway killed once it had removed the
+       data and before it wrote the head;
+    4. past `rgw_olh_pending_timeout_sec` (here 1), a GET: 404;
+    5. a PUT whose link fails, answered 500 (here
+       `rgw_debug_inject_set_olh_err=5`), which removes the head;
+    6. a PUT: 200, and a GET reads it;
+    7. versioning enabled, a PUT: 200. The object of step 6 is gone.
+  - The same with fewer deaths and a head removed by hand: two PUTs, the DELETE's
+    gateway killed before it trimmed the log, the head removed, then steps 6
+    and 7.
+- **Impact:** the null object of step 6 is lost. Until step 7 it is served and in
+  no listing.
+- **Releases:** Squid and Tentacle, run.
+- **rgw-go:** has it too, in either gateway's place in steps 6 and 7, on a key
+  that a radosgw left so. Its own replay passes over a removal while the head has
+  another tag than the log's (`nullSeen`, `internal/driver/null_completion.go`),
+  and its repair makes the two equal. Phase 2 Task V79 is to mend that. rgw-go's
+  own cancel does not remove such a head.
+- **Upstream:** none found for the two together. The first state is
+  [#85646](https://tracker.ceph.com/issues/85646), and by reading its open fix in
+  part, [ceph/ceph#72945](https://github.com/ceph/ceph/pull/72945), does not cover
+  this: it drops a removal that a later link of the same version follows, and
+  step 6 links nothing. Searches of tracker.ceph.com's full text for `repair_olh`,
+  `olh_cancel_modification`, `apply_olh_log null version data` and `suspended null
+  PutObject lost`, and of ceph/ceph's issues and pull requests for `repair_olh`
+  and `olh head null version`, found no other report (2026-12-25).
+- **Found:** the review of phase 2 Task V75, with rgw-go, and run with radosgws
+  alone by that task, 2026-12-25.
 
 ## radosgw 20 and later keeps its data log outside the namespace of its log pool
 
