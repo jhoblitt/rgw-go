@@ -166,8 +166,12 @@ type copyPartResult struct {
 // uploadPart serves put_obj requests carrying uploadId: UploadPart and
 // UploadPartCopy. putObject calls it before anything else. The storage class
 // is its header's; the copy source is x-amz-copy-source as
-// RGWPutObj::init_processing reads it (partCopySource)
-// and x-amz-copy-source-range as sent; the four x-amz-copy-source-if-*
+// RGWPutObj::init_processing reads it (partCopySource), and the header makes the
+// part a copy whatever its value, so that one sent empty is refused, as Ceph's
+// main refuses it
+// (https://github.com/ceph/ceph/blob/ae5b0216e4d5bb62b87b2e76333f75fe9ec8774d/src/rgw/rgw_op.cc#L4531-L4543),
+// where v19.2.7 and v20.2.4 store the request's body (docs/differences.md);
+// x-amz-copy-source-range is as sent; the four x-amz-copy-source-if-*
 // conditions are their headers' last values, nil when absent. The part of
 // get_params that reads the request alone runs through uploadPartParams
 // before the permission check, as init_processing calls get_params; the
@@ -202,7 +206,7 @@ func (wr *objectWrites) uploadPart(ctx context.Context, w http.ResponseWriter, r
 		SSECKeyMD5:    header(r, "x-amz-server-side-encryption-customer-key-MD5"),
 		Secure:        secure(r),
 	}
-	if v, _ := op.HeaderValue(r.Header, "X-Amz-Copy-Source"); v != "" {
+	if v, sent := op.HeaderValue(r.Header, "X-Amz-Copy-Source"); sent {
 		tenant, bucket, key, ok := partCopySource(v, r.Identity.Tenant)
 		if ok {
 			o.CopySource, o.SrcTenant, o.SrcBucket, o.SrcKey, o.Body = true, tenant, bucket, key, nil
@@ -398,8 +402,7 @@ func (wr *objectWrites) uploadPartChecks(ctx context.Context, r *op.Request, o *
 	return nil
 }
 
-// partCopySource is RGWPutObj::init_processing's read of a non-empty
-// x-amz-copy-source
+// partCopySource is RGWPutObj::init_processing's read of x-amz-copy-source
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L3807-L3851 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4016-L4060 at v20.2.4),
 // which differs from parse_copy_location's: the whole value is url-decoded
@@ -407,7 +410,9 @@ func (wr *objectWrites) uploadPartChecks(ctx context.Context, r *op.Request, o *
 // cut at its first "?versionId=", whatever follows being the version; a "?"
 // that starts nothing else stays in the key. The bucket is "tenant:name"
 // split at its first colon, or in defaultTenant. It is false for a value
-// with no "/", a key that is empty, and a tenant with no bucket after it.
+// with no "/", an empty one and one with a malformed escape, which decodes to
+// nothing, among them; for a key that is empty; and for a tenant with no
+// bucket after it.
 func partCopySource(v, defaultTenant string) (tenant, bucket string, key meta.ObjKey, ok bool) {
 	src := strings.TrimPrefix(rgwtext.URLDecode(v, false), "/")
 	bucket, name, found := strings.Cut(src, "/")

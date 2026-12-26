@@ -307,11 +307,115 @@ var _ = Describe("multipart handlers", cephtest.CheckCluster, func() {
 		Expect(w.stat(ctx, "k").ETag).To(Equal(md5Hex("hello")))
 	})
 
-	It("serves a part whose x-amz-copy-source is empty as a part with a body, as init_processing reads it", func(ctx SpecContext) {
+	DescribeTable("refuses a part whose x-amz-copy-source names no source and leaves the upload as it was",
+		func(ctx SpecContext, sources ...string) {
+			id := w.initUpload(w.alice, "/plain/k")
+			Expect(w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "kept").Code).To(Equal(200))
+			up, err := w.upload(ctx, "k", id)
+			Expect(err).NotTo(HaveOccurred())
+			metaPool, metaNS, metaOID := w.store.UploadMeta(up)
+			dataPool, dataNS, _ := w.store.Head(w.bucket(ctx), meta.ObjKey{Name: "k"})
+			record, data := w.store.Site.Object(metaPool, metaNS, metaOID), w.store.Site.Objects(dataPool, dataNS)
+			for name, c := range map[string]struct {
+				body string
+				hdr  http.Header
+			}{
+				"with a body":                            {body: "hello"},
+				"without a body":                         {hdr: http.Header{"Content-Length": {"0"}}},
+				"with a range":                           {hdr: http.Header{"Content-Length": {"0"}, "X-Amz-Copy-Source-Range": {"bytes=0-1"}}},
+				"with a body and range":                  {body: "hello", hdr: http.Header{"X-Amz-Copy-Source-Range": {"bytes=0-1"}}},
+				"with a condition":                       {body: "hello", hdr: http.Header{"X-Amz-Copy-Source-If-Match": {`"x"`}}},
+				"with a range that InvalidRange refuses": {hdr: http.Header{"Content-Length": {"0"}, "X-Amz-Copy-Source-Range": {"bytes=9-1"}}},
+				"without the length MissingContentLength asks for": {},
+			} {
+				for _, part := range []string{"1", "2"} {
+					By(name + ", as part " + part)
+					hdr := http.Header{"X-Amz-Copy-Source": sources}
+					maps.Copy(hdr, c.hdr)
+					expectError(w.sendHeader(http.MethodPut, "/plain/k?uploadId="+id+"&partNumber="+part, c.body, hdr), 400, "InvalidArgument")
+					Expect(w.store.Site.Object(metaPool, metaNS, metaOID)).To(Equal(record))
+					Expect(w.store.Site.Objects(dataPool, dataNS)).To(Equal(data))
+				}
+			}
+		},
+		Entry("empty, which radosgw takes for no header", ""),
+		Entry("empty after one that names a source, the last header counting", "/plain/src", ""),
+		Entry("a malformed escape, which radosgw takes for no header", "/plain/src%ZZ"),
+		Entry("an escaped blank", "%20"),
+		Entry("a lone slash", "/"),
+		Entry("an escaped slash", "%2F"),
+		Entry("two slashes", "//"),
+		Entry("a versionId alone", "?versionId=v1"),
+		Entry("a bucket without a key", "/plain/"),
+		Entry("a bucket and a versionId without a key", "/plain/?versionId=v1"),
+	)
+
+	It("serves a part that sends the copy source's other headers without x-amz-copy-source as a part with a body", func(ctx SpecContext) {
 		id := w.initUpload(w.alice, "/plain/k")
-		rec := w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "hello", "X-Amz-Copy-Source", "")
+		rec := w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "hello",
+			"X-Amz-Copy-Source-Range", "bytes=0-1", "X-Amz-Copy-Source-If-Match", `"x"`)
 		Expect(rec.Code).To(Equal(200), rec.Body.String())
-		Expect(exactHeader(rec.Header(), "ETag")).To(Equal(`"` + md5Hex("hello") + `"`))
+		Expect(w.parts(ctx, "k", id)).To(ConsistOf(HaveField("ETag", md5Hex("hello"))))
+	})
+
+	DescribeTable("refuses a PUT that is no part and whose x-amz-copy-source names no source, storing nothing",
+		func(ctx SpecContext, sources ...string) {
+			dataPool, dataNS, _ := w.store.Head(w.bucket(ctx), meta.ObjKey{Name: "k"})
+			data := w.store.Site.Objects(dataPool, dataNS)
+			for name, c := range map[string]struct {
+				target, body string
+				hdr          http.Header
+			}{
+				"with a range":                                     {target: "/plain/k", body: "hello", hdr: http.Header{"X-Amz-Copy-Source-Range": {"bytes=0-1"}}},
+				"with a range and no body":                         {target: "/plain/k", hdr: http.Header{"Content-Length": {"0"}, "X-Amz-Copy-Source-Range": {"bytes=0-1"}}},
+				"with a range that InvalidRange refuses":           {target: "/plain/k", body: "hello", hdr: http.Header{"X-Amz-Copy-Source-Range": {"bytes=9-1"}}},
+				"with an empty uploadId":                           {target: "/plain/k?uploadId=", body: "hello"},
+				"with an empty uploadId and a part number":         {target: "/plain/k?uploadId=&partNumber=1", body: "hello"},
+				"with an empty uploadId and a range":               {target: "/plain/k?uploadId=", body: "hello", hdr: http.Header{"X-Amz-Copy-Source-Range": {"bytes=0-1"}}},
+				"without the length MissingContentLength asks for": {target: "/plain/k?uploadId="},
+				"as an append":                                     {target: "/plain/k?append&position=0&uploadId=", body: "hello"},
+			} {
+				By(name)
+				hdr := http.Header{"X-Amz-Copy-Source": sources}
+				maps.Copy(hdr, c.hdr)
+				expectError(w.sendHeader(http.MethodPut, c.target, c.body, hdr), 400, "InvalidArgument")
+				Expect(w.stat(ctx, "k").Exists).To(BeFalse())
+				Expect(w.store.Site.Objects(dataPool, dataNS)).To(Equal(data))
+			}
+		},
+		Entry("empty, which radosgw takes for no header", ""),
+		Entry("spaces", "  "),
+		Entry("a tab", "\t"),
+		Entry("empty after one that names a source, the last header counting", "/plain/src", ""),
+		Entry("a malformed escape, which radosgw takes for no header", "/plain/src%ZZ"),
+		Entry("a lone percent sign", "%"),
+		Entry("an escaped blank", "%20"),
+		Entry("a lone slash", "/"),
+		Entry("an escaped slash", "%2F"),
+		Entry("two slashes", "//"),
+		Entry("a key alone", "src"),
+		Entry("a versionId alone", "?versionId=v1"),
+		Entry("a bucket alone", "/plain"),
+		Entry("a bucket without a key", "/plain/"),
+		Entry("a bucket and a versionId without a key", "/plain/?versionId=v1"),
+		Entry("a tenant without a bucket", "acme:/src"),
+	)
+
+	It("answers a PUT that is no part and whose x-amz-copy-source names no source as an UploadPart is answered, by the bucket and not the requester", func(ctx SpecContext) {
+		for _, target := range []string{"k?uploadId=", "k?uploadId=u&partNumber=1"} {
+			expectError(w.send(w.alice, http.MethodPut, "/absent/"+target, "hello", "X-Amz-Copy-Source", ""), 404, "NoSuchBucket")
+			expectError(w.send(w.bob, http.MethodPut, "/plain/"+target, "hello", "X-Amz-Copy-Source", ""), 400, "InvalidArgument")
+		}
+		Expect(w.stat(ctx, "k").Exists).To(BeFalse())
+	})
+
+	It("does not serve a PUT that is no part and names a copy source beside a range or an empty uploadId, storing nothing", func(ctx SpecContext) {
+		for _, body := range []string{"", "hello"} {
+			hdr := []string{"X-Amz-Copy-Source", "/plain/src", "Content-Length", strconv.Itoa(len(body))}
+			expectError(w.send(w.alice, http.MethodPut, "/plain/k?uploadId=", body, hdr...), 501, "NotImplemented")
+			expectError(w.send(w.alice, http.MethodPut, "/plain/k", body, append(hdr, "X-Amz-Copy-Source-Range", "bytes=0-1")...), 501, "NotImplemented")
+		}
+		Expect(w.stat(ctx, "k").Exists).To(BeFalse())
 	})
 
 	It("reads an UploadPartCopy source as init_processing does, decoding the whole value before it splits", func(ctx SpecContext) {
