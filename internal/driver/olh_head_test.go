@@ -650,14 +650,8 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 	})
 
 	Describe("applyOLHLog", func() {
-		var (
-			idx  *olhLog
-			fake *driver.FakeOLHIndex
-		)
-		BeforeEach(func() {
-			idx = newOLHLog(c, s, rec, "k")
-			fake = &driver.FakeOLHIndex{WritesBefore: nWrites}
-		})
+		var idx *olhLog
+		BeforeEach(func() { idx = newOLHLog(c, s, rec, "k") })
 		// replay applies the log that the index holds, as it reads for st.
 		replay := func(ctx context.Context, st *op.ObjectState, opTag string, expectTag []byte) (uint64, error) {
 			GinkgoHelper()
@@ -689,6 +683,14 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 		// v1 is what most logs follow: v1 linked and applied, at the epoch of
 		// the OLH head's olh.ver, 2.
 		v1 := func() olhStep { return links("v1", "").at(2) }
+		// stopped is another replay of the log, which carries out its removals
+		// and stops at its head op.
+		stopped := func(ctx context.Context, st *op.ObjectState, log map[uint64][]rgwcls.OLHLogEntry) {
+			GinkgoHelper()
+			c.On(cephtap.Writes, cephtap.Object(oid), cephtap.Step(func(x *radosclient.SetXattrStep) bool { return x.Name == meta.AttrOLHVer })).Refuse(cephtap.EIO)
+			_, err := s.ApplyOLHLogForTest(ctx, idx.index(s), st, log, "", nil)
+			Expect(errnoOf(err)).To(Equal(syscall.EIO), "%v", err)
+		}
 		// headOp is the apply's head op: the last write before the trim or
 		// the clear.
 		headOp := func() cephstate.Sent {
@@ -1250,13 +1252,8 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 					idx.logs(ctx, map[uint64][]rgwcls.OLHLogEntry{3: {unlink(tagP), removal("", tagP)}}, unlinks("", tagP))
 					st := state()
 					read := idx.read(ctx, s, st)
-					// other is another replay of the log, which carries out the
-					// removal and stops at its head op.
 					other := func() {
-						refused := c.On(cephtap.Writes, cephtap.Object(oid), cephtap.Step(func(x *radosclient.SetXattrStep) bool { return x.Name == meta.AttrOLHVer })).Refuse(cephtap.EIO)
-						_, err := s.ApplyOLHLogForTest(ctx, idx.index(s), st, read, "", nil)
-						Expect(errnoOf(err)).To(Equal(syscall.EIO), "%v", err)
-						Expect(refused.Hits()).To(Equal(1))
+						stopped(ctx, st, read)
 						Expect(idx.stored("")).To(BeFalse(), "the other replay took the data")
 					}
 					idx.meanwhile(func() { meanwhile(ctx, other) })
@@ -1388,28 +1385,41 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 		})
 
 		It("passes no tag guard without the writer's expected tag", func(ctx SpecContext) {
-			olhHead("2", info("v1", false), nil)
-			_, err := s.ApplyOLHLogForTest(ctx, fake, state(), map[uint64][]rgwcls.OLHLogEntry{3: {removal("v1", tagP)}}, tagP, nil)
+			olhHead("2", info("v2", false), nil)
+			idx.past(ctx, links("v1", "").at(1), links("v2", "").at(2))
+			idx.logs(ctx, map[uint64][]rgwcls.OLHLogEntry{3: {removal("v1", tagP)}}, unlinks("v1", tagP))
+			idx.change("v1", meta.AttrIDTag, []byte("another write's"))
+			_, err := replay(ctx, state(), tagP, nil)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(fake.Calls[0].ExpectTag).To(BeNil())
+			Expect(idx.asked()[0].Guard).To(BeEquivalentTo("another write's"), "the tag the version has, whichever that is")
+			Expect(idx.stored("v1")).To(BeFalse(), "the version")
 		})
 
 		It("goes on past an instance already gone", func(ctx SpecContext) {
-			olhHead("2", info("v1", false), nil)
-			fake.RemoveErr = map[string]error{"v1": &radosclient.Error{Errno: int32(syscall.ENOENT)}}
-			_, err := s.ApplyOLHLogForTest(ctx, fake, state(), map[uint64][]rgwcls.OLHLogEntry{3: {removal("v1", tagP)}}, "", nil)
+			olhHead("2", info("v2", false), nil)
+			idx.past(ctx, links("v1", "").at(1), links("v2", "").at(2))
+			idx.logs(ctx, map[uint64][]rgwcls.OLHLogEntry{3: {removal("v1", tagP)}}, unlinks("v1", tagP))
+			st := state()
+			log := idx.read(ctx, s, st)
+			idx.meanwhile(func() { stopped(ctx, st, log) })
+			Expect(idx.stored("v1")).To(BeFalse(), "the version")
+			n := nWrites()
+			_, err := s.ApplyOLHLogForTest(ctx, idx.index(s), st, log, "", nil)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(nWrites()).To(Equal(1))
+			Expect(nWrites()).To(Equal(n + 1))
+			Expect(idx.methods()).To(Equal([]string{"removeInstance", "trimLog"}))
 		})
 
 		It("stops at a removal that fails otherwise, before the head op", func(ctx SpecContext) {
-			olhHead("2", info("v1", false), nil)
-			boom := errors.New("boom")
-			fake.RemoveErr = map[string]error{"v1": boom}
-			_, err := s.ApplyOLHLogForTest(ctx, fake, state(), map[uint64][]rgwcls.OLHLogEntry{3: {removal("v1", tagP), removal("v0", tagP)}}, "", nil)
-			Expect(err).To(MatchError(boom))
+			olhHead("2", info("v2", false), nil)
+			idx.past(ctx, links("v1", "").at(1), links("v2", "").at(2), links("v9", "").at(1))
+			idx.logs(ctx, map[uint64][]rgwcls.OLHLogEntry{3: {removal("v1", tagP)}, 4: {removal("v9", tagQ)}}, unlinks("v1", tagP), unlinks("v9", tagQ))
+			c.On(cephtap.Reads, cephtap.Object(idx.oid("v1"))).Refuse(cephtap.EIO)
+			_, err := replay(ctx, state(), "", nil)
+			Expect(errnoOf(err)).To(Equal(syscall.EIO), "%v", err)
 			Expect(nWrites()).To(BeZero())
-			Expect(fake.Methods()).To(Equal([]string{"removeInstance"}))
+			Expect(idx.methods()).To(Equal([]string{"removeInstance"}))
+			Expect(idx.stored("v9")).To(BeTrue(), "the version whose removal follows")
 		})
 
 		// clearing is the log of the unlink of v1, the key's only version,
@@ -1700,7 +1710,9 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 			Expect(created).To(BeTemporally("~", time.Now(), time.Minute), "the create took the OSD's clock")
 			Expect(st.Attrs).NotTo(HaveKey(meta.AttrOLHVer), "the state holds no olh.ver, where the head stores an empty one")
 
-			last, err := s.ApplyOLHLogForTest(ctx, fake, st, map[uint64][]rgwcls.OLHLogEntry{2: {link("v1", opTag)}}, opTag, nil)
+			idx.tag = string(st.Attrs[meta.AttrOLHIDTag])
+			idx.logs(ctx, map[uint64][]rgwcls.OLHLogEntry{2: {link("v1", opTag)}}, links("v1", opTag))
+			last, err := replay(ctx, st, opTag, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(last).To(BeEquivalentTo(2))
 			w := writes()[1]
@@ -1715,59 +1727,86 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 			Expect(h.Xattrs).To(HaveKeyWithValue(meta.AttrOLHVer, []byte("2")))
 			Expect(h.Xattrs).To(HaveKeyWithValue(meta.AttrOLHInfo, info("v1", false)))
 			Expect(h.Xattrs).NotTo(HaveKey(HavePrefix(meta.AttrOLHPendingPrefix)))
-			Expect(fake.Methods()).To(Equal([]string{"trimLog"}))
+			Expect(idx.methods()).To(Equal([]string{"trimLog"}))
 		})
 
 		It("fails as EIO on an op it does not know, before anything is written", func(ctx SpecContext) {
 			olhHead("2", info("v1", false), nil)
 			bad := rgwcls.OLHLogEntry{Op: rgwcls.OLHOpUnknown, OpTag: tagP}
-			_, err := s.ApplyOLHLogForTest(ctx, fake, state(), map[uint64][]rgwcls.OLHLogEntry{3: {removal("v1", tagP), bad}}, "", nil)
+			idx.past(ctx, v1())
+			// No writer leaves this log: written directly.
+			idx.damage(map[uint64][]rgwcls.OLHLogEntry{3: {removal("v1", tagP), bad}})
+			_, err := replay(ctx, state(), "", nil)
 			Expect(err).To(MatchError(op.ErrUnknown))
 			Expect(nWrites()).To(BeZero())
-			Expect(fake.Calls).To(BeEmpty())
+			Expect(idx.asked()).To(BeEmpty())
 		})
 
 		It("fails as EIO when olh.info does not decode", func(ctx SpecContext) {
+			// No writer leaves this olh.info: written directly.
 			olhHead("2", []byte{1}, nil)
-			_, err := s.ApplyOLHLogForTest(ctx, fake, state(), map[uint64][]rgwcls.OLHLogEntry{3: {link("v2", tagP)}}, "", nil)
+			idx.past(ctx, v1())
+			idx.logs(ctx, map[uint64][]rgwcls.OLHLogEntry{3: {link("v2", tagP)}}, links("v2", tagP))
+			_, err := replay(ctx, state(), "", nil)
 			Expect(err).To(MatchError(op.ErrUnknown))
 			Expect(nWrites()).To(BeZero())
 		})
 
 		It("unescapes the index name of the version it links", func(ctx SpecContext) {
-			olhHead("2", nil, nil)
-			e := link("v2", tagP)
-			e.Key.Name = "__u"
-			_, err := s.ApplyOLHLogForTest(ctx, fake, state(), map[uint64][]rgwcls.OLHLogEntry{3: {e}}, "", nil)
+			key := meta.ObjKey{Name: "_u"}
+			idx = newOLHLog(c, s, rec, key.Name)
+			st := &op.ObjectState{Bucket: rec, Key: key}
+			opTag, _, err := s.OLHInitModificationForTest(ctx, st, nil)
 			Expect(err).NotTo(HaveOccurred())
-			got := meta.DecodeOLHInfo(denc.NewDecoder(head().Xattrs[meta.AttrOLHInfo]))
+			idx.tag = string(st.Attrs[meta.AttrOLHIDTag])
+			e := link("v2", opTag)
+			e.Key.Name = "__u"
+			idx.logs(ctx, map[uint64][]rgwcls.OLHLogEntry{2: {e}}, links("v2", opTag))
+			_, err = replay(ctx, st, opTag, nil)
+			Expect(err).NotTo(HaveOccurred())
+			got := meta.DecodeOLHInfo(denc.NewDecoder(c.Object(testDataPool, "", olhHeadOID(key)).Xattrs[meta.AttrOLHInfo]))
 			Expect(got.Target.Key).To(Equal(meta.ObjKey{Name: "_u", Instance: "v2"}))
 		})
 
 		It("leaves the log to the next replay when another writer's pending attr refuses the clear, as radosgw's replay does", func(ctx SpecContext) {
-			olhHead("2", info("v1", false), withPending(tagP, tagQ))
-			last, err := s.ApplyOLHLogForTest(ctx, fake, state(), map[uint64][]rgwcls.OLHLogEntry{3: {unlink(tagP)}}, tagP, nil)
+			olhHead("2", info("dm", true), withPending(tagP, tagQ))
+			idx.past(ctx, marks("dm", "").at(2))
+			log := map[uint64][]rgwcls.OLHLogEntry{3: {unlink(tagP)}}
+			idx.logs(ctx, log, unlinks("dm", tagP))
+			last, err := replay(ctx, state(), tagP, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(last).To(BeEquivalentTo(3))
-			Expect(fake.Calls).To(BeEmpty(), "neither the index clear nor a trim")
+			Expect(idx.asked()).To(BeEmpty(), "neither the index clear nor a trim")
+			Expect(idx.log()).To(Equal(log))
 			Expect(head()).NotTo(BeNil())
 			Expect(head().Xattrs).To(HaveKey(meta.AttrOLHPendingPrefix + tagQ))
 		})
 
 		DescribeTable("tolerates ECANCELED from the trim and the clear",
-			func(ctx SpecContext, log map[uint64][]rgwcls.OLHLogEntry, set func(error)) {
-				olhHead("2", info("v1", false), nil)
-				set(&radosclient.Error{Errno: int32(syscall.ECANCELED)})
-				_, err := s.ApplyOLHLogForTest(ctx, fake, state(), log, "", nil)
+			func(ctx SpecContext, current, step olhStep, log map[uint64][]rgwcls.OLHLogEntry, tail func() cephtap.Pick, meanwhile func(ctx context.Context), then ...olhStep) {
+				olhHead("2", info(current.instance, current.marker), nil)
+				idx.past(ctx, current)
+				idx.logs(ctx, log, step)
+				// Another writer gives the key a new OLH just before the tail.
+				answered := tail().Before(func(ctx context.Context, _ cephtap.Op) { meanwhile(ctx) }).Send()
+				_, err := replay(ctx, state(), "", nil)
 				Expect(err).NotTo(HaveOccurred())
-				boom := errors.New("boom")
-				olhHead("2", info("v1", false), nil)
-				set(boom)
-				_, err = s.ApplyOLHLogForTest(ctx, fake, state(), log, "", nil)
-				Expect(err).To(MatchError(boom))
+				Expect(answered.Ops()[0].Err).To(MatchError(radosclient.ErrCanceled))
+				// The new OLH's replay ends in the same tail, which fails.
+				idx.run(ctx, then...)
+				tail().Refuse(cephtap.EIO)
+				_, err = replay(ctx, state(), "", nil)
+				Expect(errnoOf(err)).To(Equal(syscall.EIO), "%v", err)
 			},
-			Entry("trim", map[uint64][]rgwcls.OLHLogEntry{3: {link("v2", "t")}}, func(err error) { fake.TrimErr = err }),
-			Entry("clear", map[uint64][]rgwcls.OLHLogEntry{3: {unlink("t")}}, func(err error) { fake.ClearErr = err }),
+			Entry("trim", v1(), links("v2", "t"), map[uint64][]rgwcls.OLHLogEntry{3: {link("v2", "t")}}, func() cephtap.Pick { return trims() },
+				func(ctx context.Context) {
+					idx.run(ctx, unlinks("v2", "r"), unlinks("v1", "s"))
+					_, err := replay(ctx, state(), "", nil)
+					Expect(err).NotTo(HaveOccurred())
+					another(ctx, true)
+				}),
+			Entry("clear", marks("dm", "").at(2), unlinks("dm", "t"), map[uint64][]rgwcls.OLHLogEntry{3: {unlink("t")}}, func() cephtap.Pick { return clears() },
+				func(ctx context.Context) { another(ctx, true) }, unlinks("v9", "u")),
 		)
 	})
 
