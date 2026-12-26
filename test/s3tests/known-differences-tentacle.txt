@@ -406,3 +406,7 @@
 
 # A DeleteObject sent with a chunked Transfer-Encoding is served when it is signed over the empty body's hash; radosgw answers 501 (differences: "DeleteObject takes a body's hash")
 ^s3tests\.functional\.test_headers::test_sigv4_delete_with_chunked_transfer_encoding$
+
+# An x-amz-copy-source that is empty or a malformed escape, refused on an UploadPart and on a PUT beside a source range; radosgw stores the request's body (differences: "A part whose `x-amz-copy-source` names no source is refused")
+^s3tests\.functional\.test_s3::test_multipart_upload_part_empty_copy_source$
+^s3tests\.functional\.test_s3::test_object_put_range_empty_copy_source$
