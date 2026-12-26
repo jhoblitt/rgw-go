@@ -6315,7 +6315,7 @@ T-12 then held the steps in order on a cluster of each release. Main has it.
 null write that was answered 200 is gone for good.
 
 Two states, found on 2026-12-25 by V68 and by the reviews of V68 and V75. Both ask whether a removal in the key's OLH log
-is still owed. Main has both.
+is still owed. Main has both. A third, found on 2026-12-26 by V68's second review, follows them.
 
 - **Layer:** driver. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/null_completion.go` (`nullSeen`), `internal/driver/olh.go`
@@ -6439,7 +6439,62 @@ at `perhapsTaken`).
 - **To settle first,** for this state: which of these, and whether one rule can serve both states. The entry is the only
   sign here that both have.
 
-**For both states:**
+**The third state: a DELETE stalls, and its removal is logged after the data was written.** Since V75 its gateway has to
+stop as well. Where the null version is the key's only one, the stall has to outlast `rgw_olh_pending_timeout_sec`, an hour
+by default: the clear of the key's OLH waits for the DELETE's pending attr to expire. Where an older version stays, any
+stall that lets the second DELETE and the PUT pass is enough.
+
+- **The order,** on a suspended bucket:
+  1. A DELETE of `versionId=null` puts its pending attr on the head and stalls before its unlink.
+  2. After a long stall, a GET takes the expired attr off the head. A second DELETE of `versionId=null` removes the data and
+     is answered 204. Where the null version was the key's only one, the head and the index's OLH entry go too.
+  3. A null PUT is answered 200, and listed.
+  4. The first DELETE goes on and sends its unlink. The class compares no OLH tag there, so it logs the removal over the
+     PUT's entry and takes that entry out of the listing
+     ([cls_rgw.cc:1896-1986](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1896-L1986),
+     [cls_rgw.cc:2043-2133](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2043-L2133)). Its gateway then
+     stops.
+  5. The PUT's data is still served. After a long stall the replay of the key's next versioned PUT carries the removal out
+     on it. After a short one, the replay of the next GET does.
+- **Result of the runs,** with rgw-go in every step, on a cluster of each release, on main at `f63e876ba5a` and with V68 on
+  top of it: the null data is gone in every one.
+  - A stall of two hours: a DELETE without a condition and one with `If-Match` on the older data's ETag, each with an older
+    version below the null one and without.
+  - No stall beyond the other requests: both DELETEs, with an older version.
+- **To run it:** one schedule of V68's `lateRemoval`, with no seed to draw. Its clock makes the hours cost nothing. Without
+  the sleep and the first GET it is the short stall:
+
+  ```go
+  e.until(d, "unlink", cephtap.Calls("bucket_unlink_instance"))
+  time.Sleep(2 * time.Hour)
+  e.whole(e.gets(0, "G0"))
+  e.whole(e.deletes(0, "Y", meta.NullInstance))
+  e.whole(e.writes(0, "W", op.PutParams{}))
+  e.past(d, "unlink", cephtap.Calls("bucket_unlink_instance"))
+  d.Dies = new(0)
+  // A PUT of a new version, run whole, then takes W's data. After the short stall a GET does.
+  ```
+
+- **What V75 ended.** V68's review ran the order with no gateway stopping, on V68's base, which is before V75. Where the null
+  version was the key's only one, the first DELETE answered 204 and left the PUT's data served and in no listing, and the
+  next versioned PUT took it. On main that DELETE gives the PUT's head the entry's tag (`takeEntryTag`,
+  `internal/driver/olh.go`) and finishes its own removal, run on both releases:
+  - Without a condition it takes the PUT's data and answers 204. The two requests overlap, so the DELETE may come last.
+  - With `If-Match` its removal is refused, and the PUT's data stays, served and listed. The store's answer is
+    ConcurrentModification, which DeleteObject gives as 204, as for any race lost to a write.
+- **What a client loses:** a null object that was answered 200, and after a long stall one that has been read back since. A
+  DELETE without a condition that was never answered may count as coming after the PUT. One with `If-Match` may not: the
+  PUT's data never matched it.
+- **What might close it,** by reading, not tried: the entry of the null data, whose mtime is after the time in the removal's
+  op tag. The head does not tell where an older version has kept it: its `olh.ver` is below the removal's epoch, as for a
+  removal that is owed.
+- **Passing over the removal is not enough.** The class took the PUT's entry out of the listing with it, so the data has to
+  be listed again.
+- **Specs,** on a cluster of each release, beside those below: the order above with `If-Match`, with an older version and
+  without, then a versioned PUT, and the short stall, then a GET: the null data served by its id and listed. The same without
+  a condition, as it is decided for that DELETE.
+
+**For all three states:**
 
 - **Behaviour:**
   1. Null data written after a removal was carried out stays, whatever became of the head in between, and whichever request
@@ -6447,6 +6502,8 @@ at `perhapsTaken`).
   2. A removal that is still owed is carried out as now, with an `olh.ver` or without.
   3. A replay that passes over a removal still trims the log.
   4. No DELETE is answered 204 while the data that its removal is for is stored.
+  5. A removal logged after null data was written does not take that data for a DELETE whose `If-Match` it never met. The
+     data stays served and listed.
 - **Specs,** on a cluster of each release:
   - The first state brought by radosgws alone, and by a trim that fails and a head removed by hand. Then a null PUT by
     either gateway, and after it each of a PUT, a null delete marker, a radosgw's PUT, and a DELETE by id of the listed
@@ -6653,7 +6710,10 @@ Found on 2026-12-26 by V71's second review, on a cluster of each release. Main h
   - ten attribute writes, one before each removal: the version goes, and the RADOS ops are counted;
   - a legal hold, a Deny of the delete, and a Deny of the governance bypass that land before the tenth: 403, kept;
   - a write before every removal: SlowDown after the last round, the version whole and listed once;
-  - V71's specs of a later round, unchanged.
+  - V71's specs of a later round, unchanged;
+  - the governance bypass in the third and the fourth round, each on its own round's record: a tag change before the first
+    removal, then a Deny of the bypass with a tag change before the second, 403 and kept. V71's review found that a bypass
+    judged on the second round's record from there on passes every spec of today. The code is right.
   - **Breaks:** the bound back at 3; a round past the third sent without `judgeAgain`.
 - **s3-tests (PP-19):** none that is sure: the refusals need writes at a pace that a client cannot promise.
 - **Exclusions and registry:** `docs/differences.md`, the entry named above, which this task shortens to what is left.
