@@ -1,0 +1,1 @@
+{"v":4,"task":"C21","kind":"conflicted","actor":"phase2-controller","reason":"both change the unlink in olh.go (docs/superpowers/plans/2026-10-13-phase-2/C-lifecycle.md:1549)","parent":"4bcd7ee8b031ea292b58c92862f14bf67fde3562","conflicts":["V56"]}
