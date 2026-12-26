@@ -11988,8 +11988,9 @@ does the following.
 - **GetObjectTagging and GetBucketTagging of a tag set that does not
   decode.** rgw-go answers 500 UnknownError when an object's or a bucket's
   `user.rgw.x-amz-tagging` decodes neither as a tag set nor as the
-  URL-encoded text older objects store. radosgw, by code reading, answers
-  200 with no body (`rgw_rest_s3.cc:746-773` and `:839-866` at v19.2.6,
+  URL-encoded text older objects and radosgw's copies store. radosgw answers
+  200 with no body, as running v19.2.7 and v20.2.4 did for an object; for a
+  bucket that is by code reading (`rgw_rest_s3.cc:746-773` and `:839-866` at v19.2.6,
   `:829-856` and `:921-948` at v20.2.4; `docs/ceph-upstream-bugs.md`, "[radosgw
   answers GetObjectTagging with 200 and no body when the tags do not
   decode](ceph-upstream-bugs.md#radosgw-answers-getobjecttagging-with-200-and-no-body-when-the-tags-do-not-decode)").
@@ -15966,10 +15967,14 @@ does the following.
   which radosgw reads back through its decode's fallback to that text
   ([rgw_tag.h:32-62](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag.h#L32-L62),
   [rgw_tag.h:32-62](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag.h#L32-L62)):
-  either gateway reads the tags of a copy the other made, and no tags attr is
-  stored for no tags. A copy onto itself that replaces its tags alone is
-  still refused 400 InvalidRequest, as radosgw refuses one that does not
-  replace its metadata
+  either gateway reads the tags of a copy the other made, but for a radosgw
+  copy whose stored header does not decode. An empty header is one: radosgw
+  stores it as a single NUL, so rgw-go answers a GetObjectTagging
+  of that copy with 500 ("GetObjectTagging and GetBucketTagging of a tag set
+  that does not decode") and its lifecycle keeps the copy from a rule with a
+  tag filter. rgw-go stores no tags attr for no tags. A copy onto
+  itself that replaces its tags alone is still refused 400 InvalidRequest, as
+  radosgw refuses one that does not replace its metadata
   ([rgw_rest_s3.cc:3570-3577](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3570-L3577),
   [rgw_rest_s3.cc:3821-3828](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3821-L3828)).
 

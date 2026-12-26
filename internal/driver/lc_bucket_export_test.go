@@ -102,5 +102,10 @@ func LCStatesForTest(page, kept []op.ObjectEntry, at []int, truncated bool) []li
 	return states
 }
 
+// LCProbeForTest is the Probe a pass at now decides an entry of rec by.
+func (s *Store) LCProbeForTest(rec *op.BucketRecord, now time.Time) lifecycle.Probe {
+	return &lcProbe{s: s, rec: rec, now: now}
+}
+
 // LCAttrDrift is lcAttrDrift for the external specs.
 const LCAttrDrift = lcAttrDrift
