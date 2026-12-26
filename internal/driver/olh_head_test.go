@@ -1140,30 +1140,35 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 		})
 
 		DescribeTable("drops a removal of the null version that a later link of null data follows",
-			func(ctx SpecContext, log map[uint64][]rgwcls.OLHLogEntry, removed []string) {
-				olhHead("2", info("v1", false), nil)
-				_, err := s.ApplyOLHLogForTest(ctx, fake, state(), log, "", nil)
+			func(ctx SpecContext, current string, past, steps []olhStep, log map[uint64][]rgwcls.OLHLogEntry, removed []string, kept bool) {
+				olhHead("2", info(current, false), nil)
+				idx.past(ctx, past...)
+				idx.logs(ctx, log, steps...)
+				_, err := replay(ctx, state(), "", nil)
 				Expect(err).NotTo(HaveOccurred())
-				var got []string
-				for _, call := range fake.Calls {
-					if call.Method == "removeInstance" {
-						got = append(got, call.Key.Instance)
-					}
-				}
-				Expect(got).To(Equal(removed))
+				Expect(idx.removals()).To(Equal(removed))
+				Expect(idx.stored("")).To(Equal(kept), "the null version's data")
 			},
-			Entry("a null write's link at a later epoch drops it",
-				map[uint64][]rgwcls.OLHLogEntry{3: {marker("", tagP), removal("", tagP)}, 4: {link("", tagQ)}}, []string(nil)),
-			Entry("a null write's link later in the same epoch drops it",
-				map[uint64][]rgwcls.OLHLogEntry{3: {removal("", tagP), link("", tagQ)}}, []string(nil)),
-			Entry("a null write's link before it keeps it",
-				map[uint64][]rgwcls.OLHLogEntry{3: {link("", tagQ)}, 4: {marker("", tagP), removal("", tagP)}}, []string{""}),
-			Entry("a null delete marker's link after it keeps it",
-				map[uint64][]rgwcls.OLHLogEntry{3: {removal("", tagP)}, 4: {marker("", tagQ)}}, []string{""}),
-			Entry("a named version's link after it keeps it",
-				map[uint64][]rgwcls.OLHLogEntry{3: {removal("", tagP)}, 4: {link("v2", tagQ)}}, []string{""}),
-			Entry("a named version's removal before a null write's link stays",
-				map[uint64][]rgwcls.OLHLogEntry{3: {removal("v0", tagP)}, 4: {link("", tagQ)}}, []string{"v0"}),
+			Entry("a null write's link at a later epoch drops it", "",
+				[]olhStep{links("", "").at(2)}, []olhStep{marks("", tagP), puts("", tagQ)},
+				map[uint64][]rgwcls.OLHLogEntry{3: {marker("", tagP), removal("", tagP)}, 4: {link("", tagQ)}}, []string(nil), true),
+			// No writer in rgw-go's scope leaves this log, only a radosgw's sync or
+			// a system request (olhStep.at).
+			Entry("a null write's link later in the same epoch drops it", "v1",
+				[]olhStep{links("", "").at(1), v1()}, []olhStep{unlinks("", tagP), puts("", tagQ).at(3)},
+				map[uint64][]rgwcls.OLHLogEntry{3: {removal("", tagP), link("", tagQ)}}, []string(nil), true),
+			Entry("a null write's link before it keeps it", "v1",
+				[]olhStep{v1()}, []olhStep{puts("", tagQ), marks("", tagP)},
+				map[uint64][]rgwcls.OLHLogEntry{3: {link("", tagQ)}, 4: {marker("", tagP), removal("", tagP)}}, []string{""}, false),
+			Entry("a null delete marker's link after it keeps it", "v1",
+				[]olhStep{links("", "").at(1), v1()}, []olhStep{unlinks("", tagP), marks("", tagQ)},
+				map[uint64][]rgwcls.OLHLogEntry{3: {removal("", tagP)}, 4: {marker("", tagQ), removal("", tagQ)}}, []string{"", ""}, false),
+			Entry("a named version's link after it keeps it", "v1",
+				[]olhStep{links("", "").at(1), v1()}, []olhStep{unlinks("", tagP), links("v2", tagQ)},
+				map[uint64][]rgwcls.OLHLogEntry{3: {removal("", tagP)}, 4: {link("v2", tagQ)}}, []string{""}, false),
+			Entry("a named version's removal before a null write's link stays", "v1",
+				[]olhStep{links("v0", "").at(1), v1()}, []olhStep{unlinks("v0", tagP), puts("", tagQ)},
+				map[uint64][]rgwcls.OLHLogEntry{3: {removal("v0", tagP)}, 4: {link("", tagQ)}}, []string{"v0"}, true),
 		)
 
 		// The head holds null data that none of the replay's removals takes:
@@ -1255,55 +1260,75 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 		// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8479-L8481 at v19.2.7,
 		// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9225-L9227 at v20.2.4).
 		DescribeTable("drops a removal of a named version that a later link of that version follows, and links it",
-			func(ctx SpecContext, log map[uint64][]rgwcls.OLHLogEntry, removed []string, current string) {
+			func(ctx SpecContext, past, steps []olhStep, log map[uint64][]rgwcls.OLHLogEntry, removed []string, current string) {
 				olhHead("5", info("v1", false), nil)
-				_, err := s.ApplyOLHLogForTest(ctx, fake, state(), log, "", nil)
+				idx.past(ctx, past...)
+				idx.logs(ctx, log, steps...)
+				_, err := replay(ctx, state(), "", nil)
 				Expect(err).NotTo(HaveOccurred())
-				var got []string
-				for _, call := range fake.Calls {
-					if call.Method == "removeInstance" {
-						got = append(got, call.Key.Instance)
-					}
-				}
-				Expect(got).To(Equal(removed))
+				Expect(idx.removals()).To(Equal(removed))
 				Expect(head()).NotTo(BeNil(), "the replay ends on a link, keeping the OLH")
 				Expect(head().Xattrs).To(HaveKeyWithValue(meta.AttrOLHInfo, info(current, false)))
+				Expect(idx.stored(current)).To(BeTrue(), "the version it makes current")
+				for _, instance := range removed {
+					Expect(idx.stored(instance)).To(BeFalse(), "version %q", instance)
+				}
 			},
 			Entry("its link at a later epoch, another version staying current between, drops it",
+				[]olhStep{links("v0", "").at(4), links("v1", "").at(5)}, []olhStep{unlinks("v0", tagP), links("v0", tagQ)},
 				map[uint64][]rgwcls.OLHLogEntry{6: {removal("v0", tagP)}, 7: {link("v0", tagQ)}}, []string(nil), "v0"),
+			// No writer in rgw-go's scope leaves this log, only a radosgw's sync or
+			// a system request (olhStep.at).
 			Entry("its link later in the same epoch drops it",
+				[]olhStep{links("v0", "").at(4), links("v1", "").at(5)}, []olhStep{unlinks("v0", tagP), links("v0", tagQ).at(6)},
 				map[uint64][]rgwcls.OLHLogEntry{6: {removal("v0", tagP), link("v0", tagQ)}}, []string(nil), "v0"),
 			Entry("its link after the unlink that left no version drops it",
+				[]olhStep{links("v1", "").at(5)}, []olhStep{unlinks("v1", tagP), links("v1", tagQ)},
 				map[uint64][]rgwcls.OLHLogEntry{6: {unlink(tagP), removal("v1", tagP)}, 7: {link("v1", tagQ)}}, []string(nil), "v1"),
 			Entry("its link after the unlink that promoted another drops it",
+				[]olhStep{links("v0", "").at(4), links("v1", "").at(5)}, []olhStep{unlinks("v1", tagP), links("v1", tagQ)},
 				map[uint64][]rgwcls.OLHLogEntry{6: {link("v0", tagP), removal("v1", tagP)}, 7: {link("v1", tagQ)}}, []string(nil), "v1"),
+			// No writer in rgw-go's scope leaves this log, only a radosgw's sync or
+			// a system request (olhStep.at), whose link of v1 has v2's epoch.
 			Entry("its link at an epoch the replay does not take, an apply of it not yet trimmed, drops it",
-				map[uint64][]rgwcls.OLHLogEntry{4: {removal("v2", tagP)}, 5: {link("v2", tagQ)}}, []string(nil), "v1"),
+				[]olhStep{links("v2", "").at(2), links("v3", "").at(3)}, []olhStep{unlinks("v2", tagP), links("v2", tagQ), links("v1", "r").at(5)},
+				map[uint64][]rgwcls.OLHLogEntry{4: {removal("v2", tagP)}, 5: {link("v2", tagQ), link("v1", "r")}}, []string(nil), "v1"),
 			Entry("its link before it keeps it",
-				map[uint64][]rgwcls.OLHLogEntry{6: {link("v0", tagQ)}, 7: {link("v1", "r"), removal("v0", tagP)}}, []string{"v0"}, "v1"),
+				[]olhStep{links("v1", "").at(5)}, []olhStep{links("v0", tagQ), unlinks("v0", tagP)},
+				map[uint64][]rgwcls.OLHLogEntry{6: {link("v0", tagQ)}, 7: {link("v1", tagP), removal("v0", tagP)}}, []string{"v0"}, "v1"),
 			Entry("a second removal after its link stays",
+				[]olhStep{links("v0", "").at(4), links("v1", "").at(5)}, []olhStep{unlinks("v0", tagP), links("v0", tagQ), unlinks("v0", "r")},
 				map[uint64][]rgwcls.OLHLogEntry{6: {removal("v0", tagP)}, 7: {link("v0", tagQ)}, 8: {link("v1", "r"), removal("v0", "r")}}, []string{"v0"}, "v1"),
 			Entry("another version's link keeps it",
+				[]olhStep{links("v0", "").at(4), links("v1", "").at(5)}, []olhStep{unlinks("v0", tagP), links("v2", tagQ)},
 				map[uint64][]rgwcls.OLHLogEntry{6: {removal("v0", tagP)}, 7: {link("v2", tagQ)}}, []string{"v0"}, "v2"),
 			Entry("the null version's link keeps it",
+				[]olhStep{links("v0", "").at(4), links("v1", "").at(5)}, []olhStep{unlinks("v0", tagP), puts("", tagQ)},
 				map[uint64][]rgwcls.OLHLogEntry{6: {removal("v0", tagP)}, 7: {link("", tagQ)}}, []string{"v0"}, ""),
 		)
 
 		It("keeps a removal of a named version that a later delete marker's link of the same instance follows", func(ctx SpecContext) {
 			olhHead("5", info("v1", false), nil)
-			_, err := s.ApplyOLHLogForTest(ctx, fake, state(), map[uint64][]rgwcls.OLHLogEntry{6: {removal("v0", tagP)}, 7: {marker("v0", tagQ)}}, "", nil)
+			// No writer leaves this log, since each delete marker gets an
+			// instance of its own: the spec links one under v0's, over whose data
+			// the class logs one more removal.
+			idx.past(ctx, links("v0", "").at(4), links("v1", "").at(5))
+			idx.logs(ctx, map[uint64][]rgwcls.OLHLogEntry{6: {removal("v0", tagP)}, 7: {marker("v0", tagQ), removal("v0", tagQ)}}, unlinks("v0", tagP), marks("v0", tagQ))
+			_, err := replay(ctx, state(), "", nil)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(fake.Methods()).To(Equal([]string{"removeInstance", "trimLog"}))
-			Expect(fake.Calls[0].Key).To(Equal(meta.ObjKey{Name: "k", Instance: "v0"}))
+			Expect(idx.methods()).To(Equal([]string{"removeInstance", "removeInstance", "trimLog"}))
+			Expect(idx.removals()).To(Equal([]string{"v0", "v0"}))
 			Expect(head().Xattrs).To(HaveKeyWithValue(meta.AttrOLHInfo, info("v0", true)))
 		})
 
 		It("drops the writer's own guarded removal of a named version that a later link of it follows", func(ctx SpecContext) {
 			olhHead("5", info("v1", false), nil)
-			last, err := s.ApplyOLHLogForTest(ctx, fake, state(), map[uint64][]rgwcls.OLHLogEntry{6: {removal("v0", tagP)}, 7: {link("v0", tagQ)}}, tagP, []byte("tx-own\x00"))
+			idx.past(ctx, links("v0", "").at(4), links("v1", "").at(5))
+			idx.logs(ctx, map[uint64][]rgwcls.OLHLogEntry{6: {removal("v0", tagP)}, 7: {link("v0", tagQ)}}, unlinks("v0", tagP), links("v0", tagQ))
+			last, err := replay(ctx, state(), tagP, []byte("tx-own\x00"))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(last).To(BeEquivalentTo(7))
-			Expect(fake.Methods()).To(Equal([]string{"trimLog"}))
+			Expect(idx.methods()).To(Equal([]string{"trimLog"}))
 			Expect(head().Xattrs).To(HaveKeyWithValue(meta.AttrOLHInfo, info("v0", false)))
 		})
 

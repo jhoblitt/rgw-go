@@ -6,6 +6,7 @@ import (
 	"context"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -35,6 +36,7 @@ type olhLog struct {
 	shard string
 	tag   string // the OLH tag the writers link and unlink under
 	sent  *cephtap.Log
+	nulls int // the writes of the null version
 	aside int // the operations of sent that are another writer's, see meanwhile
 	mine  []cephtap.Op
 }
@@ -59,10 +61,14 @@ func (l *olhLog) version(instance string) meta.ObjKey {
 type olhStep struct {
 	instance, tag  string
 	marker, unlink bool
+	write          bool // the link's version is written anew, though it is stored
 	epoch          uint64
 }
 
 func links(instance, tag string) olhStep { return olhStep{instance: instance, tag: tag} }
+
+// puts is a write of the version and its link.
+func puts(instance, tag string) olhStep { return olhStep{instance: instance, tag: tag, write: true} }
 
 func marks(instance, tag string) olhStep { return olhStep{instance: instance, tag: tag, marker: true} }
 
@@ -95,7 +101,7 @@ func (l *olhLog) run(ctx context.Context, steps ...olhStep) {
 		case st.unlink:
 			Expect(idx.UnlinkInstance(ctx, head, key, st.tag, st.epoch, st.instance == "")).To(Succeed(), "unlinking %q", st.instance)
 		default:
-			if !st.marker && !l.stored(st.instance) {
+			if !st.marker && (st.write || !l.stored(st.instance)) {
 				l.data(st.instance)
 				l.record(ctx, st.instance)
 			}
@@ -153,7 +159,9 @@ func (l *olhLog) data(instance string) {
 	GinkgoHelper()
 	if instance == "" {
 		l.c.Edit(testDataPool, "", olhHeadOID(l.key), func(o *cephstate.Object) {
-			o.Data, o.Xattrs[meta.AttrETag] = []byte("data-"), []byte("etag-")
+			l.nulls++
+			n := strconv.Itoa(l.nulls)
+			o.Data, o.Xattrs[meta.AttrETag] = []byte("data-"+n), []byte("etag-"+n)
 		})
 		return
 	}
@@ -250,7 +258,8 @@ func (l *olhLog) asked() []olhCall {
 	index, data := l.c.Place(rookIndexPool, ""), l.c.Place(testDataPool, "")
 	head, unlisted := olhHeadOID(l.key), driver.UnlistedOIDForTest(&l.rec.Info)
 	writes := 0
-	under := "" // the call the next request may belong to
+	sent := false // whether the removal under way has written the version's head, the last it does there
+	under := ""   // the call the next request may belong to
 	add := func(c olhCall) {
 		c.Writes, under = writes, c.Method
 		all = append(all, c)
@@ -265,9 +274,11 @@ func (l *olhLog) asked() []olhCall {
 				Expect(ok).To(BeTrue(), "%s is the head of a version", o.OID)
 				key = l.version(instance)
 			}
-			if under != "removeInstance" || all[len(all)-1].Key != key {
+			if under != "removeInstance" || all[len(all)-1].Key != key || sent && o.Kind == cephtap.KindRead {
 				add(olhCall{Method: "removeInstance", Key: key})
+				sent = false
 			}
+			sent = sent || o.Kind == cephtap.KindWrite
 			for _, st := range o.Steps() {
 				if x, ok := st.(*radosclient.CmpXattrStep); ok && x.Name == meta.AttrIDTag {
 					all[len(all)-1].Guard = append([]byte{}, x.Value...)
