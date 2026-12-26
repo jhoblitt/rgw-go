@@ -863,6 +863,53 @@ Added on 2026-12-26 by the owner.
 - **Exclusions and registry:** what the runs find: an entry in the registry for each defect of radosgw that has none.
 - **PR:** two: the merge into the branch, then the pin with the ledgers. **Brief:** about 15 lines.
 
+### Task T-16: the cluster jobs read the core a crashed Ceph tool leaves
+
+Added on 2026-12-26, from the third crash of radosgw-admin in the integration gate.
+
+- **Layer:** test tooling. **Cluster:** yes, both releases, in CI.
+- **Files:** `hack/rooket/core.sh` and what it needs beside it; `.github/workflows/integration-cluster.yml`;
+  `hack/rooket/README.md`; the crash's entry in `docs/ceph-upstream-bugs.md`.
+- **What happened:** in the job `tentacle / cluster` of
+  [run 51956597401](https://github.com/jhoblitt/rgw-go/actions/runs/51956597401/job/160646218416), on 2026-12-26,
+  `radosgw-admin bucket check` died of SIGSEGV and left a core of 658,341,888 bytes in the toolbox. `cores.txt`, in the
+  job's artifact `cluster-tentacle`, says "gdb could not be installed; frames stay as offsets" and
+  "gdb: command not found". CI uploads no core, so this one went with its cluster.
+- **Why:** the crash has come three times and cannot be made to come. The next step of its registry entry, "librados
+  segfaults in the OSD op reply path under radosgw-admin bucket list and bucket check", is a core that somebody reads:
+  it confirms or rules out the race in RGW's `shard_io.h` that the entry suspects.
+- **Found by reading and by a run of each image, 2026-12-26:**
+  1. `core.sh` installs gdb with `dnf` as the toolbox's user and discards what `dnf` prints. In the images of v19.2.7
+     and v20.2.4, run as uid 2016, which owns that core, the same command exits 1 with "This command has to be run with
+     superuser privileges". The job's log has the same status and not the message, so that this is why it failed there
+     is an inference, a strong one. Both images lack gdb, so squid's job would fail alike.
+  2. gdb alone does not name the frames: the images' `librados.so.2` is stripped. The script's comment speaks of
+     debuginfo, but it installs none, and neither image has a repository file for Ceph's packages. Where the
+     debuginfo of these exact builds can be had was not looked into.
+  3. The script withholds its whole report if a line matches `cephx` or `keyring`, in any case. A backtrace of every
+     thread can name a function or a source file of Ceph's that does, and would then be lost.
+  4. It reads the build id of `/usr/lib64/libceph-common.so.2`. The library is in `/usr/lib64/ceph/`, so the report
+     has none for it.
+- **Behaviour:**
+  1. When a core appears, the job's artifacts hold a backtrace of every thread, with the frames of Ceph's libraries
+     named, on each release's image. gdb and the debuginfo match the image's build ids.
+  2. What they need is there without root in the toolbox and without a change to the image the cluster runs.
+  3. A step that fails says why in the report, with the tool's own message. It still does not fail the job.
+- **Decision:** the core is not uploaded, whatever its size, so no size limit is set. A core of radosgw-admin holds the
+  cluster's admin keyring in memory, the repository and its artifacts are public, and binary memory cannot be scrubbed;
+  `core.sh` and the workflow already say so. The core is read inside the job.
+- **Question for the author:** how to keep the check for key material (point 3) without losing a sound backtrace. It
+  must still withhold a report that holds a key; matching a key's form and the cluster's own keys, as the scrub of the
+  admin reports does, is one way.
+- **Must not:** put a keyring, a cephx key, an S3 secret, a frame's arguments or a core into an artifact or the log.
+- **Specs:** a self-test in the job, on each release: a process crashed on purpose in the toolbox, with Ceph's
+  libraries loaded, yields a report that names a known function of `librados.so.2`, and its core is then removed. A
+  report into which a made-up key is put is withheld, and one that only names a cephx function is not. Without gdb the
+  report says why.
+- **s3-tests (PP-19):** none: this is test tooling.
+- **Exclusions and registry:** the crash's entry says what a core now yields.
+- **PR:** one. **Brief:** about 15 lines.
+
 ## Defects
 
 None. This unit's tooling meets no radosgw defect; T-gate checks that every other unit's

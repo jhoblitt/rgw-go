@@ -646,7 +646,7 @@ its checks against the source at a named tag.
 | [JSONFormattable's decode recurses once per nesting level, and faults at about 16,000](#jsonformattables-decode-recurses-once-per-nesting-level-and-faults-at-about-16000) | pending | pending | ✓ |
 | [radosgw's user id string form and its parse are not inverses when an id holds the tenant delimiter](#radosgws-user-id-string-form-and-its-parse-are-not-inverses-when-an-id-holds-the-tenant-delimiter) | pending | pending | ✓ |
 | [An OSD takes no more writes once a listing misses BlueStore's wakeup](#an-osd-takes-no-more-writes-once-a-listing-misses-bluestores-wakeup) | [#72031](https://tracker.ceph.com/issues/72031) | [ceph/ceph#70847](https://github.com/ceph/ceph/pull/70847) |  |
-| [librados segfaults in the OSD op reply path under radosgw-admin bucket list](#librados-segfaults-in-the-osd-op-reply-path-under-radosgw-admin-bucket-list) | pending | pending | ✓ |
+| [librados segfaults in the OSD op reply path under radosgw-admin bucket list and bucket check](#librados-segfaults-in-the-osd-op-reply-path-under-radosgw-admin-bucket-list-and-bucket-check) | [#84497](https://tracker.ceph.com/issues/84497) is the likely cause | [ceph/ceph#75388](https://github.com/ceph/ceph/pull/75388) (for the likely cause) | ✓ |
 | [radosgw applies a subuser's access level only where an ACL is evaluated](#radosgw-applies-a-subusers-access-level-only-where-an-acl-is-evaluated) | [#63791](https://tracker.ceph.com/issues/63791) | [ceph/ceph#75532](https://github.com/ceph/ceph/pull/75532) |  |
 | [radosgw's user policy API passes a subuser of any access level on its user's caps](#radosgws-user-policy-api-passes-a-subuser-of-any-access-level-on-its-users-caps) | none | none | ✓ |
 | [radosgw's Swift FormPost stores its upload owned by, and granted to, the anonymous user](#radosgws-swift-formpost-stores-its-upload-owned-by-and-granted-to-the-anonymous-user) | [#84282](https://tracker.ceph.com/issues/84282) | [ceph/ceph#75048](https://github.com/ceph/ceph/pull/75048) | ✓ |
@@ -42891,12 +42891,13 @@ Every new entry adds its row to this table, in document order.
   tags on 2026-11-30
   (`.superpowers/sdd/sweep/rgw-user-dollar-sources.md`).
 
-## librados segfaults in the OSD op reply path under radosgw-admin bucket list
+## librados segfaults in the OSD op reply path under radosgw-admin bucket list and bucket check
 
 - **Kind:** defect, possible security relevance (a segfault in the reply path
   is a potential remote crash or memory-safety bug, so it is sent for
   reproduction and disclosure). **Observed at runtime, not yet reproducible on
-  demand** -- two occurrences, no source-level cause identified.
+  demand** -- three occurrences. The likely cause, a race in RGW's
+  `shard_io.h`, is an inference from the frames and the source.
 - **Evidence:** observed in rgw-go CI, run
   [47938969428](https://github.com/jhoblitt/rgw-go/actions/runs/47938969428),
   job `tentacle / cluster`, 2026-12-07T23:10:57Z, against a rooket cluster at
@@ -42923,41 +42924,99 @@ Every new entry adds its row to this table, in document order.
     names). The build id and the `.text` section are identical between the
     image's copy and the local 20.2.4 library set, so the offsets are tied to
     this exact build:
-    - `+0x4988d` is the return address of an indirect call (`call *(%rax)`),
-      so a virtually dispatched completion invoked from
-      `Objecter::handle_osd_op_reply()`.
-    - `+0xaa00c` is inside a function that calls
-      `std::condition_variable::notify_all()` and then walks a linked list
-      (`mov 0x8(%rbx),%rbx`), calling the function at `0xd5a30` once per
-      element.
-    - `+0xd5a3f` is the fault: the fourth instruction of that per-element
-      function (`movdqu 0x8(%rdi),%xmm0`), its first read through its first
-      argument.
-    So the object handed to the per-element call was unreadable. The shape
-    fits a completion that wakes its waiter and then keeps using memory the
-    woken thread may already have released — **that is inferred from the
-    instruction shape, not established**, and no source line is claimed.
+    - `+0x4988d` is the return address of an indirect call (`call *(%rax)`) in
+      a function that then jumps through the same object's virtual table. That
+      is the shape of `Context::complete`, which calls `finish` and deletes the
+      object ([Context.h:101-104](https://github.com/ceph/ceph/blob/v20.2.4/src/include/Context.h#L101-L104)).
+    - `+0xaa00c` is inside a function that matches
+      `IoCtxImpl::C_aio_Complete::finish`
+      ([IoCtxImpl.cc:2010-2043](https://github.com/ceph/ceph/blob/v20.2.4/src/librados/IoCtxImpl.cc#L2010-L2043)) step by step: it locks the
+      completion, stores the result if it is not 0, sets a flag, calls
+      `std::condition_variable::notify_all()`, tests two callback pointers and
+      takes a reference. It then loads a pointer from the completion, a second
+      one through that, adds 0xe10 and calls the function at `0xd5a30`, once.
+      In the source that call is the `defer` of the callback onto
+      `c->io->client->finish_strand`.
+    - `+0xd5a3f` is the fault: `movdqu 0x8(%rdi),%xmm0`, the called function's
+      first read through its first argument, which by the match above is the
+      strand.
+
+    The library is stripped, so the names come from matching instructions to
+    source, not from symbols. By that match the client pointer read through
+    the completion's `IoCtxImpl` did not lead to a readable `RadosClient`.
   - **Second occurrence:** run
     [51237926526](https://github.com/jhoblitt/rgw-go/actions/runs/51237926526),
     job `tentacle / cluster`, 2026-12-23T03:53:43Z, the same release and build,
     thread and offsets, under `radosgw-admin bucket check --bucket <bucket>` on
     a versioned bucket of a few objects. So it is not particular to
     `bucket list`.
-  - **It is intermittent.** The same branch at the same commit ran the same
-    suite green 21 minutes earlier and crashed at 22:54, and the other 11
-    integration runs between 2026-11-30 and 2026-12-07 all passed. Those 11
-    are whole-workflow runs, not invocations: the crashing command runs in a
-    helper many specs use, so the rate per `bucket list` call is lower than
-    1-in-12, and this entry does not state a per-call rate.
-- **Upstream:** not filed. It does not meet this project's filing bar: there
-  is no reproducer, and the rule is that a defect not reproduced on a running
-  system on demand stays here, marked unreproduced, until it is. Filing needs
-  a deterministic reproducer and a symbolised backtrace -- the build is
-  `RelWithDebInfo`, so a core dump plus `objdump -rdS` over the matching
-  `librados.so.2` would name the three frames above. rgw-go CI keeps no core:
-  nothing sets a core pattern or uploads one, so capturing a recurrence needs
-  a change to `hack/rooket/` and the integration workflow, which is not made
-  here.
+  - **Third occurrence:** run
+    [51956597401](https://github.com/jhoblitt/rgw-go/actions/runs/51956597401/job/160646218416),
+    job `tentacle / cluster`, 2026-12-26T14:27:20Z, the same release, build,
+    thread and offsets, again under
+    `radosgw-admin bucket check --bucket <bucket>`, which exited 134. The
+    bucket was versioned, and two gateways had just written and deleted
+    versions of one key at once; those requests had all been answered before
+    the check ran. The job's log also holds glibc's
+    `corrupted size vs. prev_size`.
+  - **Likely cause, an inference:** the race in RGW's `shard_io.h` that
+    "[Tentacle's blocking bucket-index calls can hang or crash radosgw-admin
+    and
+    radosgw](#tentacles-blocking-bucket-index-calls-can-hang-or-crash-radosgw-admin-and-radosgw)"
+    describes, and not a defect of librados. By the source at v20.2.4:
+    - Both commands pass `null_yield`
+      ([radosgw-admin.cc:7569-7570](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/radosgw-admin/radosgw-admin.cc#L7569-L7570),
+      [radosgw-admin.cc:9200](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/radosgw-admin/radosgw-admin.cc#L9200)), so their index reads
+      call `shard_io::async_reads` with `use_blocked`
+      ([svc_bi_rados.cc:872-880](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bi_rados.cc#L872-L880),
+      [svc_bi_rados.cc:993-1002](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bi_rados.cc#L993-L1002)).
+    - The first pass links each shard into the list `outstanding` on the
+      caller's thread
+      ([shard_io.h:612-618](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/shard_io.h#L612-L618)), while a reply's handler
+      unlinks its shard on the strand
+      ([shard_io.h:533](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/shard_io.h#L533)). Nothing locks the list.
+    - If the two changes collide and a shard is lost from the list, the list
+      can read as empty with that shard's read still in flight, and the call
+      returns
+      ([shard_io.h:621-624](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/shard_io.h#L621-L624)).
+    - The caller's `IoCtx` is a local variable
+      ([svc_bi_rados.cc:855](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bi_rados.cc#L855),
+      [rgw_rados.cc:10574](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L10574)), and its last reference
+      deletes the `IoCtxImpl`
+      ([IoCtxImpl.h:80-83](https://github.com/ceph/ceph/blob/v20.2.4/src/librados/IoCtxImpl.h#L80-L83)). The read in flight holds only a
+      plain pointer to that
+      ([IoCtxImpl.cc:736-742](https://github.com/ceph/ceph/blob/v20.2.4/src/librados/IoCtxImpl.cc#L736-L742)), which the late reply follows to
+      find the strand: the read that faults here.
+  - **Not shown:** we have not reproduced this crash on demand, and no core
+    of it has been read: the third occurrence left one, but CI could not
+    install gdb to read it, and CI never uploads a core. So nothing observed
+    ties the race to these three crashes. A late reply after such a call
+    returned was seen on a cluster of our own, but it died in another function
+    (that entry's **Found**).
+  - **It is intermittent.** At the first occurrence the same branch at the
+    same commit had run the same suite green 21 minutes earlier and crashed at
+    22:54, and the other 11 integration runs between 2026-11-30 and 2026-12-07
+    all passed. Those 11 are whole-workflow runs, not invocations: the
+    crashing command runs in a helper many specs use, so the rate per
+    `bucket list` call is lower than 1-in-12, and this entry does not state a
+    per-call rate.
+- **Releases:** seen on v20.2.4 alone. The racing code is in v20.2.0, v20.2.4,
+  v20.2.6 and main (5bbea4fe4ff, 2026-12-26), where `shard_io.h` differs from
+  v20.2.4's only in how it handles a failed read and a cancellation. v19.2.7
+  has no `shard_io.h`.
+- **Upstream:** this segfault is not filed. The likely cause is
+  [#84497](https://tracker.ceph.com/issues/84497), opened on 2026-12-15 by
+  somebody else. It reports aborts (`!hook.is_linked()`) and hangs, not this
+  segfault. On 2026-12-26 it was "Fix Under Review" and named backports to
+  tentacle and umbrella. Its fix,
+  [ceph/ceph#75388](https://github.com/ceph/ceph/pull/75388), "rgw: run
+  shard_io coroutines on their executor from the start", was opened the same
+  day as the issue; on 2026-12-26 it was approved and not merged. We have not
+  tested whether it stops this crash. A report of our own does not meet this
+  project's filing bar, which needs a reproducer.
+  `hack/rooket/core.sh` reports a symbolised backtrace of a crashed client's
+  core in CI, but needs gdb, whose installation failed at the third
+  occurrence. The next step is to make gdb available there.
 - **rgw-go impact:** none on the request path. The crash is in the
   `radosgw-admin` tool used by the integration gate's helpers, so its effect
   is a flaky gate, not a behaviour difference. No `docs/differences.md` entry
