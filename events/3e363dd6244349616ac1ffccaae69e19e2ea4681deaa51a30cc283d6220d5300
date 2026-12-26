@@ -1,0 +1,1 @@
+{"v":4,"task":"V26","kind":"conflicted","actor":"phase2-controller","reason":"both change the cancel of a refused write (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:2600)","parent":"2250fce370e258f091dbea62590e48ebcab8fe41","conflicts":["V59"]}
