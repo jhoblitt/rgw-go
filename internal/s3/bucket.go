@@ -242,73 +242,67 @@ func maxPutParamSize(r *op.Request) uint64 {
 	return defaultMaxPutParamSize
 }
 
-// parseCreateBucketConfiguration reads body as RGWCreateBucketParser does,
-// returning the LocationConstraint's text and whether a valid BucketIndex
-// asks for an index, which the op refuses as NotImplemented: rgw-go does
-// not yet create a bucket with a requested index (docs/differences.md). A
-// body radosgw's XML parser refuses is InvalidArgument. On Squid the root
-// must be CreateBucketConfiguration holding a LocationConstraint
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L2500-L2520);
-// on Tentacle the LocationConstraint may be absent, and a BucketIndex is
-// checked as radosgw checks it.
-func parseCreateBucketConfiguration(r *op.Request, body []byte) (lc string, index bool, err error) {
+// parseCreateBucketConfiguration reads body as Tentacle's
+// RGWCreateBucketParser does, returning the LocationConstraint's text, "" when
+// it is absent, and the index a valid BucketIndex asks for, nil for none. A
+// body radosgw's XML parser refuses, and one whose root is not
+// CreateBucketConfiguration, is InvalidArgument
+// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2629-L2649 at v20.2.4).
+// Squid's radosgw refuses a document without a LocationConstraint
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2525-L2528 at v19.2.7;
+// docs/differences.md, "A CreateBucketConfiguration needs no LocationConstraint
+// on Squid"). It reads no BucketIndex, and so rgw-go reads none there.
+func parseCreateBucketConfiguration(r *op.Request, body []byte) (lc string, index *op.RequestedIndex, err error) {
 	root, err := xmltext.Parse(body)
 	if err != nil {
-		return "", false, op.ErrInvalidArgument
+		return "", nil, op.ErrInvalidArgument
 	}
-	tentacle := r.Env.Zone.Release() >= denc.Tentacle
 	if root.Name != "CreateBucketConfiguration" {
-		if tentacle {
-			return "", false, op.ErrInvalidArgument.WithMessage("Missing required element CreateBucketConfiguration")
-		}
-		return "", false, op.ErrInvalidArgument
+		return "", nil, op.ErrInvalidArgument.WithMessage("Missing required element CreateBucketConfiguration")
 	}
-	constraint := root.FindFirst("LocationConstraint")
-	if !tentacle {
-		if constraint == nil {
-			return "", false, op.ErrInvalidArgument
+	if bi := root.FindFirst("BucketIndex"); bi != nil && r.Env.Zone.Release() >= denc.Tentacle {
+		if index, err = parseBucketIndex(r, bi); err != nil {
+			return "", nil, err
 		}
-		return constraint.Text, false, nil
 	}
-	if bi := root.FindFirst("BucketIndex"); bi != nil {
-		if err := checkBucketIndex(r, bi); err != nil {
-			return "", false, err
-		}
-		index = true
-	}
-	if constraint != nil {
+	if constraint := root.FindFirst("LocationConstraint"); constraint != nil {
 		lc = constraint.Text
 	}
 	return lc, index, nil
 }
 
-// checkBucketIndex is Tentacle's BucketIndex checks (v20.2.4
+// parseBucketIndex is the index a BucketIndex asks for, under Tentacle's checks
+// (v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2651-L2684),
 // each refusal InvalidArgument with radosgw's message: a Type, Normal or
 // Indexless in any case; a NumShards only for a Normal index, an unsigned
 // 32-bit number from 1 to rgw_max_dynamic_shards.
-func checkBucketIndex(r *op.Request, index *xmltext.Element) error {
+func parseBucketIndex(r *op.Request, index *xmltext.Element) (*op.RequestedIndex, error) {
 	typ := index.FindFirst("Type")
 	if typ == nil {
-		return op.ErrInvalidArgument.WithMessage("Missing required element Type in BucketIndex")
+		return nil, op.ErrInvalidArgument.WithMessage("Missing required element Type in BucketIndex")
 	}
 	normal := rgwtext.EqualFold(typ.Text, "Normal")
 	if !normal && !rgwtext.EqualFold(typ.Text, "Indexless") {
-		return op.ErrInvalidArgument.WithMessage("Unknown Type in BucketIndex")
+		return nil, op.ErrInvalidArgument.WithMessage("Unknown Type in BucketIndex")
+	}
+	want := &op.RequestedIndex{Type: meta.IndexNormal}
+	if !normal {
+		want.Type = meta.IndexIndexless
 	}
 	shards := index.FindFirst("NumShards")
 	if shards == nil {
-		return nil
+		return want, nil
 	}
 	if !normal {
-		return op.ErrInvalidArgument.WithMessage("NumShards requires Type to be Normal")
+		return nil, op.ErrInvalidArgument.WithMessage("NumShards requires Type to be Normal")
 	}
 	n, err := strconv.ParseUint(shards.Text, 10, 32)
 	if err != nil {
-		return op.ErrInvalidArgument.WithMessage("Failed to parse integer NumShards in BucketIndex")
+		return nil, op.ErrInvalidArgument.WithMessage("Failed to parse integer NumShards in BucketIndex")
 	}
 	if n == 0 {
-		return op.ErrInvalidArgument.WithMessage("NumShards must be greater than 0")
+		return nil, op.ErrInvalidArgument.WithMessage("NumShards must be greater than 0")
 	}
 	limit := uint64(defaultMaxDynamicShards)
 	if r.Env.Conf != nil {
@@ -317,9 +311,10 @@ func checkBucketIndex(r *op.Request, index *xmltext.Element) error {
 		}
 	}
 	if n > limit {
-		return op.ErrInvalidArgument.WithMessage(fmt.Sprintf("NumShards cannot exceed %d", limit))
+		return nil, op.ErrInvalidArgument.WithMessage(fmt.Sprintf("NumShards cannot exceed %d", limit))
 	}
-	return nil
+	want.Shards = uint32(n)
+	return want, nil
 }
 
 // confBool is a boolean option, false when it cannot be read.

@@ -38,7 +38,7 @@ var _ = Describe("fuzz finding xml-policy F1: a BucketIndex Type folded past ASC
 			_, index, err := parseCreateBucketConfiguration(r, []byte(body))
 			Expect(err).To(MatchError(op.ErrInvalidArgument), "Type %q", typ)
 			Expect(op.AsError(err).Message).To(Equal("Unknown Type in BucketIndex"), "Type %q", typ)
-			Expect(index).To(BeFalse(), "Type %q asks for no index", typ)
+			Expect(index).To(BeNil(), "Type %q asks for no index", typ)
 		},
 		Entry("both letters as U+017F", "Indexleſſ"),
 		Entry("one letter as U+017F, in upper case otherwise", "INDEXLESſ"),

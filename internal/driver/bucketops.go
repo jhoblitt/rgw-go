@@ -233,6 +233,13 @@ func (s *Store) discardInstance(ctx context.Context, info *meta.BucketInfo) {
 // or it names another instance, the bucket is unlinked once more. Every
 // unlink removes only an owner's entry naming the bucket's own instance.
 //
+// With p.Exists none of that is tried: the bucket is read past the metadata
+// cache and answered as one that refused the entry point, its owner's link
+// restored too, and a bucket that has gone is ErrNoSuchBucket. radosgw's floors
+// initialize an index and an instance first, and v21 answers from its cache
+// and links nothing (docs/differences.md, "CreateBucket of a bucket that exists
+// creates nothing").
+//
 // radosgw leaves an abandoned try's instance and index behind and carries
 // its layout's log into the next try, and it reports a new bucket whose link
 // failed as created; rgw-go removes the abandoned try's objects and returns
@@ -240,6 +247,13 @@ func (s *Store) discardInstance(ctx context.Context, info *meta.BucketInfo) {
 // retry leaks the abandoned instance and repeats its log layout" and
 // "radosgw reports a bucket whose owner link failed as created").
 func (s *Store) CreateBucket(ctx context.Context, p op.CreateBucketParams) (*op.BucketRecord, error) {
+	if p.Exists {
+		existing, err := s.GetBucketUncached(ctx, p.Tenant, p.Name)
+		if err != nil {
+			return nil, err
+		}
+		return s.existingBucket(ctx, p, existing)
+	}
 	pl, err := s.Placement(p.Placement)
 	if err != nil {
 		return nil, err
