@@ -2079,7 +2079,16 @@ Found by S31's review on 2026-12-23, on main, and numbered here (PP-12). Mechani
   5. A Deny that holds for an absent variable today, a negated operator, is judged by the tag's value
      where the object has one. It still refuses where radosgw's own evaluation holds.
   6. A policy that names no such variable costs no read more.
-- **Specs:** per release, through the handler: the Deny above with bob and with alice; the variable in
+  7. The same holds of a variable `${s3:ResourceTag/<key>}` that a Deny's value names after other text,
+     such as `al${s3:ResourceTag/k}`. `needsTags` finds that variable only where the value starts with
+     it, as radosgw does, so where no other condition names the key no tags are loaded, and a Deny on
+     `StringEquals` `aws:username` `al${s3:ResourceTag/k}` refuses alice nothing in a bucket tagged
+     `k=ice`, a PutObject included (S39's review, 2026-12-25). Each operation loads for it the tags its
+     rule gives `s3:ResourceTag`: the bucket's for a PutObject, both for an upload's creation and
+     completion. An Allow's environment does not change here either.
+- **Specs:** per release, through the handler: the Deny above with bob and with alice; behaviour 7's
+  Deny with alice and with bob, for a PutObject, an upload's creation and completion, and a GetObject;
+  the variable in
   another case and in the middle of a value; a negated operator; bucket and identity policies; each
   operation's row of the tag rules; a DeleteObjects of keys tagged differently; an undecodable tag set;
   an Allow on the same variable, answered as on main; a comparison of generated policies with main in
