@@ -1,0 +1,1 @@
+{"v":4,"task":"V28","kind":"conflicted","actor":"phase2-controller","reason":"V28's delete side and V71 change deleteChecked (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:3104)","parent":"0334fb09ca3ccf97a9081ab651927c00561d0537","conflicts":["V71"]}
