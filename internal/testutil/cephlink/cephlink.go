@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -142,6 +143,19 @@ var lister = sync.OnceValues(func() (*rados.Conn, error) {
 // pools. It lists the pool once, where Empty lists each namespace: a site has
 // some thirty, most of them empty, and to list one asks every placement group.
 func EmptyEach(ctx context.Context, c radosclient.Cluster, pool string, namespaces []string) error {
+	return emptyWhere(ctx, c, pool, func(ns string) bool { return slices.Contains(namespaces, ns) })
+}
+
+// EmptyOf is EmptyEach for all that belongs to each owner, a namespace that
+// cephtest.Namespace returned: that one, and those of a site named by it.
+func EmptyOf(ctx context.Context, c radosclient.Cluster, pool string, owners []string) error {
+	return emptyWhere(ctx, c, pool, func(ns string) bool {
+		owner, _, _ := strings.Cut(ns, ".")
+		return slices.Contains(owners, owner)
+	})
+}
+
+func emptyWhere(ctx context.Context, c radosclient.Cluster, pool string, match func(ns string) bool) error {
 	conn, err := lister()
 	if err != nil {
 		return err
@@ -164,7 +178,7 @@ func EmptyEach(ctx context.Context, c radosclient.Cluster, pool string, namespac
 	var errs []error
 	for it.Next() {
 		ns := it.Namespace()
-		if !slices.Contains(namespaces, ns) {
+		if !match(ns) {
 			continue
 		}
 		p, ok := pools[ns]

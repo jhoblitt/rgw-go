@@ -34,6 +34,7 @@ var usageTrimQueries = []string{
 	"uid%3Dalice", "uid=alice&uid=", "uid=al+ice", "rgwx-uid=alice&start=2026-09-01", "start=1.0",
 	"uid=alice&bucket=b", "uid=acme$bob&tenant=acme&bucket=c", "tenant=acme&start=2026-09-01", "start=2026-09-01&remove-all=true",
 	"UID=alice&start=2026-09-01", "uid=acme$&start=2026-09-01", "bucket=b&tenant=", "bucket=b&tenant=%00", "remove-all=%00",
+	"remove-all=0", "uid=%252561lice",
 }
 
 // usageOwners are the users the log has a record of, each by the bucket that is
@@ -58,7 +59,7 @@ func FuzzUsageTrimQuery(f *testing.F) {
 	}
 	var log *usageLog
 	if p != nil {
-		log = newUsageLog(f)
+		log = newUsageLog(f, p)
 	}
 	f.Fuzz(func(t *testing.T, query string) {
 		defer p.Try(t)()
@@ -84,14 +85,15 @@ func FuzzUsageTrimQuery(f *testing.F) {
 // namespace nothing else uses, so the trims of the other workers of a fuzz run
 // and the specs and runs beside it do not meet.
 type usageLog struct {
+	p       *cephfuzz.Process
 	store   *cephsite.Store
 	handler http.Handler
 	// has says of which buckets the last look found the record.
 	has map[string]bool
 }
 
-func newUsageLog(f *testing.F) *usageLog {
-	l := &usageLog{}
+func newUsageLog(f *testing.F, p *cephfuzz.Process) *usageLog {
+	l := &usageLog{p: p}
 	l.store = cephsite.New(context.Background(), cephsite.Config{Params: zoneParams(), Cleanup: f.Cleanup})
 	for bucket, u := range usageOwners {
 		info := meta.NewUserInfo()
@@ -146,11 +148,11 @@ func (l *usageLog) look() {
 
 // each runs do for every record's bucket and user, all at once.
 func (l *usageLog) each(do func(bucket, user string)) {
-	var wg sync.WaitGroup
+	var all []func()
 	for bucket, u := range usageOwners {
-		wg.Go(func() { do(bucket, u.String()) })
+		all = append(all, func() { do(bucket, u.String()) })
 	}
-	wg.Wait()
+	l.p.Together(all...)
 }
 
 // trimmedUsers tells the users query lets a trim act on.

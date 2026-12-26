@@ -44,6 +44,36 @@ var _ = Describe("a spec's namespace", cephtest.CheckCluster, Ordered, func() {
 	})
 })
 
+var _ = Describe("EmptyOf", cephtest.CheckCluster, func() {
+	It("empties a namespace and those of its site, and no other", func(ctx SpecContext) {
+		c, mine, other := cephlink.Cluster(), cephlink.Namespace(), cephlink.Namespace()
+		stored := func() (left []string) {
+			GinkgoHelper()
+			for _, ns := range []string{mine, mine + ".log", other, other + "." + mine} {
+				p, err := c.Pool(ctx, cephtest.RunPool(), ns)
+				Expect(err).NotTo(HaveOccurred())
+				DeferCleanup(p.Close)
+				Expect(p.ListObjects(ctx, func(string, string) error { left = append(left, ns); return nil })).To(Succeed())
+			}
+			return left
+		}
+		for _, ns := range []string{mine, mine + ".log", other, other + "." + mine} {
+			p, err := c.Pool(ctx, cephtest.RunPool(), ns)
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(p.Close)
+			w := radosclient.NewWriteOp()
+			w.WriteFull([]byte("x"))
+			_, err = p.Write(ctx, "o", w, radosclient.OpFlagNone)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		Expect(stored()).To(HaveLen(4))
+		Expect(cephlink.EmptyOf(ctx, c, cephtest.RunPool(), []string{mine})).To(Succeed())
+		Expect(stored()).To(ConsistOf(other, other+"."+mine))
+		Expect(cephlink.EmptyOf(ctx, c, cephtest.RunPool(), []string{other})).To(Succeed())
+		Expect(stored()).To(BeEmpty())
+	})
+})
+
 var _ = Describe("EmptyEach", cephtest.CheckCluster, func() {
 	It("empties the namespaces given and no other, of objects under a locator too", func(ctx SpecContext) {
 		c, pool := cephlink.Cluster(), cephtest.RunDataPool()
