@@ -1,0 +1,1 @@
+{"v":4,"task":"F78","kind":"conflicted","actor":"phase2-controller","reason":"both change abortMultiparts in mp_abort.go (docs/superpowers/plans/2026-10-13-phase-2/F-floor-19.2.7.md:3909)","parent":"9ab6eb30c122f760bc4a63bbdd4a13ff19d86039","conflicts":["WP-43"]}
