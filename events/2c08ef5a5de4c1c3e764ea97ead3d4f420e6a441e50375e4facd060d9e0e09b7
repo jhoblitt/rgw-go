@@ -1,0 +1,1 @@
+{"v":4,"task":"S18","kind":"conflicted","actor":"phase2-controller","reason":"both change the condition keys and their evaluation (docs/superpowers/plans/2026-10-13-phase-2/00-index.md:2492)","parent":"41e2248017fd383a9359ab01c780a8cd1aaf7a68","conflicts":["S42"]}
