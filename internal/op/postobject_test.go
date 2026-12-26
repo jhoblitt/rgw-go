@@ -624,6 +624,7 @@ var _ = Describe("PostObject", storeless.Spec, func() {
 				expectRefusal(newPostUpload().add("tagging", doc).read(ctx), want, message)
 			},
 			Entry("for an empty field", "", op.ErrInvalidArgument, "Invalid Tagging XML"),
+			Entry("for a document whose root is not Tagging", "<Taging><TagSet/></Taging>", op.ErrInvalidArgument, "Invalid Tagging XML"),
 			Entry("for a document cut short", "<Tagging><TagSet>", op.ErrInvalidArgument, "Invalid Tagging XML"),
 			Entry("for a tag without a value", "<Tagging><TagSet><Tag><Key>a</Key></Tag></TagSet></Tagging>", op.ErrInvalidArgument, "Invalid Tagging XML"),
 			Entry("for eleven tags", tagging(eleven()...), op.ErrInvalidTag, ""),

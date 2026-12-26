@@ -9,7 +9,8 @@ import (
 )
 
 // ErrMalformedXML is radosgw's -ERR_MALFORMED_XML: a Tagging document
-// xmltext.Parse refuses, or one that lacks an element decode_xml requires.
+// xmltext.Parse refuses, one under another root, or one that lacks an element
+// decode_xml requires.
 var ErrMalformedXML = errors.New("tags: malformed xml")
 
 // ParseXML is RGWObjTagging_S3::decode_xml then rebuild
@@ -33,8 +34,10 @@ var ErrMalformedXML = errors.New("tags: malformed xml")
 // element's text is its own character data, untrimmed, without its
 // children's.
 //
-// get_params looks the root up as an optional field, so a root other than
-// Tagging is read as the empty set. Under it, TagSet is mandatory
+// A root other than Tagging is refused, as Ceph's main refuses it
+// (https://github.com/ceph/ceph/blob/2eb25b53f82b1e2b3d0840ff48cfc9a88fcec0fa/src/rgw/rgw_rest_s3.cc#L1026-L1033);
+// v19.2.7 and v20.2.4 look it up as an optional field and read the empty set,
+// which clears the tags (docs/differences.md). Under it, TagSet is mandatory
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_tag_s3.cc#L56)
 // and may be empty, and every Tag needs both Key and Value. A document
 // xmltext.Parse refuses, or a missing element, is ErrMalformedXML. Every
@@ -47,7 +50,7 @@ func ParseXML(doc []byte, limit int) (Set, error) {
 		return Set{}, fmt.Errorf("%w: %w", ErrMalformedXML, err)
 	}
 	if root.Name != "Tagging" {
-		return Set{}, nil
+		return Set{}, fmt.Errorf("%w: missing mandatory field Tagging", ErrMalformedXML)
 	}
 	tagSet := root.FindFirst("TagSet")
 	if tagSet == nil {

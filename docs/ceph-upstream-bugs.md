@@ -4992,7 +4992,11 @@ Every new entry adds its row to this table, in document order.
 ## radosgw reads a tagging body whose root is not Tagging as an empty tag set
 
 - **Kind:** defect, fixed on main by 1bb21e3c5be (2026-12-24); unfixed at
-  v19.2.7 and v20.2.4. Unreproduced: derived from the source.
+  v19.2.7 and v20.2.4. Reproduced on radosgw 19.2.7 and 20.2.4, 2026-12-26, by
+  the s3-tests of Ceph's fix (`test_put_obj_tagging_misspelled_root`,
+  `test_put_bucket_tagging_misspelled_root` and
+  `test_post_object_tags_misspelled_root`): the PUTs succeed and the POST
+  answers 204.
 - **Evidence:** `rgw_xml.h`, `rgw_xml.cc` and `rgw_tag_s3.cc` are the same
   blobs at v19.2.6 and v20.2.4, so each of their lines below holds at both.
   - PutObjectTagging and PutBucketTagging parse the body, then look its root
@@ -5025,19 +5029,22 @@ Every new entry adds its row to this table, in document order.
     unchecked.
 - **Impact:** a client that sends a Tagging document under another root
   name, or under a prefix, clears the object's or bucket's tags and is told
-  it succeeded. AWS is expected to refuse such a body with MalformedXML; that
-  is not verified here.
+  it succeeded. AWS documents MalformedXML for a body that does not match the
+  schema
+  ([api.go:11007](https://github.com/aws/aws-sdk-go/blob/v1.55.8/service/s3/api.go#L11007),
+  [api.go:10041](https://github.com/aws/aws-sdk-go/blob/v1.55.8/service/s3/api.go#L10041));
+  its answer to such a body is not verified here.
 - **Releases:** every release since v14.1.0; checked at v19.2.6, v20.2.4
   and main (8aa24c51928, 2026-10-30,
   [rgw_rest_s3.cc:916](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_rest_s3.cc#L916),
   [rgw_rest_s3.cc:1007](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_rest_s3.cc#L1007)
   and [rgw_rest_s3.cc:3395](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_rest_s3.cc#L3395)).
-- **rgw-go:** mirrors it, so that either gateway answers a request on a
-  shared zone alike: `tags.ParseXML` reads a root other than `Tagging` as
-  the empty set, and the spec "reads a document whose root is not Tagging as
-  the empty set" (`internal/tags/xml_test.go`) pins it. Because rgw-go
-  behaves as radosgw does, `docs/differences.md` has no entry for it. Plan task
-  F84 refuses such a body on both releases.
+- **rgw-go:** refuses it on both releases, as Ceph's fix does:
+  `tags.ParseXML` (`internal/tags/xml.go`) answers a root other than an
+  unprefixed `Tagging` with 400 MalformedXML on the two PUTs and 400
+  InvalidArgument on a POST object, and nothing is written
+  (`docs/differences.md`, "A tagging document whose root is not `Tagging` is
+  refused").
 - **Upstream:** [#82405](https://tracker.ceph.com/issues/82405), whose fix,
   [ceph/ceph#73582](https://github.com/ceph/ceph/pull/73582), merged to main
   on 2026-12-24 (1bb21e3c5be), makes the root mandatory in all three places. Its
@@ -5053,7 +5060,7 @@ Every new entry adds its row to this table, in document order.
   replaced the handler; that rework is what brought in this erase, which
   #44967 did not describe.
 - **Found:** phase 1 authorization work (unit Z, Task 8), 2026-10-01,
-  transcribing the Tagging parse; derived from the source, not reproduced.
+  transcribing the Tagging parse; reproduced for task F84.
 
 ## compressor_zlib_winsize 8 writes zlib blocks radosgw cannot read back
 
