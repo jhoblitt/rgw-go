@@ -580,11 +580,8 @@ func refuseNamedElsewhere(ctx context.Context, env *Env, rec *BucketRecord) erro
 	own := rec.Info.Bucket
 	marker := ""
 	for {
-		keys, next, more, err := env.Metadata.List(ctx, "bucket", marker, bucketMetadataPage)
-		if err != nil {
-			return storeErr(err)
-		}
-		for _, k := range keys {
+		keys, next, more, listErr := env.Metadata.List(ctx, "bucket", marker, bucketMetadataPage)
+		for _, k := range keys { // none of a listing that failed
 			tenant, name := splitBucket(k, "")
 			if tenant == own.Tenant && name == own.Name {
 				continue
@@ -599,14 +596,27 @@ func refuseNamedElsewhere(ctx context.Context, env *Env, rec *BucketRecord) erro
 				return ErrBucketAlreadyExists
 			}
 		}
-		if !more {
-			return nil
-		}
-		if next == marker {
-			return fmt.Errorf("%w: the bucket metadata listing made no progress past %q", ErrInternalError, marker)
+		if done, err := namesRead(marker, next, more, listErr); done || err != nil {
+			return err
 		}
 		marker = next
 	}
+}
+
+// namesRead is whether the listing of the bucket names is read to its end, by
+// what it answered from marker. Every failure refuses, a "not found" too,
+// which is no empty listing, and so does one that has more and stands still at
+// marker.
+func namesRead(marker, next string, more bool, err error) (done bool, _ error) {
+	switch {
+	case err != nil:
+		return false, storeErr(err)
+	case !more:
+		return true, nil
+	case next == marker:
+		return false, fmt.Errorf("%w: the bucket metadata listing made no progress past %q", ErrInternalError, marker)
+	}
+	return false, nil
 }
 
 // unfinishedRename is the bucket a rename this request names left under its

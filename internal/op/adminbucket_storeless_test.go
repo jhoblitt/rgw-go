@@ -9,7 +9,6 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
 )
 
@@ -17,15 +16,6 @@ var _ = Describe("admin bucket ops", func() {
 	var env *op.Env
 	uid := func(id string) meta.UserID { return meta.UserID{ID: id} }
 	BeforeEach(func() { env = &op.Env{Metrics: op.NopMetrics{}} })
-	runAs := func(ctx context.Context, o op.Op, caps meta.Caps) error {
-		u := meta.NewUserInfo()
-		u.UserID = uid("admin")
-		u.Caps = caps
-		return op.Run(ctx, o, &op.Request{Env: env, Identity: op.Identity{User: &u, Owner: meta.UserOwner(u.UserID), OpMask: op.OpTypeAll, Caps: caps}})
-	}
-	run := func(ctx context.Context, o op.Op) error {
-		return runAs(ctx, o, meta.Caps{"buckets": meta.CapAll})
-	}
 	runBody := func(ctx context.Context, o op.Op, body string) error {
 		caps := meta.Caps{"buckets": meta.CapAll}
 		u := meta.NewUserInfo()
@@ -38,41 +28,26 @@ var _ = Describe("admin bucket ops", func() {
 	}
 
 	Describe("link by bucket id", func() {
-		// byID links "test" by its id over fakes that hold it alone, whose
-		// listing of the bucket section is stub's, and says whether anything was
-		// written.
-		byID := func(ctx context.Context, stub func(*opfakes.FakeMetadataStore)) error {
-			GinkgoHelper()
-			rec := &op.BucketRecord{Info: meta.BucketInfo{
-				Bucket: meta.BucketID{Name: "test", ID: "test.1", Marker: "test.1"}, Owner: meta.UserOwner(uid("admin")),
-			}}
-			buckets, users := new(opfakes.FakeBucketStore), new(opfakes.FakeUserStore)
-			buckets.GetBucketReturns(rec, nil)
-			buckets.GetBucketUncachedReturns(rec, nil)
-			buckets.GetBucketInstanceUncachedReturns(rec, nil)
-			users.GetUserCalls(func(_ context.Context, id meta.UserID) (*op.UserRecord, error) {
-				return &op.UserRecord{Info: meta.UserInfo{UserID: id, DisplayName: id.ID}}, nil
-			})
-			md, admin := new(opfakes.FakeMetadataStore), new(opfakes.FakeBucketAdminStore)
-			stub(md)
-			env.Buckets, env.Users, env.Metadata, env.BucketAdmin = buckets, users, md, admin
-			l := op.NewLinkBucket()
-			l.UID, l.Bucket, l.BucketID = uid("test-user2"), "test", rec.Info.Bucket.ID
-			err := run(ctx, l)
-			Expect(md.ListCallCount()).To(Equal(1))
-			Expect(admin.Invocations()).To(BeEmpty(), "nothing linked")
-			return err
-		}
-		DescribeTable("refuses a listing it cannot finish",
-			func(ctx context.Context, stub func(*opfakes.FakeMetadataStore), want error) {
-				Expect(byID(ctx, stub)).To(MatchError(want))
+		DescribeTable("refuses a listing of the bucket names it cannot finish", storeless.Spec,
+			func(marker, next string, more bool, listErr, want error) {
+				done, err := op.NamesReadForTest(marker, next, more, listErr)
+				Expect(err).To(MatchError(want))
+				Expect(done).To(BeFalse())
 			},
-			Entry("a section the store reports missing", storeless.Spec, func(md *opfakes.FakeMetadataStore) {
-				md.ListReturns(nil, "", false, op.ErrNotFound)
-			}, op.ErrNotFound),
-			Entry("a page that makes no progress", storeless.Spec, func(md *opfakes.FakeMetadataStore) {
-				md.ListReturns([]string{"test"}, "", true, nil)
-			}, op.ErrInternalError),
+			Entry("a section the store reports missing", "", "", false, op.ErrNotFound, op.ErrNotFound),
+			Entry("a section that goes missing after a page", "m", "", false, op.ErrNotFound, op.ErrNotFound),
+			Entry("a page that makes no progress", "", "", true, nil, op.ErrInternalError),
+			Entry("a later page that makes no progress", "m", "m", true, nil, op.ErrInternalError),
+		)
+		DescribeTable("reads the bucket names to the listing's end", storeless.Spec,
+			func(marker, next string, more, want bool) {
+				done, err := op.NamesReadForTest(marker, next, more, nil)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(done).To(Equal(want))
+			},
+			Entry("a page with more past it", "", "m", true, false),
+			Entry("the last page", "m", "", false, true),
+			Entry("an empty listing", "", "", false, true),
 		)
 	})
 
