@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"depended","actor":"phase2-controller","reason":"every phase 2 task finishes before the gate","dependencies":["C23","F58","F59","F61","F67","F68","S33","S35","S36","V46","V48","V50","V51","V52","WP-43","WP-47","WP-48","WP-49","WP-50"],"parent":"ddcfe1acfa02ab9c1607e54ea8372f04261c3077"}
