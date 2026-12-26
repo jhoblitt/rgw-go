@@ -3,9 +3,6 @@ package authz_test
 import (
 	"context"
 	"errors"
-	"fmt"
-	"net/http"
-	"net/url"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -14,7 +11,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
 )
@@ -32,23 +28,6 @@ var _ = Describe("a DeleteObjects key judged with its tags", func() {
 			var f *fixture
 			BeforeEach(func() { f = newLoadedFixture(rel) })
 
-			// The stat of vanished fails with NoSuchKey.
-			DescribeTable("holds a Deny under a positive operator for the keys that carry the tag",
-				func(cond string) {
-					store := &opfakes.FakeObjectStore{}
-					store.StatObjectReturns(nil, fmt.Errorf("head: %w", op.ErrNoSuchKey))
-					f.env.Objects = store
-					f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject*", objects, cond)))
-					r := f.req(alice(), "priv", "")
-					r.Method, r.Object = http.MethodDelete, meta.ObjKey{Name: "vanished"}
-					Expect(f.eval.VerifyBucket(f.ctx, r, policy.S3DeleteObject, acl.PermWrite)).To(Succeed(), "DeleteObject")
-					r = f.req(alice(), "priv", "")
-					r.Method, r.Query = http.MethodPost, url.Values{"delete": {""}}
-					Expect(f.eval.VerifyBucketIn(f.ctx, r, policy.S3DeleteObject, acl.PermWrite, r.BucketRec, meta.ObjKey{Name: "vanished"})).To(Succeed(), "DeleteObjects")
-				},
-				Entry("on s3:ExistingObjectTag", isProtected),
-				Entry("on s3:ResourceTag, the object's as a DeleteObject reads it", `{"StringEquals": {"s3:ResourceTag/protected": "true"}}`),
-			)
 			It("judges a key with the state StatForTags reads, asked once and only under a policy that names a tag", func() {
 				f.env.Objects = struct{ op.ObjectStore }{} // which panics if the evaluator reads the key itself
 				reads := 0
@@ -65,6 +44,7 @@ var _ = Describe("a DeleteObjects key judged with its tags", func() {
 					one.Object, one.ObjState = key, &op.ObjectState{Bucket: r.BucketRec, Key: key, Exists: true}
 					single := f.eval.VerifyBucket(f.ctx, &one, policy.S3DeleteObject, acl.PermWrite)
 					err := f.eval.VerifyBucketIn(f.ctx, r, policy.S3DeleteObject, acl.PermWrite, r.BucketRec, key)
+					Expect(single == nil).To(Equal(err == nil), "a DeleteObject's check: %v", single)
 					Expect(op.ErrorCode(single)).To(Equal(op.ErrorCode(err)), "a DeleteObject's check")
 					return err
 				}

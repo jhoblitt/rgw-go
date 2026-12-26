@@ -128,6 +128,14 @@ var _ = Describe("a DeleteObjects key judged with its tags", cephtest.CheckClust
 		Entry("on s3:ExistingObjectTag", isProtected),
 		Entry("on s3:ResourceTag, the object's as a DeleteObject reads it", `{"StringEquals": {"s3:ResourceTag/protected": "true"}}`),
 	)
+	DescribeTable("does not hold a Deny under a positive operator for a version of a bucket removed since the request loaded it",
+		func(cond string) {
+			verify := f.removedUnder(meta.ObjKey{Name: "vanished", Instance: "v1"}, doc(stmt("Deny", `"*"`, "s3:DeleteObject*", "arn:aws:s3:::removed/*", cond)))
+			Expect(verify()).To(Succeed())
+		},
+		Entry("on s3:ExistingObjectTag", isProtected),
+		Entry("on s3:ResourceTag, the object's as a DeleteObject reads it", `{"StringEquals": {"s3:ResourceTag/protected": "true"}}`),
+	)
 	It("holds a Deny under a negated operator for the keys whose tag fails it, or that carry none", func() {
 		f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", objects, notApproved)))
 		expectBoth(alice(), "ok", allowed)

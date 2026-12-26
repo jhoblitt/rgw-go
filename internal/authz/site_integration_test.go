@@ -4,13 +4,17 @@ package authz_test
 
 import (
 	"context"
+	"net/http"
+	"net/url"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
@@ -51,6 +55,33 @@ func (f *fixture) site() *cephsite.Store {
 	store, ok := f.store.(*cephsite.Store)
 	Expect(ok).To(BeTrue())
 	return store
+}
+
+// removedUnder is alice's delete of key, which names a version, from a bucket
+// of hers that is removed once the request has loaded it with policy: the check
+// a DeleteObject makes, and the one a DeleteObjects makes, whose answers must
+// be one. The stat of such a version fails with NoSuchKey, since the bucket's
+// index, which the driver looks a missing version up in, is gone.
+func (f *fixture) removedUnder(key meta.ObjKey, policyText string) (verify func() error) {
+	GinkgoHelper()
+	alice := alice()
+	f.bucket("removed", userOwner("", "alice"), aclAttr(ownerACL(userOwner("", "alice"))))
+	f.update("", "removed", func(i *meta.BucketInfo) { i.Flags |= meta.BucketVersioned })
+	f.setPolicy("removed", policyText)
+	single, multi := f.req(alice, "removed", ""), f.req(alice, "removed", "")
+	single.Method, single.Object, single.Query = http.MethodDelete, key, url.Values{"versionId": {key.Instance}}
+	multi.Method, multi.Query = http.MethodPost, url.Values{"delete": {""}}
+	Expect(f.site().DeleteBucket(f.ctx, single.BucketRec)).To(Succeed())
+	Expect(f.store.StatObject(f.ctx, single.BucketRec, key)).Error().To(MatchError(op.ErrNoSuchKey))
+	return func() error {
+		GinkgoHelper()
+		err := f.eval.VerifyBucket(f.ctx, single, policy.S3DeleteObjectVersion, acl.PermWrite)
+		perKey := f.eval.VerifyBucketIn(f.ctx, multi, policy.S3DeleteObjectVersion, acl.PermWrite, multi.BucketRec, key)
+		// ErrorCode answers nil with a failed read's code.
+		Expect(perKey == nil).To(Equal(err == nil), "a DeleteObjects' check: %v", perKey)
+		Expect(op.ErrorCode(perKey)).To(Equal(op.ErrorCode(err)), "a DeleteObjects' check")
+		return err
+	}
 }
 
 // inData matches what is sent to the pool that holds the heads of priv's

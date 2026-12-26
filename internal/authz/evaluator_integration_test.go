@@ -210,6 +210,15 @@ var _ = Describe("Evaluator", cephtest.CheckCluster, func() {
 			It("add no keys for a missing object, whose stat reports it", func() {
 				Expect(del("nope")).To(Succeed())
 			})
+
+			It("add no keys for a version of a bucket removed since the request loaded it, whose stat fails with NoSuchKey", func() {
+				version := meta.ObjKey{Name: "nope", Instance: "v1"}
+				verify := f.removedUnder(version, doc(stmt("Deny", `"*"`, "s3:DeleteObject*", "arn:aws:s3:::removed/*", denyProtected)))
+				Expect(verify()).To(Succeed(), "a Deny on a tag")
+				verify = f.removedUnder(version, doc(stmt("Deny", `"*"`, "s3:DeleteObject*", "arn:aws:s3:::removed/*",
+					`{"Null": {"s3:ExistingObjectTag/protected": "true"}}`)))
+				Expect(verify()).To(MatchError(op.ErrAccessDenied), "a Deny on the tag's absence")
+			})
 		})
 	})
 

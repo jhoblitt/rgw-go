@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"fmt"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -20,7 +19,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
 )
@@ -1787,28 +1785,6 @@ var _ = Describe("Evaluator", func() {
 				deny(`{"StringEquals": {"s3:ExistingObjectTag/env": "prod"}}`)
 				Expect(check()).To(Succeed(), a.String()+" under the object's env, which a write does not read")
 			}
-		})
-
-		Describe("that cannot be read", func() {
-			var objects *opfakes.FakeObjectStore
-
-			BeforeEach(func() {
-				objects = &opfakes.FakeObjectStore{}
-				f.env.Objects = objects
-				f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", "arn:aws:s3:::priv/*",
-					`{"StringEquals": {"s3:ExistingObjectTag/protected": "true"}}`)))
-			})
-
-			del := func(key string) error {
-				r := f.req(alice(), "priv", key)
-				r.Method, r.ObjState = http.MethodDelete, nil
-				return f.eval.VerifyBucket(f.ctx, r, policy.S3DeleteObject, acl.PermWrite)
-			}
-
-			It("add no keys for a missing object whose stat fails with NoSuchKey", func() {
-				objects.StatObjectReturns(nil, fmt.Errorf("head: %w", op.ErrNoSuchKey))
-				Expect(del("nope")).To(Succeed())
-			})
 		})
 
 		DescribeTable("give the retention and legal-hold ops' checks, made with no ACL grant, the tags of the version they loaded",
