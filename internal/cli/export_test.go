@@ -61,7 +61,7 @@ func NewRouter(s3h http.Handler, env *op.Env, cfg s3.Config, paths []string) htt
 	return newRouter(s3h, nil, "", newUnservedHandler(env, cfg), cfg, paths)
 }
 
-// testGatewayStore is a gatewayStore over a zone fake and a request cap.
+// testGatewayStore is a gatewayStore over a zone and a request cap.
 type testGatewayStore struct {
 	op.ZoneInfo
 	maxConcurrent int64

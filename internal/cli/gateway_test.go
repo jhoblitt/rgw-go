@@ -15,7 +15,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/cli"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 )
 
@@ -45,9 +44,7 @@ var _ = Describe("the gateway's request cap", func() {
 		unblock func()
 	)
 	BeforeEach(func() {
-		zone := new(opfakes.FakeZoneInfo)
-		zone.ReleaseReturns(denc.Squid)
-		env := &op.Env{HostID: "4107-zone-a-zonegroup", Metrics: op.NopMetrics{}, Zone: zone}
+		env := &op.Env{HostID: "4107-zone-a-zonegroup", Metrics: op.NopMetrics{}, Zone: &openedZone{release: denc.Squid}}
 		gw = cli.NewGatewayForTest(env, s3.AnonymousOnly{}, s3.Config{MaxConcurrent: 1, TransIDSuffix: op.TransIDSuffix(4107, "zone-a")})
 		s3h, adminH = gw.S3Handler(), gw.AdminHandler("admin")
 		release = make(chan struct{})

@@ -396,9 +396,7 @@ var _ = Describe("the router with the admin API", func() {
 // the request the router sent it.
 var _ = Describe("the gateway's admin API behind the router", func() {
 	It("parses a website Host's path as the router read it", func() {
-		zone := new(opfakes.FakeZoneInfo)
-		zone.ReleaseReturns(denc.Squid)
-		env := &op.Env{HostID: "4107-zone-a-zonegroup", Metrics: op.NopMetrics{}, Zone: zone}
+		env := &op.Env{HostID: "4107-zone-a-zonegroup", Metrics: op.NopMetrics{}, Zone: &openedZone{release: denc.Squid}}
 		cfg := s3.Config{DNSNames: []string{"example.com"}, WebsiteNames: []string{"web.example.com"}, Website: true}
 		gw := cli.NewGatewayForTest(env, s3.AnonymousOnly{}, cfg)
 		adminH := gw.AdminHandler("admin")
@@ -421,7 +419,7 @@ var _ = Describe("the gateway's admin API behind the router", func() {
 var _ = Describe("S3Config", func() {
 	var (
 		opts cephconf.MapGetter
-		zi   *opfakes.FakeZoneInfo
+		zi   *openedZone
 	)
 
 	BeforeEach(func() {
@@ -432,12 +430,13 @@ var _ = Describe("S3Config", func() {
 			"rgw_max_concurrent_requests": "1024",
 			"rgw_service_provider_name":   "",
 		}
-		zi = new(opfakes.FakeZoneInfo)
-		zi.ReleaseReturns(denc.Squid)
-		zi.ZoneReturns(meta.Zone{Name: "zone-a"})
-		zi.ZoneGroupReturns(meta.ZoneGroup{
-			Name: "zonegroup", Hostnames: []string{"zg.example.com"}, HostnamesS3Website: []string{"zgweb.example.com"},
-		})
+		zi = &openedZone{
+			zone: meta.Zone{Name: "zone-a"},
+			zoneGroup: meta.ZoneGroup{
+				Name: "zonegroup", Hostnames: []string{"zg.example.com"}, HostnamesS3Website: []string{"zgweb.example.com"},
+			},
+			release: denc.Squid,
+		}
 	})
 
 	It("reads the options the S3 handler takes, each hostname option joined with the zonegroup's, as rgw_rest_init joins them", func() {
@@ -500,7 +499,7 @@ var _ = Describe("S3Config", func() {
 	})
 
 	It("names the cluster's release in the Server header", func() {
-		zi.ReleaseReturns(denc.Tentacle)
+		zi.release = denc.Tentacle
 		cfg, err := cli.S3Config(cephconf.NewOptions(opts), cli.GatewayStoreForTest(zi, 1024), 4107)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(cfg.ServerHeader).To(Equal("Ceph Object Gateway (tentacle)"))

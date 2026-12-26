@@ -24,7 +24,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/cli"
 	"github.com/jhoblitt/rgw-go/internal/frontend"
 	"github.com/jhoblitt/rgw-go/internal/meta"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/radosclient/goceph"
 	"github.com/jhoblitt/rgw-go/internal/radosclient/radosclientfakes"
@@ -185,15 +184,12 @@ var _ = Describe("the service map metadata", func() {
 var _ = Describe("the service map registration serve makes", func() {
 	var (
 		conf *cephconf.Options
-		zi   *opfakes.FakeZoneInfo
+		zi   *openedZone
 	)
 
 	BeforeEach(func() {
 		conf = cephconf.NewOptions(cephconf.MapGetter{"service_unique_id": "rgw-go-a"})
-		zi = new(opfakes.FakeZoneInfo)
-		zi.ZoneReturns(smZone)
-		zi.ZoneGroupReturns(smZoneGroup)
-		zi.RealmReturns(smRealm)
+		zi = &openedZone{zone: smZone, zoneGroup: smZoneGroup, realm: smRealm}
 	})
 
 	It("is the RADOS client's instance id in decimal, as radosgw's daemon name is", func() {
