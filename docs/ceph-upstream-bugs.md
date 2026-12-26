@@ -11365,9 +11365,11 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** every release with the option, which came to Squid with
   2d6efcc6623 (ceph/ceph#56343, first in v19.1.0); checked at v19.2.6,
   v20.2.4 and main 8aa24c51928.
-- **rgw-go:** mirrors it, so a cluster that sets the option behaves the
-  same with either gateway (`Verifier.Authenticate`,
-  `internal/auth/verifier.go`). Plan task F87 refuses presigned requests alone.
+- **rgw-go:** carries main's fix (dd4c7a4d7f4) on both releases: with the
+  option on it refuses a request whose signature is in its query or whose
+  query holds `x-amz-algorithm`, and serves other header-signed ones
+  (`presignedForm`, `internal/auth/verifier.go`; `docs/differences.md`,
+  "`rgw_s3_auth_disable_signature_url` refuses presigned URLs alone").
 - **Upstream:** [#82341](https://tracker.ceph.com/issues/82341), whose fix,
   [ceph/ceph#73600](https://github.com/ceph/ceph/pull/73600), merged to main
   on 2026-11-26 (dd4c7a4d7f4) and names no backport. It refuses a request whose

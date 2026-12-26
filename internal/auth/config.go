@@ -19,15 +19,16 @@ type Config struct {
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5679-L5685 at v20.2.4).
 	UseRados bool
 	// DisablePresignedURLs is rgw_s3_auth_disable_signature_url (default
-	// false). radosgw applies it to every signed request, header-signed
-	// included
+	// false), which refuses presigned URLs alone (presignedForm), as it is
+	// documented to
+	// (https://github.com/ceph/ceph/blob/v19.2.6/src/common/options/rgw.yaml.in#L911-L916)
+	// and as ceph main applies it. Both floors' radosgw applies it to every
+	// signed request, header-signed included
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L5607-L5610 at v19.2.6,
-	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L6163-L6166 at v20.2.4),
-	// though
-	// https://github.com/ceph/ceph/blob/v19.2.6/src/common/options/rgw.yaml.in#L911-L916
-	// documents it as presigned-only; rgw-go mirrors radosgw. A POST object
-	// form is authenticated whatever it says, as radosgw's browser-upload
-	// abstractor never reads it (Verifier.AuthenticateBrowserUpload).
+	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L6163-L6166 at v20.2.4;
+	// docs/differences.md). A POST object form is authenticated whatever it
+	// says, as radosgw's browser-upload abstractor never reads it
+	// (Verifier.AuthenticateBrowserUpload).
 	DisablePresignedURLs bool
 	// Insecure is rgw_sigv4_insecure (default false): it skips the checks
 	// that host and every x-amz-* header but x-amz-content-sha256 are signed

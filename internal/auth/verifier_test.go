@@ -179,7 +179,7 @@ var _ = Describe("Verifier", func() {
 		Entry("unsigned x-amz header", storeless.Spec, func(r *http.Request) { r.Header.Set("X-Amz-Meta-Late", "x") }, op.ErrAccessDenied),
 	)
 
-	It("denies everything without a backend, and every signed request when presigned URLs are disabled", storeless.Spec, func(ctx SpecContext) {
+	It("denies everything without a backend", storeless.Spec, func(ctx SpecContext) {
 		off := cfg
 		off.UseRados = false
 		none := auth.New(off, nil, nil)
@@ -187,24 +187,49 @@ var _ = Describe("Verifier", func() {
 		Expect(err).To(MatchError(op.ErrAccessDenied))
 		_, err = none.Authenticate(ctx, signedAs(ctx, newGet(ctx, "http://s3.example.com/"), "alice"), anyPayload)
 		Expect(err).To(MatchError(op.ErrAccessDenied))
+	})
 
+	// AKALICE's key is looked up in no store here, so a request the option
+	// passes over is one refused for another reason, before the lookup.
+	It("refuses a request whose signature is in its query, or whose query holds x-amz-algorithm, when presigned URLs are disabled", storeless.Spec, func(ctx SpecContext) {
 		noPresign := cfg
 		noPresign.DisablePresignedURLs = true
 		strict := auth.New(noPresign, nil, nil)
-		for _, req := range []*http.Request{
-			signedAs(ctx, newGet(ctx, "http://s3.example.com/"), "alice"),
-			newGet(ctx, "http://s3.example.com/?AWSAccessKeyId=AKALICE&Expires=1441000000&Signature=x"),
-			func() *http.Request {
-				r := newGet(ctx, "http://s3.example.com/")
-				r.Header.Set("Authorization", "Bearer abc")
+		header := func(authorization string) func(target string) *http.Request {
+			return func(target string) *http.Request {
+				r := newGet(ctx, "http://s3.example.com/"+target)
+				r.Header.Set("Authorization", authorization)
 				return r
-			}(),
+			}
+		}
+		none, malformedV4, malformedV2, unknown := header(""), header("AWS4-HMAC-SHA256 x"), header("AWS junk"), header("Bearer abc")
+		for _, req := range []*http.Request{
+			none("?AWSAccessKeyId=AKALICE&Expires=1441000000&Signature=x"),
+			none("?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=00"),
+			malformedV4("?X-Amz-Algorithm=AWS4-HMAC-SHA256"),
+			malformedV4("?x-amz-algorithm=AWS4-HMAC-SHA256"),
+			malformedV4("?prefix=a&X%2dAmz-Algorithm%3DAWS4-HMAC-SHA256"),
+			malformedV4("?x-amz-algorithm=other"),
+			malformedV4("?x-amz-algorithm="),
+			malformedV4("?X-Amz-Algorithm"),
+			malformedV2("?X-Amz-Algorithm=AWS4-HMAC-SHA256"),
+			unknown("?X-Amz-Algorithm=AWS4-HMAC-SHA256"),
 		} {
-			_, err = strict.Authenticate(ctx, req, anyPayload)
+			_, err := strict.Authenticate(ctx, req, anyPayload)
 			opErr, ok := errors.AsType[*op.Error](err)
 			Expect(ok).To(BeTrue(), "%s %s: %v", req.Header.Get("Authorization"), req.URL.RawQuery, err)
 			Expect(opErr.Code).To(Equal("AccessDenied"))
 			Expect(opErr.Message).To(Equal("Presigned URLs are disabled by admin"))
+		}
+		for _, req := range []*http.Request{
+			malformedV4(""), malformedV2(""), unknown(""),
+			// None of these is the name discoverFlavour reads.
+			malformedV4("?X-AMZ-Algorithm=AWS4-HMAC-SHA256"), malformedV4("?prefix=x-amz-algorithm"),
+			malformedV4("?X-Amz-Signature=00"), malformedV2("?AWSAccessKeyId=AKALICE&Signature=x&Expires=1"),
+		} {
+			_, err := strict.Authenticate(ctx, req, anyPayload)
+			Expect(err).To(HaveOccurred(), "%s %s", req.Header.Get("Authorization"), req.URL.RawQuery)
+			Expect(err.Error()).NotTo(ContainSubstring("disabled by admin"), "%s %s", req.Header.Get("Authorization"), req.URL.RawQuery)
 		}
 		res, err := strict.Authenticate(ctx, newGet(ctx, "http://s3.example.com/"), anyPayload)
 		Expect(err).NotTo(HaveOccurred())

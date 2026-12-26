@@ -3139,6 +3139,18 @@ review and verified against the tree.
   ([b9a03d19529](https://github.com/ceph/ceph/commit/b9a03d195290763bf5754c15a7cfd2bf7cb52cdf),
   `docs/ceph-upstream-bugs.md`, "radosgw refuses a DeleteObject sent with a
   chunked Transfer-Encoding").
+- **`rgw_s3_auth_disable_signature_url` refuses presigned URLs alone.** With
+  the option on, rgw-go answers 403 AccessDenied to a request whose signature,
+  SigV2 or SigV4, is in its query, and to a signed one whose query holds
+  `x-amz-algorithm`: a SigV4 presigned URL's signature is as good in an
+  Authorization header. It serves every other header-signed request, in the
+  admin API as in S3. Both floors' radosgw refuse every signed request
+  ([rgw_rest_s3.cc:5607-5610](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L5607-L5610),
+  [rgw_rest_s3.cc:6163-6166](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L6163-L6166));
+  rgw-go answers as ceph main does since
+  [dd4c7a4d7f4](https://github.com/ceph/ceph/commit/dd4c7a4d7f4d81eebf57d5176bad901fc99e1b6a)
+  (`docs/ceph-upstream-bugs.md`, "rgw_s3_auth_disable_signature_url denies
+  header-signed requests too").
 - **aws-chunked trailer sections are read line by line.** For every
   aws-chunked payload whose `x-amz-content-sha256` ends in `TRAILER`,
   rgw-go reads the trailer section as lines that end in CRLF, in any order,
@@ -7719,10 +7731,10 @@ does the following.
   - **DELETE `/admin/usage`** trims the usage log of any user, or of all.
     Account and rate limit requests can be changed in the same way.
 
-  Neither radosgw nor rgw-go has an option that refuses SigV2 alone, and
-  `rgw_s3_auth_disable_signature_url`, despite its name, refuses every signed
-  request, header-signed ones and SigV4's included. The choice is the
-  client's:
+  Neither radosgw nor rgw-go has an option that refuses SigV2 alone.
+  `rgw_s3_auth_disable_signature_url` refuses the presigned URLs of both
+  versions in rgw-go, and every signed request in both floors' radosgw. The
+  choice is the client's:
   - Presign with SigV4. In boto3 always set `signature_version="s3v4"` in the
     client's configuration: without it botocore presigns with SigV2 for some
     regions and with SigV4 for others.

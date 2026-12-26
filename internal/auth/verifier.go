@@ -77,15 +77,13 @@ func (v *Verifier) Authenticate(ctx context.Context, req *http.Request, payloads
 			Identity: op.Anonymous(), ContentLength: req.ContentLength, PayloadSHA256: unsignedPayload, Route: op.RouteAnonymous,
 		}, nil
 	}
-	// get_auth_data refuses every signed request before it reads one, and
-	// Strategy::apply gives the refusal its message
-	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L5607-L5610
-	// and
-	// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth.cc#L505-L509 at v19.2.6,
-	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L6163-L6166
-	// and
+	// get_auth_data on ceph main refuses a presigned request before it reads
+	// one
+	// (https://github.com/ceph/ceph/blob/e5628856b9babe004dff7892bf60f6915fee0174/src/rgw/rgw_rest_s3.cc#L6659-L6665 at e5628856b9b),
+	// and Strategy::apply gives the refusal its message
+	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth.cc#L505-L509 at v19.2.6,
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth.cc#L520-L524 at v20.2.4).
-	if v.cfg.DisablePresignedURLs {
+	if v.cfg.DisablePresignedURLs && presignedForm(rv, rt) {
 		return nil, op.ErrAccessDenied.WithMessage("Presigned URLs are disabled by admin")
 	}
 	d, err := v.parseAuthData(rv, ver, rt, payloads)
@@ -184,6 +182,18 @@ func (v *Verifier) Authenticate(ctx context.Context, req *http.Request, payloads
 		}
 	}
 	return res, nil
+}
+
+// presignedForm reports whether the request is a presigned URL's: its
+// signature is in the query, or its query holds x-amz-algorithm, whatever the
+// value, under any spelling discoverFlavour reads as that name. The second is
+// a SigV4 URL whose signature its holder moved to an Authorization header,
+// where the string to sign is the same. SigV2's cannot move: its string to
+// sign holds Expires where a header-signed one holds a date, and no number of
+// seconds is a date (v2RequestTime).
+func presignedForm(rv *requestView, rt route) bool {
+	_, algorithm := rv.param("x-amz-algorithm")
+	return rt == routeQuery || algorithm
 }
 
 // authRoute is the route a signed request of version ver authenticated on.
