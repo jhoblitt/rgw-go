@@ -1,0 +1,1 @@
+{"v":4,"task":"WP-64","kind":"conflicted","actor":"phase2-controller","reason":"both change CopyObject and copyData in copy.go (their Files lines)","parent":"3f9ba6585f41162a8c5745e349aa4f2984070446","conflicts":["WP-61"]}
