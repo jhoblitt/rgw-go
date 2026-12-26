@@ -1,0 +1,1 @@
+{"v":4,"task":"C27","kind":"conflicted","actor":"phase2-controller","reason":"both change the steps of a key's OLH in olh.go (docs/superpowers/plans/2026-10-13-phase-2/C-lifecycle.md:1811)","parent":"b5e1e22ab27f8abd456c7f1a1cc2941147a74971","conflicts":["V72"]}
