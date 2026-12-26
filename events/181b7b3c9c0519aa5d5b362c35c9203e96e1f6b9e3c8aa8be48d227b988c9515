@@ -1,0 +1,1 @@
+{"v":4,"task":"V39","kind":"conflicted","actor":"phase2-controller","reason":"both change how a read finds its head (docs/superpowers/plans/2026-10-13-phase-2/V-versioning.md:4792)","parent":"a6c7f5e63ebb8c923ab697d147897161c43b3494","conflicts":["V52"]}
