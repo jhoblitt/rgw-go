@@ -3,6 +3,7 @@
 package authz_test
 
 import (
+	"errors"
 	"net/http"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -45,10 +46,18 @@ var _ = Describe("Evaluator", cephtest.CheckCluster, func() {
 		Describe("DeleteObject", func() {
 			BeforeEach(func() {
 				f.object("priv", "prot", aclAttr(ownerACL(userOwner("", "alice"))), encodeTags("protected", "true"))
-				f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", "arn:aws:s3:::priv/*", denyProtected)))
+			})
+
+			It("reads no object when no policy names a tag", func() {
+				r := f.req(alice(), "priv", "prot")
+				r.Method, r.ObjState = http.MethodDelete, nil
+				reads := f.site().Site.Record(cephtap.Reads, f.inData())
+				Expect(f.eval.VerifyBucket(f.ctx, r, policy.S3DeleteObject, acl.PermWrite)).To(Succeed())
+				Expect(reads.Ops()).To(BeEmpty())
 			})
 
 			It("reads the tags of the object it deletes", func() {
+				f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", "arn:aws:s3:::priv/*", denyProtected)))
 				for _, o := range []struct {
 					key, what string
 					want      types.GomegaMatcher
@@ -65,6 +74,7 @@ var _ = Describe("Evaluator", cephtest.CheckCluster, func() {
 			})
 
 			It("reuses the state its op loaded for the key when a follow resolved it to a version, but not another name's", func() {
+				f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", "arn:aws:s3:::priv/*", denyProtected)))
 				reads := headReads("prot")
 				loaded := func(key meta.ObjKey) error {
 					r := f.req(alice(), "priv", "prot")
@@ -117,11 +127,77 @@ var _ = Describe("Evaluator", cephtest.CheckCluster, func() {
 				f.setPolicy("priv", doc(stmt("Deny", `"*"`, "s3:DeleteObject", "arn:aws:s3:::priv/*", denyProtected)))
 			})
 
-			del := func(key string) error {
+			deleteOf := func(key string) *op.Request {
+				GinkgoHelper()
 				r := f.req(alice(), "priv", key)
 				r.Method, r.ObjState = http.MethodDelete, nil
+				return r
+			}
+			verify := func(r *op.Request) error {
 				return f.eval.VerifyBucket(f.ctx, r, policy.S3DeleteObject, acl.PermWrite)
 			}
+			del := func(key string) error { return verify(deleteOf(key)) }
+
+			// readsOf picks every read of the head of key in priv.
+			readsOf := func(key string) cephtap.Pick {
+				GinkgoHelper()
+				store := f.site()
+				return store.Site.On(cephtap.Reads, store.Site.At(store.Head(f.record("", "priv"), meta.ObjKey{Name: key}))).Every()
+			}
+
+			It("refuse the request when a policy names a tag and the read fails", func() {
+				r := deleteOf("o")
+				readsOf("o").Refuse(cephtap.EIO)
+				err := verify(r)
+				Expect(err).To(MatchError(op.ErrInternalError))
+				Expect(op.IsBeforeVerify(err)).To(BeFalse())
+			})
+
+			It("never match the stat's own error", func() {
+				r := deleteOf("o")
+				readsOf("o").Refuse(cephtap.EPERM)
+				_, stat := f.store.StatObject(f.ctx, r.BucketRec, r.Object)
+				Expect(stat).To(MatchError(op.ErrAccessDenied), "what the store says of the read")
+				err := verify(r)
+				Expect(err).To(MatchError(op.ErrInternalError))
+				Expect(errors.Is(err, op.ErrAccessDenied)).To(BeFalse(), "got %v", err)
+			})
+
+			It("leave the ACL ops alone when no policy names a tag", func() {
+				alice := userOwner("", "alice")
+				f.bucket("plain", alice, aclAttr(ownerACL(alice)))
+				f.setAttr("", "plain", tags.Attr, []byte{0xff, '&'})
+				f.object("plain", "badtags", aclAttr(ownerACL(alice)), []byte{0xff, '&'})
+				r := f.req(userIdentity("", "alice"), "plain", "badtags")
+				r.Method = http.MethodPut
+				reads := f.site().Site.Record(cephtap.Reads)
+				Expect(f.eval.VerifyObject(f.ctx, r, policy.S3PutObjectAcl, acl.PermWriteACP)).To(Succeed(), "PutObjectAcl")
+				Expect(reads.Ops()).To(BeEmpty(), "PutObjectAcl")
+				r = f.req(userIdentity("", "alice"), "plain", "")
+				r.Method = http.MethodPut
+				reads.Clear()
+				Expect(f.eval.VerifyBucket(f.ctx, r, policy.S3PutBucketAcl, acl.PermWriteACP)).To(Succeed(), "PutBucketAcl")
+				Expect(reads.Ops()).To(BeEmpty(), "PutBucketAcl")
+			})
+
+			It("refuse the request when the bucket's tag set does not decode", func() {
+				alice := userOwner("", "alice")
+				f.bucket("plain", alice, aclAttr(ownerACL(alice)))
+				f.setAttr("", "plain", tags.Attr, []byte{0xff, '&'})
+				f.setPolicy("plain", bobOn("s3:ListBucket", "arn:aws:s3:::plain", `{"StringEquals": {"s3:ResourceTag/team": "a"}}`))
+				r := f.req(bob(), "plain", "")
+				reads := f.site().Site.Record(cephtap.Reads)
+				Expect(f.eval.VerifyBucket(f.ctx, r, policy.S3ListBucket, acl.PermRead)).To(MatchError(op.ErrInternalError))
+				Expect(reads.Ops()).To(BeEmpty())
+			})
+
+			It("read nothing when no policy names a tag", func() {
+				f.setPolicy("priv", doc(stmt("Allow", `"*"`, "s3:GetObject", "arn:aws:s3:::priv/*", "")))
+				r := deleteOf("o")
+				reads := f.site().Site.On(cephtap.Reads, f.inData()).Every().MayTakeNone().Refuse(cephtap.EIO)
+				Expect(verify(r)).To(Succeed())
+				Expect(reads.Hits()).To(BeZero())
+			})
 
 			It("refuse the request when a policy names a tag and the tag set does not decode", func() {
 				Expect(del("badtags")).To(MatchError(op.ErrInternalError), "a delete")

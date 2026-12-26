@@ -13,6 +13,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 )
 
 // newSiteFixture is the fixture in a site of the spec's own on the run's
@@ -50,4 +51,13 @@ func (f *fixture) site() *cephsite.Store {
 	store, ok := f.store.(*cephsite.Store)
 	Expect(ok).To(BeTrue())
 	return store
+}
+
+// inData matches what is sent to the pool that holds the heads of priv's
+// objects, whatever the key.
+func (f *fixture) inData() cephtap.Match {
+	GinkgoHelper()
+	store := f.site()
+	pool, ns, _ := store.Head(f.record("", "priv"), meta.ObjKey{})
+	return cephtap.In(store.Site.Place(pool, ns))
 }

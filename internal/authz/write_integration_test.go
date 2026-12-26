@@ -3,7 +3,10 @@
 package authz_test
 
 import (
+	"context"
+	"errors"
 	"net/http"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -14,6 +17,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsite"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -154,6 +159,104 @@ var _ = Describe("the write-side helpers", cephtest.CheckCluster, func() {
 			Expect(err).To(MatchError(acl.ErrUnresolvableEmail))
 			_, err = authz.UserResolver{Users: res.Users}.OwnerByEmail(ctx, "acme@example.com")
 			Expect(err).To(MatchError(acl.ErrUnresolvableEmail))
+		})
+		Describe("a lookup that fails other than by a miss", func() {
+			const (
+				secret     = "grantee-secret@example.com"
+				secretAcct = "RGW00000000000000007"
+			)
+			var (
+				store   *cephsite.Store
+				failing authz.UserResolver
+			)
+			// The gateway keeps no copy of what it stored, so each lookup asks
+			// Ceph. secret is the id of one user, and the email of an account.
+			BeforeEach(func(ctx SpecContext) {
+				store = cephsite.New(ctx, cephsite.Config{Options: map[string]string{"rgw_cache_enabled": "false"}})
+				store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: secret}, DisplayName: "Secret"})
+				store.AddAccount(meta.AccountInfo{ID: secretAcct, Name: "secret", Email: secret})
+				failing = authz.UserResolver{Users: store, Accounts: store}
+			})
+			reads := func(pool, ns, oid string) cephtap.Pick {
+				GinkgoHelper()
+				return store.Site.On(cephtap.Reads, store.Site.At(pool, ns, oid)).Every()
+			}
+			emailIndex := func() (pool, ns, oid string) {
+				p := store.ZoneParams().UserEmailPool
+				return p.Name, p.NS, secret
+			}
+			expectFailure := func(err error, want *op.Error) {
+				GinkgoHelper()
+				Expect(err).To(MatchError(want))
+				Expect(errors.Is(err, acl.ErrNoSuchOwner)).To(BeFalse(), "not a miss: %v", err)
+				Expect(errors.Is(err, acl.ErrUnresolvableEmail)).To(BeFalse(), "not a miss: %v", err)
+				Expect(err.Error()).NotTo(ContainSubstring(secret), "a grantee may be a request header's value")
+			}
+			// expectSecret checks that the store's own error names the grantee, so
+			// that expectFailure's last check has something to find.
+			expectSecret := func(err error) {
+				GinkgoHelper()
+				Expect(err).To(MatchError(ContainSubstring(secret)))
+			}
+			It("passes a user read's failure on as its S3 error", func(ctx SpecContext) {
+				reads(store.User(meta.UserID{ID: secret})).Refuse(cephtap.EIO)
+				_, cause := store.GetUser(ctx, meta.UserID{ID: secret})
+				expectSecret(cause)
+				_, err := failing.DisplayName(ctx, userOwner("", secret))
+				expectFailure(err, op.ErrUnknown)
+			})
+			It("passes an account lookup's failure on as its S3 error", func(ctx SpecContext) {
+				reads(store.Account(secretAcct)).Refuse(cephtap.EPERM)
+				_, err := failing.DisplayName(ctx, meta.AccountOwner(secretAcct))
+				expectFailure(err, op.ErrAccessDenied)
+			})
+			It("passes a failed email index read on", func(ctx SpecContext) {
+				index := reads(emailIndex()).Refuse(cephtap.ETIMEDOUT)
+				_, err := failing.OwnerByEmail(ctx, secret)
+				expectFailure(err, op.ErrRequestTimedOut)
+				Expect(index.Hits()).To(Equal(1), "the account's lookup would read the index again")
+			})
+			It("passes an account email lookup's failure on", func(ctx SpecContext) {
+				reads(store.Account(secretAcct)).Refuse(cephtap.EPERM)
+				_, err := failing.OwnerByEmail(ctx, secret)
+				expectFailure(err, op.ErrAccessDenied)
+			})
+			DescribeTable("keeps the context error that ended a lookup, and none of its text",
+				func(ctx SpecContext, ended error, newCtx func(context.Context) (context.Context, context.CancelFunc), read int,
+					lookup func(context.Context, authz.UserResolver) error,
+				) {
+					lookupCtx, cancel := newCtx(ctx)
+					defer cancel()
+					// The client leaves during the read. A deadline that has passed
+					// ends the read before it is sent.
+					reads := store.Site.On(cephtap.Reads).MayTakeNone().Before(func(context.Context, cephtap.Op) { cancel() }).Send()
+					err := lookup(lookupCtx, failing)
+					expectFailure(err, op.ErrRequestTimedOut)
+					Expect(reads.Hits()).To(Equal(read))
+					Expect(err).To(MatchError(ended), "a client that went away ends its request")
+				},
+				Entry("an email lookup its client's departure canceled", context.Canceled, context.WithCancel, 1,
+					func(ctx context.Context, r authz.UserResolver) error {
+						_, err := r.OwnerByEmail(ctx, secret)
+						return err
+					}),
+				Entry("a user lookup whose deadline passed", context.DeadlineExceeded,
+					func(ctx context.Context) (context.Context, context.CancelFunc) {
+						return context.WithDeadline(ctx, time.Unix(0, 0))
+					}, 0,
+					func(ctx context.Context, r authz.UserResolver) error {
+						_, err := r.DisplayName(ctx, userOwner("", secret))
+						return err
+					}),
+			)
+			It("renders a record that does not decode as InternalError", func(ctx SpecContext) {
+				pool, ns, oid := store.User(meta.UserID{ID: secret})
+				store.Site.Edit(pool, ns, oid, func(o *cephstate.Object) { o.Data = []byte{0xff} })
+				_, cause := store.GetUser(ctx, meta.UserID{ID: secret})
+				expectSecret(cause)
+				_, err := failing.DisplayName(ctx, userOwner("", secret))
+				expectFailure(err, op.ErrInternalError)
+			})
 		})
 	})
 })

@@ -1,9 +1,7 @@
 package authz_test
 
 import (
-	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -15,7 +13,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
-	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 )
 
@@ -286,72 +283,14 @@ var _ = Describe("the write-side helpers", func() {
 			_, err := authz.UserResolver{}.DisplayName(ctx, meta.AccountOwner(acmeAcct))
 			Expect(err).To(MatchError(acl.ErrNoSuchOwner))
 		})
-		Describe("a lookup that fails other than by a miss", func() {
+		It("masks a grantee lookup's error that has no S3 error", func() {
 			const secret = "grantee-secret@example.com"
-			var (
-				users    *opfakes.FakeUserStore
-				accounts *opfakes.FakeAccountStore
-				failing  authz.UserResolver
-			)
-			BeforeEach(func() {
-				users = &opfakes.FakeUserStore{}
-				accounts = &opfakes.FakeAccountStore{}
-				failing = authz.UserResolver{Users: users, Accounts: accounts}
-			})
-			expectFailure := func(err error, want *op.Error) {
-				GinkgoHelper()
-				Expect(err).To(MatchError(want))
-				Expect(errors.Is(err, acl.ErrNoSuchOwner)).To(BeFalse(), "not a miss: %v", err)
-				Expect(errors.Is(err, acl.ErrUnresolvableEmail)).To(BeFalse(), "not a miss: %v", err)
-				Expect(err.Error()).NotTo(ContainSubstring(secret), "a grantee may be a request header's value")
-			}
-			It("passes a user read's failure on as its S3 error", func(ctx SpecContext) {
-				users.GetUserReturns(nil, fmt.Errorf("%w: reading users.uid/%s", op.ErrInternalError, secret))
-				_, err := failing.DisplayName(ctx, userOwner("", secret))
-				expectFailure(err, op.ErrInternalError)
-			})
-			It("passes an account lookup radosgw's driver does not implement on as NotImplemented", func(ctx SpecContext) {
-				accounts.AccountNameReturns("", op.ErrNotImplemented)
-				_, err := failing.DisplayName(ctx, meta.AccountOwner(acmeAcct))
-				expectFailure(err, op.ErrNotImplemented)
-			})
-			It("passes a failed email index read on", func(ctx SpecContext) {
-				users.GetUserByEmailReturns(nil, fmt.Errorf("%w: reading users.email/%s", op.ErrServiceUnavailable, secret))
-				_, err := failing.OwnerByEmail(ctx, secret)
-				expectFailure(err, op.ErrServiceUnavailable)
-				Expect(accounts.GetAccountByEmailCallCount()).To(BeZero())
-			})
-			It("passes an account email lookup's failure on", func(ctx SpecContext) {
-				users.GetUserByEmailReturns(nil, op.ErrNoSuchUser)
-				accounts.GetAccountByEmailReturns(nil, op.ErrNotImplemented)
-				_, err := failing.OwnerByEmail(ctx, secret)
-				expectFailure(err, op.ErrNotImplemented)
-			})
-			DescribeTable("keeps the context error that ended a lookup, and none of its text",
-				func(ctx SpecContext, ended error, lookup func(context.Context, authz.UserResolver) error) {
-					cause := op.FromRADOS(fmt.Errorf("reading users.email/%s: %w", secret, ended), op.ScopeUser)
-					users.GetUserByEmailReturns(nil, cause)
-					users.GetUserReturns(nil, cause)
-					err := lookup(ctx, failing)
-					expectFailure(err, op.ErrRequestTimedOut)
-					Expect(err).To(MatchError(ended), "a client that went away ends its request")
-				},
-				Entry("an email lookup its client's departure canceled", context.Canceled,
-					func(ctx context.Context, r authz.UserResolver) error {
-						_, err := r.OwnerByEmail(ctx, secret)
-						return err
-					}),
-				Entry("a user lookup whose deadline passed", context.DeadlineExceeded,
-					func(ctx context.Context, r authz.UserResolver) error {
-						_, err := r.DisplayName(ctx, userOwner("", "bob"))
-						return err
-					}),
-			)
-			It("renders a failure without an S3 error as InternalError", func(ctx SpecContext) {
-				users.GetUserReturns(nil, errors.New("rados: "+secret))
-				_, err := failing.DisplayName(ctx, userOwner("", "bob"))
-				expectFailure(err, op.ErrInternalError)
-			})
+			cause := errors.New("rados: " + secret)
+			err := authz.LookupFailedForTest("user", cause)
+			Expect(err).To(MatchError(op.ErrInternalError))
+			Expect(op.AsError(err).Message).To(BeEmpty(), "the client's answer")
+			Expect(err.Error()).NotTo(ContainSubstring(secret), "a grantee may be a request header's value")
+			Expect(errors.Is(err, cause)).To(BeFalse(), "in the chain of %v", err)
 		})
 	})
 })
