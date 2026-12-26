@@ -1,12 +1,14 @@
 package op
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -83,6 +85,10 @@ type GetObject struct {
 	Offset, Length uint64
 	// Partial is that a range was asked for: 206 with Content-Range.
 	Partial bool
+	// PartRange is where the bytes a PartNumber read serves lie in the whole
+	// object, for its Content-Range and 206; nil for a read that answers
+	// without them (resolvePartRange).
+	PartRange *PartRange
 	// ObjSize is the size the range resolved against: the uncompressed size
 	// of a compressed object.
 	ObjSize uint64
@@ -91,12 +97,24 @@ type GetObject struct {
 	// VersionID is x-amz-version-id: the id of the version read
 	// (readVersionID), "" for none.
 	VersionID string
-	// Status is 200, or 206 for a range.
+	// Status is 200, or 206 for a range or a PartRange.
 	Status int
 	// Checksum is the stored checksum the response reports, nil for none
 	// (readChecksum); set only once every check has passed, as radosgw
 	// renders it only on success.
 	Checksum *ReadChecksum
+
+	// part is where the part that PartNumber names starts, before
+	// resolvePartRange has judged it against the bytes served; nil when that
+	// is not known.
+	part *PartRange
+}
+
+// PartRange is a part's place in its object, in the client's bytes: the
+// offset it starts at and the size of the whole object. Both are the
+// decompressed ones of a compressed object.
+type PartRange struct {
+	Offset, ObjSize uint64
 }
 
 // ReadChecksum is a stored checksum as a read reports it: a GET's or HEAD's
@@ -431,10 +449,26 @@ func (o *GetObject) resolveRange(r *Request, ofs, end int64) error {
 		o.Length = last + 1 - first
 	}
 	o.Status = http.StatusOK
-	if o.Partial {
+	o.resolvePartRange()
+	if o.Partial || o.PartRange != nil {
 		o.Status = http.StatusPartialContent
 	}
 	return nil
+}
+
+// resolvePartRange sets PartRange for a read by PartNumber, as main's
+// send_response_data judges is_part_range
+// (https://github.com/ceph/ceph/blob/099eec5651f73ab4d253cf52d4e60f3568e0ae14/src/rgw/rgw_rest_s3.cc#L453-L469):
+// a request with a Range header answers that range within the part instead,
+// and a part without bytes, or one that does not fit in the object, is sent
+// without its place.
+func (o *GetObject) resolvePartRange() {
+	if o.Range != "" || o.part == nil || o.Length == 0 {
+		return
+	}
+	if p := o.part; p.Offset <= p.ObjSize && o.Length <= p.ObjSize-p.Offset {
+		o.PartRange = p
+	}
 }
 
 // send writes the status alone for HEAD and for nothing to read, and
@@ -539,12 +573,20 @@ func (o *GetObject) prepare(ctx context.Context, r *Request, since, unmodSince *
 // and prepare's handling of its result
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L6880-L6917 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7728-L7765 at v20.2.4).
-// It reads part n's head with the request's prefetch and serves it with the
-// object's crypt attrs where the part has none, and returns the parts count.
+// It reads part n's head (readPartHead) with the request's prefetch and serves
+// it with the object's crypt attrs where the part has none, and returns the
+// parts count.
 // Part 1 of an object that is not multipart, or has no part 1, is the whole
 // object, as "the java sdk's TransferManager.download()" expects, with no
-// count. Any other part that is not there, and any failure to read its head,
-// is InvalidPart. The version id stays the object's, where radosgw's is the
+// count. Any other part that is not there is InvalidPart. A failure to read
+// its head fails the request with that failure, where radosgw answers
+// InvalidPart (docs/differences.md, "A read by partNumber answers 206 and
+// where its part lies").
+//
+// It sets part, the place main reports for each of the two
+// (https://github.com/ceph/ceph/blob/005e73f08e9427e7ecc5e64a547a3cfa70402b7c/src/rgw/driver/rados/rgw_rados.cc#L8533-L8590):
+// the whole object from 0 for one that is not multipart, and partOffset's for
+// a part. The version id stays the object's, where radosgw's is the
 // instance of the part head's key, which the part's UploadPart request named
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7076-L7105 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7738-L7767 at v20.2.4;
@@ -571,15 +613,18 @@ func (o *GetObject) redirectToPart(ctx context.Context, r *Request) (int, error)
 	}
 	if !found {
 		if n == 1 {
+			if count == 0 {
+				o.part = &PartRange{ObjSize: plainSize(head)}
+			}
 			return 0, nil
 		}
 		return 0, fmt.Errorf("%w: %s has no part %d", ErrInvalidPart, r.Object.Name, n)
 	}
-	st, err := o.readHead(ctx, r, partBucket(r.BucketRec, obj.Bucket), obj.Key)
+	st, err := readPartHead(ctx, r.BucketRec, head.Manifest, obj, func(ctx context.Context, rec *BucketRecord, key meta.ObjKey) (*ObjectState, error) {
+		return o.readHead(ctx, r, rec, key)
+	})
 	if err != nil {
-		// radosgw answers InvalidPart whatever the read failed with, so the
-		// cause is kept for the log but not matched.
-		return 0, fmt.Errorf("%w: reading the head of part %d of %s: %v", ErrInvalidPart, n, r.Object.Name, err) //nolint:errorlint // see above
+		return 0, fmt.Errorf("reading the head of part %d of %s: %w", n, r.Object.Name, err)
 	}
 	if st == nil || !st.Exists {
 		return 0, fmt.Errorf("%w: part %d of %s has no head", ErrInvalidPart, n, r.Object.Name)
@@ -604,18 +649,78 @@ func (o *GetObject) redirectToPart(ctx context.Context, r *Request) (int, error)
 		}
 	}
 	o.State = &part
+	if start, ok := partOffset(head, ofs); ok {
+		o.part = &PartRange{Offset: start, ObjSize: plainSize(head)}
+	}
 	return count, nil
 }
 
-// partBucket is rec naming bucket instead, as get_obj_state reads a part head:
-// named by the manifest's bucket, a copy's source, and placed by the request
-// bucket's rule.
-func partBucket(rec *BucketRecord, bucket meta.BucketID) *BucketRecord {
-	if bucket == rec.Info.Bucket {
+// plainSize is accounted_size as get_obj_state_impl leaves it: the size of
+// st's data in the client's bytes, which the compression info of a compressed
+// object records.
+func plainSize(st *ObjectState) uint64 {
+	if st.Compression != nil {
+		return st.Compression.OrigSize
+	}
+	return st.Size
+}
+
+// partOffset is where the part of the multipart object head that is stored
+// from ofs on starts in the client's bytes: at ofs, or in a compressed object
+// where the block stored from ofs on starts, as every part starts a block
+// (compress_block_plaintext_offset,
+// https://github.com/ceph/ceph/blob/5c6d9c31f3e1b583caede0247b03b5d660c24309/src/rgw/rgw_range_projection.h#L209-L226).
+// ok is false where no block starts there.
+func partOffset(head *ObjectState, ofs uint64) (start uint64, ok bool) {
+	if head.Compression == nil {
+		return ofs, true
+	}
+	blocks := head.Compression.Blocks
+	i, ok := slices.BinarySearchFunc(blocks, ofs, func(b meta.CompressionBlock, ofs uint64) int {
+		return cmp.Compare(b.NewOfs, ofs)
+	})
+	if !ok {
+		return 0, false
+	}
+	return blocks[i].OldOfs, true
+}
+
+// readPartHead reads obj, the head of a part of the object of m, with read.
+// It is get_part_obj_state's lookup as main and the tentacle branch have it
+// (https://github.com/ceph/ceph/blob/a1775f91a7f31f0459deb99f3241aa4cf5aefe69/src/rgw/driver/rados/rgw_rados.cc#L8286-L8306):
+// under the placement the upload gave its data, where a part's head is
+// written, and under rec's own when it is not there or has no ETag. Until
+// v16.2.8 a part's attrs went to an empty object in the bucket's own pool,
+// beside the data without attrs in the storage class's
+// (https://tracker.ceph.com/issues/49128). Only an answer that the head is
+// absent leads to the second read: a read that fails is returned.
+func readPartHead(ctx context.Context, rec *BucketRecord, m *meta.Manifest, obj meta.Obj,
+	read func(ctx context.Context, rec *BucketRecord, key meta.ObjKey) (*ObjectState, error),
+) (*ObjectState, error) {
+	own, rule := rec.Info.PlacementRule, m.TailPlacement.PlacementRule
+	if !rule.Equal(own) {
+		st, err := read(ctx, partBucket(rec, obj.Bucket, rule), obj.Key)
+		if err != nil {
+			return nil, err
+		}
+		if st != nil && st.Exists {
+			if _, ok := st.Attrs[meta.AttrETag]; ok {
+				return st, nil
+			}
+		}
+		st.ReleaseHead()
+	}
+	return read(ctx, partBucket(rec, obj.Bucket, own), obj.Key)
+}
+
+// partBucket is rec as a part's head is read through it: naming bucket, the
+// manifest's, which for a copy is its source, and placing by rule.
+func partBucket(rec *BucketRecord, bucket meta.BucketID, rule meta.PlacementRule) *BucketRecord {
+	if bucket == rec.Info.Bucket && rule == rec.Info.PlacementRule {
 		return rec
 	}
 	cp := *rec
-	cp.Info.Bucket = bucket
+	cp.Info.Bucket, cp.Info.PlacementRule = bucket, rule
 	return &cp
 }
 

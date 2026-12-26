@@ -13,6 +13,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -242,12 +243,14 @@ var _ = Describe("object reads through rgw-go against radosgw", Label("integrati
 		raw = newRawClient(m.Users[0])
 	})
 
-	// compare sends one request to both gateways and requires rgw-go's
-	// answer to be radosgw's: the status, the compared headers, every
-	// x-amz-meta-* header and the body, byte for byte. It returns radosgw's.
-	compare := func(ctx context.Context, method, path string, hdr map[string]string) response {
+	// compareWith sends one request to both gateways and requires rgw-go's
+	// answer to be what differ makes of radosgw's: the status, the compared
+	// headers, every x-amz-meta-* header and the body, byte for byte. It
+	// returns that answer.
+	compareWith := func(ctx context.Context, method, path string, hdr map[string]string, differ func(*response)) response {
 		GinkgoHelper()
 		oracle := raw.do(ctx, rgw, method, path, hdr)
+		differ(&oracle)
 		got := raw.do(ctx, rgo, method, path, hdr)
 		var b strings.Builder
 		b.WriteString(method + " " + path)
@@ -274,6 +277,10 @@ var _ = Describe("object reads through rgw-go against radosgw", Label("integrati
 				"%s: rgw-go's %d-byte body differs from radosgw's %d bytes", what, len(got.body), len(oracle.body))
 		}
 		return oracle
+	}
+	compare := func(ctx context.Context, method, path string, hdr map[string]string) response {
+		GinkgoHelper()
+		return compareWith(ctx, method, path, hdr, func(*response) {})
 	}
 
 	It("reads every populated object whole and by HEAD, byte-exact and header-exact", func(ctx SpecContext) {
@@ -383,14 +390,31 @@ var _ = Describe("object reads through rgw-go against radosgw", Label("integrati
 		}
 	})
 
-	It("serves multipart parts by partNumber and refuses the rest as radosgw does", func(ctx SpecContext) {
+	It("serves multipart parts by partNumber with their places, and refuses the rest as radosgw does", func(ctx SpecContext) {
+		// docs/differences.md, "A read by partNumber answers 206 and where its
+		// part lies": the release's radosgw answers 200 without Content-Range.
+		at := func(place string) func(*response) {
+			return func(r *response) {
+				if place != "" {
+					Expect(r.status).To(Equal(http.StatusOK))
+					r.status = http.StatusPartialContent
+					r.header.Set("Content-Range", place)
+				}
+			}
+		}
+		places := map[string]string{
+			"1": "bytes 0-8388607/20971520", "2": "bytes 8388608-16777215/20971520", "3": "bytes 16777216-20971519/20971520",
+		}
 		for _, n := range []string{"1", "2", "3", "4", "x", "0"} {
-			oracle := compare(ctx, http.MethodGet, "/plain/multipart.bin?partNumber="+n, nil)
+			oracle := compareWith(ctx, http.MethodGet, "/plain/multipart.bin?partNumber="+n, nil, at(places[n]))
 			note("GET /plain/multipart.bin?partNumber=%s: radosgw answers %d, ETag %s, x-amz-mp-parts-count %q",
 				n, oracle.status, oracle.header.Get("ETag"), oracle.header.Get("X-Amz-Mp-Parts-Count"))
-			compare(ctx, http.MethodHead, "/plain/multipart.bin?partNumber="+n, nil)
+			compareWith(ctx, http.MethodHead, "/plain/multipart.bin?partNumber="+n, nil, at(places[n]))
 		}
-		compare(ctx, http.MethodGet, "/plain/small.bin?partNumber=1", nil)
+		size := raw.do(ctx, rgw, http.MethodHead, "/plain/small.bin", nil).header.Get("Content-Length")
+		last, err := strconv.Atoi(size)
+		Expect(err).NotTo(HaveOccurred())
+		compareWith(ctx, http.MethodGet, "/plain/small.bin?partNumber=1", nil, at(fmt.Sprintf("bytes 0-%d/%s", last-1, size)))
 		compare(ctx, http.MethodGet, "/plain/small.bin?partNumber=2", nil)
 	})
 
