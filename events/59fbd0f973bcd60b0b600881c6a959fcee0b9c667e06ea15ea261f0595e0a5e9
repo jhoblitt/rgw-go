@@ -1,0 +1,1 @@
+{"v":4,"task":"S28","kind":"conflicted","actor":"phase2-controller","reason":"both change how an ACL's owner is read (docs/superpowers/plans/2026-10-13-phase-2/00-index.md:1715)","parent":"ba9750a399d83b7898bb8bbf390af3757ddc6e4e","conflicts":["F89"]}
