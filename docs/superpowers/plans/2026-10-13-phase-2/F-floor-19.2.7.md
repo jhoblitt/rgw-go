@@ -4325,6 +4325,13 @@ admin purge has removed these heads since 6183983141e (`finishPurge` and `remove
   6. A gateway that dies in the pass leaves the heads it had not reached, as it leaves the index and as a
      purge's does.
   7. The pass costs one index read a shard for a bucket whose index holds no more than a page.
+  8. A head whose read fails once the bucket has gone is read again, a bounded number of times, by both removals. A
+     failure that outlasts them leaves the head, and the log names its pool and object, since no retry finds it.
+
+     Found on 2026-12-25 by the adversarial review of T-12's owner rows for the driver (its F2), and run again with EIO
+     on both releases. A versioned key `k` whose one version a removal cut short left in no listing; `purge-objects`;
+     the second read of `k`'s OLH head, `removeKept`'s, refused with EIO once. The purge answers success, the bucket and
+     its index are gone, and the head stays: 0 bytes and four attrs. The one line it logs names bucket and key.
 - **Seams:** `removeKeptHeads` serves both removals. The purge's also takes what the index names of versions and
   a null version's data; the S3 delete's does not.
 - **Specs,** on a cluster of each release, through `internal/testutil/cephsite` and `cephtap`:
@@ -4340,10 +4347,12 @@ admin purge has removed these heads since 6183983141e (`finishPurge` and `remove
   - more keys than a page, over several shards; a head already gone; one that does not decode;
   - a delete refused after its claim, then a write of the key by either gateway: listed and served;
   - a bucket another name loads: refused, every head left (F54);
-  - the index reads of a bucket without OLH entries: one a shard.
+  - the index reads of a bucket without OLH entries: one a shard;
+  - a read of the head that EIO refuses after the instance went, once and every time, under each removal: nothing
+    left, and the head left with its object in the log.
 
-  Deliberate breaks: the pass before the instance goes; the index dropped before the pass; a pending attr that
-  keeps the head; the guard on the head left out; a head with data removed.
+  Deliberate breaks: a failed read passed over; the pass before the instance goes; the index dropped before the
+  pass; a pending attr that keeps the head; the guard on the head left out; a head with data removed.
 - **s3-tests (PP-19):** none: no S3 request shows the data pool.
 - **Exclusions and registry:** `docs/differences.md`: "An S3 delete of the bucket leaves the empty head in the
   data pool, as radosgw's does" in V42's entry goes, and so does "A bucket delete leaves the OLH head of a key
