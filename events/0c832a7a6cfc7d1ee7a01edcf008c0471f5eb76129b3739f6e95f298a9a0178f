@@ -1,0 +1,1 @@
+{"v":4,"task":"F59","kind":"conflicted","actor":"phase2-controller","reason":"both change the bucket delete in bucketops.go (docs/superpowers/plans/2026-10-13-phase-2/WP-write-path.md:2076)","parent":"6f5ec691f7377eedda3ab8d6142a740c776f3acc","conflicts":["WP-43"]}
