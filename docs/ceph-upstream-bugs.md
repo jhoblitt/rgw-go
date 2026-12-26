@@ -40080,8 +40080,8 @@ Every new entry adds its row to this table, in document order.
   keeps the entry's log, and a link of a version between a delete's unlink of
   it and the delete's replay. The second reaches it too when the link lands
   after the replay has read the log, before its removal of the version,
-  since that removal compares nothing. Reproduced on a running radosgw
-  v20.2.4; derived from the source for v19.2.7.
+  since that removal compares nothing. Reproduced on a running radosgw of
+  each release, v19.2.7 and v20.2.4.
 - **Evidence:** paths are under `src/`; each pair of links is v19.2.7's,
   then v20.2.4's.
   - A link over an OLH entry marked for removal sets the entry's tag and
@@ -40286,7 +40286,10 @@ Every new entry adds its row to this table, in document order.
   first tagged in v21.0.1 (see Releases).
 - **Found:** phase 2 task V20, 2026-11-14, reading `apply_olh_log` beside the
   log a stranded OLH entry keeps; derived from the source, then reproduced on
-  a running radosgw v20.2.4 during task V22, by 2026-11-20.
+  a running radosgw v20.2.4 during task V22, by 2026-11-20. On v19.2.7 on
+  2026-12-25, for the second shape: "removes a version that rgw-go's refused
+  delete has listed again, when it replays that log"
+  (`internal/driver/radosgw_integration_test.go`), a spec on both releases.
 
 ## radosgw never sets aws:SecureTransport to false
 

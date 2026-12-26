@@ -13,6 +13,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
@@ -93,4 +94,54 @@ var _ = Describe("a radosgw on the driver's site", cephtest.CheckCluster, func()
 			HaveField("VersionId", HaveValue(Equal(theirs.Instance))),
 		), "rgw-go's link came last")
 	})
+
+	// A refused delete's relist links the version again behind the removal that
+	// the unlink logged. radosgw's replay carries the removal out whatever follows
+	// it (docs/ceph-upstream-bugs.md, "radosgw's replay of an OLH log removes a
+	// version that a later entry of the same log links"), so on a fleet of both
+	// the version is safe only once rgw-go has replayed the log, alone.
+	DescribeTable("removes a version that rgw-go's refused delete has listed again, when it replays that log",
+		func(ctx SpecContext, both bool) {
+			c := newPutSite(ctx)
+			s := openPutStore(ctx, c, cephlink.Release(), nil, time.Now())
+			rec := testBucket(putBucketID, 11)
+			rec.Info.Flags |= meta.BucketVersioned
+			seedShards(c, rec)
+			gw, client := startRadosgw(ctx, c, rec)
+			bucket, k := aws.String(rec.Info.Bucket.Name), aws.String("k")
+			v2 := meta.ObjKey{Name: "k", Instance: "v2"}
+			for _, in := range []string{"v1", "v2"} {
+				_, err := s.PutObject(ctx, rec, meta.ObjKey{Name: "k", Instance: in}, strings.NewReader(in), op.PutParams{Attrs: attrsWithACL(alice), Size: 2})
+				Expect(err).NotTo(HaveOccurred())
+			}
+			Expect(s.UnlinkObjInstanceForTest(ctx, rec, v2, driver.OLHUnlink{SkipUpdate: true})).To(Succeed(), "the delete, its replay to come")
+			Expect(s.SetOLHForTest(ctx, rec, v2, driver.OLHLink{KeepVersion: true, SkipUpdate: true})).To(Succeed(), "its relist's link")
+			settle(s)
+
+			get := func() error {
+				_, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: k})
+				return err
+			}
+			if both {
+				removal := gw.Hold(rgwpause.At{Pool: c.Place(testDataPool, ""), Object: instanceHeadOID(v2), Step: "exec rgw.obj_remove"})
+				done := make(chan error, 1)
+				go func() { done <- get() }()
+				_, err := removal.Reached(ctx)
+				Expect(err).NotTo(HaveOccurred(), "radosgw's removal of the version")
+				st, err := s.StatObject(ctx, rec, meta.ObjKey{Name: "k"})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(st.Key).To(Equal(v2), "rgw-go's replay, which keeps the version")
+				Expect(removal.Release()).To(Succeed())
+				Eventually(done).WithContext(ctx).WithTimeout(30 * time.Second).Should(Receive(HaveOccurred()))
+			} else {
+				Expect(get()).NotTo(Succeed())
+			}
+			Expect(c.Object(testDataPool, "", instanceHeadOID(v2))).To(BeNil())
+			st, err := s.StatObject(ctx, rec, meta.ObjKey{Name: "k", Instance: "v1"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(readBack(ctx, s, st, 0, st.Size))).To(Equal("v1"), "the other version")
+		},
+		Entry("alone", false),
+		Entry("having read it before rgw-go's own replay", true),
+	)
 })

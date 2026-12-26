@@ -707,12 +707,19 @@ func (e *schedEnv) serves(out *verdict, what string, key meta.ObjKey, instance s
 // judge is the schedule's outcome: every fault of the state st, with the task
 // that mends the defect where the schedule has the steps of a known one.
 func (e *schedEnv) judge(st *keyState, more verdict) cephsched.Outcome {
-	out := cephsched.Outcome{Line: fmt.Sprintf("%s; %v holds the null version, %d listed", e.answers(), e.holder(st).name(), len(st.listed))}
-	for _, f := range slices.Concat(st.faults(), e.answerFaults(st), more, e.serveFaults(st)) {
+	return e.outcome(slices.Concat(st.faults(), e.answerFaults(st), more, e.serveFaults(st)), e.known,
+		"%s; %v holds the null version, %d listed", e.answers(), e.holder(st).name(), len(st.listed))
+}
+
+// outcome is what a schedule came to that has the faults, each with the task
+// that known gives it.
+func (e *schedEnv) outcome(faults verdict, known func(f *found) string, line string, args ...any) cephsched.Outcome {
+	out := cephsched.Outcome{Line: fmt.Sprintf(line, args...)}
+	for _, f := range faults {
 		if slices.Contains(e.unjudged, f.Kind) || e.leftByTheDead(&f) {
 			continue
 		}
-		f.Known = e.known(&f)
+		f.Known = known(&f)
 		out.Faults = append(out.Faults, f.Fault)
 	}
 	return out

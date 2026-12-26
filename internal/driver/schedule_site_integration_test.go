@@ -174,6 +174,8 @@ type request struct {
 	// rewrites says that the request writes the head of the object it read, and
 	// none of data that is new.
 	rewrites bool
+	// transitions says that the request is a lifecycle transition.
+	transitions bool
 	// may are the errors that the request can be answered.
 	may []error
 }

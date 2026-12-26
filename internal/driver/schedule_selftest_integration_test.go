@@ -513,6 +513,41 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 		Expect(report.Known()).NotTo(HaveKey("V68 "+writeLost), "%v", report)
 	})
 
+	DescribeTable("finds, of a key's versions,", func(kind, versions, requests string, plant func(ctx context.Context, e *contested) error) {
+		report := runSchedules("self-test", 0, 2, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
+			e := &contested{schedEnv: l.open(s, 2), holds: map[string][]*request{}, writes: map[string]*request{}}
+			e.has(versions)
+			for i, token := range strings.Fields(requests) {
+				e.sends(i, token)
+			}
+			e.Rest()
+			e.rest(1)
+			schedMust("planting the fault", plant(context.Background(), e))
+			e.settled()
+			return e.ends("planted")
+		})
+		Expect(report.Kinds()).To(HaveKeyWithValue(kind, report.Schedules), "%v", report)
+	},
+		Entry("an older one that is current", olderCurrent, "12", "", func(ctx context.Context, e *contested) error {
+			return e.gateways[0].SetOLHForTest(ctx, e.rec, schedKey("v1"), driver.OLHLink{KeepVersion: true})
+		}),
+		Entry("a held one that is gone", heldGone, "12", "H2", func(ctx context.Context, e *contested) error { return e.remove(ctx, 0, "v2") }),
+		Entry("one that is gone though no delete took it", refusedRemoved, "12", "", func(ctx context.Context, e *contested) error { return e.remove(ctx, 0, "v2") }),
+		Entry("one that is there though its delete was answered 204", deleteKept, "12", "P2", func(ctx context.Context, e *contested) error {
+			return e.put(ctx, 0, "v2", schedBody("v2"), op.PutParams{})
+		}),
+		Entry("one that has other data", otherVersion, "12", "", func(ctx context.Context, e *contested) error {
+			return e.put(ctx, 0, "v2", e.body("other"), op.PutParams{})
+		}),
+		Entry("a written one that is gone", writeLost, "12", "W", func(ctx context.Context, e *contested) error { return e.remove(ctx, 0, "w00") }),
+		Entry("a marker that no delete left", noneCurrent, "01", "", func(ctx context.Context, e *contested) error {
+			return e.gateways[0].SetOLHForTest(ctx, e.rec, schedKey("dm"), driver.OLHLink{DeleteMarker: true})
+		}),
+		Entry("no marker though a delete left one", noMarker, "10", "K0", func(ctx context.Context, e *contested) error {
+			return e.put(ctx, 0, "", schedBody("null"), op.PutParams{})
+		}),
+	)
+
 	DescribeTable("finds, of the tags of an object,", func(kind string, plant func(e *schedEnv, w *radosclient.WriteOp)) {
 		report := runSchedules("self-test", 0, 2, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
 			e := l.open(s, 1)
