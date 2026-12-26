@@ -249,8 +249,8 @@ type olhCall struct {
 }
 
 // asked is what the gateway has asked for since the last read, in order.
-// Requests of one removal, and of one read of the null data's record, are one
-// call.
+// Requests of one removal, of one read of the null data's record, and of one
+// clear, which reads the head where the null version has a record, are one call.
 func (l *olhLog) asked() []olhCall {
 	GinkgoHelper()
 	l.take()
@@ -258,14 +258,15 @@ func (l *olhLog) asked() []olhCall {
 	index, data := l.c.Place(rookIndexPool, ""), l.c.Place(testDataPool, "")
 	head, unlisted := olhHeadOID(l.key), driver.UnlistedOIDForTest(&l.rec.Info)
 	writes := 0
-	sent := false // whether the removal under way has written the version's head, the last it does there
-	under := ""   // the call the next request may belong to
+	ended := false // whether the removal under way has sent its index completion, its last request
+	under := ""    // the call the next request may belong to
 	add := func(c olhCall) {
 		c.Writes, under = writes, c.Method
 		all = append(all, c)
 	}
 	for _, o := range l.mine {
 		switch {
+		case o.Pool == data && o.Kind == cephtap.KindRead && under == "clear":
 		case o.Pool == data && (o.Kind == cephtap.KindRead || o.OID != head || callsMethod(o.Steps(), "obj_remove")):
 			key := l.key
 			if o.OID != head {
@@ -274,11 +275,10 @@ func (l *olhLog) asked() []olhCall {
 				Expect(ok).To(BeTrue(), "%s is the head of a version", o.OID)
 				key = l.version(instance)
 			}
-			if under != "removeInstance" || all[len(all)-1].Key != key || sent && o.Kind == cephtap.KindRead {
+			if under != "removeInstance" || all[len(all)-1].Key != key || ended {
 				add(olhCall{Method: "removeInstance", Key: key})
-				sent = false
+				ended = false
 			}
-			sent = sent || o.Kind == cephtap.KindWrite
 			for _, st := range o.Steps() {
 				if x, ok := st.(*radosclient.CmpXattrStep); ok && x.Name == meta.AttrIDTag {
 					all[len(all)-1].Guard = append([]byte{}, x.Value...)
@@ -308,8 +308,13 @@ func (l *olhLog) asked() []olhCall {
 					t := rgwcls.DecodeTrimOLHLogOp(d)
 					add(olhCall{Method: "trimLog", Key: meta.ObjKey{Name: t.OLH.Name}, Ver: t.Ver, Tag: t.OLHTag})
 				case "bucket_clear_olh":
-					cl := rgwcls.DecodeClearOLHOp(d)
-					add(olhCall{Method: "clear", Key: meta.ObjKey{Name: cl.Key.Name}, Tag: cl.OLHTag})
+					if under != "clear" {
+						cl := rgwcls.DecodeClearOLHOp(d)
+						add(olhCall{Method: "clear", Key: meta.ObjKey{Name: cl.Key.Name}, Tag: cl.OLHTag})
+					}
+				case "bucket_complete_op":
+					// A refused removal's cancel can come under the next one.
+					ended = ended || under == "removeInstance" && rgwcls.DecodeCompleteOp(d).Key.Instance == all[len(all)-1].Key.Instance
 				case "bi_get":
 					get := rgwcls.DecodeBIGetOp(d)
 					switch olh := get.Type == rgwcls.BIIndexOLH; {
