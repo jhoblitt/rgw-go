@@ -1,0 +1,1 @@
+{"v":3,"task":"F105","kind":"removed","actor":"phase2-controller","reason":"folded into F71 (a gateway acting on a stale view of RADOS: the same cache and notify code, in the same pull request); the owner asked on 2026-12-26 for a more aggressive coalescence","parent":"22577d3b7e49e9ee088c3407353fc1c39e17ba21"}
