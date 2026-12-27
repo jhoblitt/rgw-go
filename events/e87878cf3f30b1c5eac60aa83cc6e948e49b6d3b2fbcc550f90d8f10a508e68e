@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"undepended","actor":"phase2-controller","reason":"F105 is folded into F71, which T-gate depends on","dependencies":["F105"],"parent":"4c0c788d411e09b0a4f51509ba79c509e870c639"}
