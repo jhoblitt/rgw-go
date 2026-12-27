@@ -275,6 +275,7 @@ const (
 	diffEmptyName   = "A write that sends `x-amz-server-side-encryption`, its KMS key id or an SSE-C header with no value is refused 400"
 	diffCopyNames   = "A CopyObject that names an encryption is refused as a PutObject is"
 	diffCopyDefault = "A CopyObject into a bucket with a default encryption is refused as a PutObject is"
+	diffCopyKeys    = "A copy's encryption headers are condition keys"
 	diffPartNames   = "A part that names an algorithm is refused when its upload is not encrypted"
 	diffPartKeys    = "A part's encryption condition keys leave out the bucket's default encryption"
 	diffKeyDefault  = "A default with a KMS key id and no algorithm is taken for aws:kms"
@@ -942,8 +943,8 @@ func refusedRows() []sseRow {
 
 // policyRows write under a policy that denies a write whose environment holds
 // no x-amz-server-side-encryption. A PutObject's holds its bucket's default on
-// both gateways and a CreateMultipartUpload's and a CopyObject's on neither,
-// and a CopyObject's holds not even what it names.
+// both gateways and a CreateMultipartUpload's and a CopyObject's on neither.
+// radosgw's CopyObject holds not even what it names, which rgw-go's does.
 func policyRows() []sseRow {
 	denied := bothAnswer(sseDenied)
 	named := func(what string, put, create, part sseWant, diffs ...string) sseRow {
@@ -954,8 +955,8 @@ func policyRows() []sseRow {
 	}
 	asked := bothAnswer(sseNoVault)
 	part := answersDiffer(sseStored, sseNoVault)
-	header := named("AES256", asked, asked, part, diffPartNames)
-	header.header = headers(sseAlgorithm, "AES256")
+	header := named("AES256", asked, asked, part, diffPartNames, diffCopyKeys)
+	header.header, header.copy = headers(sseAlgorithm, "AES256"), answersDiffer(sseDenied, sseNoVault)
 	noValue := named("an algorithm with no value", answersDiffer(sseStored, sseEmpty), answersDiffer(sseStored, sseEmpty),
 		answersDiffer(sseStored, sseEmpty), diffEmptyName)
 	noValue.header, noValue.copy = headers(sseAlgorithm, ""), answersDiffer(sseDenied, sseEmpty)

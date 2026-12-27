@@ -6978,13 +6978,9 @@ Every new entry adds its row to this table, in document order.
   `2026-10-*` never holds.
 - **Releases:** v19.2.6, v20.2.4 and main (8aa24c51928, 2026-10-30); older
   releases not checked.
-- **rgw-go:** reproduces it for an Allow, and not for a Deny.
-  `internal/authz/env.go` sets both keys as radosgw does, and an Allow reads
-  them alone. A Deny reads them in Amazon S3's forms too, `aws:CurrentTime` as
-  an ISO 8601 date and time and `aws:EpochTime` as seconds, so a numeric
-  condition on `aws:EpochTime` applies to it, and it also holds where
-  radosgw's values meet it (`docs/differences.md`, "A Deny reads the
-  condition keys Amazon S3 sets"). Plan task S42 sets both keys as the fix does.
+- **rgw-go:** does not reproduce it since task S42: both keys have AWS's forms,
+  for an Allow and for a Deny (`baseKeys`, `internal/authz/env.go`;
+  `docs/differences.md`, "The request's time is in the forms AWS defines").
 - **Upstream:** [#82377](https://tracker.ceph.com/issues/82377), whose fix,
   [ceph/ceph#73317](https://github.com/ceph/ceph/pull/73317), "rgw: Fix
   reversed time assignments in IAM policy environment", merged to main on
@@ -20799,7 +20795,9 @@ Every new entry adds its row to this table, in document order.
   since ed51c91a068, which no tag held on 2026-12-23. The copy's own
   algorithm is read on Tentacle since v20.2.3. The squid branch has neither
   half.
-- **rgw-go:** does not reproduce either half. A CopyObject that names an
+- **rgw-go:** does not reproduce either half, nor since task S42 the copy's
+  empty policy environment (docs/differences.md, "A copy's encryption headers
+  are condition keys"). A CopyObject that names an
   encryption, or whose destination's default does, is refused as a PutObject
   is, on both releases (`copyEncryption`, `internal/s3/copyobject.go`;
   docs/differences.md, "A CopyObject that names an encryption is refused as a

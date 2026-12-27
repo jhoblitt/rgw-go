@@ -110,7 +110,8 @@ var _ = Describe("a CreateMultipartUpload's s3:PutObjectTagging check", cephtest
 				Expect(f.store.Abort(ctx, up)).To(Succeed())
 				return true
 			}
-			queries := []string{"", "&tagging", "&tagging=", "&acl&tagging=x&retention"}
+			var queries []string
+			BeforeEach(func() { queries = []string{"", "&tagging", "&tagging=", "&acl&tagging=x&retention"} })
 
 			It("carries its header's tags under a Deny, whatever keys its query holds", func(ctx SpecContext) {
 				who = withUserPolicy(accountIdentity(ownAcct, "u1", meta.IdentityRGW), doc(policyStmt("Allow", "Action", "*", "s3:*")))

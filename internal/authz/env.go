@@ -162,7 +162,7 @@ func writeKeys(r *op.Request, a policy.Action) []envPair {
 	}
 	var withTags bool
 	switch {
-	case r.Method == http.MethodPut && isCopyObject(r):
+	case isCopyObject(r):
 		withTags, _ = op.CopyTaggingDirective(r.Header)
 		withTags = withTags || r.Tags != nil
 	case r.PostForm != nil, isCreateMultipartUpload(r):
@@ -319,9 +319,8 @@ func stateVersion(st *op.ObjectState) objectVersion {
 // action a on version v where radosgw's holds none or another value, each
 // with the value Amazon's documentation of it gives
 // (docs/ceph-upstream-bugs.md, "radosgw sets few of the condition keys
-// Amazon S3 sets on S3 requests", "radosgw never sets aws:SecureTransport to
-// false" and "radosgw swaps aws:CurrentTime and aws:EpochTime";
-// docs/differences.md, "A Deny reads the condition keys Amazon S3 sets").
+// Amazon S3 sets on S3 requests" and "radosgw never sets aws:SecureTransport to
+// false"; docs/differences.md, "A Deny reads the condition keys Amazon S3 sets").
 // A Deny reads them in place of radosgw's values, and an Allow never does.
 // Keys whose value no Amazon text cited there gives, and those whose value
 // rgw-go does not hold when it authorizes, are left as radosgw leaves them:
@@ -330,18 +329,7 @@ func stateVersion(st *op.ObjectState) objectVersion {
 // request leaves untold, which meet every condition of a Deny.
 func amazonKeys(cfg Config, r *op.Request, a policy.Action, v objectVersion, now time.Time) (ps []envPair, others []otherReading) {
 	// The capacity is room for every key below, so appending allocates once.
-	ps = append(make([]envPair, 0, 11),
-		// "Use this key to compare the date and time of the request" with
-		// "date operators"
-		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L128-L134),
-		// which take "one of the W3C implementations of the ISO 8601 date
-		// formats"
-		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L131).
-		envPair{"aws:CurrentTime", now.Format(time.RFC3339)},
-		// "the date and time of the request in epoch or Unix time", "the
-		// number of seconds since January 1, 1970"
-		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L232-L238).
-		envPair{"aws:EpochTime", strconv.FormatInt(now.Unix(), 10)},
+	ps = append(make([]envPair, 0, 9),
 		// "The request context returns true or false", and "This key is
 		// always included in the request context"
 		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L984-L990).
@@ -621,12 +609,23 @@ var versionActions = map[policy.Action]bool{
 }
 
 // baseKeys are rgw_build_iam_environment's keys in its order, at now.
-// aws:CurrentTime is the epoch in seconds and aws:EpochTime the ISO 8601
-// time, the reverse of AWS's names, as radosgw sets them.
+// aws:CurrentTime is the ISO 8601 date and time and aws:EpochTime the whole
+// seconds since the epoch, as Ceph's main sets them
+// (https://github.com/ceph/ceph/blob/40ae264f6cd91bbee4cbaaaf28178bd610635f58/src/rgw/rgw_op.cc#L994-L996)
+// and AWS defines them: "Use this key to compare the date and time of the
+// request" with "date operators"
+// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L128-L134),
+// which take "one of the W3C implementations of the ISO 8601 date formats"
+// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L131),
+// and "the number of seconds since January 1, 1970"
+// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L232-L238).
+// Both releases' radosgw sets the two the other way round
+// (docs/ceph-upstream-bugs.md, "radosgw swaps aws:CurrentTime and
+// aws:EpochTime").
 func baseKeys(cfg Config, r *op.Request, now time.Time) []envPair {
 	ps := []envPair{
-		{"aws:CurrentTime", strconv.FormatInt(now.Unix(), 10)},
-		{"aws:EpochTime", now.Format("2006-01-02T15:04:05.000000000Z")},
+		{"aws:CurrentTime", now.Format(time.RFC3339)},
+		{"aws:EpochTime", strconv.FormatInt(now.Unix(), 10)},
 		{"aws:PrincipalType", "User"},
 	}
 	if v, ok := op.HeaderValue(r.Header, "Referer"); ok {
@@ -753,8 +752,11 @@ func opKeys(cfg Config, r *op.Request, a policy.Action) (keys []envPair, tagsFir
 			if isCopyObject(r) {
 				// RGWCopyObj's destination check
 				// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5477-L5485,
-				// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6043-L6051).
-				return copyKeys(r), true
+				// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6043-L6051),
+				// and the encryption its headers ask for, as main adds it. The
+				// destination's default is not among it: radosgw fills it in
+				// for no copy.
+				return append(cryptKeys(cfg, r, false), copyKeys(r)...), true
 			}
 			// RGWPutObj, which serves UploadPart and UploadPartCopy too
 			// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L3966-L3980,
@@ -777,6 +779,13 @@ func opKeys(cfg Config, r *op.Request, a policy.Action) (keys []envPair, tagsFir
 			if r.PostForm != nil || hasQuery(r, "uploads") || hasQuery(r, "uploadId") {
 				return cryptKeys(cfg, r, false), true
 			}
+		}
+	case policy.S3GetObject, policy.S3GetObjectVersion:
+		// RGWCopyObj's source check, to which main adds what the copy asks for
+		// (https://github.com/ceph/ceph/blob/dcb688afe01d61a7119b5d17ee03aa1585ef4227/src/rgw/rgw_op.cc#L6469-L6475),
+		// and neither release does.
+		if isCopyObject(r) {
+			return cryptKeys(cfg, r, false), false
 		}
 	case policy.S3PutBucketAcl, policy.S3PutObjectAcl, policy.S3PutObjectVersionAcl:
 		// RGWPutACLs
@@ -823,8 +832,8 @@ func listKeys(cfg Config, r *op.Request) []envPair {
 	return ps
 }
 
-// isCopyObject reports whether a PUT is routed to RGWCopyObj: it names a
-// copy source, and neither a source range nor an upload id
+// isCopyObject reports whether a request is routed to RGWCopyObj: a PUT that
+// names a copy source, and neither a source range nor an upload id
 // (RGWHandler_REST_S3::init,
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L5026-L5029 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5586-L5589 at v20.2.4),
@@ -833,6 +842,9 @@ func listKeys(cfg Config, r *op.Request) []envPair {
 // RGWPutObj for a source such as //k, whose parse sets no source bucket. Any
 // other PUT that checks s3:PutObject is RGWPutObj.
 func isCopyObject(r *op.Request) bool {
+	if r.Method != http.MethodPut {
+		return false
+	}
 	v, src := op.HeaderValue(r.Header, "X-Amz-Copy-Source")
 	_, ranged := op.HeaderValue(r.Header, "X-Amz-Copy-Source-Range")
 	if !src || ranged || hasQuery(r, "uploadId") {

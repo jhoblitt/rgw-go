@@ -10188,16 +10188,13 @@ rgw-go does the following.
   [rgw_op.cc:888-889](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L888-L889);
   docs/ceph-upstream-bugs.md, "[radosgw swaps aws:CurrentTime and
   aws:EpochTime](ceph-upstream-bugs.md#radosgw-swaps-awscurrenttime-and-awsepochtime)"),
-  and rgw-go's environment holds what radosgw sets. So an Allow's Numeric
-  operator on `aws:EpochTime`, a key AWS says "Works with date operators or
-  numeric operators"
+  so a Numeric operator on `aws:EpochTime`, a key AWS says "Works with date
+  operators or numeric operators"
   ([reference_policies_condition-keys.md:234](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L234)),
-  meets a value that is no number and is false, as on radosgw. A Deny reads
-  the two keys in Amazon S3's forms too ("A Deny reads the condition keys
-  Amazon S3 sets", below), so its Numeric operator on `aws:EpochTime`, in any
-  case, compares the request's time in seconds, and holds where Amazon S3's
-  does. A Date operator on either key, in any case, compares the request's
-  time.
+  meets a value that is no number there and is false. rgw-go sets both as AWS
+  defines them ("The request's time is in the forms AWS defines", below), so
+  the operator compares the request's time in seconds, for the key in any case,
+  and a Date operator on either key compares the request's time.
 
   The s3-tests `test_bucket_policy_deny_stringlike_key_other_case` and
   `test_bucket_policy_deny_stringnotlike_key_other_case` check the Deny with
@@ -10224,8 +10221,7 @@ rgw-go does the following.
   spelling the request sends does too (`policy.Condition.EvalFor`). Amazon S3's
   answer is the one "A Deny's condition key names match whatever their case",
   above, gives. Any key the request's environment holds is found so, a tag's
-  included, with the value it has there, so `aws:CurrentTime` and
-  `aws:EpochTime` have the forms radosgw gives them.
+  included, with the value it has there.
 
   Where the guide gives no answer, rgw-go chooses that the Allow does not hold:
   - each case in which that entry finds Amazon S3's answer undefined, among them
@@ -10327,6 +10323,40 @@ rgw-go does the following.
   aws:userid](ceph-upstream-bugs.md#radosgw-gives-an-anonymous-request-no-awsuserid)"),
   so a Deny on `StringEquals` `aws:userid` `anonymous` refuses nobody. Plan task
   S36 has a Deny read it.
+- **The request's time is in the forms AWS defines.** Both releases' radosgw
+  sets `aws:CurrentTime` to a count of seconds and `aws:EpochTime` to an ISO 8601
+  date and time, the reverse of AWS's
+  ([rgw_op.cc:853-854](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L853-L854),
+  [rgw_op.cc:888-889](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L888-L889);
+  `docs/ceph-upstream-bugs.md`, "[radosgw swaps aws:CurrentTime and
+  aws:EpochTime](ceph-upstream-bugs.md#radosgw-swaps-awscurrenttime-and-awsepochtime)").
+  Ceph's main sets each to its own
+  ([rgw_op.cc:994-996](https://github.com/ceph/ceph/blob/40ae264f6cd91bbee4cbaaaf28178bd610635f58/src/rgw/rgw_op.cc#L994-L996)),
+  and rgw-go does on both releases, for an Allow and for a Deny, bucket and
+  identity policies alike (`baseKeys`, `internal/authz/env.go`):
+
+  - `aws:CurrentTime` is the request's date and time in UTC, to the second, as
+    `2026-11-20T12:00:00Z`. "Use this key to compare the date and time of the
+    request" with the date operators
+    ([reference_policies_condition-keys.md:128-134](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L128-L134)
+    in the IAM User Guide's archived source), which take "one of the W3C
+    implementations of the ISO 8601 date formats"
+    ([reference_policies_elements_condition_operators.md:131](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L131)).
+    The guide gives no precision, and rgw-go writes the whole seconds
+    `aws:EpochTime` counts.
+  - `aws:EpochTime` is the request's time in whole seconds since the epoch, "the
+    date and time of the request in epoch or Unix time", which works "with date
+    operators or numeric operators"
+    ([reference_policies_condition-keys.md:232-238](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L232-L238)).
+
+  So an Allow of `NumericLessThan` `aws:EpochTime` a time to come grants, where
+  radosgw grants nobody, and a Deny of `NumericGreaterThan` `aws:EpochTime` a
+  past one refuses every request, where radosgw's refuses none. A Date operator
+  answers as radosgw's does. A policy written to radosgw's swapped forms, such as
+  one of `NumericGreaterThan` or of `StringLike` `aws:CurrentTime` a count of
+  seconds, no longer holds, in an Allow or in a Deny: its owner names the other
+  key, or uses a Date operator, which both gateways answer alike.
+
 - **A Deny reads the condition keys Amazon S3 sets.** radosgw's request
   environment holds few of the condition keys Amazon S3's request context
   holds for an S3 request, and holds some of them with other values
@@ -10338,13 +10368,7 @@ rgw-go does the following.
   ([rgw_op.cc:865-867](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L865-L867),
   [rgw_op.cc:900-902](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L900-L902);
   "[radosgw never sets aws:SecureTransport to
-  false](ceph-upstream-bugs.md#radosgw-never-sets-awssecuretransport-to-false)"),
-  and it sets `aws:CurrentTime` to a count of seconds and `aws:EpochTime` to an
-  ISO 8601 date and time, the reverse of AWS's
-  ([rgw_op.cc:853-854](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L853-L854),
-  [rgw_op.cc:888-889](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L888-L889);
-  "[radosgw swaps aws:CurrentTime and
-  aws:EpochTime](ceph-upstream-bugs.md#radosgw-swaps-awscurrenttime-and-awsepochtime)").
+  false](ceph-upstream-bugs.md#radosgw-never-sets-awssecuretransport-to-false)").
   A Deny's negated operator holds on a key the request lacks ("A Deny's
   condition holds where Amazon S3's evaluation or radosgw's holds", above), so
   on radosgw's environment alone a Deny whose negated operator names one of the
@@ -10359,8 +10383,8 @@ rgw-go does the following.
   holds where Amazon S3's evaluation or radosgw's holds" gives a Deny, on
   Amazon S3's request context and with a negated operator over several values
   read as Amazon S3 reads it (below); and by radosgw's evaluation, on
-  radosgw's environment. Amazon S3's request context is radosgw's environment
-  with each key below holding the value Amazon S3 gives it, alone
+  radosgw's environment, with the request's time as the entry above has it.
+  Amazon S3's request context is that environment with each key below holding the value Amazon S3 gives it, alone
   (`amazonKeys`, `internal/authz/env.go`). A
   statement that allows reads none of these values, so that rgw-go never
   grants what a radosgw serving the same zone refuses: an Allow conditioned on
@@ -10370,19 +10394,6 @@ rgw-go does the following.
 
   The keys, each with the value Amazon's documentation of it gives:
 
-  - `aws:CurrentTime`: the request's date and time in UTC, to the second, as
-    `2026-11-20T12:00:00Z`. "Use this key to compare the date and time of the
-    request" with the date operators
-    ([reference_policies_condition-keys.md:128-134](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L128-L134)
-    in the IAM User Guide's archived source), which take "one of the W3C
-    implementations of the ISO 8601 date formats"
-    ([reference_policies_elements_condition_operators.md:131](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L131)).
-    The guide gives no precision; rgw-go writes the whole seconds
-    `aws:EpochTime` counts.
-  - `aws:EpochTime`: the request's time in whole seconds since the epoch, "the
-    date and time of the request in epoch or Unix time", which works "with date
-    operators or numeric operators"
-    ([reference_policies_condition-keys.md:232-238](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L232-L238)).
   - `aws:SecureTransport`: `false` for a request that is not secure and `true`
     for one that is, secure as rgw-go judges it for radosgw's key, over TLS or
     from a trusted proxy that says so: "The request context returns `true` or
@@ -10596,9 +10607,7 @@ rgw-go does the following.
   That includes one from a proxy that terminates TLS, unless
   `rgw_trust_forwarded_https` is set and the proxy sends `Forwarded` with
   `proto=https` or `X-Forwarded-Proto: https` ("A trusted proxy's scheme is read
-  as RFC 7239 writes it", below); radosgw serves all of them. One
-  of `NumericGreaterThan` `aws:EpochTime` a past count of seconds refuses every
-  request, where radosgw's `aws:EpochTime` is no number. One of `StringEquals`
+  as RFC 7239 writes it", below); radosgw serves all of them. One of `StringEquals`
   `s3:signatureversion` `AWS` refuses every request signed by Signature
   Version 2, a browser upload's form included. One of `StringEquals`
   `s3:authType` `REST-QUERY-STRING` refuses presigned URLs. One of
@@ -10638,9 +10647,7 @@ rgw-go does the following.
   it: `StringNotEquals` `s3:authType` `REST-HEADER`
   refuses presigned URLs and serves requests signed in the header, both of
   which radosgw serves. The Deny still holds where radosgw's evaluation of its
-  environment holds: one written to radosgw's times, such as
-  `NumericGreaterThan` `aws:CurrentTime` a count of seconds, refuses as
-  radosgw's does, and an `IfExists` form or `Null` on a key radosgw lacks holds
+  environment holds: an `IfExists` form or `Null` on a key radosgw lacks holds
   as radosgw judges it, so a Deny of `StringNotEqualsIfExists` `s3:authType`
   `REST-HEADER` refuses every request, as radosgw's does. Each condition is
   judged on its own, as "A Deny's condition holds where Amazon S3's evaluation
@@ -14939,10 +14946,9 @@ does the following.
     context without an algorithm only says how, so it is ignored, as radosgw
     ignores it, and stored as the attr radosgw stores.
 
-  All of these come once the requester is authorized, and a copy names no
-  encryption to the policies, as radosgw's does not, so under a `Deny` on
-  the `Null` of `s3:x-amz-server-side-encryption` a copy that sends the
-  header is 403. A default that does not decode is refused first, then names
+  All of these come once the requester is authorized, and the policies see
+  what the copy's headers ask for ("A copy's encryption headers are condition
+  keys", below), so a `Deny` of that encryption answers 403 first. A default that does not decode is refused first, then names
   that do not go together and a default that holds a KMS setting beside
   another algorithm, and the algorithm just before the copy, after the size,
   the quota, the source's conditions and the refusal of an encrypted source,
@@ -14966,6 +14972,29 @@ does the following.
   algorithm. A default that does not decode refuses the copy whatever it
   names, and one that names neither an algorithm nor a key id refuses none.
   The policies see nothing of the default, as radosgw's do not.
+- **A copy's encryption headers are condition keys.** Neither release's
+  CopyObject adds what the request asks for to its policies' environment, as the
+  other writes do (`docs/ceph-upstream-bugs.md`, "[radosgw's CopyObject ignores
+  the destination's default encryption, and Squid's every encryption
+  header](ceph-upstream-bugs.md#radosgws-copyobject-ignores-the-destinations-default-encryption-and-squids-every-encryption-header)"),
+  so a policy that denies s3:PutObject without the header refuses every copy, and
+  one that denies an algorithm or a key refuses none. Ceph's main adds the keys
+  before it checks the source and the destination
+  ([rgw_op.cc:6469-6475](https://github.com/ceph/ceph/blob/dcb688afe01d61a7119b5d17ee03aa1585ef4227/src/rgw/rgw_op.cc#L6469-L6475)),
+  and rgw-go does on both releases, for an Allow and for a Deny (`opKeys`,
+  `internal/authz/env.go`): the copy's s3:PutObject check, and the
+  s3:GetObject or s3:GetObjectVersion check of its source, hold
+  `s3:x-amz-server-side-encryption` and its `-aws-kms-key-id`, and on Tentacle
+  its `-customer-algorithm`, from the request's headers. Its query is not read
+  for them, and the destination's default is not among them, so a `Null` on one
+  reads what the client sent, where a PutObject's finds the default. Under a Deny
+  of s3:PutObject on a `Null` of `s3:x-amz-server-side-encryption`, a copy that
+  names `AES256` is so 403 AccessDenied on both releases' radosgw. rgw-go's policies
+  let it through, and it gets the 400 that a PutObject and a CreateMultipartUpload
+  which name `AES256` get under that Deny on all three, for want of a key ("A
+  CopyObject that names an encryption is refused as a PutObject is", above). Main
+  asks for the copy's key after that check too
+  ([rgw_op.cc:6320](https://github.com/ceph/ceph/blob/dcb688afe01d61a7119b5d17ee03aa1585ef4227/src/rgw/rgw_op.cc#L6320)).
 - **A part that names an algorithm is refused when its upload is not
   encrypted.** radosgw encrypts a part as its upload began and compares the
   part's own names with nothing, so a part that asks for `AES256` or
@@ -15166,8 +15195,9 @@ does the following.
     sends the header empty, which radosgw then stores unencrypted. rgw-go's
     policy environment adds the same keys for the same writes, a
     PutObject, its parts, a CreateMultipartUpload and a
-    CompleteMultipartUpload, and none for a CopyObject, as radosgw's does
-    not (`cryptKeys`, `internal/authz/env.go`);
+    CompleteMultipartUpload, and, where radosgw's adds none, for a CopyObject,
+    whose keys an Allow and a Deny both read ("A copy's encryption headers are
+    condition keys", above; `cryptKeys` and `opKeys`, `internal/authz/env.go`);
   - v20.2.5 refuses an empty `x-amz-server-side-encryption` in
     `rgw_s3_prepare_encrypt` alone, which gates on the header's presence
     and answers an empty one 400 InvalidArgument, "Server Side Encryption
@@ -16768,11 +16798,30 @@ does the following.
   These keys, which rgw-go sets on routes where radosgw does not, have on them the
   rules of the routes where radosgw does, and the object-lock keys the release's too,
   so on Squid Squid's:
+  - `s3:x-amz-server-side-encryption` and its `-aws-kms-key-id` on a CopyObject and
+    on the read of its source;
   - `s3:RequestObjectTag/<key>` on a CopyObject, a CreateMultipartUpload, a browser
     upload, a PutObjectTagging and a write's s3:PutObjectTagging;
   - `s3:x-amz-acl` and the `s3:x-amz-grant-*` keys on a CopyObject, a
     CreateMultipartUpload and a browser upload;
   - the object-lock keys on every write that sets a lock.
+
+  Judged by Amazon's rules on a copy alone, an encryption key would have two answers
+  on one cluster, and a policy that enforces encryption on v19.2.7 would let copies store
+  objects without it. That policy is a Deny of s3:PutObject on
+  `{"Null": {"s3:x-amz-server-side-encryption": "false"}}`. An operator who moves it
+  from a v19.2.7 radosgw sees:
+  - An upload without the header is 403 AccessDenied on both. One with it, which
+    radosgw's policy lets through, is 403 here too, since for Amazon the key's
+    presence meets the `Null`.
+  - A copy without the header is 403 on both. One with it is 403 on both as well: on
+    radosgw because its copy never has the key, and here as for an upload.
+
+  On Tentacle `Null` goes by its value on both gateways: the policy refuses the
+  uploads that send the header and serves those that do not, and rgw-go's copies are
+  judged so too, where radosgw's v20.2.4 finds no key on any copy and lets them all
+  through. Written with `true`, the policy enforces encryption on every gateway and
+  release.
 - **A date whose time names a conversion rgw-go does not run is refused.**
   radosgw reads DeleteObject's `x-amz-delete-if-unmodified-since` and the
   admin API's date arguments, such as the usage API's `start` and `end`,

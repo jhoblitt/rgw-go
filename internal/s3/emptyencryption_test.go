@@ -128,30 +128,27 @@ type writeAttempt struct {
 	// query is whether map_qs_metadata reads the query's encryption
 	// parameters for the write, as it does for PutObject and its parts.
 	query bool
-	// policed is whether the policy's environment holds the write's encryption
-	// names, which RGWCopyObj adds none of.
-	policed bool
-	send    func(w *writeWorld, id, query string, hdr ...string) *httptest.ResponseRecorder
+	send  func(w *writeWorld, id, query string, hdr ...string) *httptest.ResponseRecorder
 }
 
 // writeAttempts are PutObject, CreateMultipartUpload, UploadPart,
 // UploadPartCopy and CopyObject, each sent as alice to a bucket whose upload
 // id names a plain upload of k.
 var writeAttempts = []writeAttempt{
-	{"PutObject", true, true, func(w *writeWorld, _, query string, hdr ...string) *httptest.ResponseRecorder {
+	{"PutObject", true, func(w *writeWorld, _, query string, hdr ...string) *httptest.ResponseRecorder {
 		return w.sendAll(w.alice, http.MethodPut, overTLS+withQuery("/plain/j", query), "x", hdr...)
 	}},
-	{"CreateMultipartUpload", false, true, func(w *writeWorld, _, query string, hdr ...string) *httptest.ResponseRecorder {
+	{"CreateMultipartUpload", false, func(w *writeWorld, _, query string, hdr ...string) *httptest.ResponseRecorder {
 		return w.sendAll(w.alice, http.MethodPost, overTLS+withQuery("/plain/m?uploads", query), "", hdr...)
 	}},
-	{"UploadPart", true, true, func(w *writeWorld, id, query string, hdr ...string) *httptest.ResponseRecorder {
+	{"UploadPart", true, func(w *writeWorld, id, query string, hdr ...string) *httptest.ResponseRecorder {
 		return w.sendAll(w.alice, http.MethodPut, overTLS+withQuery("/plain/k?uploadId="+id+"&partNumber=1", query), "x", hdr...)
 	}},
-	{"UploadPartCopy", true, true, func(w *writeWorld, id, query string, hdr ...string) *httptest.ResponseRecorder {
+	{"UploadPartCopy", true, func(w *writeWorld, id, query string, hdr ...string) *httptest.ResponseRecorder {
 		return w.sendAll(w.alice, http.MethodPut, overTLS+withQuery("/plain/k?uploadId="+id+"&partNumber=2", query), "",
 			append([]string{"Content-Length", "0", "X-Amz-Copy-Source", "/plain/src"}, hdr...)...)
 	}},
-	{"CopyObject", false, false, func(w *writeWorld, _, query string, hdr ...string) *httptest.ResponseRecorder {
+	{"CopyObject", false, func(w *writeWorld, _, query string, hdr ...string) *httptest.ResponseRecorder {
 		return w.sendAll(w.alice, http.MethodPut, overTLS+withQuery("/plain/dst", query), "",
 			append([]string{"X-Amz-Copy-Source", "/plain/src"}, hdr...)...)
 	}},
@@ -514,14 +511,9 @@ var _ = Describe("an encryption header sent empty on a write", cephtest.CheckClu
 		}
 
 		// answersNamed checks the answer to a write that names an algorithm under
-		// nullDeny of a name it sends: msg, as without the policy, and 403 for a
-		// CopyObject, whose name the policy does not see.
+		// nullDeny of a name it sends: msg, as without the policy.
 		answersNamed := func(a writeAttempt, rec *httptest.ResponseRecorder, msg string) {
 			GinkgoHelper()
-			if !a.policed {
-				expectError(rec, 403, "AccessDenied")
-				return
-			}
 			expectError(rec, 400, "InvalidArgument")
 			Expect(rec.Body.String()).To(ContainSubstring(msg), a.name)
 		}

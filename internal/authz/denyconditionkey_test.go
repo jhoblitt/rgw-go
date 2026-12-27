@@ -119,11 +119,10 @@ var _ = Describe("a Deny on a condition key in another case than the request's",
 				Entry("before a day past 2554", `{"DateLessThan": {"AWS:CurrentTime": "2600-01-01"}}`, true),
 			)
 
-			// radosgw sets aws:EpochTime to an ISO 8601 time, which is no
-			// number
+			// aws:EpochTime is the request's time in seconds, 1795176000, where
+			// radosgw sets an ISO 8601 time, which is no number
 			// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L853-L854,
-			// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L888-L889),
-			// and a Deny reads Amazon S3's seconds, 1795089600, beside it.
+			// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L888-L889).
 			DescribeTable("answers a Numeric operator on aws:EpochTime in another case by Amazon S3's seconds",
 				func(cond string, refused bool) {
 					deny("s3:GetObject", cond)

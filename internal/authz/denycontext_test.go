@@ -44,7 +44,7 @@ type contextRequest struct {
 	signed *time.Duration
 }
 
-// contextClock is the clock these specs' evaluators read, 1795089600 seconds.
+// contextClock is the clock these specs' evaluators read, 1795176000 seconds.
 var contextClock = time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 
 // The aws-chunked forms of x-amz-content-sha256 whose chunks carry no
@@ -57,7 +57,8 @@ const (
 // A bucket policy's Deny reads the keys Amazon S3's request context holds
 // where radosgw's holds none or another value, and refuses where its
 // condition holds on either; an Allow reads radosgw's alone
-// (docs/differences.md, "A Deny reads the condition keys Amazon S3 sets").
+// (docs/differences.md, "A Deny reads the condition keys Amazon S3 sets"). Both
+// read the request's time as Amazon S3 defines its two keys.
 var _ = Describe("a policy on the keys Amazon S3's request context sets", func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
 		Describe("on "+rel.String(), func() {
@@ -202,15 +203,27 @@ var _ = Describe("a policy on the keys Amazon S3's request context sets", func()
 
 				Entry("a Numeric operator on aws:EpochTime that the request's seconds meet",
 					`{"NumericGreaterThan": {"aws:EpochTime": "1700000000"}}`,
-					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, true, false),
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, true, true),
 				Entry("a Numeric operator on aws:EpochTime that the request's seconds fail",
 					`{"NumericLessThan": {"aws:EpochTime": "1700000000"}}`,
 					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, false, false),
-				Entry("a Numeric operator on aws:CurrentTime, which radosgw sets in seconds",
-					`{"NumericGreaterThan": {"aws:CurrentTime": "1700000000"}}`,
+				Entry("NumericEquals on aws:EpochTime of the request's seconds",
+					`{"NumericEquals": {"aws:EpochTime": "1795176000"}}`,
 					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, true, true),
+				Entry("NumericNotEquals on aws:EpochTime of the request's seconds",
+					`{"NumericNotEquals": {"aws:EpochTime": "1795176000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, false, false),
+				Entry("a Numeric operator on aws:CurrentTime, which is no number",
+					`{"NumericGreaterThan": {"aws:CurrentTime": "1700000000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, false, false),
 				Entry("a Date operator on aws:CurrentTime that the request's time meets",
 					`{"DateGreaterThan": {"aws:CurrentTime": "2026-01-01T00:00:00Z"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, true, true),
+				Entry("a Date operator on aws:CurrentTime that the request's time fails",
+					`{"DateLessThan": {"aws:CurrentTime": "2026-01-01T00:00:00Z"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, false, false),
+				Entry("DateEquals on aws:CurrentTime of the request's second",
+					`{"DateEquals": {"aws:CurrentTime": "2026-11-20T12:00:00Z"}}`,
 					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, true, true),
 				Entry("a Date operator on aws:EpochTime that the request's time meets",
 					`{"DateGreaterThan": {"aws:EpochTime": "2026-01-01T00:00:00Z"}}`,
@@ -218,9 +231,24 @@ var _ = Describe("a policy on the keys Amazon S3's request context sets", func()
 				Entry("a Date operator on aws:EpochTime that the request's time fails",
 					`{"DateLessThan": {"aws:EpochTime": "2026-01-01T00:00:00Z"}}`,
 					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, false, false),
-				Entry("a pattern on aws:CurrentTime that Amazon S3's date and time meets",
+				Entry("a Date operator on aws:EpochTime of seconds that the request's time meets",
+					`{"DateGreaterThan": {"aws:EpochTime": "1700000000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, true, true),
+				Entry("a pattern on aws:CurrentTime that the request's date meets",
 					`{"StringLike": {"aws:CurrentTime": "2026-11-20T*"}}`,
-					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, true, false),
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, true, true),
+				Entry("a pattern on aws:CurrentTime of radosgw's seconds",
+					`{"StringLike": {"aws:CurrentTime": "17*"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, false, false),
+				Entry("StringNotLike on aws:CurrentTime of the request's date",
+					`{"StringNotLike": {"aws:CurrentTime": "2026-11-20T*"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, false, false),
+				Entry("StringEquals on aws:EpochTime of the request's seconds",
+					`{"StringEquals": {"aws:EpochTime": "1795176000"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, true, true),
+				Entry("a pattern on aws:EpochTime of radosgw's date and time",
+					`{"StringLike": {"aws:EpochTime": "2026-11-20T*"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, false, false),
 
 				Entry("a negated operator on s3:authType, on the route it names",
 					`{"StringNotEquals": {"s3:authType": "REST-HEADER"}}`,
