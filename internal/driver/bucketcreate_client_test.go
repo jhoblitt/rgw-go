@@ -37,6 +37,12 @@ func (w *suspendWorld) createN(ctx context.Context) error {
 	return err
 }
 
+// ownerList takes the operations on bob's bucket list.
+func (w *suspendWorld) ownerList() cephtap.Match {
+	pool, oid := driver.OwnerBucketsObj(w.s, bobOwner)
+	return w.c.At(pool.Name, pool.NS, oid)
+}
+
 // shardsOfN are the index shards that are not of b, which bob had before.
 func (w *suspendWorld) shardsOfN() []string {
 	GinkgoHelper()
@@ -112,6 +118,15 @@ var _ = Describe("a bucket's creation that fails or loses its client", cephtest.
 					},
 					"the entry point refused": func(w *suspendWorld, _ func()) {
 						w.c.On(cephtap.Writes, w.c.At(rookMetaPool, rookRoot, "n")).Refuse(cephtap.EIO)
+					},
+					"the owner's list refused": func(w *suspendWorld, _ func()) {
+						w.c.On(cephtap.Writes, w.ownerList()).Refuse(cephtap.EIO)
+					},
+					"the answer of the owner's list lost": func(w *suspendWorld, _ func()) {
+						w.c.On(cephtap.Writes, w.ownerList()).LoseReply()
+					},
+					"the answer of the owner's list lost, with the client gone at it": func(w *suspendWorld, leave func()) {
+						w.c.On(cephtap.Writes, w.ownerList()).Before(func(context.Context, cephtap.Op) { leave() }).LoseReply()
 					},
 				} {
 					It("leaves no shard and no instance after "+what, func(ctx SpecContext) {
@@ -254,11 +269,44 @@ var _ = Describe("a bucket's creation that fails or loses its client", cephtest.
 				})
 			})
 
-			Describe("from its entry point on", func() {
-				ownerList := func(w *suspendWorld) cephtap.Match {
-					pool, oid := driver.OwnerBucketsObj(w.s, bobOwner)
-					return w.c.At(pool.Name, pool.NS, oid)
+			It("is in its owner's list, and suspended with its owner, from its first moment, wherever its gateway stops", func(ctx SpecContext) {
+				live := 0
+				for n, more := 11, true; more; n++ {
+					w := newSuspendWorld(ctx)
+					more = w.stopped(n, func() { GinkgoWriter.Println(w.createN(ctx)) })
+					if _, err := w.other.GetBucketUncached(ctx, "", "n"); err != nil {
+						Expect(err).To(MatchError(op.ErrNoSuchBucket))
+						Expect(w.createN(ctx)).To(Succeed(), "sent again after %d writes", n)
+						Expect(w.listing("n")).To(Equal([]string{"bob"}))
+						continue
+					}
+					live++
+					Expect(w.listing("n")).To(Equal([]string{"bob"}), "after %d writes", n)
+					Expect(w.suspendBob(ctx)).To(Equal("200"))
+					Expect(w.bucketSuspended(ctx, "n")).To(BeTrue(), "after %d writes", n)
 				}
+				Expect(live).To(BeNumerically(">", 0))
+			})
+
+			It("keeps the owner's own bucket listed when another creation of the name loses to it", func(ctx SpecContext) {
+				w := newSuspendWorld(ctx)
+				w.c.On(cephtap.Writes, w.c.At(rookMetaPool, rookRoot, "n")).Before(func(context.Context, cephtap.Op) {
+					Expect(w.createN(ctx)).To(Succeed())
+				}).Send()
+				Expect(w.createN(ctx)).To(MatchError(op.ErrBucketAlreadyExists))
+				rec, err := w.other.GetBucketUncached(ctx, "", "n")
+				Expect(err).NotTo(HaveOccurred())
+				ents, _, _, err := w.other.ListUserBuckets(ctx, bobOwner, "", 10)
+				Expect(err).NotTo(HaveOccurred())
+				ids := map[string]string{}
+				for i := range ents {
+					ids[ents[i].Bucket.Name] = ents[i].Bucket.ID
+				}
+				Expect(ids).To(HaveKeyWithValue("n", rec.Info.Bucket.ID))
+				Expect(w.shardsOfN()).To(HaveLen(11), "one of the two has an index")
+			})
+
+			Describe("from its owner's list on", func() {
 				for what, stage := range map[string]func(w *suspendWorld, leave cephtap.Hook){
 					"as the entry point's write is sent": func(w *suspendWorld, leave cephtap.Hook) {
 						w.c.On(cephtap.Writes, w.c.At(rookMetaPool, rookRoot, "n")).Before(leave).Send()
@@ -267,10 +315,10 @@ var _ = Describe("a bucket's creation that fails or loses its client", cephtest.
 						w.c.On(cephtap.Writes, w.c.At(rookMetaPool, rookRoot, "n")).After(leave).Send()
 					},
 					"as the owner's list is written": func(w *suspendWorld, leave cephtap.Hook) {
-						w.c.On(cephtap.Writes, ownerList(w)).Before(leave).Send()
+						w.c.On(cephtap.Writes, w.ownerList()).Before(leave).Send()
 					},
 					"once the owner's list is written": func(w *suspendWorld, leave cephtap.Hook) {
-						w.c.On(cephtap.Writes, ownerList(w)).After(leave).Send()
+						w.c.On(cephtap.Writes, w.ownerList()).After(leave).Send()
 					},
 				} {
 					It("lists the bucket, which a suspension then reaches, for a client that left "+what, func(ctx SpecContext) {
@@ -285,28 +333,6 @@ var _ = Describe("a bucket's creation that fails or loses its client", cephtest.
 						Expect(w.bucketSuspended(ctx, "n")).To(BeTrue())
 					})
 				}
-
-				It("takes back a link whose answer was lost, for a client that left at it", func(ctx SpecContext) {
-					w := newSuspendWorld(ctx)
-					client, leave := context.WithCancel(ctx)
-					defer leave()
-					w.c.On(cephtap.Writes, ownerList(w)).Before(func(context.Context, cephtap.Op) { leave() }).LoseReply()
-					Expect(w.createN(client)).To(MatchError(op.ErrRequestTimedOut))
-					Expect(w.listing("n")).To(BeEmpty())
-				})
-
-				It("takes back the link of a bucket deleted before it, for a client that left once it was written", func(ctx SpecContext) {
-					w := newSuspendWorld(ctx)
-					client, leave := context.WithCancel(ctx)
-					defer leave()
-					w.c.On(cephtap.Writes, ownerList(w)).Before(func(ctx context.Context, _ cephtap.Op) {
-						rec, err := w.other.GetBucketUncached(ctx, "", "n")
-						Expect(err).NotTo(HaveOccurred())
-						Expect(w.other.DeleteBucket(ctx, rec)).To(Succeed())
-					}).After(func(context.Context, cephtap.Op) { leave() }).Send()
-					Expect(w.createN(client)).To(Succeed(), "as radosgw answers")
-					Expect(w.listing("n")).To(BeEmpty())
-				})
 
 				It("closes a public bucket to anonymous writes with its owner's suspension, though the client hung up between the entry point and the list", func(ctx SpecContext) {
 					w := newSuspendWorld(ctx)

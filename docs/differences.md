@@ -1900,13 +1900,13 @@ review and verified against the tree.
     Plan task F68 has rgw-go suspend it.
 
   No suspension, in either gateway, reaches a bucket that is in no list: one whose
-  gateway died between the write of the entry point and that of the owner's list, or
-  whose write of the list failed. ListBuckets does not show it, and others use it as
+  radosgw died between the write of the entry point and that of the owner's list, or
+  failed to write the list. rgw-go writes the list first ("A new bucket is in its
+  owner's list before anybody can use it"). ListBuckets does not show it, and others use it as
   its ACL allows, with every suspension answered 200. `radosgw-admin metadata list
   bucket` names it. The owner's CreateBucket of the name lists it again; or link it
   to its owner, `PUT /admin/bucket` with `bucket` and `uid`. Then send the suspension
-  again. A client that leaves during a CreateBucket leaves no such bucket: from the
-  entry point's write on, the create runs to its end without it.
+  again.
 - **Suspending a user leaves another user's bucket alone.** `POST /admin/user`
   with `suspended` sets or clears the suspension of the buckets in the user's
   list. rgw-go skips, with a warning, one whose instance and entry point both name
@@ -10892,12 +10892,26 @@ differ, rgw-go does the following.
   layout](ceph-upstream-bugs.md#radosgws-bucket-creation-retry-leaks-the-abandoned-instance-and-repeats-its-log-layout)").
   rgw-go removes the abandoned try's instance and index, logging what it
   cannot remove, and starts each try from a fresh layout.
-- **A failed owner link fails the create.** When adding a new bucket to its
-  owner's bucket list fails, both unlink it again; radosgw then answers 200,
-  rgw-go the link's error (`docs/ceph-upstream-bugs.md`, "[radosgw reports a
-  bucket whose owner link failed as
-  created](ceph-upstream-bugs.md#radosgw-reports-a-bucket-whose-owner-link-failed-as-created)").
-  The bucket stays for its owner's re-create, which links it, on both.
+- **A new bucket is in its owner's list before anybody can use it.** radosgw writes
+  a bucket's entry point, from when on the bucket serves requests, and then adds it to
+  its owner's list
+  ([rgw_sal_rados.cc:190](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L190),
+  [rgw_sal_rados.cc:207](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L207)).
+  rgw-go makes the same two writes the other way round. A gateway that dies between
+  them, or a list that cannot be written, leaves no bucket that serves requests and
+  that neither its owner's ListBuckets nor a suspension of the owner finds.
+  - When the list cannot be written the create fails and nothing of the bucket stays.
+    radosgw unlinks the bucket again and answers 200, with the bucket there and
+    unlisted (`docs/ceph-upstream-bugs.md`, "[radosgw reports a bucket whose owner link
+    failed as
+    created](ceph-upstream-bugs.md#radosgw-reports-a-bucket-whose-owner-link-failed-as-created)").
+  - A gateway that dies between the two writes leaves the list naming a bucket that is
+    not there, as one that dies in a bucket's delete does in both gateways. ListBuckets
+    shows the name, which answers NoSuchBucket, and until it is off the list a radosgw
+    beside rgw-go cannot suspend its owner ("A user is suspended whatever the user's
+    bucket list names", below). The same CreateBucket sent again makes the bucket.
+    `POST /admin/bucket` with `gone-only` takes the name off the list ("Bucket link and
+    unlink write differently from radosgw").
 - **A bucket delete retries an instance removal that lost to another
   write.** Both gateways read the instance again by its id when a delete
   begins (`RadosBucket::remove`, `driver/rados/rgw_sal_rados.cc:356-360` at

@@ -46,28 +46,46 @@ func (s *Store) ownerBucketsPool(ctx context.Context, owner meta.Owner) (radoscl
 // ownerEntry is owner's list entry for b's name and its stored bytes, nil when
 // the list has none.
 func (s *Store) ownerEntry(ctx context.Context, owner meta.Owner, b meta.BucketID) (ent *user.BucketEntry, val []byte, err error) {
+	l, err := s.readList(ctx, owner, b.Name)
+	return l.ent, l.val, err
+}
+
+// listRead is an owner's list as one op read it: whether it is there, the
+// version RADOS keeps for it, and the entry under the name asked for, nil for
+// none, with its stored bytes.
+type listRead struct {
+	there bool
+	at    uint64
+	ent   *user.BucketEntry
+	val   []byte
+}
+
+// readList reads owner's list and the entry under name.
+func (s *Store) readList(ctx context.Context, owner meta.Owner, name string) (listRead, error) {
 	pool, oid, err := s.ownerBucketsPool(ctx, owner)
 	if err != nil {
-		return nil, nil, err
+		return listRead{}, err
 	}
 	rop := radosclient.NewReadOp()
-	res := rop.OmapGetValsByKeys([]string{b.Name})
-	if _, err := pool.Read(ctx, oid, rop, radosclient.OpFlagNone); err != nil {
-		if errors.Is(err, radosclient.ErrNotFound) {
-			return nil, nil, nil
-		}
-		return nil, nil, err
+	res := rop.OmapGetValsByKeys([]string{name})
+	at, err := pool.Read(ctx, oid, rop, radosclient.OpFlagNone)
+	if errors.Is(err, radosclient.ErrNotFound) {
+		return listRead{}, nil
 	}
-	val, ok := res.Values[b.Name]
-	if !ok {
-		return nil, nil, nil
+	if err != nil {
+		return listRead{}, err
 	}
-	d := denc.NewDecoder(val)
+	l := listRead{there: true, at: at}
+	if l.val = res.Values[name]; l.val == nil {
+		return l, nil
+	}
+	d := denc.NewDecoder(l.val)
 	e := user.DecodeBucketEntry(d)
 	if err := d.Err(); err != nil {
-		return nil, nil, fmt.Errorf("%w: the entry of bucket %s in %s: %w", op.ErrUnknown, b.Name, oid, err)
+		return listRead{}, fmt.Errorf("%w: the entry of bucket %s in %s: %w", op.ErrUnknown, name, oid, err)
 	}
-	return &e, val, nil
+	l.ent = &e
+	return l, nil
 }
 
 // setOwnerBucket is buckets.cc's set
@@ -94,6 +112,58 @@ func (s *Store) linkBucket(ctx context.Context, owner meta.Owner, b meta.BucketI
 		created = s.sysobj.now()
 	}
 	return s.setOwnerBucket(ctx, owner, user.BucketEntry{Bucket: clsBucket(b), CreationTime: created}, true)
+}
+
+// maxListTries bounds the times listNew starts over on a list that others write.
+const maxListTries = 200
+
+// listNew is linkBucket for a new bucket whose entry point is not written yet.
+// It leaves an entry under b's name that is there already, in the op that would
+// write over it: that of a bucket the name loads is ErrBucketAlreadyExists, and
+// one that names nothing, which a creation or a delete that stopped left, is
+// written over as it was read.
+func (s *Store) listNew(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time) error {
+	pool, oid, err := s.ownerBucketsPool(ctx, owner)
+	if err != nil {
+		return err
+	}
+	entries := []user.BucketEntry{{Bucket: clsBucket(b), CreationTime: created}}
+	create, over := false, uint64(0)
+	for range maxListTries {
+		wop := radosclient.NewWriteOp()
+		switch {
+		case create:
+			wop.Create(true)
+		case over != 0:
+			wop.AssertVersion(over)
+		default:
+			wop.OmapCmp(b.Name, radosclient.CmpEQ, nil)
+		}
+		user.SetBucketsInfo(wop, entries, true, s.sysobj.now(), s.release)
+		_, err := pool.Write(ctx, oid, wop, radosclient.OpFlagNone)
+		if err == nil || !radosclient.ReplyVersion(err) {
+			return err
+		}
+		l, err := s.readList(ctx, owner, b.Name)
+		if err != nil {
+			return err
+		}
+		create, over = !l.there, 0
+		if l.ent == nil {
+			continue
+		}
+		if l.ent.Bucket.BucketID == b.ID {
+			return nil
+		}
+		switch _, err := s.readEntryPointFrom(ctx, b.Tenant, b.Name, true); {
+		case err == nil:
+			return op.ErrBucketAlreadyExists
+		case !errors.Is(err, op.ErrNoSuchBucket):
+			return err
+		}
+		over = l.at
+	}
+	return fmt.Errorf("the bucket list of %s keeps changing: %w", owner, op.ErrConcurrentModification)
 }
 
 // unlinkBucket is buckets::remove
