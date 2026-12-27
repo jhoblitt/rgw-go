@@ -1,0 +1,1 @@
+{"v":5,"task":"T-17","kind":"prioritized","actor":"phase2-controller","reason":"the removal the owner made the highest priority is not done until the tooling fakes are gone: T-12 own criterion (no spec uses an in-memory Ceph the owner has not approved) waits for this task","parent":"2ef450632362120f11659da8b9529f4a143ca950","priority":90}
