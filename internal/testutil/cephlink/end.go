@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -27,6 +28,15 @@ import (
 // endLimit bounds the shutdown of the process's clients, which wait for the
 // operations they have sent.
 const endLimit = time.Minute
+
+// The kernel wakes the joiner of a thread before it takes the thread's entry
+// out of /proc, so a client that has been shut down can still be counted for a
+// moment. The count is repeated every countEvery until it finds none, for up to
+// countLimit, which only a suite that left a client open waits out.
+const (
+	countLimit = 10 * time.Second
+	countEvery = 10 * time.Millisecond
+)
 
 // opened are the clients every spec of the process shares.
 var opened struct {
@@ -85,8 +95,17 @@ func End() {
 		}
 		ended <- errors.Join(errs...)
 	}()
+	// go-ceph has the garbage collector shut down a client that nothing holds any
+	// more (freeConn in its rados/rados.go), so a collection before the last count
+	// would hide one that a spec dropped. One that the collector shut down before
+	// the suite's end is not found, and is no danger to the exit.
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 	Eventually(ended).WithTimeout(endLimit).Should(Receive(Succeed()), "shutting down the clients the specs share")
 	left, err := clients()
+	for deadline := time.Now().Add(countLimit); err == nil && len(left) > 0 && time.Now().Before(deadline); {
+		time.Sleep(countEvery)
+		left, err = clients()
+	}
 	Expect(err).NotTo(HaveOccurred())
 	specs := make([]string, len(left))
 	for i, c := range left {

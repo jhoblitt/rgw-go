@@ -996,13 +996,15 @@ Added on 2026-12-26, from the review of T-12's last piece.
 - **Behaviour:**
   1. A client that has been shut down is never counted, however late the kernel takes its thread's entry away.
   2. A client that a spec leaves open still fails the suite, and the failure still names the first spec that was over
-     while it was open.
+     while it was open. So does one that the spec dropped, which go-ceph has the garbage collector shut down, unless the
+     collector did so before the end: nothing is collected while the count is repeated.
 - **Decision:** the count is repeated until it is empty or a short limit has passed, and only what is left at the limit
   fails. A sound run then waits no longer than the kernel does.
 - **Must not:** drop the check, or let an open client pass: with -race it can end the process with a signal after its
   suite passed, as the file's own comment says.
 - **Specs:** the two specs of a process that ends stay as they are. One more has a thread of that name listed when the
-  count begins and gone soon after, and the suite passes; without the change it fails.
+  count begins and gone soon after, and the suite passes; without the change it fails. Another drops a client without
+  closing it, and the suite fails.
 - **s3-tests (PP-19):** none: this is test tooling.
 - **Exclusions and registry:** nothing.
 - **PR:** one. **Brief:** about 8 lines.
