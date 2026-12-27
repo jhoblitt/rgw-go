@@ -1,0 +1,1 @@
+{"v":5,"task":"F103","kind":"prioritized","actor":"phase2-controller","reason":"by the rule: a client is handed corrupt data without an error, when an object changes during a download","parent":"cc749c28b5deea56c4a7a8ec0a0eba9a9b97ffef","priority":70}
