@@ -41,7 +41,9 @@ func (f *flags) destructive(name string) bool {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rest_bucket.cc#L33-L62):
 // uid, bucket, stats, max-entries and marker, the readers unchecked as
 // radosgw's are, so a value they refuse is the default. The body is
-// RGWBucketAdminOp::info's, its flusher started
+// RGWBucketAdminOp::info's, its flusher started, and a listing's goes out page by
+// page (docs/differences.md, "The admin bucket listings are written as they are
+// read")
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_bucket.cc#L1649-L1650).
 func getBucketInfo(ctx context.Context, w http.ResponseWriter, r *op.Request, q Request) error {
 	a := q.Args
@@ -54,41 +56,61 @@ func getBucketInfo(ctx context.Context, w http.ResponseWriter, r *op.Request, q 
 		o.MaxEntries = n
 	}
 	o.Marker = markerArg(a)
+	rel := r.Env.Zone.Release()
+	body := startBody(w, r, q)
+	d := &bucketsDoc{f: body.f, o: o, rel: rel}
+	o.Page = func(stats []op.BucketStatsData, names []string) error {
+		d.page(stats, names)
+		return body.flush()
+	}
 	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
-	rel := r.Env.Zone.Release()
-	return WriteBody(w, r, q, func(f formatter.Formatter) { dumpBucketInfo(f, o, rel) })
+	if o.Single != nil {
+		return WriteBody(w, r, q, func(f formatter.Formatter) { dumpBucketStats(f, *o.Single, rel) })
+	}
+	d.close()
+	return body.flush()
 }
 
-// dumpBucketInfo is info's document: one bucket's stats; or a "buckets"
-// array of stats or of "bucket" names, inside a "result" section with
+// bucketsDoc is info's document for a listing, written as its pages come: a
+// "buckets" array of stats or of "bucket" names, inside a "result" section with
 // truncated, count and, when truncated, marker for a user's listing given
 // max-entries (list_owner_bucket_info,
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_bucket.cc#L1582-L1626).
-func dumpBucketInfo(f formatter.Formatter, o *op.BucketInfo, rel denc.Release) {
-	if o.Single != nil {
-		dumpBucketStats(f, *o.Single, rel)
-		return
-	}
-	if o.Paged {
-		f.OpenObjectSection("result")
-	}
-	f.OpenArraySection("buckets")
-	for i := range o.Entries {
-		dumpBucketStats(f, o.Entries[i], rel)
-	}
-	for _, name := range o.Names {
-		f.DumpString("bucket", name)
-	}
-	f.CloseSection()
-	if o.Paged {
-		f.DumpBool("truncated", o.Truncated)
-		f.DumpUnsigned("count", o.Count)
-		if o.Truncated {
-			f.DumpString("marker", listedMarker(o.NextMarker))
+type bucketsDoc struct {
+	f      formatter.Formatter
+	o      *op.BucketInfo
+	rel    denc.Release
+	opened bool
+}
+
+func (d *bucketsDoc) page(stats []op.BucketStatsData, names []string) {
+	if !d.opened {
+		d.opened = true
+		if d.o.Paged {
+			d.f.OpenObjectSection("result")
 		}
-		f.CloseSection()
+		d.f.OpenArraySection("buckets")
+	}
+	for i := range stats {
+		dumpBucketStats(d.f, stats[i], d.rel)
+	}
+	for _, name := range names {
+		d.f.DumpString("bucket", name)
+	}
+}
+
+func (d *bucketsDoc) close() {
+	d.page(nil, nil)
+	d.f.CloseSection()
+	if d.o.Paged {
+		d.f.DumpBool("truncated", d.o.Truncated)
+		d.f.DumpUnsigned("count", d.o.Count)
+		if d.o.Truncated {
+			d.f.DumpString("marker", listedMarker(d.o.NextMarker))
+		}
+		d.f.CloseSection()
 	}
 }
 

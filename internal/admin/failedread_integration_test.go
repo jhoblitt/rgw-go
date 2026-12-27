@@ -3,9 +3,11 @@
 package admin_test
 
 import (
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -131,6 +133,49 @@ var _ = Describe("a read of the admin API that fails", cephtest.CheckCluster, fu
 		Expect(errCode(res)).To(Equal("InvalidArgument"))
 	})
 
+	It("ends the listing of a user's buckets under its 200 once a page has gone out", func() {
+		fx.env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "1"})
+		Expect(body(fx.get("/admin/bucket?uid=alice", "admin"))).To(Equal(`["b1","b2"]`))
+		for _, why := range []cephtap.Refusal{cephtap.EIO, cephtap.ETIMEDOUT} {
+			fx.store.Site.On(owners()).Skip(1).Refuse(why)
+			res := fx.get("/admin/bucket?uid=alice", "admin")
+			Expect(res.StatusCode).To(Equal(http.StatusOK), why.String())
+			Expect(body(res)).To(Equal(`["b1"`), why.String())
+		}
+	})
+
+	It("ends the listing of every bucket under its 200 once a page has gone out", func() {
+		pool, ns, _ := fx.store.EntryPoint(meta.BucketID{})
+		const n = 1001
+		names := make([]string, n)
+		var steps []func()
+		for w := range 16 {
+			steps = append(steps, func() {
+				for i := w; i < n; i += 16 {
+					names[i] = fmt.Sprintf("many%04d", i)
+					fx.store.Site.Put(pool, ns, names[i], []byte{0})
+				}
+			})
+		}
+		atOnce(steps...)
+		all := body(fx.get("/admin/bucket", "admin"))
+		Expect(all).To(HaveSuffix(`"]`))
+		for _, name := range names {
+			Expect(all).To(ContainSubstring(`"` + name + `"`))
+		}
+		for _, why := range []cephtap.Refusal{cephtap.EIO, cephtap.ETIMEDOUT} {
+			// The last read of the listing is of its second page.
+			reads := fx.store.Site.Record(list())
+			fx.get("/admin/bucket", "admin")
+			fx.store.Site.On(list()).Skip(len(reads.Ops()) - 1).Refuse(why)
+			res := fx.get("/admin/bucket", "admin")
+			Expect(res.StatusCode).To(Equal(http.StatusOK), why.String())
+			b := body(res)
+			Expect(strings.HasPrefix(all, b)).To(BeTrue(), why.String())
+			Expect(b).NotTo(HaveSuffix("]"), why.String())
+			Expect(strings.Count(b, `","`)).To(BeNumerically(">", 100), why.String())
+		}
+	})
 })
 
 // The registry's and docs/differences.md's words on a failed read rest on this

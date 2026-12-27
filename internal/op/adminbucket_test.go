@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -146,7 +147,7 @@ var _ = Describe("admin bucket ops", cephtest.CheckCluster, func() {
 			store.Site.On(cephtap.Is(cephtap.KindList)).Refuse(cephtap.EIO)
 			err := run(ctx, op.NewBucketInfo())
 			Expect(err).To(MatchError(ContainSubstring("list objects: input/output error")))
-			Expect(op.AsError(err)).To(Equal(op.ErrInternalError))
+			Expect(op.AsError(err)).To(Equal(op.ErrUnknown))
 		})
 		It("reads no index stats for another zonegroup's bucket", func(ctx SpecContext) {
 			rec, err := store.GetBucket(ctx, "", "test")
@@ -183,39 +184,41 @@ var _ = Describe("admin bucket ops", cephtest.CheckCluster, func() {
 		})
 		It("lists every bucket, and a user's with or without stats, paged", func(ctx SpecContext) {
 			createBucket(ctx, "b2", "test-user1")
-			o := op.NewBucketInfo()
+			o := listInfo()
 			Expect(run(ctx, o)).To(Succeed())
-			Expect(o.Names).To(ConsistOf("test", "b2"))
+			Expect(o.names).To(ConsistOf("test", "b2"))
 			Expect(o.Single).To(BeNil())
-			Expect(o.Entries).To(BeNil())
+			Expect(o.stats).To(BeNil())
 
-			o = op.NewBucketInfo()
+			o = listInfo()
 			o.UID = uid("test-user1")
 			o.UIDGiven = true
 			o.Stats = true
 			Expect(run(ctx, o)).To(Succeed())
-			Expect(o.Entries).To(HaveLen(1))
-			Expect(o.Entries[0].Rec.Info.Owner).To(Equal(meta.UserOwner(uid("test-user1"))))
+			Expect(o.stats).To(HaveLen(1))
+			Expect(o.stats[0].Rec.Info.Owner).To(Equal(meta.UserOwner(uid("test-user1"))))
 			Expect(o.Paged).To(BeFalse())
 
 			createBucket(ctx, "b3", "test-user1")
-			o = op.NewBucketInfo()
+			o = listInfo()
 			o.UID = uid("test-user1")
 			o.UIDGiven = true
 			o.MaxEntries = 1
 			Expect(run(ctx, o)).To(Succeed())
 			Expect(o.Paged).To(BeTrue())
-			Expect(o.Names).To(Equal([]string{"b2"}))
+			Expect(o.names).To(Equal([]string{"b2"}))
 			Expect(o.Count).To(Equal(uint64(1)))
 			Expect(o.Truncated).To(BeTrue())
 			Expect(o.NextMarker).To(Equal("b2"))
 
-			o.Marker = o.NextMarker
+			next := listInfo()
+			next.UID, next.UIDGiven, next.MaxEntries, next.Marker = o.UID, true, 1, o.NextMarker
+			o = next
 			Expect(run(ctx, o)).To(Succeed())
-			Expect(o.Names).To(Equal([]string{"b3"}))
+			Expect(o.names).To(Equal([]string{"b3"}))
 			Expect(o.Truncated).To(BeFalse())
 
-			o = op.NewBucketInfo()
+			o = listInfo()
 			o.UID = uid("nosuch")
 			o.UIDGiven = true
 			Expect(run(ctx, o)).To(MatchError(op.ErrNoSuchKey))
@@ -229,10 +232,10 @@ var _ = Describe("admin bucket ops", cephtest.CheckCluster, func() {
 				env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "2"})
 				lists := &bucketPages{UserStore: store}
 				env.Users = lists
-				o := op.NewBucketInfo()
+				o := listInfo()
 				o.UID, o.UIDGiven, o.MaxEntries = uid("test-user1"), true, maxEntries
 				Expect(run(ctx, o)).To(Succeed())
-				Expect(o.Names).To(Equal(names[:listed]))
+				Expect(o.names).To(Equal(names[:listed]))
 				Expect(o.Count).To(BeEquivalentTo(listed))
 				Expect(o.Truncated).To(Equal(truncated))
 				if truncated {
@@ -258,30 +261,81 @@ var _ = Describe("admin bucket ops", cephtest.CheckCluster, func() {
 			DeferCleanup(cancel)
 			lists := &bucketPages{UserStore: store, after: cancel}
 			env.Users = lists
-			o := op.NewBucketInfo()
+			o := listInfo()
 			o.UID, o.UIDGiven = uid("test-user1"), true
 			Expect(run(c, o)).To(MatchError(context.Canceled))
 			Expect(lists.asked).To(HaveLen(2), "the second is refused")
+			Expect(o.pages).To(Equal(1))
 		})
 		It("lists every bucket with stats, the tenanted ones split at the slash", func(ctx SpecContext) {
 			_, err := store.CreateBucket(ctx, op.CreateBucketParams{Tenant: "t1", Name: "tb", Owner: meta.UserOwner(uid("admin")), Zonegroup: store.ZoneGroup().ID})
 			Expect(err).NotTo(HaveOccurred())
-			o := op.NewBucketInfo()
+			o := listInfo()
 			o.Stats = true
 			Expect(run(ctx, o)).To(Succeed())
-			Expect(o.Entries).To(HaveLen(2))
-			names := []string{o.Entries[0].Rec.Info.Bucket.Tenant + "/" + o.Entries[0].Rec.Info.Bucket.Name, o.Entries[1].Rec.Info.Bucket.Tenant + "/" + o.Entries[1].Rec.Info.Bucket.Name}
+			Expect(o.stats).To(HaveLen(2))
+			names := []string{o.stats[0].Rec.Info.Bucket.Tenant + "/" + o.stats[0].Rec.Info.Bucket.Name, o.stats[1].Rec.Info.Bucket.Tenant + "/" + o.stats[1].Rec.Info.Bucket.Name}
 			Expect(names).To(ConsistOf("/test", "t1/tb"))
 		})
 		It("lists an account user's buckets as the account's", func(ctx SpecContext) {
 			_, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: "ab", Owner: meta.AccountOwner(acct), Zonegroup: store.ZoneGroup().ID})
 			Expect(err).NotTo(HaveOccurred())
-			o := op.NewBucketInfo()
+			o := listInfo()
 			o.UID = uid("acctuser")
 			o.UIDGiven = true
 			Expect(run(ctx, o)).To(Succeed())
-			Expect(o.Names).To(Equal([]string{"ab"}))
+			Expect(o.names).To(Equal([]string{"ab"}))
 		})
+		DescribeTable("hands over each page of a listing before it reads the next, and ends at the one that fails",
+			func(ctx SpecContext, ofUser bool, what cephtap.Match) {
+				names := []string{"b1", "b2", "b3", "b4"}
+				for _, n := range names {
+					createBucket(ctx, n, "test-user1")
+				}
+				env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_list_buckets_max_chunk": "2"})
+				op.SetBucketMetadataPage(2)
+				DeferCleanup(op.SetBucketMetadataPage, 1000)
+				list := func() *listing {
+					o := listInfo()
+					if o.UIDGiven = ofUser; ofUser {
+						o.UID = uid("test-user1")
+					}
+					return o
+				}
+				o, held := list(), []int{}
+				o.Page = func(stats []op.BucketStatsData, page []string) error {
+					held = append(held, len(page))
+					return o.keep(stats, page)
+				}
+				reads := store.Site.Record(what)
+				last, first := 0, 0
+				o.after = func() {
+					Expect(len(reads.Ops())).To(BeNumerically(">", last), "page %d is read once the one before it is out", o.pages)
+					last = len(reads.Ops())
+					if first == 0 {
+						first = last
+					}
+				}
+				Expect(run(ctx, o)).To(Succeed())
+				Expect(o.pages).To(BeNumerically(">", 1))
+				Expect(held).To(HaveEach(BeNumerically("<=", 2)))
+				Expect(o.names).To(ContainElements(names))
+
+				o = list()
+				o.after = sync.OnceFunc(func() { store.Site.On(what).Refuse(cephtap.ETIMEDOUT) })
+				Expect(run(ctx, o)).To(MatchError(op.ErrRequestTimedOut))
+				Expect(o.pages).To(Equal(1))
+
+				broken := errors.New("the client has gone")
+				o = list()
+				o.Page = func([]op.BucketStatsData, []string) error { return broken }
+				reads = store.Site.Record(what)
+				Expect(run(ctx, o)).To(MatchError(broken))
+				Expect(reads.Ops()).To(HaveLen(first), "the reads of one page")
+			},
+			Entry("of a user's buckets", true, cephtap.Calls("list_buckets")),
+			Entry("of every bucket", false, cephtap.Is(cephtap.KindList)),
+		)
 	})
 
 	Describe("link and unlink", func() {

@@ -490,7 +490,7 @@ review and verified against the tree.
   fails a 200 cut short there, and a usage or user listing whose RADOS
   read fails midway a partial one. rgw-go renders the whole body first and
   answers each of these with the error document and its status, the usage
-  listing excepted: see the entry below. It also
+  and bucket listings excepted: see the two entries below. It also
   answers the failure of an index check's object listing, a page radosgw
   lists again for as long as it fails, holding the request for good when
   the failure persists ([radosgw's bucket check object listing retries a failed page without
@@ -530,6 +530,13 @@ review and verified against the tree.
   response there with the document unclosed, under the 200 already sent, as
   radosgw's does. A client that goes away ends the listing. The bytes of a
   document that completes are radosgw's, whatever the framing.
+- **The admin bucket listings are written as they are read.** `GET /admin/bucket`
+  for every bucket, or for a user's, writes each page to the response as soon as
+  its buckets are read, as the usage listing above does and with the same framing,
+  so a long one has no Content-Length. A read that fails before any bucket is
+  written is answered with its error and status. One that fails later ends the
+  response with the document unclosed under the 200 already sent, as radosgw's does.
+  A client reads the document to its end to know that it is whole.
 - **A member's name is escaped in JSON and an element's is an XML name.**
   radosgw's formatters write a name as it stands, where they escape a value:
   `JSONFormatter::print_name` writes the name between two quotes

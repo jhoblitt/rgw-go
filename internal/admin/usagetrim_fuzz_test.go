@@ -177,14 +177,12 @@ func trimmedUsers(query string, owners map[string]meta.UserID) func(meta.UserID)
 			if tenant, ok := args["tenant"]; ok && tenant == "" {
 				return false
 			}
-			name, err := url.QueryUnescape(bucket)
-			if owner, ok := owners[name]; err != nil || !ok || owner != u {
+			if owner, ok := owners[bucket]; !ok || owner != u {
 				return false
 			}
 		}
 		if byUser {
-			name, err := url.QueryUnescape(uid)
-			return err == nil && name != "" && meta.ParseUserID(name) == u
+			return uid != "" && meta.ParseUserID(uid) == u
 		}
 		return true
 	}

@@ -200,6 +200,10 @@ type headerRules struct {
 	// (docs/differences.md, "Admin responses carry a Content-Type on every
 	// body").
 	untypedOnRadosgw bool
+	// paged is a document rgw-go writes as it reads it, so a long one has no
+	// Content-Length (docs/differences.md, "The admin bucket listings are written
+	// as they are read").
+	paged bool
 }
 
 // expectAdminHeaders asserts the headers of rgw-go's response and of
@@ -210,8 +214,11 @@ func expectAdminHeaders(what string, f adminFormat, rules headerRules, rgw, rgwg
 		name string
 		r    adminResponse
 	}{{"radosgw", rgw}, {"rgw-go", rgwgo}} {
-		Expect(side.r.header.Get("Content-Length")).To(Equal(strconv.Itoa(len(side.r.body))),
-			"%s: %s's Content-Length", what, side.name)
+		length := Equal(strconv.Itoa(len(side.r.body)))
+		if rules.paged && side.name == "rgw-go" {
+			length = Or(length, BeEmpty())
+		}
+		Expect(side.r.header.Get("Content-Length")).To(length, "%s: %s's Content-Length", what, side.name)
 		wantRanges := ""
 		if side.r.status >= http.StatusMultipleChoices || rules.getter {
 			wantRanges = "bytes"
