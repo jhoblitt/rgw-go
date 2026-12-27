@@ -1,0 +1,1 @@
+{"v":4,"task":"S19","kind":"conflicted","actor":"phase2-controller","reason":"S42 is folded into S19, and S18 into S41; S42 and S18 change the same code","parent":"44341a0e950f219ec7103dd015ba5d2732f1bf5b","conflicts":["S41"]}
