@@ -1,0 +1,1 @@
+{"v":4,"task":"F104","kind":"conflicted","actor":"phase2-controller","reason":"one pull request that changes the conditions and ranges of a read, which WP-62 is changing","parent":"475e6c63c2907413e87c231b90c18ea048ac088d","conflicts":["WP-62"]}
