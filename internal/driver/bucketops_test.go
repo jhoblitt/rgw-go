@@ -294,9 +294,14 @@ var _ = Describe("CreateBucket and DeleteBucket", cephtest.CheckCluster, func() 
 			Expect(linked(ctx, s, bobOwner)).To(BeEmpty(), "rgw_sal_rados.cc:182-184 returns before the link")
 			Expect(instances("plain")).To(HaveLen(1))
 		})
-		It("unlinks when the entry point was deleted concurrently", func(ctx SpecContext) {
+		It("lists nothing for a bucket another request deletes as soon as it is there", func(ctx SpecContext) {
 			st := uncached(ctx)
-			c.AfterWrite(rookMetaPool, rookRoot, "plain", func() { c.Remove(rookMetaPool, rookRoot, "plain") })
+			c.AfterWrite(rookMetaPool, rookRoot, "plain", func() {
+				c.AfterWrite(rookMetaPool, rookRoot, "plain", nil)
+				rec, err := s.GetBucket(ctx, "", "plain")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(s.DeleteBucket(ctx, rec)).To(Succeed())
+			})
 			rec, err := st.CreateBucket(ctx, params("plain"))
 			Expect(err).NotTo(HaveOccurred(), "rgw_sal_rados.cc:210-227 answers success")
 			Expect(rec).NotTo(BeNil())
@@ -307,9 +312,12 @@ var _ = Describe("CreateBucket and DeleteBucket", cephtest.CheckCluster, func() 
 			first, err := st.CreateBucket(ctx, params("plain"))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(driver.UnlinkBucket(st, ctx, aliceOwner, first.Info.Bucket)).To(Succeed())
-			c.AfterWrite(rookMetaPool, "users.uid", "alice.buckets", func() {
-				c.AfterWrite(rookMetaPool, "users.uid", "alice.buckets", nil)
-				c.Remove(rookMetaPool, rookRoot, "plain")
+			c.BeforeWrite(rookMetaPool, rookRoot, "plain", func(*cephstate.Object) {
+				c.BeforeWrite(rookMetaPool, rookRoot, "plain", nil)
+				c.AfterWrite(rookMetaPool, "users.uid", "alice.buckets", func() {
+					c.AfterWrite(rookMetaPool, "users.uid", "alice.buckets", nil)
+					c.Remove(rookMetaPool, rookRoot, "plain")
+				})
 			})
 			_, err = st.CreateBucket(ctx, params("plain"))
 			Expect(err).To(MatchError(op.ErrBucketAlreadyExists))
@@ -369,37 +377,28 @@ var _ = Describe("CreateBucket and DeleteBucket", cephtest.CheckCluster, func() 
 			Expect(instances("plain")).To(BeEmpty())
 			Expect(shards()).To(BeEmpty())
 		})
-		It("unlinks its own entry when another owner's bucket replaced the entry point after the link", func(ctx SpecContext) {
-			st := uncached(ctx)
-			c.AfterWrite(rookMetaPool, "users.uid", "alice.buckets", func() {
-				c.AfterWrite(rookMetaPool, "users.uid", "alice.buckets", nil)
-				ghostEntryPoint("plain")
-			})
-			_, err := st.CreateBucket(ctx, params("plain"))
-			Expect(err).NotTo(HaveOccurred())
-			Expect(linked(ctx, st, aliceOwner)).To(BeEmpty(), "radosgw unlinks only for a missing entry point, rgw_sal_rados.cc:218-227")
-		})
-		It("re-links the owner's live bucket when its own late link replaced that bucket's entry", func(ctx SpecContext) {
+		It("lists the owner's live bucket when an earlier one of the name was deleted as its creation ended", func(ctx SpecContext) {
 			var second *op.BucketRecord
 			c.AfterWrite(rookMetaPool, rookRoot, "plain", func() {
 				c.AfterWrite(rookMetaPool, rookRoot, "plain", nil)
 				first, err := s.GetBucket(ctx, "", "plain")
 				Expect(err).NotTo(HaveOccurred())
-				Expect(s.DeleteBucket(ctx, first)).To(Succeed(), "a DELETE completes before the create links")
+				Expect(s.DeleteBucket(ctx, first)).To(Succeed(), "a DELETE completes before the create answers")
 				second, err = s.CreateBucket(ctx, params("plain"))
 				Expect(err).NotTo(HaveOccurred(), "and the same owner creates the bucket again")
 			})
 			_, err := s.CreateBucket(ctx, params("plain"))
 			Expect(err).NotTo(HaveOccurred())
-			Expect(linked(ctx, s, aliceOwner)).To(Equal([]string{"plain:" + second.Info.Bucket.ID}),
-				"the late link pointed the entry at the deleted instance; the live bucket stays listed, as radosgw keeps it")
+			Expect(linked(ctx, s, aliceOwner)).To(Equal([]string{"plain:" + second.Info.Bucket.ID}))
 		})
 		It("returns a link failure after unlinking a new bucket", func(ctx SpecContext) {
 			c.FailNextWrite(rookMetaPool, "users.uid", "alice.buckets", syscall.EIO)
 			_, err := s.CreateBucket(ctx, params("plain"))
 			Expect(err).To(HaveOccurred())
 			Expect(linked(ctx, s, aliceOwner)).To(BeEmpty())
-			Expect(c.Object(rookMetaPool, rookRoot, "plain")).NotTo(BeNil(), "the bucket stays for its owner to re-create")
+			Expect(c.Object(rookMetaPool, rookRoot, "plain")).To(BeNil(), "nobody could use the bucket")
+			Expect(instances("plain")).To(BeEmpty())
+			Expect(shards()).To(BeEmpty())
 		})
 	})
 
@@ -559,9 +558,9 @@ var _ = Describe("CreateBucket and DeleteBucket", cephtest.CheckCluster, func() 
 		It("syncs the owner's stats before deleting and unlinks last", func(ctx SpecContext) {
 			rec, err := s.CreateBucket(ctx, params("plain"))
 			Expect(err).NotTo(HaveOccurred())
-			Expect(c.Writes(rookMetaPool, "users.uid", "alice.buckets")).To(Equal(1), "the link")
+			c.ResetCounters()
 			Expect(s.DeleteBucket(ctx, rec)).To(Succeed())
-			Expect(c.Writes(rookMetaPool, "users.uid", "alice.buckets")).To(Equal(3), "the stats sync, then the unlink")
+			Expect(c.Writes(rookMetaPool, "users.uid", "alice.buckets")).To(Equal(2), "the stats sync, then the unlink")
 		})
 		It("refuses another zonegroup's bucket with PermanentRedirect before it reads the index or removes anything", func(ctx SpecContext) {
 			p := params("plain")

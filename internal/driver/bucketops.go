@@ -246,13 +246,32 @@ func (s *Store) newBucketInfo(p op.CreateBucketParams, indexType meta.IndexType)
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L2434-L2447;
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L2542-L2555).
-// It does not end with ctx (settling).
-func (s *Store) discardInstance(ctx context.Context, info *meta.BucketInfo) {
+// It does not end with ctx (settling). The instance goes first, as v says the try
+// wrote it: one that another has written since, as an operator's link by the
+// bucket's id does, is a bucket of theirs, and stays with its index and
+// its owner's entry. It reports whether it left it so.
+func (s *Store) discardInstance(ctx context.Context, info *meta.BucketInfo, v *objv) (taken bool) {
 	ctx, cancel := s.settling(ctx)
 	defer cancel()
-	s.discardIndex(ctx, info)
-	if err := s.removeInstance(ctx, info.Bucket, nil); err != nil {
+	if err := s.removeInstance(ctx, info.Bucket, &objv{read: v.read}); err != nil && !errors.Is(err, op.ErrNoSuchBucket) {
 		slog.WarnContext(ctx, "failed to remove bucket instance info", slog.String("instance", info.Bucket.InstanceOID()), slog.Any("error", err))
+		return errors.Is(err, op.ErrConcurrentModification)
+	}
+	s.discardIndex(ctx, info)
+	return false
+}
+
+// discardListed is discardInstance for a try listNew may have listed for owner,
+// whose creation ends at err before its entry point is there: its entry goes
+// last. One that cannot be removed names nothing.
+func (s *Store) discardListed(ctx context.Context, owner meta.Owner, info *meta.BucketInfo, v *objv, err error) {
+	if s.discardInstance(ctx, info, v) {
+		return
+	}
+	b := info.Bucket
+	if uerr := s.unlinkInstance(ctx, owner, b); uerr != nil {
+		slog.WarnContext(ctx, "failed to unlink a bucket that was not created", slog.String("bucket", b.Name), slog.String("id", b.ID),
+			slog.Any("creation", err), slog.Any("error", uerr))
 	}
 }
 
@@ -283,7 +302,7 @@ func (s *Store) createInstance(ctx context.Context, info *meta.BucketInfo, attrs
 	case err == nil && ctx.Err() == nil:
 		return nil
 	case err == nil:
-		s.discardInstance(ctx, info)
+		s.discardInstance(ctx, info, v)
 		return ctx.Err()
 	case mayHaveLanded(err):
 		slog.WarnContext(ctx, "leaving the index of a new bucket whose instance may have been stored",
@@ -370,10 +389,14 @@ func (s *Store) CreateBucket(ctx context.Context, p op.CreateBucketParams) (*op.
 			return nil, err
 		}
 		kept := context.WithoutCancel(ctx)
-		err := s.listNew(kept, p.Owner, info.Bucket, info.CreationTime.Time)
+		err := s.listNew(kept, p.Owner, info.Bucket, mtime, p.Limit)
+		// An entry this old is one freePlaces may have taken off a full list.
+		stalled := func() bool { return s.sysobj.now().Sub(mtime) >= op.RemovalClaimLife/2 }
+		if err == nil && stalled() {
+			err = s.listNew(kept, p.Owner, info.Bucket, mtime, p.Limit)
+		}
 		if err != nil && !errors.Is(err, op.ErrBucketAlreadyExists) {
-			s.unlistNew(kept, p.Owner, info.Bucket, err)
-			s.discardInstance(kept, &info)
+			s.discardListed(kept, p.Owner, &info, v, err)
 			return nil, fmt.Errorf("linking bucket %s to %s: %w", p.Name, p.Owner, op.FromRADOS(err, op.ScopeBucket))
 		}
 		ep := meta.NewBucketEntryPoint()
@@ -381,6 +404,12 @@ func (s *Store) CreateBucket(ctx context.Context, p op.CreateBucketParams) (*op.
 		epv := &objv{write: newWriteVersion()}
 		if err == nil {
 			err = s.writeEntryPoint(kept, ep, nil, true, mtime, epv)
+			if err == nil && stalled() {
+				if lerr := s.linkBucket(kept, p.Owner, info.Bucket, mtime); lerr != nil {
+					slog.WarnContext(kept, "could not make sure a bucket long in the making is in its owner's list",
+						slog.String("bucket", p.Name), slog.String("id", info.Bucket.ID), slog.Any("error", lerr))
+				}
+			}
 			if err == nil {
 				return &op.BucketRecord{EntryPoint: ep, Info: info, Attrs: p.Attrs, Version: v.read, EPVersion: epv.read, Mtime: mtime}, nil
 			}
@@ -391,8 +420,7 @@ func (s *Store) CreateBucket(ctx context.Context, p op.CreateBucketParams) (*op.
 			}
 		}
 		if !errors.Is(err, op.ErrBucketAlreadyExists) && !errors.Is(err, op.ErrConcurrentModification) {
-			s.unlistNew(kept, p.Owner, info.Bucket, err)
-			s.discardInstance(kept, &info)
+			s.discardListed(kept, p.Owner, &info, v, err)
 			return nil, err
 		}
 		existing, rerr := s.existingRecord(kept, p.Tenant, p.Name)
@@ -404,8 +432,7 @@ func (s *Store) CreateBucket(ctx context.Context, p op.CreateBucketParams) (*op.
 			// bucket back to that bucket, which so stays listed throughout.
 			existing, rerr = s.existingBucket(kept, p, existing)
 		}
-		s.unlistNew(kept, p.Owner, info.Bucket, err)
-		s.discardInstance(kept, &info)
+		s.discardListed(kept, p.Owner, &info, v, err)
 		if errors.Is(rerr, op.ErrNoSuchBucket) {
 			continue
 		}
@@ -444,7 +471,7 @@ func (s *Store) existingBucket(ctx context.Context, p op.CreateBucketParams, exi
 		return existing, exists
 	}
 	b := existing.Info.Bucket
-	linked, err := s.restoreEntry(ctx, p.Owner, b, existing.Info.CreationTime.Time)
+	linked, err := s.restoreEntry(ctx, p.Owner, b, existing.Info.CreationTime.Time, p.Limit)
 	if err != nil {
 		if errors.Is(err, radosclient.ErrExists) {
 			return existing, exists
@@ -455,16 +482,6 @@ func (s *Store) existingBucket(ctx context.Context, p op.CreateBucketParams, exi
 		s.unlinkIfRemoved(context.WithoutCancel(ctx), p.Owner, b)
 	}
 	return existing, exists
-}
-
-// unlistNew takes a new bucket off its owner's list again, whose creation ends at
-// err before its entry point is there. Its failure is logged, and leaves an entry
-// that names nothing.
-func (s *Store) unlistNew(ctx context.Context, owner meta.Owner, b meta.BucketID, err error) {
-	if uerr := s.unlinkInstance(ctx, owner, b); uerr != nil {
-		slog.WarnContext(ctx, "failed to unlink a bucket that was not created", slog.String("bucket", b.Name), slog.String("id", b.ID),
-			slog.Any("creation", err), slog.Any("error", uerr))
-	}
 }
 
 // unlinkIfRemoved reads the entry point of b once its link is written and,
@@ -491,7 +508,7 @@ func (s *Store) unlinkIfRemoved(ctx context.Context, owner meta.Owner, b meta.Bu
 	case e.ep.Owner.String() == owner.String():
 		slog.WarnContext(ctx, "the bucket entry point names the owner's newer instance; linking it again", slog.String("bucket", b.Name),
 			slog.String("instance", b.ID), slog.String("entry_point", e.ep.Bucket.ID))
-		if _, lerr := s.restoreEntry(ctx, owner, e.ep.Bucket, e.ep.CreationTime.Time); lerr != nil {
+		if _, lerr := s.restoreEntry(ctx, owner, e.ep.Bucket, e.ep.CreationTime.Time, nil); lerr != nil {
 			slog.WarnContext(ctx, "failed to link bucket", slog.String("bucket", b.Name), slog.Any("error", lerr))
 		}
 		return

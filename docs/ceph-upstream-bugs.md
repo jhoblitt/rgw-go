@@ -724,6 +724,7 @@ its checks against the source at a named tag.
 | [radosgw answers 200 to an append it dropped for another write of the object](#radosgw-answers-200-to-an-append-it-dropped-for-another-write-of-the-object) | none | none | ✓ |
 | [radosgw's copy ignores If-Match and If-None-Match on its destination](#radosgws-copy-ignores-if-match-and-if-none-match-on-its-destination) | [#79570](https://tracker.ceph.com/issues/79570) | [ceph/ceph#71588](https://github.com/ceph/ceph/pull/71588) |  |
 | [radosgw's main answers 200 to a copy with If-Match: * whose data it dropped](#radosgws-main-answers-200-to-a-copy-with-if-match--whose-data-it-dropped) | [#80906](https://tracker.ceph.com/issues/80906) | [ceph/ceph#72109](https://github.com/ceph/ceph/pull/72109) |  |
+| [radosgw lets CreateBuckets at the same moment past max_buckets](#radosgw-lets-createbuckets-at-the-same-moment-past-max_buckets) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -47017,3 +47018,40 @@ Every new entry adds its row to this table, in document order.
   answers 409 in `Object::Write::_do_write_meta`, which a copy uses too. Neither
   names CopyObject. Searched 2026-12-28.
 - **Found:** by reading, for phase 2 task WP-64, 2026-12-26.
+
+## radosgw lets CreateBuckets at the same moment past max_buckets
+
+- **Kind:** defect, unfixed at v19.2.7 and v20.2.4: a limit an administrator sets on
+  a user's or an account's buckets does not hold against requests sent at once.
+  Reproduced on both.
+- **Evidence:**
+  - `RGWCreateBucket::verify_permission` ends with the count of the owner's buckets
+    ([rgw_op.cc:3243](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3243),
+    [rgw_op.cc:3471](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3471)),
+    which `check_owner_max_buckets` makes from the owner's list
+    ([rgw_op.cc:3170-3213](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3170-L3213),
+    [rgw_op.cc:3398-3441](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3398-L3441)).
+  - The bucket gets into that list only at the end of the creation, after its index,
+    its instance and its entry point
+    ([rgw_sal_rados.cc:190](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L190),
+    [rgw_sal_rados.cc:207](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L207)),
+    and nothing counts again. The class call that adds the entry takes no limit
+    ([cls_user.cc:122-204](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/user/cls_user.cc#L122-L204),
+    [cls_user.cc:122-204](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/user/cls_user.cc#L122-L204)).
+  - A user with `max_buckets` 1 sent ten CreateBuckets of different names at once to a
+    radosgw of each release. All ten answered 200, and ListBuckets named all ten. One
+    more, sent afterwards, answered 400 TooManyBuckets.
+- **Impact:** an owner goes past the limit by as many buckets as creations overlap.
+  Nothing is lost, and the next creation is refused.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** differs (docs/differences.md, "max_buckets holds for creations at the
+  same moment"): it adds the entry on the condition that the list is the one counted,
+  before it writes the entry point.
+- **Upstream:** no report and no fix. The nearest is
+  [#46447](https://tracker.ceph.com/issues/46447), which asks for a bucket count on
+  the user so that a creation need not list the buckets. Searches on 2026-12-27 of
+  tracker.ceph.com's full text ("max_buckets", "max_buckets race", "max_buckets
+  concurrent", `check_owner_max_buckets`, `TooManyBuckets`) and of ceph/ceph's pull
+  requests (the same) found nothing nearer.
+- **Found:** the review of [#967](https://github.com/jhoblitt/rgw-go/pull/967),
+  2026-12-26, on rgw-go; run on radosgw for plan task F93, 2026-12-27.

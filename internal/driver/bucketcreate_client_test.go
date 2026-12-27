@@ -22,6 +22,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/authz"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
+	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
@@ -81,7 +82,9 @@ func landed(ctx context.Context, _ cephtap.Op) {
 
 var (
 	initWrites = cephtap.Calls("bucket_init_index")
-	removals   = func(o cephtap.Op) bool { return strings.HasPrefix(o.OID, ".dir.") && !cephtap.Calls("bucket_init_index")(o) }
+	removals   = func(o cephtap.Op) bool {
+		return strings.HasPrefix(o.OID, ".dir.") && !cephtap.Calls("bucket_init_index")(o)
+	}
 )
 
 var _ = Describe("a bucket's creation that fails or loses its client", cephtest.CheckCluster, func() {
@@ -286,6 +289,28 @@ var _ = Describe("a bucket's creation that fails or loses its client", cephtest.
 					Expect(w.bucketSuspended(ctx, "n")).To(BeTrue(), "after %d writes", n)
 				}
 				Expect(live).To(BeNumerically(">", 0))
+			})
+
+			It("leaves its bucket with the user an operator linked it to by its id meanwhile", func(ctx SpecContext) {
+				w := newSuspendWorld(ctx)
+				w.c.On(cephtap.Writes, w.c.At(rookMetaPool, rookRoot, "n")).Before(func(context.Context, cephtap.Op) {
+					ents, _, _, err := w.other.ListUserBuckets(ctx, bobOwner, "n", 1)
+					Expect(err).NotTo(HaveOccurred())
+					if len(ents) == 0 {
+						ents, _, _, err = w.other.ListUserBuckets(ctx, bobOwner, "", 10)
+						Expect(err).NotTo(HaveOccurred())
+					}
+					b := ents[len(ents)-1].Bucket
+					Expect(b.Name).To(Equal("n"))
+					rec, err := w.other.GetBucketInstanceUncached(ctx, b)
+					Expect(err).NotTo(HaveOccurred())
+					l := op.NewLinkBucket()
+					l.UID, l.Bucket, l.BucketID = meta.UserID{ID: "carol"}, "n", rec.Info.Bucket.ID
+					Expect(w.run(ctx, w.other.Env(), l)).To(Succeed())
+				}).Send()
+				Expect(w.createN(ctx)).To(Succeed(), "the bucket of the name is the one it made")
+				w.whole(ctx, meta.BucketID{Name: "n"}, carolOwner, 0)
+				Expect(w.listing("n")).To(Equal([]string{"carol"}))
 			})
 
 			It("keeps the owner's own bucket listed when another creation of the name loses to it", func(ctx SpecContext) {

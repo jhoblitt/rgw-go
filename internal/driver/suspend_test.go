@@ -189,20 +189,13 @@ var suspendStates = map[string]struct {
 		Expect(w.link(ctx, "alice", "b", "")).To(Succeed())
 		Expect(w.listing("c")).To(Equal([]string{"bob"}))
 	}, "200"},
-	"a bucket another gateway deleted before its create had listed it, the notifies lost": {func(ctx context.Context, w *suspendWorld) {
+	"a bucket another gateway deleted, which stopped before the list, the notifies lost": {func(ctx context.Context, w *suspendWorld) {
+		w.record(ctx, w.s)
 		w.loseNotifies()
-		pool, oid := driver.OwnerBucketsObj(w.s, bobOwner)
-		w.c.BeforeWrite(pool.Name, pool.NS, oid, func(*cephstate.Object) {
-			w.c.BeforeWrite(pool.Name, pool.NS, oid, nil)
-			rec, err := w.other.GetBucketUncached(ctx, "", "n")
-			Expect(err).NotTo(HaveOccurred())
-			Expect(w.other.DeleteBucket(ctx, rec)).To(Succeed())
-		})
-		_, err := w.s.CreateBucket(ctx, op.CreateBucketParams{Name: "n", Owner: bobOwner, Zonegroup: w.rec.Info.Zonegroup, Placement: w.rec.Info.PlacementRule, Attrs: attrsWithACL(bobOwner), Exclusive: true})
-		Expect(err).NotTo(HaveOccurred())
-		_, err = w.other.GetBucketUncached(ctx, "", "n")
+		w.keepListed(bobOwner, func() { Expect(w.other.DeleteBucket(ctx, w.rec)).To(Succeed()) })
+		_, err := w.other.GetBucketUncached(ctx, "", "b")
 		Expect(err).To(MatchError(op.ErrNoSuchBucket))
-		Expect(w.listing("n")).To(Equal([]string{"bob"}))
+		Expect(w.listing("b")).To(Equal([]string{"bob"}))
 	}, "409 ConcurrentModification"},
 	"an entry point whose instance is gone": {func(ctx context.Context, w *suspendWorld) {
 		Expect(driver.RemoveInstance(w.other, ctx, w.rec.Info.Bucket)).To(Succeed())

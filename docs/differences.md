@@ -10912,6 +10912,32 @@ differ, rgw-go does the following.
     bucket list names", below). The same CreateBucket sent again makes the bucket.
     `POST /admin/bucket` with `gone-only` takes the name off the list ("Bucket link and
     unlink write differently from radosgw").
+- **max_buckets holds for creations at the same moment.** Both gateways count an
+  owner's buckets when a CreateBucket is authorized. radosgw does not count them
+  again
+  ([rgw_op.cc:3170-3213](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3170-L3213),
+  [rgw_op.cc:3398-3441](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3398-L3441)),
+  so all of those that count before the first is listed for its owner go through
+  (`docs/ceph-upstream-bugs.md`, "[radosgw lets CreateBuckets at the same moment past
+  max_buckets](ceph-upstream-bugs.md#radosgw-lets-createbuckets-at-the-same-moment-past-max_buckets)").
+  rgw-go adds the bucket to the owner's list on the condition that the list is the
+  one it counted, and counts again when it is not. Of the creations rgw-go serves at
+  once, on one gateway or several, as many succeed as there is room for. The others
+  answer 400 TooManyBuckets, and as the list comes before the entry point ("A new
+  bucket is in its owner's list before anybody can use it") their buckets never
+  served a request. A creation that nothing interferes with sends no more than one
+  without a limit does, beside the count itself, which radosgw makes too. A radosgw
+  beside rgw-go takes no part, and can still go past the limit.
+- **A bucket that was never made does not count for max_buckets for long.** A gateway
+  that dies in a CreateBucket or a DeleteBucket can leave its owner's list naming a
+  bucket that is not there. In radosgw it counts for `max_buckets` until the owner makes
+  a bucket of that name again. rgw-go, before it refuses a creation for a full list,
+  takes such names off it: each whose bucket is 10 minutes old or older, whose entry
+  point is gone, and whose instance is gone as well, or is as its creation wrote it with
+  no object in its index. The instance and the index stay, as radosgw leaves them. A
+  younger one may be a creation that is under way, and still counts. A list of more than 1000 buckets is looked at a thousand
+  names at a time, from a place taken at random. The entry points come from the
+  metadata cache.
 - **A bucket delete retries an instance removal that lost to another
   write.** Both gateways read the instance again by its id when a delete
   begins (`RadosBucket::remove`, `driver/rados/rgw_sal_rados.cc:356-360` at

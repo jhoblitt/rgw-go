@@ -39,6 +39,18 @@ type CreateBucketParams struct {
 	// answers as for any name that exists, or ErrNoSuchBucket when the bucket
 	// has gone since.
 	Exists bool
+	// Limit is the most buckets the owner may have, nil for no limit.
+	Limit *BucketLimit
+}
+
+// BucketLimit is an owner's limit of Max buckets, which had room for one more
+// when Counted was taken. The store holds the new bucket to it as it lists it
+// for the owner, before anybody can use the bucket, so that creations that
+// counted at the same moment cannot all have the room: one that finds none left
+// is ErrTooManyBuckets, with nothing of its bucket kept.
+type BucketLimit struct {
+	Max     int
+	Counted BucketCount
 }
 
 // ListObjectsParams is one page of a listing over the bucket index.

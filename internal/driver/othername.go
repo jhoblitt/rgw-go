@@ -124,8 +124,8 @@ func (s *Store) secondName(ctx context.Context, b, dst meta.BucketID) (*meta.Buc
 // reports whether it did. It leaves out, with a warning, a bucket another name
 // has an instance of, or may have: radosgw's rename takes the entry away first,
 // and putting it back would vouch for the bucket to its removal by this name
-// (refuseOtherNames).
-func (s *Store) restoreEntry(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time) (bool, error) {
+// (refuseOtherNames). limit is linkWithin's.
+func (s *Store) restoreEntry(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time, limit *op.BucketLimit) (bool, error) {
 	ent, _, err := s.ownerEntry(ctx, owner, b)
 	if err != nil || ent != nil && ent.Bucket.BucketID == b.ID {
 		return false, err
@@ -140,7 +140,7 @@ func (s *Store) restoreEntry(ctx context.Context, owner meta.Owner, b meta.Bucke
 			slog.String("bucket", b.Key()), slog.String("owner", owner.String()), slog.Any("others", names), slog.Any("error", err))
 		return false, nil
 	}
-	return true, s.linkBucket(ctx, owner, b, created)
+	return true, s.linkWithin(ctx, owner, b, created, limit)
 }
 
 // listedUnderACL reports whether the bucket list of cur's owner names it by
