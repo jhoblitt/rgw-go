@@ -9786,7 +9786,7 @@ rgw-go does the following.
   the VPC, organization, MFA, service-chain and EC2-instance keys, which
   Amazon S3 leaves absent too for a request that does not come through
   those services, so there the Deny holds on Amazon S3 as well. Keys Amazon
-  S3 sets on S3 requests that rgw-go does not, `s3:LocationConstraint`
+  S3 sets on S3 requests that rgw-go does not, `aws:PrincipalArn`
   among them, where Amazon S3
   refuses only the requests whose value fails the condition
   (docs/ceph-upstream-bugs.md, "[radosgw sets few of the condition keys
@@ -10424,6 +10424,27 @@ rgw-go does the following.
     read it on 2026-11-15; mirrored at
     [iam_definition.json](https://github.com/iann0036/iam-dataset/blob/78b22a950d5e7ec10d7174e22e9e1f4412a8e8f3/aws/iam_definition.json))
     lists without it.
+  - `s3:LocationConstraint`, for `s3:CreateBucket`: the zonegroup the
+    request's document names, the text before a `:`, so that a placement
+    named after it passes no Deny. Amazon denies a create on `StringNotLike`
+    the Region it allows, "a create bucket request is denied if the location
+    constraint is not `sa-east-1`"
+    ([amazon-s3-policy-keys.md:369](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L369),
+    [:403-404](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L403-L404)).
+    A create with no document, or that names no zonegroup, makes the bucket in
+    the gateway's own and has no key, so that Deny refuses it too. Where a Deny
+    of `s3:CreateBucket` in the identity's policies has a condition on the key,
+    whatever its `Resource`, rgw-go reads the document before the check, where
+    radosgw reads it after
+    ([rgw_op.cc:3458-3462](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3458-L3462),
+    [rgw_op.cc:3686-3690](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3686-L3690)),
+    so a refusal then waits for the body, within the bounds of any
+    CreateBucket's. Every other refused request, an anonymous one's included, is answered
+    with its body unread, as on radosgw. One that does not read or
+    parse has a constraint that cannot be told, so every condition of a Deny
+    on the key holds and the answer is 403 AccessDenied, where radosgw answers
+    the document's own error, 400 InvalidArgument for a malformed one. Without
+    such a Deny rgw-go answers that error too, in radosgw's order.
   - `s3:TlsVersion`: "the TLS version used by the client", compared as a
     number, as Amazon's examples deny "lower than 1.2, for example, 1.1 or 1.0"
     ([amazon-s3-policy-keys.md:288](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L288),
@@ -10493,10 +10514,6 @@ rgw-go does the following.
   rgw-go leaves these keys as radosgw does, absent, and a Deny's negated
   operator on one still holds for every request its statement covers:
 
-  - `s3:LocationConstraint`
-    ([amazon-s3-policy-keys.md:369](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L369)):
-    CreateBucket reads its document only once it is authorized, as radosgw's
-    does.
   - `s3:x-amz-website-redirect-location`, a redirect location "for buckets
     that are configured as static websites"
     ([list_amazons3.md:91](https://github.com/awsdocs/amazon-s3-developer-guide/blob/e5e6bbd2771d39e8ce3736849548a94b98d5094b/doc_source/list_amazons3.md?plain=1#L91)):
@@ -10568,12 +10585,13 @@ rgw-go does the following.
   Amazon S3's request context alone and whose other holds on radosgw's alone
   refuses, where neither would.
 
-  An Allow reads neither `s3:signatureAge` nor `s3:TlsVersion`, as on radosgw,
-  which has no such key. One whose condition is met by an absent key therefore
-  grants at any age and over any version, plain HTTP included: every operator
-  with `IfExists`, every `ForAllValues` one, and `Null` `true`. An Allow on
+  An Allow reads none of `s3:signatureAge`, `s3:TlsVersion` and
+  `s3:LocationConstraint`, as on radosgw, which has no such key. One whose
+  condition is met by an absent key therefore grants at any age, over any
+  version, plain HTTP included, and for any constraint: every operator with
+  `IfExists`, every `ForAllValues` one, and `Null` `true`. An Allow on
   `NumericLessThanIfExists` `s3:signatureAge` `600000` grants a presigned URL
-  signed an hour ago. An operator who means to bound either writes a Deny.
+  signed an hour ago. An operator who means to bound one writes a Deny.
 
   The s3-tests `test_bucket_policy_deny_secure_transport_false`,
   `test_bucket_policy_deny_request_time_amazon_forms`,

@@ -914,11 +914,13 @@ Found by S14's task review (Important 2), and numbered here before S14 merged (P
      [:380](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L380),
      [:403-404](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L403-L404)).
      - **Order:** CreateBucket reads and parses its document before its s3:CreateBucket check
-       and after its anonymous refusal (`internal/op/bucketops.go:145-147`), so an anonymous
-       request's body stays unread, as radosgw's does. The read keeps its bounds, the
+       and after its anonymous refusal (`internal/op/bucketops.go:145-147`), and only where a
+       Deny of s3:CreateBucket in the identity's policies has a condition on the key. The body of
+       every other refused request, an anonymous one's included, stays unread, as radosgw's does,
+       and a client that sent `Expect: 100-continue` is sent none. The read keeps its bounds, the
        `rgw_max_put_param_size` of `readParamBody` (`internal/s3/bucket.go:149-174`) and S11's.
-       PutObjectRetention is the pattern (`internal/op/objectretention.go:101-158`): a document
-       that does not read or parse sets no key, and its error is kept and answered where
+       PutObjectRetention is the pattern (`internal/op/objectretention.go:101-158`): the error of
+       a document that does not read or parse is kept and answered where
        `Params` answers it today, after the name and ACL checks (`internal/s3/bucket.go:95-118`).
      - **Seam:** `op.Request` carries the constraint for the environment, as it carries `List`
        and `Lock` (`internal/op/request.go:120-126`), set before the s3:CreateBucket check; the op
@@ -932,13 +934,13 @@ Found by S14's task review (Important 2), and numbered here before S14 merged (P
        Reference lists the key for (`docs/ceph-upstream-bugs.md`, "radosgw sets few of the
        condition keys Amazon S3 sets on S3 requests"), so the further checks a CreateBucket
        makes, s3:PutBucketAcl among them (`internal/op/bucketops.go:259-273`), do not carry it.
-     - **Error precedence, a `docs/differences.md` decision:** a malformed document under a Deny
-       whose condition holds on the key's absence, a negated operator by S9's rule, is refused
-       403 AccessDenied, where radosgw, whose Deny does not hold on an absent key, answers 400
-       InvalidArgument, as rgw-go answers it today (`internal/s3/bucket.go:238-249`). Every other
-       answer keeps radosgw's order. Rejected: answering the 400 before authorization, which
-       would tell a requester its policies refuse whether its document parses, and reorder
-       every refused request.
+     - **Error precedence, a `docs/differences.md` decision:** a document that does not read or
+       parse has a constraint that cannot be told, so every condition of a Deny on the key holds
+       and the request is refused 403 AccessDenied, where radosgw, whose Deny does not hold on an
+       absent key, answers 400 InvalidArgument, as rgw-go did before
+       (`internal/s3/bucket.go:238-249`). Every other answer keeps radosgw's order. Rejected:
+       answering the 400 before authorization, which would tell a requester its policies refuse
+       whether its document parses, and reorder every refused request.
 - **Specs:** per release, in a Deny and in an Allow statement, each Allow answer unchanged:
   - (a) under a bucket Deny of s3:GetObject on `NumericGreaterThan` `s3:signatureAge` `600000`:
     a SigV4 presigned GET dated 11 minutes ago refused, one dated now served, one dated 11
@@ -955,16 +957,16 @@ Found by S14's task review (Important 2), and numbered here before S14 merged (P
     `1.3` TLS 1.2 and the proxied one refused; under `NumericNotEquals` `1.3` TLS 1.2, plain
     and proxied refused. An Allow on `NumericGreaterThan` `1.1` as the only grant refuses all,
     as now.
-  - (c) under an identity Deny of s3:CreateBucket on `StringNotLike` `s3:LocationConstraint`
-    the zonegroup's api name (CreateBucket reads the identity's policies alone,
+  - (c) under an identity Deny of s3:CreateBucket on `StringNotLike` `s3:LocationConstraint` the
+    zonegroup's api name (CreateBucket reads the identity's policies alone,
     `internal/op/bucketops.go:148`): that name served, and with a placement after it; another
     zonegroup's refused 403, ahead of the location error it gets today; no document, an empty
     constraint and Tentacle's document with a `BucketIndex` and no constraint refused. Under
     `StringEquals` another zonegroup's name, that name with a placement refused. A malformed
-    document refused 403 under the `StringNotLike` Deny, and 400 InvalidArgument with no Deny
-    and under the `StringEquals` one. An anonymous CreateBucket refused 403 with its body
-    unread. The s3:PutBucketAcl check of a CreateBucket with `x-amz-acl` `public-read` without
-    the key. An Allow on `StringLike` the name as the only grant refuses every create, as now.
+    document refused 403 under either Deny, and 400 InvalidArgument with none. An anonymous
+    CreateBucket refused 403 with its body unread. The s3:PutBucketAcl check of a CreateBucket with
+    `x-amz-acl` `public-read` without the key. An Allow on `StringLike` the name as the only grant
+    refuses every create, as now.
 - **s3-tests (PP-19):**
   - (a): a bucket Deny of s3:GetObject on `NumericLessThan` `s3:signatureAge` `600000`, which
     refuses a fresh signature, refuses a SigV4 and a SigV2 presigned GET and serves a

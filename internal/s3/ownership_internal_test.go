@@ -188,7 +188,7 @@ var _ = Describe("x-amz-object-ownership on a CreateBucket", func() {
 				Header: http.Header{"X-Amz-Object-Ownership": values},
 			}
 			o := &op.CreateBucket{}
-			Expect(createBucketParams(ctx, r, o)).To(Succeed())
+			Expect(createBucketParams(ctx, r, func() createBucketDocument { return readCreateBucketDocument(r) }, o)).To(Succeed())
 			Expect(o.ObjectOwnership).To(Equal(want))
 		},
 		Entry("not sent, no setting", nil, nil),

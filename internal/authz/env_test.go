@@ -792,6 +792,23 @@ var _ = Describe("BuildEnv", func() {
 			Expect(authz.AmazonOthers(cfg, r, policy.S3GetObject)).To(Equal([]authz.AmazonOther{{Key: "s3:TlsVersion", Unknown: true}}))
 		})
 
+		DescribeTable("take a CreateBucket's location constraint, for s3:CreateBucket alone",
+			func(create *op.CreateConditions, want string, others []authz.AmazonOther) {
+				r := envRequest(http.MethodPut, "b", "", "")
+				r.AuthRoute, r.Create = op.RouteSigV4Header, create
+				Expect(amazonValue(r, policy.S3CreateBucket, "s3:LocationConstraint")).To(Equal(want))
+				Expect(authz.AmazonOthers(cfg, r, policy.S3CreateBucket)).To(Equal(others))
+				for _, a := range []policy.Action{policy.S3PutBucketAcl, policy.S3PutBucketVersioning, policy.S3ListBucket} {
+					Expect(amazonValue(r, a, "s3:LocationConstraint")).To(Equal(absent), a.String())
+					Expect(authz.AmazonOthers(cfg, r, a)).To(BeEmpty(), a.String())
+				}
+			},
+			Entry("one named", &op.CreateConditions{LocationConstraint: "eu"}, "eu", []authz.AmazonOther{}),
+			Entry("none named", &op.CreateConditions{}, absent, []authz.AmazonOther{}),
+			Entry("a document that did not parse, which is not told", nil, absent,
+				[]authz.AmazonOther{{Key: "s3:LocationConstraint", Unknown: true}}),
+		)
+
 		It("bound the age of a signature whose date is further off than a Duration holds", func() {
 			r := envRequest(http.MethodGet, "b", "o", "")
 			r.AuthRoute = op.RouteSigV4Query

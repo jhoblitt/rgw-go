@@ -811,6 +811,33 @@ var _ = Describe("Policy", func() {
 		)
 	})
 
+	DescribeTable("DenyReads is whether a Deny of the action reads the key",
+		func(effect policy.Effect, a policy.Action, c policy.Condition, want bool) {
+			s := statement(effect, a)
+			s.Conditions = []policy.Condition{cond(policy.OpStringEquals, "aws:Referer", "x"), c}
+			p := policy.Policy{Statements: []*policy.Statement{{}, s}}
+			Expect(p.DenyReads("s3:LocationConstraint", policy.S3CreateBucket)).To(Equal(want))
+		},
+		Entry("as a condition's key", policy.Deny, policy.S3CreateBucket, cond(policy.OpStringEquals, "s3:LocationConstraint", "eu"), true),
+		Entry("as a key in another case", policy.Deny, policy.S3CreateBucket, cond(policy.OpStringEquals, "S3:LOCATIONCONSTRAINT", "eu"), true),
+		Entry("as a variable at a value's end", policy.Deny, policy.S3CreateBucket, cond(policy.OpStringEquals, "aws:Referer", "x", "in-${s3:locationconstraint}"), true),
+		Entry("in an Allow", policy.Allow, policy.S3CreateBucket, cond(policy.OpStringEquals, "s3:LocationConstraint", "eu"), false),
+		Entry("in a Deny of another action", policy.Deny, policy.S3GetObject, cond(policy.OpStringEquals, "s3:LocationConstraint", "eu"), false),
+		Entry("as plain text of a value", policy.Deny, policy.S3CreateBucket, cond(policy.OpStringEquals, "aws:Referer", "s3:LocationConstraint"), false),
+		Entry("not at all", policy.Deny, policy.S3CreateBucket, cond(policy.OpStringEquals, "aws:username", "bob"), false),
+	)
+
+	DescribeTable("DenyReads covers the actions a Deny's NotAction does not name",
+		func(not policy.Action, want bool) {
+			s := &policy.Statement{Effect: policy.Deny, Resources: []policy.ARN{{}}, Conditions: []policy.Condition{cond(policy.OpStringEquals, "s3:LocationConstraint", "eu")}}
+			s.NotActions.Set(not)
+			p := policy.Policy{Statements: []*policy.Statement{s}}
+			Expect(p.DenyReads("s3:LocationConstraint", policy.S3CreateBucket)).To(Equal(want))
+		},
+		Entry("another action", policy.S3GetObject, true),
+		Entry("the action itself", policy.S3CreateBucket, false),
+	)
+
 	Describe("HasConditionKeyPrefix and HasConditionValuePrefix", func() {
 		var p policy.Policy
 

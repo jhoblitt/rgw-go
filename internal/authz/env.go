@@ -305,7 +305,7 @@ func stateVersion(st *op.ObjectState) objectVersion {
 // request leaves untold, which meet every condition of a Deny.
 func amazonKeys(cfg Config, r *op.Request, a policy.Action, v objectVersion, now time.Time) (ps []envPair, others []otherReading) {
 	// The capacity is room for every key below, so appending allocates once.
-	ps = append(make([]envPair, 0, 10),
+	ps = append(make([]envPair, 0, 11),
 		// "Use this key to compare the date and time of the request" with
 		// "date operators"
 		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L128-L134),
@@ -342,6 +342,14 @@ func amazonKeys(cfg Config, r *op.Request, a policy.Action, v objectVersion, now
 		ps = append(ps, envPair{"s3:TlsVersion", v})
 	case keyUnknown:
 		others = append(others, otherReading{key: "s3:TlsVersion", unknown: true})
+	}
+	if a == policy.S3CreateBucket {
+		switch v, state := locationConstraint(r); state {
+		case keyKnown:
+			ps = append(ps, envPair{"s3:LocationConstraint", v})
+		case keyUnknown:
+			others = append(others, otherReading{key: "s3:LocationConstraint", unknown: true})
+		}
 	}
 	if v, ok := payloadHash(r); ok && !unsignedContentUnlisted[a] {
 		ps = append(ps, envPair{"s3:x-amz-content-sha256", v})
@@ -467,6 +475,23 @@ func tlsVersion(cfg Config, r *op.Request) (string, keyState) {
 		return "1.3", keyKnown
 	}
 	return "", keyUnknown
+}
+
+// locationConstraint is s3:LocationConstraint for a CreateBucket, "a specific
+// Region"
+// (https://github.com/awsdocs/amazon-s3-developer-guide/blob/e5e6bbd2771d39e8ce3736849548a94b98d5094b/doc_source/list_amazons3.md?plain=1#L61):
+// the zonegroup its document names, without the placement after a colon. A
+// create that names none, which makes the bucket in the gateway's own
+// zonegroup, has no key, and one whose document does not read or parse has one
+// that cannot be told.
+func locationConstraint(r *op.Request) (string, keyState) {
+	switch {
+	case r.Create == nil:
+		return "", keyUnknown
+	case r.Create.LocationConstraint == "":
+		return "", keyAbsent
+	}
+	return r.Create.LocationConstraint, keyKnown
 }
 
 // payloadHash is s3:x-amz-content-sha256 for a request signed by Signature
