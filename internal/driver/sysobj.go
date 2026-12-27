@@ -159,21 +159,27 @@ func (s *sysobjs) read(ctx context.Context, o sysObj, p readParams) (readResult,
 // it read, a missing object as a negative entry; it returns the version RADOS
 // keeps for the object too. radosgw caches no other failure
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_sys_obj_cache.cc#L200-L205).
+// What it read stays out of the cache when the record was invalidated since the
+// read was sent (objectCache.keep).
 func (s *sysobjs) readMiss(ctx context.Context, o sysObj, name string, p readParams) (cacheInfo, uint64, error) {
+	keep := func(cacheInfo) {}
+	if !p.past {
+		reading := s.cache.begin(name)
+		defer s.cache.end(reading)
+		keep = func(info cacheInfo) { s.cache.keep(reading, info) }
+	}
 	pool, err := s.pools.get(ctx, o.pool)
 	if err != nil {
 		return cacheInfo{}, 0, err
 	}
 	info, ver, err := s.readRADOS(ctx, pool, o.oid, p)
 	if err != nil {
-		if errors.Is(err, radosclient.ErrNotFound) && !p.past {
-			s.cache.put(name, cacheInfo{status: -int32(syscall.ENOENT)})
+		if errors.Is(err, radosclient.ErrNotFound) {
+			keep(cacheInfo{status: -int32(syscall.ENOENT)})
 		}
 		return cacheInfo{}, 0, fmt.Errorf("reading %s: %w", s.hidden.name(o.pool, o.oid), s.hidden.hide(o.pool, err))
 	}
-	if !p.past {
-		s.cache.put(name, info)
-	}
+	keep(info)
 	return info, ver, nil
 }
 
@@ -277,6 +283,8 @@ func (s *sysobjs) write(ctx context.Context, o sysObj, data []byte, attrs map[st
 	wop.SetMtime(mtime)
 	wop.WriteFull(data)
 	setXattrs(wop, attrs)
+	writing := s.cache.begin(name)
+	defer s.cache.end(writing)
 	if err := s.run(ctx, o, wop); err != nil {
 		s.failed(ctx, o, name, err)
 		return time.Time{}, fmt.Errorf("writing %s: %w", s.hidden.name(o.pool, o.oid), s.hidden.hide(o.pool, err))
@@ -292,7 +300,7 @@ func (s *sysobjs) write(ctx context.Context, o sysObj, data []byte, attrs map[st
 		info.flags |= meta.CacheFlagObjVersion
 		info.version = v.read
 	}
-	s.update(ctx, o, name, info)
+	s.update(ctx, o, writing, info)
 	return mtime, nil
 }
 
@@ -320,6 +328,8 @@ func (s *sysobjs) setAttrs(ctx context.Context, o sysObj, set map[string][]byte,
 		wop.RmXattr(k)
 	}
 	setXattrs(wop, set)
+	writing := s.cache.begin(name)
+	defer s.cache.end(writing)
 	if len(wop.Steps()) > 0 {
 		if err := s.run(ctx, o, wop); err != nil {
 			s.failed(ctx, o, name, err)
@@ -334,7 +344,7 @@ func (s *sysobjs) setAttrs(ctx context.Context, o sysObj, set map[string][]byte,
 		info.flags |= meta.CacheFlagObjVersion
 		info.version = v.read
 	}
-	s.update(ctx, o, name, info)
+	s.update(ctx, o, writing, info)
 	return nil
 }
 
@@ -425,7 +435,8 @@ func setXattrs(wop *radosclient.WriteOp, attrs map[string][]byte) {
 	}
 }
 
-// update merges info into the local entry, then distributes it as an
+// update merges info, which writing left in RADOS, into the local entry unless
+// the record was invalidated meanwhile, then distributes it as an
 // UPDATE_OBJ record, in radosgw's order
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_sys_obj_cache.cc#L301-L302,
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_sys_obj_cache.cc#L345-L346),
@@ -433,9 +444,9 @@ func setXattrs(wop *radosclient.WriteOp, attrs map[string][]byte) {
 // being overwritten by it. This gateway's own watch receives
 // the record too and, since a notify of either op invalidates here, drops
 // the entry; the next lookup reads RADOS.
-func (s *sysobjs) update(ctx context.Context, o sysObj, name string, info cacheInfo) {
-	s.cache.put(name, info)
-	s.distribute(ctx, o, name, meta.CacheNotifyInfo{
+func (s *sysobjs) update(ctx context.Context, o sysObj, writing *cacheOp, info cacheInfo) {
+	s.cache.wrote(writing, info)
+	s.distribute(ctx, o, writing.name, meta.CacheNotifyInfo{
 		Op: meta.CacheUpdateObj, Obj: meta.RawObj{Pool: o.pool, OID: o.oid}, ObjInfo: info.wire(),
 	})
 }

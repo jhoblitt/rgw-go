@@ -75,6 +75,7 @@ its checks against the source at a named tag.
 | [radosgw's realm reload waits out the notification manager's timers](#radosgws-realm-reload-waits-out-the-notification-managers-timers) | [#71963](https://tracker.ceph.com/issues/71963), [#72004](https://tracker.ceph.com/issues/72004), [#72003](https://tracker.ceph.com/issues/72003) | [ceph/ceph#63986](https://github.com/ceph/ceph/pull/63986) |  |
 | [radosgw caches any control-pool UPDATE_OBJ notify payload unchecked](#radosgw-caches-any-control-pool-update_obj-notify-payload-unchecked) | none | none |  |
 | [radosgw caches a record that a read fetched before its invalidation](#radosgw-caches-a-record-that-a-read-fetched-before-its-invalidation) | [#77554](https://tracker.ceph.com/issues/77554) (part) | [ceph/ceph#69748](https://github.com/ceph/ceph/pull/69748) (part), [ceph/ceph#71060](https://github.com/ceph/ceph/pull/71060), [ceph/ceph#71059](https://github.com/ceph/ceph/pull/71059), [ceph/ceph#71061](https://github.com/ceph/ceph/pull/71061) |  |
+| [radosgw v20.2.5 and v20.2.6 serve the old record after a metadata put that lowers its version](#radosgw-v2025-and-v2026-serve-the-old-record-after-a-metadata-put-that-lowers-its-version) | [#80389](https://tracker.ceph.com/issues/80389) | [ceph/ceph#71779](https://github.com/ceph/ceph/pull/71779), [ceph/ceph#72531](https://github.com/ceph/ceph/pull/72531), [ceph/ceph#72340](https://github.com/ceph/ceph/pull/72340), [ceph/ceph#72532](https://github.com/ceph/ceph/pull/72532) |  |
 | [radosgw aborts the process after 100 failed control-watch re-registrations](#radosgw-aborts-the-process-after-100-failed-control-watch-re-registrations) | [#80992](https://tracker.ceph.com/issues/80992) | [ceph/ceph#72251](https://github.com/ceph/ceph/pull/72251) |  |
 | [radosgw abandons a control watch whose control object is deleted](#radosgw-abandons-a-control-watch-whose-control-object-is-deleted) | [#59217](https://tracker.ceph.com/issues/59217) | none |  |
 | [radosgw keeps only the low 32 bits of rgw_num_control_oids](#radosgw-keeps-only-the-low-32-bits-of-rgw_num_control_oids) | none | none |  |
@@ -3396,12 +3397,14 @@ Every new entry adds its row to this table, in document order.
   and v20.2.4 in full. v20.2.5, v20.2.6 and main at b2f7fff4efe (2026-12-23,
   [rgw_cache.cc:153-164](https://github.com/ceph/ceph/blob/b2f7fff4efe1eb7730842aa932156126a0268a66/src/rgw/rgw_cache.cc#L153-L164))
   in what the fix leaves.
-- **rgw-go:** the same, in its own form. It never stores what a notify carries and drops the
-  entry instead, so a late put always finds none and is always kept. Run on an
-  in-memory stand-in for RADOS since removed, on Squid, with the order forced,
-  for a notify and for the cache's coming on. Plan task F71 has
-  a read under way when its record is invalidated answer its own request and not be kept;
-  until then `docs/differences.md`, "Metadata cache invalidation, both directions", states it.
+- **rgw-go:** not affected since plan task F71. A read under way when its record is
+  invalidated, or when the cache comes on or goes off, answers its own request and is not
+  kept. A put of an older version of the entry's tag drops the entry, where upstream's fix
+  keeps it ("radosgw v20.2.5 and v20.2.6 serve the old record after a metadata put that lowers
+  its version" says why). Before the task the late put was always kept, since rgw-go drops the
+  entry a notify names. `internal/driver/cache_underway_integration_test.go` holds a read on its
+  way back from RADOS for each case, on clusters of v19.2.7 and v20.2.4. rgw-go cannot mend
+  the cache of a radosgw beside it.
 - **Upstream:** the case of an `UPDATE_OBJ` is reported, and fixed at main b2f7fff4efe. No
   issue or pull request reports what the fix leaves, and we have filed nothing.
   - [#77554](https://tracker.ceph.com/issues/77554) names "a slow RADOS read that returned an
@@ -3433,6 +3436,71 @@ Every new entry adds its row to this table, in document order.
     and with `race`, `invalidate_remove`, `RGWSI_SysObj_Cache`, `INVALIDATE_OBJ`, and the
     words rgw, cache, invalidation and race.
 - **Found:** tracing a flaky spec of the metadata cache for T-12, 2026-12-23.
+
+## radosgw v20.2.5 and v20.2.6 serve the old record after a metadata put that lowers its version
+
+- **Kind:** possible security defect, a regression of v20.2.5, in v20.2.5 and v20.2.6 alone:
+  every gateway goes on serving the record from before a successful metadata put, with no
+  notify lost. Unreproduced: derived from the source, as no fixture here runs either.
+- **Evidence:** at v20.2.6; the same lines in v20.2.5.
+  - `RGWMetadataManager::put` takes the document's `ver` as the version to write
+    ([rgw_metadata.cc:318-325](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/rgw_metadata.cc#L318-L325)), and the record is stored under it, whatever the
+    version there is
+    ([svc_user_rados.cc:213-220](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/services/svc_user_rados.cc#L213-L220), [rgw_rados.cc:205-219](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/driver/rados/rgw_rados.cc#L205-L219)).
+    `radosgw-admin metadata get` and `GET /admin/metadata` give that `ver` with the document,
+    so an earlier copy put back lowers the record's version under the same tag.
+  - `RGWSI_SysObj_Cache::write` then puts the record into the gateway's own cache, and every
+    gateway puts the one an `UPDATE_OBJ` notify carries
+    ([svc_sys_obj_cache.cc:347-352](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/services/svc_sys_obj_cache.cc#L347-L352), [svc_sys_obj_cache.cc:504-507](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/services/svc_sys_obj_cache.cc#L504-L507)).
+  - `ObjectCache::put` returns before it stores anything when the entry has a higher version
+    of the same tag; one of an equal version, or of another tag, goes over the entry ([rgw_cache.cc:153-164](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/rgw_cache.cc#L153-L164)). It keeps the entry and does not tell its
+    caller. So the entry that is there, the old record, stays on each gateway that had the
+    record cached, the one that did the put included.
+  - It stays until a write brings the record back to the entry's version or above, a removal,
+    the loss of a watch, or the end of `rgw_cache_expiry_interval`, 900 s by default.
+    Meanwhile a write that checks the version read from that cache meets another in RADOS, and
+    fails with ECANCELED.
+  - At v19.2.7 and v20.2.4 `put` compares nothing, so the new record goes over the old one
+    ([rgw_cache.cc:142-215](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_cache.cc#L142-L215), [rgw_cache.cc:142-215](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cache.cc#L142-L215)).
+    v19.2.8 is as v19.2.7
+    ([rgw_cache.cc:142-215](https://github.com/ceph/ceph/blob/v19.2.8/src/rgw/rgw_cache.cc#L142-L215)).
+- **Trigger:** `radosgw-admin metadata get user:U > doc`; any change of the user; an edit of
+  `doc` that sets `"suspended": 1`, takes a key away or changes its secret;
+  `radosgw-admin metadata put user:U < doc`. So too for a bucket's instance, with its owner,
+  ACL and policy, and through `PUT /admin/metadata`.
+- **Impact:** the put answers success and a read of the metadata by a new `radosgw-admin`
+  process shows it, but the gateways authenticate and authorize by the old record for up to
+  900 s.
+- **Releases:** v20.2.5 and v20.2.6. v19.2.7, v19.2.8, v20.2.4 and every v21 tag up to
+  v21.3.0 do not have the comparison. v22.0.0 has it, and the fix, which writes the document's
+  `ver` no more
+  ([rgw_cache.cc:153-164](https://github.com/ceph/ceph/blob/v22.0.0/src/rgw/rgw_cache.cc#L153-L164), [rgw_metadata.cc:316-330](https://github.com/ceph/ceph/blob/v22.0.0/src/rgw/rgw_metadata.cc#L316-L330)).
+- **rgw-go:** not affected. A put of a lower version than the entry's drops the entry, so the
+  next request reads RADOS (`docs/differences.md`, "Metadata cache invalidation, both
+  directions"). A v20.2.5 or v20.2.6 radosgw beside it stays stale, by reading, whichever of
+  them did the metadata put.
+- **Upstream:** the cause is known, as a failure of multisite; the put by an administrator, and
+  that a suspension does not hold, are not reported. We have filed nothing.
+  - [#80389](https://tracker.ceph.com/issues/80389) reports it for a secondary zone, where the
+    metadata sync is what lowers the version, and gives ECANCELED until the entry expires. It
+    names the comparison of [ceph/ceph#69748](https://github.com/ceph/ceph/pull/69748), which
+    v20.2.5 has by [ceph/ceph#71060](https://github.com/ceph/ceph/pull/71060).
+  - Fixed by [ceph/ceph#71779](https://github.com/ceph/ceph/pull/71779), merged on 2026-09-24
+    ([rgw_metadata.cc:318-329](https://github.com/ceph/ceph/blob/a9e3451f5882d4d3f2aa6373297235c6c9f96d83/src/rgw/rgw_metadata.cc#L318-L329)): it reads the
+    document's `ver` no more, so a put raises the version. The squid backport,
+    [ceph/ceph#72531](https://github.com/ceph/ceph/pull/72531), merged on 2026-11-16 beside
+    that of the comparison, and no squid release has either. The tentacle one,
+    [ceph/ceph#72340](https://github.com/ceph/ceph/pull/72340)
+    ([#80865](https://tracker.ceph.com/issues/80865)), and the umbrella one,
+    [ceph/ceph#72532](https://github.com/ceph/ceph/pull/72532)
+    ([#80866](https://tracker.ceph.com/issues/80866)), are open.
+  - Searched on 2026-12-27. tracker.ceph.com's full-text search, every status, which finds
+    #77554 by "slow RADOS read that returned an older version": "ObjectCache::put version",
+    "CACHE_FLAG_OBJV", "ObjectCache stale", "skipping stale ver", "metadata put cache
+    version" and "metadata put stale cache". ceph/ceph's pull requests by `gh search prs`,
+    which finds #71779 by `69748`: `ObjectCache version`, `skipping stale ver`,
+    `rgw_cache.cc`, `rgw cache stale version` and `metadata put cache`.
+- **Found:** review of plan task F71, whose first form took the comparison over, 2026-12-27.
 
 ## radosgw aborts the process after 100 failed control-watch re-registrations
 

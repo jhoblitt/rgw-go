@@ -88,10 +88,33 @@ type objectCache struct {
 	window  uint64 // lru_window
 	counter uint64 // lru_counter
 
+	// starts counts the times the cache came on, and underWay holds the records
+	// that reads and writes under way are of.
+	starts   uint64
+	underWay map[string]*recordOps
+
 	expiry     time.Duration // 0 never expires
 	domainRoot meta.Pool
 	hidden     hiddenPools
 	now        func() time.Time
+}
+
+// recordOps are the reads and writes of one record that are under way.
+type recordOps struct {
+	n     int    // how many
+	drops uint64 // the invalidations of the record since the first of them
+}
+
+// cacheOp is a read or a write of a record under way, which the cache knows of
+// from before its first request is sent, so that it can tell whether the record
+// was invalidated since. radosgw's knows of none, and stores what a read
+// returns whatever happened meanwhile (docs/ceph-upstream-bugs.md, "radosgw
+// caches a record that a read fetched before its invalidation").
+type cacheOp struct {
+	name   string
+	ops    *recordOps
+	drops  uint64 // ops's as it began
+	starts uint64 // the cache's as it began
 }
 
 // newObjectCache returns a disabled cache of maxSize entries whose entries
@@ -105,10 +128,10 @@ func newObjectCache(maxSize int, expiry time.Duration, domainRoot meta.Pool, now
 	// Go's conversions wrap a negative size as C++'s do: it never evicts,
 	// and below -1 a hit never promotes.
 	return &objectCache{
-		entries: map[string]*cacheEntry{},
-		limit:   uint64(maxSize),     //nolint:gosec // wraps as radosgw's size_t cast does
-		window:  uint64(maxSize / 2), //nolint:gosec // wraps as radosgw's unsigned lru_window does
-		expiry:  expiry, domainRoot: domainRoot, now: now,
+		entries: map[string]*cacheEntry{}, underWay: map[string]*recordOps{},
+		limit:  uint64(maxSize),     //nolint:gosec // wraps as radosgw's size_t cast does
+		window: uint64(maxSize / 2), //nolint:gosec // wraps as radosgw's unsigned lru_window does
+		expiry: expiry, domainRoot: domainRoot, now: now,
 	}
 }
 
@@ -173,20 +196,85 @@ func serve(info cacheInfo, mask uint32) (cacheInfo, error) {
 	return info.clone(), nil
 }
 
+// begin tells the cache of a read or a write of name's record, before its
+// first request is sent. The caller ends it.
+func (c *objectCache) begin(name string) *cacheOp {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ops := c.underWay[name]
+	if ops == nil {
+		ops = &recordOps{}
+		c.underWay[name] = ops
+	}
+	ops.n++
+	return &cacheOp{name: name, ops: ops, drops: ops.drops, starts: c.starts}
+}
+
+// end forgets o, and with the last one of a record under way what the cache
+// remembers of the record's invalidations.
+func (c *objectCache) end(o *cacheOp) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	o.ops.n--
+	if o.ops.n == 0 {
+		delete(c.underWay, o.name)
+	}
+}
+
+// current reports whether the record of o was not invalidated since o began,
+// and the cache was on all the while: one that went off has come on since, or
+// is off. c.mu is held.
+func (c *objectCache) current(o *cacheOp) bool {
+	return c.enabled && o.starts == c.starts && o.drops == o.ops.drops
+}
+
+// keep puts what the read o returned, unless the record was invalidated since
+// o began or the cache was off meanwhile.
+func (c *objectCache) keep(o *cacheOp, info cacheInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.current(o) {
+		c.put(o.name, info)
+	}
+}
+
+// wrote puts what the write o left in RADOS, as keep does. The write
+// invalidates the record for whatever else of it is under way. One that may
+// not leave its record drops the entry, since of two writes that cross either
+// may be the later one.
+func (c *objectCache) wrote(o *cacheOp, info cacheInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	current := c.current(o)
+	c.invalidated(o.name)
+	if current {
+		c.put(o.name, info)
+	} else if e := c.entries[o.name]; e != nil {
+		c.erase(e)
+	}
+}
+
 // put is ObjectCache::put
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_cache.cc#L142-L215):
 // it restarts the entry's expiry and moves it to the LRU's back, then merges
-// info into it by info.flags.
+// info into it by info.flags. An entry with a higher version of info's tag is
+// erased instead. Either of the two may be the later: a read answered before
+// another puts a version that is gone, and a metadata document put back takes
+// the record's version down. v20.2.5 keeps the entry
+// (https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/rgw_cache.cc#L153-L164),
+// and so serves the record from before such a document
+// (docs/ceph-upstream-bugs.md, "radosgw v20.2.5 and v20.2.6 serve the old
+// record after a metadata put that lowers its version"). The cache is on and
+// c.mu is held.
 func (c *objectCache) put(name string, info cacheInfo) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.enabled {
-		return
-	}
 	e := c.entries[name]
 	if e == nil {
 		e = &cacheEntry{name: name}
 		c.entries[name] = e
+	}
+	if e.info.flags&info.flags&meta.CacheFlagObjVersion != 0 && e.info.version.Tag == info.version.Tag && e.info.version.Ver > info.version.Ver {
+		c.erase(e)
+		return
 	}
 	e.added = c.now()
 	c.touch(e)
@@ -250,13 +338,12 @@ func (c *objectCache) erase(e *cacheEntry) {
 // invalidateRemove is ObjectCache::invalidate_remove
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_cache.cc#L217-L241):
 // it removes name's entry and reports whether there was one, and never
-// leaves a negative entry behind.
+// leaves a negative entry behind. Nor does a read of the record that is under
+// way leave one, whether there was an entry or not.
 func (c *objectCache) invalidateRemove(name string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.enabled {
-		return false
-	}
+	c.invalidated(name)
 	e := c.entries[name]
 	if e == nil {
 		return false
@@ -265,17 +352,28 @@ func (c *objectCache) invalidateRemove(name string) bool {
 	return true
 }
 
+// invalidated notes an invalidation of name's record for the reads and writes
+// of it that are under way. c.mu is held.
+func (c *objectCache) invalidated(name string) {
+	if ops := c.underWay[name]; ops != nil {
+		ops.drops++
+	}
+}
+
 // setEnabled is ObjectCache::set_enabled
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_cache.cc#L303-L312);
 // disabling flushes every entry. The flush zeroes lru_window as
 // do_invalidate_all does
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_cache.cc#L321-L328),
-// so from then on a hit promotes any entry touched since.
+// so from then on a hit promotes any entry touched since. Nothing under way
+// at the time is put: while the cache is off no notify reaches it.
 func (c *objectCache) setEnabled(on bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.enabled = on
-	if !on {
+	if on {
+		c.starts++
+	} else {
 		clear(c.entries)
 		c.lru = lru{}
 		c.counter, c.window = 0, 0

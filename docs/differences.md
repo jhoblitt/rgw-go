@@ -91,12 +91,19 @@ review and verified against the tree.
   it on the next access, whichever op the record carries, because
   radosgw applies an `UPDATE_OBJ` payload unchecked
   (`docs/ceph-upstream-bugs.md`, "radosgw caches any control-pool
-  UPDATE_OBJ notify payload unchecked"). One exception stands until plan
-  task F71: a read of the entry already under way when the notify is
-  handled still puts the record it fetched into the cache, and so does one
-  under way when the cache comes on. rgw-go then serves that record until
-  the next notify for it, or until it expires after
-  `rgw_cache_expiry_interval`, 900 s by default. radosgw does the same
+  UPDATE_OBJ notify payload unchecked"). A read or a write of the record
+  already under way when the notify is handled, or when the cache comes on
+  or goes off, answers its own request and stays out of the cache. The
+  gateway's own write counts as a notify does, so this holds when its
+  notify fails too. Of two versions of one record, the entry holds neither
+  once the lower is put after the higher, since either may be the later one:
+  radosgw puts the lower at v19.2.7 and v20.2.4. v20.2.5 and v20.2.6 keep the
+  higher, and with it the old record after a metadata put that lowered the
+  version (`docs/ceph-upstream-bugs.md`, "radosgw v20.2.5 and v20.2.6 serve
+  the old record after a metadata put that lowers its version"). radosgw caches
+  what a read that a notify crossed fetched, and serves it
+  until the next notify for the record or until it expires after
+  `rgw_cache_expiry_interval`, 900 s by default
   (`docs/ceph-upstream-bugs.md`, "radosgw caches a record that a read
   fetched before its invalidation"). rgw-go sends `UPDATE_OBJ` with the
   written record after its own writes, so that a coexisting radosgw need

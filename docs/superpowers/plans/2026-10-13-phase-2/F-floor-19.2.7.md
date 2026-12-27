@@ -3540,7 +3540,8 @@ Squid, with the order forced; not run on a cluster.
   7. Ceph's merged fix for a part of this comes in with it, on both releases:
      [ceph/ceph#69748](https://github.com/ceph/ceph/pull/69748), backported by
      [ceph/ceph#71060](https://github.com/ceph/ceph/pull/71060). A put whose record and the entry that is there both
-     carry a version of one tag, the entry's the higher, changes nothing. Rule 2 does not cover it: of two reads
+     carry a version of one tag, the entry's the higher, does not replace it. It drops the entry, where Ceph's fix
+     keeps it, since a metadata document put back lowers the record's version. Rule 2 does not cover it: of two reads
      under way, the one sent first may be put last, before the notify of the write between them has come. That fix
      alone would not do for this task: it compares nothing once an entry is erased, for a record that is gone, or
      for one made again under another tag.
