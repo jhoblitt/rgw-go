@@ -118,9 +118,17 @@ func markUnsent(env *policy.Env, r *op.Request) {
 	}
 }
 
-// writeKeys are, for the s3:PutObject check of a CopyObject, a
-// CreateMultipartUpload or a POST object, the keys RGWPutObj adds for the ACL
-// and the tags a write sets, in its order (putObjectKeys). radosgw adds them
+// writeKeys are the keys radosgw does not add for what a write sets.
+//
+// The s3:PutObjectTagging check of a write that sets tags, which radosgw does
+// not make, holds the s3:RequestObjectTag keys RGWPutObj adds for them. Nothing
+// in the request's shape tells that check from PutObjectTagging's own, whose op
+// says in r.Tags what tags it sets: a CreateMultipartUpload may send a tagging
+// query key, which the dispatch does not read there.
+//
+// For the s3:PutObject check of a CopyObject, a
+// CreateMultipartUpload or a POST object, they are the keys RGWPutObj adds for the
+// ACL and the tags a write sets, in its order (putObjectKeys). radosgw adds them
 // for none of the three (docs/ceph-upstream-bugs.md, "radosgw's CopyObject and
 // CreateMultipartUpload evaluate s3:PutObject without the request's ACL and
 // tag condition keys"), so a policy on s3:PutObject that names one, such as
@@ -133,7 +141,11 @@ func markUnsent(env *policy.Env, r *op.Request) {
 // on a tag must judge every copy that sets it, and an Allow conditioned on
 // one must not grant a copy that does not.
 func writeKeys(r *op.Request, a policy.Action) []envPair {
-	if a != policy.S3PutObject {
+	switch a {
+	case policy.S3PutObject:
+	case policy.S3PutObjectTagging:
+		return requestTagKeys(r)
+	default:
 		return nil
 	}
 	var withTags bool
@@ -760,13 +772,6 @@ func opKeys(cfg Config, r *op.Request, a policy.Action) (keys []envPair, tagsFir
 		// An object write that sets an ACL checks s3:PutObjectAcl with the
 		// same keys, from the headers or the form field it sets the ACL with.
 		return append([]envPair{{"s3:x-amz-acl", cannedACL(r)}}, grantKeys(r)...), false
-	case policy.S3PutObjectTagging:
-		// RGWPutObjTags adds no key: its tags are in its body. An object
-		// write that sets tags checks s3:PutObjectTagging with the
-		// s3:RequestObjectTag keys RGWPutObj adds for the tags it sets.
-		if r.PostForm != nil || !hasQuery(r, "tagging") {
-			return requestTagKeys(r), false
-		}
 	}
 	return nil, false
 }
@@ -885,10 +890,13 @@ func requestTagKeys(r *op.Request) []envPair {
 	return ps
 }
 
-// requestTags is the tag set a request sets, a POST object's in its form's
-// tagging field and any other's in x-amz-tagging, nil for none or for one that
-// does not parse.
+// requestTags is the tag set a request sets: the one its op says it sets, a
+// POST object's in its form's tagging field, and any other's in x-amz-tagging,
+// nil for none or for one that does not parse.
 func requestTags(r *op.Request) *tags.Set {
+	if r.Tags != nil {
+		return r.Tags.Set
+	}
 	if r.PostForm != nil {
 		return r.PostForm.Tags
 	}

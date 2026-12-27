@@ -610,6 +610,7 @@ var _ = Describe("BuildEnv", func() {
 			r := envRequest(http.MethodPut, "b", "o", "", "X-Amz-Tagging", "k=v&")
 			Expect(pairsOf(cfg, r, policy.S3PutObjectTagging)).To(Equal(baseFor("")), "tags that do not parse")
 			r = envRequest(http.MethodPut, "b", "o", "tagging", "X-Amz-Tagging", "k=v")
+			r.Tags = &op.TagConditions{}
 			Expect(pairsOf(cfg, r, policy.S3PutObjectTagging)).To(Equal(baseFor("")),
 				"RGWPutObjTags adds none, whatever header the request carries")
 		})

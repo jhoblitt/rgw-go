@@ -162,6 +162,10 @@ type Request struct {
 	// PostForm is set by a POST object once it has read its form, before it
 	// authorizes; nil for every other request.
 	PostForm *PostFormConditions
+	// Tags is set, before it authorizes, by an op whose request sets tags
+	// elsewhere than in its x-amz-tagging header or its form, or sets none
+	// whatever they hold; nil for every other request.
+	Tags *TagConditions
 	// Redirect is s->redirect
 	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.h#L1291 at v19.2.7,
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.h#L1334 at v20.2.4):
@@ -275,6 +279,13 @@ type PostFormConditions struct {
 	StorageClass string
 	// Tags is the tagging field's tag set, nil without the field.
 	Tags *tags.Set
+}
+
+// TagConditions are the tags a request sets, which the IAM environment's
+// s3:RequestObjectTag keys are taken from.
+type TagConditions struct {
+	// Set is the tags, nil for none.
+	Set *tags.Set
 }
 
 // HeaderValue is a request header as radosgw's RGWEnv holds it: beast sets

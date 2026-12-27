@@ -209,9 +209,11 @@ func (o *PutObjectTagging) Init(ctx context.Context, r *Request) error {
 	return statHead(ctx, r)
 }
 
-// VerifyPermission is RGWPutObjTags::verify_permission.
+// VerifyPermission is RGWPutObjTags::verify_permission. The tags the request
+// sets are in its body, and an x-amz-tagging header it sends sets none.
 func (o *PutObjectTagging) VerifyPermission(ctx context.Context, r *Request) error {
 	a := o.Action()
+	r.Tags = &TagConditions{}
 	return VerifyObjectPermission(ctx, r, a, acl.PermFor(a))
 }
 

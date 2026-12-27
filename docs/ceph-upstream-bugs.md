@@ -39188,14 +39188,11 @@ Every new entry adds its row to this table, in document order.
   `internal/op/writeacltags.go`; `docs/differences.md`, "A write's ACL and
   tag headers need s3:PutObjectAcl and s3:PutObjectTagging", which records
   why `bucket-owner-full-control` needs s3:PutObject alone). A POST object's
-  `acl` and `tagging` fields need the same. One request shape escapes the tag
-  half today:
-  `opKeys` gives an s3:PutObjectTagging check the request's
-  `s3:RequestObjectTag/<key>` keys only when the query has no `tagging`
-  key, a test meant to tell PutObjectTagging's own op from a write's
-  header check, and a CreateMultipartUpload's query may carry that key, so
-  its s3:PutObjectTagging check is then evaluated without them
-  (`internal/authz/env.go`). A numbered plan task will decide by the op.
+  `acl` and `tagging` fields need the same. One request shape escaped the tag
+  half until task S19, a CreateMultipartUpload whose query also carried a
+  `tagging` key: its s3:PutObjectTagging check was evaluated without the
+  `s3:RequestObjectTag/<key>` keys. The op now names the tags its write sets
+  (`requestTags`, `internal/authz/env.go`).
 - **Upstream:** [#24131](https://tracker.ceph.com/issues/24131), Fix Under
   Review since 2018, covers the tagging half; the ACL half: pending: sent
   for reproduction and disclosure. Its triage of the sweep of 2026-11-21
