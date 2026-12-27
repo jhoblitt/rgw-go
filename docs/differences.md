@@ -17980,9 +17980,14 @@ does the following.
     later pass. A copy that shares its tails has none to free, and answers
     409.
   - The copy is onto itself when the version its source's OLH was followed to
-    is its destination (the next entry). One whose source names
-    `versionId=null` is not, as in radosgw, though it reads the same head: it
-    is written as an overwrite, over whatever the key then holds.
+    is its destination (the next entry), one whose source names
+    `versionId=null` included, since the null version is the head the copy
+    writes. radosgw compares the two names as the request gave them, `null`
+    with none
+    ([rgw_rados.cc:4922](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L4922),
+    [rgw_rados.cc:5150](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5150)),
+    and writes such a copy over whatever the key then holds, so a PUT answered
+    200 or a DELETE answered 204 meanwhile is undone.
 - **A copy onto its own key in a suspended bucket references the current
   version's tails.** On a bucket whose versioning is suspended, a copy of a
   key onto itself, which the S3 handler lets through with

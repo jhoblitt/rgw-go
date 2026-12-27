@@ -11043,6 +11043,16 @@ Every new entry adds its row to this table, in document order.
     A PUT or a DELETE that begins and ends between the copy's read and its
     head write is answered 200 or 204, and the copy then lands the old bytes
     over the new object or creates the deleted one again, and answers 200.
+  - By reading, not run: a copy whose source names `versionId=null`, on a
+    bucket whose versioning is suspended or was never set, reads and writes the
+    same head, but
+    `copy_obj` compares the two keys as the request named them, `null` with
+    none
+    ([rgw_rados.cc:4922](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L4922),
+    [rgw_rados.cc:5150](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5150)),
+    and so takes it for a copy of another object. It takes references on the
+    tails, and its write undoes the PUT or the DELETE as the form that streams
+    does.
 - **Impact:** data loss: after `rgw_gc_obj_min_wait` the object keeps
   only its head chunk while its manifest names tails that are gone, and a
   PUT the copy overwrote leaks its tails. In the form that streams the
@@ -11064,7 +11074,14 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101), merged to main
   on 2026-12-09 (77766ca18e7). It guards the copy on the ID tag it read, starts
   again from a fresh read up to twice when the guard fails, and then answers
-  500 InternalError. Its backports,
+  500 InternalError. By reading, it leaves two forms as they were: one that
+  streams its data, which `copy_obj` hands to `copy_obj_data` before the guard
+  is set
+  ([rgw_rados.cc:5486-5497](https://github.com/ceph/ceph/blob/77766ca18e761406f0bf9996231e148a877ce522/src/rgw/driver/rados/rgw_rados.cc#L5486-L5497)),
+  and one whose source names `versionId=null`, which is still no copy onto
+  itself there
+  ([rgw_rados.cc:5509](https://github.com/ceph/ceph/blob/77766ca18e761406f0bf9996231e148a877ce522/src/rgw/driver/rados/rgw_rados.cc#L5509)).
+  Its backports,
   [ceph/ceph#75043](https://github.com/ceph/ceph/pull/75043) and
   [ceph/ceph#75044](https://github.com/ceph/ceph/pull/75044), are open.
 - **Found:** phase 1 unit W, Task 8 review, 2026-10-05, reading

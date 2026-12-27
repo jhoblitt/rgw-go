@@ -347,17 +347,24 @@ func (s *Store) shareTails(ctx context.Context, src *op.ObjectState, dst *op.Buc
 // very version it reads: rgw_obj's ==, which is rgw_bucket's and
 // rgw_obj_key's, the latter comparing the name and instance only
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_obj_types.h#L256-L259 at v19.2.6
-// and v20.2.4). src.Key is the version the source's OLH was followed to,
-// where copy_obj compares the key as the request named it
+// and v20.2.4), but for the null version, whose instance is none and which a
+// source may name as "null". copy_obj compares the key as the request named it
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L4922 at v19.2.7,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5150 at v20.2.4):
-// a suspended bucket's copy of a key onto itself while a version with an
-// instance is current writes the null version over that version's tails,
-// which only references of its own keep (docs/ceph-upstream-bugs.md,
-// "radosgw's copy onto its own key in a suspended bucket shares the
-// current version's tails without references").
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5150 at v20.2.4),
+// so it takes a source named "null" for another object, though both are one
+// head, and a key without a version for the null version whatever is current.
+// src.Key is the version the source's OLH was followed to: a suspended
+// bucket's copy of a key onto itself while a version with an instance is
+// current writes the null version over that version's tails, which only
+// references of its own keep (docs/ceph-upstream-bugs.md, "radosgw's copy onto
+// its own key in a suspended bucket shares the current version's tails without
+// references").
 func ontoItself(src *op.ObjectState, dst *op.BucketRecord, dstKey meta.ObjKey) bool {
-	return sameBucketID(src.Bucket.Info.Bucket, dst.Info.Bucket) && src.Key.Name == dstKey.Name && src.Key.Instance == dstKey.Instance
+	from := src.Key.Instance
+	if from == meta.NullInstance {
+		from = ""
+	}
+	return sameBucketID(src.Bucket.Info.Bucket, dst.Info.Bucket) && src.Key.Name == dstKey.Name && from == dstKey.Instance
 }
 
 // sameBucketID is rgw_bucket's ==, which compares tenant, name and id only.
