@@ -361,6 +361,25 @@ func (c *objectCache) invalidated(name string) {
 	}
 }
 
+// dropOther removes name's entry unless it is of version v, as read from RADOS:
+// a notify that never came leaves such an entry. Taking an entry that a later
+// write has put since that read costs a read, where putting what the read found
+// in its place would undo it. Without an entry of v nothing says that a read
+// under way holds v rather than what the missed notify was for, so none of
+// them is put, whether or not there was an entry to remove.
+func (c *objectCache) dropOther(name string, v meta.ObjVersion) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entries[name]
+	if e != nil && e.info.flags&meta.CacheFlagObjVersion != 0 && e.info.version == v {
+		return
+	}
+	c.invalidated(name)
+	if e != nil {
+		c.erase(e)
+	}
+}
+
 // setEnabled is ObjectCache::set_enabled
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_cache.cc#L303-L312);
 // disabling flushes every entry. The flush zeroes lru_window as

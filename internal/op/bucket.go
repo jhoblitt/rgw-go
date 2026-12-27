@@ -173,7 +173,8 @@ type BucketStore interface {
 	GetBucketUncached(ctx context.Context, tenant, name string) (*BucketRecord, error)
 	GetBucketInstance(ctx context.Context, id meta.BucketID) (*BucketRecord, error)
 	// GetBucketInstanceUncached is GetBucketInstance as GetBucketUncached is
-	// GetBucket.
+	// GetBucket. A cached record of another version than it reads is dropped, so
+	// that the next request has the current one.
 	GetBucketInstanceUncached(ctx context.Context, id meta.BucketID) (*BucketRecord, error)
 	// CreateBucket writes the instance and the entry point exclusively, as
 	// RGWRados::create_bucket always does. When the name exists, Exclusive or

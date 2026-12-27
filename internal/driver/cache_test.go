@@ -229,6 +229,58 @@ var _ = Describe("objectCache", func() {
 		Expect(again.xattrs).To(Equal(map[string][]byte{"a": {1}}))
 	})
 
+	Describe("dropOther", func() {
+		var read meta.ObjVersion
+		BeforeEach(func() { read = meta.ObjVersion{Ver: 2, Tag: "t"} })
+		has := func() bool {
+			_, err := c.get(name, meta.CacheFlagData)
+			return err == nil
+		}
+		It("keeps the entry of the version read", func() {
+			c.store(name, cacheInfo{flags: meta.CacheFlagData | meta.CacheFlagObjVersion, data: []byte("d"), version: read})
+			c.dropOther(name, read)
+			Expect(has()).To(BeTrue())
+		})
+		It("drops an entry of another version", func() {
+			c.store(name, cacheInfo{flags: meta.CacheFlagData | meta.CacheFlagObjVersion, data: []byte("d"), version: meta.ObjVersion{Ver: 1, Tag: "t"}})
+			c.dropOther(name, read)
+			Expect(has()).To(BeFalse())
+		})
+		It("drops an entry that does not say its version, whatever the version read", func() {
+			c.store(name, cacheInfo{flags: meta.CacheFlagData, data: []byte("d")})
+			c.dropOther(name, meta.ObjVersion{})
+			Expect(has()).To(BeFalse())
+		})
+		// at is the record at version ver of the tag of the version read.
+		at := func(ver uint64) cacheInfo {
+			return cacheInfo{flags: meta.CacheFlagData | meta.CacheFlagObjVersion, data: []byte("d"), version: meta.ObjVersion{Ver: ver, Tag: "t"}}
+		}
+		for held, stage := range map[string]func(){
+			"no entry":                    func() {},
+			"an entry of another version": func() { c.store(name, at(1)) },
+		} {
+			It("keeps out what a read under way holds, over "+held, func() {
+				stage()
+				reading := c.begin(name)
+				c.dropOther(name, read)
+				c.keep(reading, at(1))
+				c.end(reading)
+				Expect(has()).To(BeFalse())
+				c.store(name, at(2))
+				Expect(has()).To(BeTrue(), "a read that begins after it is put")
+			})
+		}
+		It("has a read under way put what it holds, over the entry of the version read", func() {
+			c.store(name, at(2))
+			reading := c.begin(name)
+			c.dropOther(name, read)
+			c.keep(reading, at(2))
+			c.end(reading)
+			Expect(reading.drops).To(Equal(reading.ops.drops))
+			Expect(has()).To(BeTrue())
+		})
+	})
+
 	It("never caches a negative on invalidation", func() {
 		Expect(c.invalidateRemove(name)).To(BeFalse())
 		c.store(name, cacheInfo{flags: meta.CacheFlagData})

@@ -206,7 +206,13 @@ func (s *Store) GetBucketInstance(ctx context.Context, id meta.BucketID) (*op.Bu
 
 // GetBucketInstanceUncached implements op.BucketStore.
 func (s *Store) GetBucketInstanceUncached(ctx context.Context, id meta.BucketID) (*op.BucketRecord, error) {
-	return s.getInstanceFrom(ctx, id, true)
+	rec, err := s.getInstanceFrom(ctx, id, true)
+	if err != nil {
+		return nil, err
+	}
+	o := s.instanceObj(id)
+	s.sysobj.cache.dropOther(normalName(o.pool, o.oid), rec.Version)
+	return rec, nil
 }
 
 // getInstanceFrom is GetBucketInstance, past the metadata cache with past.
