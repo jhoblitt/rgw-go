@@ -4678,9 +4678,10 @@ success. With the write sent once, none of 4,133 did.
 
 V47's review reproduced it on main (34370777bf1) and on V47, on both releases, on the emulator.
 
-- **Layer:** driver. **Cluster:** yes, both releases.
+- **Layer:** driver, and op for the rounds. **Cluster:** yes, both releases.
 - **Files:** `internal/driver/copy.go` (`ontoItself`), `internal/driver/self_copy_test.go`,
-  `internal/driver/copy_test.go`; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
+  `internal/driver/copy_test.go`; `internal/op/copyobject.go`, `internal/op/errors.go`,
+  `internal/op/copyitself_integration_test.go`; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
 - **Why:** `ontoItself` compares the instances as text, so a source `null` and a destination without an instance
   differ, though both are the same head. The copy is written as any overwrite. A PUT answered 200 or a DELETE
@@ -4689,28 +4690,32 @@ V47's review reproduced it on main (34370777bf1) and on V47, on both releases, o
 - **Decision:** `ontoItself` takes the source instance `null` as none when the destination has none. The S3 handler's
   check on a copy onto itself without REPLACE stays as it is, since it reads the request's spelling, as radosgw does.
 - **Tried:** the one-line change, on both releases: no loss in the three forms and three kinds, undisturbed copies work.
-- **Behaviour:** the copy is guarded, shares its tails without references and answers 409 or 404 exactly as one whose
+- **Behaviour:** the copy is guarded, shares its tails without references and answers exactly as one whose
   source has no `versionId`. A named version copied over the null version stays an overwrite.
 - **Ceph's fix, whole:** Ceph has merged its guard for a copy onto itself
-  ([ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101), 2026-12-09). rgw-go has the guard and not what follows a
+  ([ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101), 2026-12-09). rgw-go had the guard and not what follows a
   refusal: there the copy starts again from the source as it is now, conditions included, twice at most, and then
-  answers 500 InternalError. rgw-go answers 409 at the first refusal, an attribute write's included. This task copies
+  answers 500 InternalError. rgw-go answered 409 at the first refusal, an attribute write's included. This task copies
   again as Ceph does, for every copy onto itself: each round judges the request's copy-source conditions on the object
-  it reads, a source that is gone answers 404, and the tails a streamed round wrote are freed before the next. A second
-  PR, since it changes the answer of every such copy. Each round starts from the request's own attributes and takes
+  it reads, a source that is gone answers 404, and the tails a streamed round wrote are freed before the next. It is a
+  commit of its own, since it changes the answer of every such copy. Each round starts from the request's own attributes and takes
   the rest, the tags among them, from the head it read, so tags set meanwhile are kept when the request does not
   replace them. Ceph's rounds can put the first round's tags back, which
   [ceph/ceph#75156](https://github.com/ceph/ceph/pull/75156), open on 2026-12-25, mends. On a suspended bucket whose
   current version has an instance, `ontoItself` stays false, so such a copy is not guarded; Ceph's answers 500 there.
-- **Seams:** none new.
+- **Judged again:** a later round may read another client's object, so it is made as a request sent then would be: the
+  requester's permissions, the quota, the block of public ACLs and the encryption are judged on the source and on the
+  bucket's stored record, read again after the head. 409 remains for a bucket whose versioning or object lock was set
+  meanwhile, or that is another one under the name; a null version locked meanwhile answers 403.
+- **Seams:** `op.ErrCopySourceChanged`, which the store marks its refusal with and the op begins again on.
 - **Specs:** V47's, with the source named `null`; its spec "is none from a source that names the null version" and
-  copy_test.go's "takes references for a source naming the null version" turn round. For the second PR: a tag write and
+  copy_test.go's "takes references for a source naming the null version" turn round. For the rounds: a tag write and
   a PUT before the first round, before two and before three; `x-amz-copy-source-if-match` whose ETag a PUT replaced: 412.
 - **s3-tests (PP-19):** a copy onto itself with `?versionId=null` and REPLACE keeps data and sets metadata, on an
   unversioned and a suspended bucket.
 - **Exclusions and registry:** the last bullet of "A copy onto itself is guarded on the head it read", and the one on the 409; the registry
   entry on radosgw's copy onto itself gains the form.
-- **PR:** two. **Brief:** about 15 lines.
+- **PR:** one, a commit for each part. **Brief:** about 15 lines.
 
 ### Task V52: a read that overlaps a delete finds an empty object where the null version was
 

@@ -400,7 +400,9 @@ type ObjectStore interface {
 	// (https://github.com/ceph/ceph/blob/v22.0.0/src/rgw/driver/rados/rgw_sal_rados.cc#L3198-L3224).
 	// A name without an OLH head is left as it is.
 	UpdateOLH(ctx context.Context, rec *BucketRecord, key meta.ObjKey) error
-	// CopyObject writes src's data to dstKey in dst with src's ETag.
+	// CopyObject writes src's data to dstKey in dst with src's ETag. A copy
+	// that writes over the version it reads, and finds it replaced or removed
+	// since src was read, writes nothing and is ErrCopySourceChanged.
 	CopyObject(ctx context.Context, src *ObjectState, dst *BucketRecord, dstKey meta.ObjKey, p CopyParams) (*PutResult, error)
 	// SetObjectAttrs sets and removes head xattrs.
 	SetObjectAttrs(ctx context.Context, st *ObjectState, set map[string][]byte, rm []string) error

@@ -2,6 +2,7 @@ package op
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"time"
@@ -70,7 +71,7 @@ type CopyObject struct {
 	// Authorized, when set, is the rest of get_params and init_dest_policy,
 	// the checks that read stored state, the destination ACL's grantees among
 	// them: Execute calls it once the destination and the source allow the
-	// request and the placement is checked. It fills the inputs it reads, the
+	// request and the placement is checked, in each of its rounds. It fills the inputs it reads, the
 	// destination ACL among them.
 	Authorized func(ctx context.Context, o *CopyObject) error
 
@@ -158,13 +159,8 @@ func (o *CopyObject) Init(ctx context.Context, r *Request) error {
 // (https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.114.7/service/s3/api_op_CopyObject.go#L71-L82;
 // docs/differences.md).
 func (o *CopyObject) VerifyPermission(ctx context.Context, r *Request) error {
-	a := policy.S3GetObject
-	if o.SrcKey.Instance != "" {
-		a = policy.S3GetObjectVersion
-	}
-	perm := acl.PermFor(a)
 	destErr := VerifyBucketPermission(ctx, r, policy.S3PutObject, acl.PermFor(policy.S3PutObject))
-	if destErr != nil && (IsBeforeVerify(destErr) || !r.Identity.Admin || !isAccessDenial(destErr)) {
+	if destErr != nil && !adminPasses(r, destErr) {
 		return destErr
 	}
 	if err := verifyOpMask(o, r); err != nil {
@@ -177,39 +173,133 @@ func (o *CopyObject) VerifyPermission(ctx context.Context, r *Request) error {
 	if o.srcRec, err = r.Env.Buckets.GetBucket(ctx, o.SrcTenant, o.SrcBucket); err != nil {
 		return err
 	}
-	if o.src, err = prefetchObject(ctx, r, o.srcRec, o.SrcKey); err != nil {
+	if err := o.readSource(ctx, r); err != nil {
 		return err
 	}
-	if o.src == nil {
-		o.src = &ObjectState{Bucket: o.srcRec, Key: o.SrcKey}
-	}
-	if !o.src.Exists {
-		if err := copySourceMarker(ctx, r, a, o.srcRec, o.src, o.SrcKey); err != nil {
-			return err
-		}
-		if err := VerifyObjectPermissionIn(ctx, r, a, perm, o.srcRec, o.src); err != nil {
-			return err
-		}
-		return fmt.Errorf("%w: %s", ErrNoSuchKey, o.SrcKey.Name)
-	}
-	if _, err := ObjectACLFor(ctx, o.src, o.srcRec); err != nil {
+	return o.verifyCopy(ctx, r, destErr, o.CheckStorageClass)
+}
+
+// verifyCopy is VerifyPermission once the source is read, destErr being the
+// answer of the destination's own check.
+func (o *CopyObject) verifyCopy(ctx context.Context, r *Request, destErr error, checkClass bool) error {
+	if err := o.judgeSource(ctx, r); err != nil {
 		return err
 	}
-	if o.CheckStorageClass {
+	if checkClass {
 		if err := o.checkStorageClass(r); err != nil {
 			return err
 		}
 	}
-	if err := VerifyBucketPermissionIn(ctx, r, a, perm, o.srcRec, o.SrcKey); err != nil {
-		return err
-	}
-	if err := VerifyObjectPermissionIn(ctx, r, a, perm, o.srcRec, o.src); err != nil {
+	if err := o.verifySource(ctx, r); err != nil {
 		return err
 	}
 	if destErr != nil {
 		return destErr
 	}
 	return verifyWriteHeaders(ctx, r, o.ReplaceTags && namesTags(r.Header))
+}
+
+// adminPasses reports whether err is a refusal that Run lets r's admin
+// through.
+func adminPasses(r *Request, err error) bool {
+	return !IsBeforeVerify(err) && r.Identity.Admin && isAccessDenial(err)
+}
+
+// sourceAction is the action the source's read needs.
+func (o *CopyObject) sourceAction() policy.Action {
+	if o.SrcKey.Instance != "" {
+		return policy.S3GetObjectVersion
+	}
+	return policy.S3GetObject
+}
+
+// readSource reads the source's head, a state that does not exist for none.
+func (o *CopyObject) readSource(ctx context.Context, r *Request) error {
+	var err error
+	if o.src, err = prefetchObject(ctx, r, o.srcRec, o.SrcKey); err != nil {
+		return err
+	}
+	if o.src == nil {
+		o.src = &ObjectState{Bucket: o.srcRec, Key: o.SrcKey}
+	}
+	return nil
+}
+
+// judgeSource answers for a source that is missing, and decodes the ACL of one
+// that is not.
+func (o *CopyObject) judgeSource(ctx context.Context, r *Request) error {
+	if !o.src.Exists {
+		a := o.sourceAction()
+		if err := copySourceMarker(ctx, r, a, o.srcRec, o.src, o.SrcKey); err != nil {
+			return err
+		}
+		if err := VerifyObjectPermissionIn(ctx, r, a, acl.PermFor(a), o.srcRec, o.src); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: %s", ErrNoSuchKey, o.SrcKey.Name)
+	}
+	_, err := ObjectACLFor(ctx, o.src, o.srcRec)
+	return err
+}
+
+// verifySource authorizes the read of the source, against its bucket and
+// against the object read.
+func (o *CopyObject) verifySource(ctx context.Context, r *Request) error {
+	a := o.sourceAction()
+	perm := acl.PermFor(a)
+	if err := VerifyBucketPermissionIn(ctx, r, a, perm, o.srcRec, o.SrcKey); err != nil {
+		return err
+	}
+	return VerifyObjectPermissionIn(ctx, r, a, perm, o.srcRec, o.src)
+}
+
+// beginAgain readies a later round of a copy onto itself whose source changed
+// since it was read. The round is a new decision on a new state, since what is
+// there now may be another client's object: it is made as a request sent now
+// would be, the source and the destination, which are one bucket, both judged
+// on its stored record. That record becomes the request's, and Execute makes
+// its own checks on it again. It is read after the head, so that whatever
+// forbade the copy when the head came to be as it is refuses it.
+//
+// Not everything can be decided anew. The copy writes over the null version
+// because of the bucket's versioning when the request came, so a record whose
+// versioning or object lock is another, or that is another bucket's under the
+// name, is ErrConcurrentModification, as the changed head alone would be. A
+// requester whose own record changed is SlowDown (sameRequester). A retention
+// or a legal hold on the version the copy writes over, which the refused write
+// did not find there, is AccessDenied, as to a delete.
+//
+// The request's storage class is not checked again: that the source has it by
+// now makes the copy no less legal.
+func (o *CopyObject) beginAgain(ctx context.Context, r *Request) error {
+	o.src.ReleaseHead()
+	if err := o.readSource(ctx, r); err != nil {
+		return err
+	}
+	if err := sameRequester(ctx, r); err != nil {
+		return err
+	}
+	rec, err := r.Env.Buckets.GetBucketUncached(ctx, o.SrcTenant, o.SrcBucket)
+	switch {
+	case err != nil:
+		return err
+	case rec.Info.Bucket.ID != r.BucketRec.Info.Bucket.ID:
+		return fmt.Errorf("%w: bucket %s was re-created as instance %s during the copy", ErrConcurrentModification, o.SrcBucket, rec.Info.Bucket.ID)
+	case !SameDeleteRules(rec, r.BucketRec):
+		return fmt.Errorf("%w: the versioning or object lock of bucket %s was set during the copy", ErrConcurrentModification, o.SrcBucket)
+	}
+	o.srcRec, r.BucketRec = rec, rec
+	destErr := VerifyBucketPermission(ctx, r, policy.S3PutObject, acl.PermFor(policy.S3PutObject))
+	if destErr != nil && !adminPasses(r, destErr) {
+		return destErr
+	}
+	if err = o.verifyCopy(ctx, r, destErr, false); err != nil && !adminPasses(r, err) {
+		return err
+	}
+	if i := o.src.Key.Instance; i != "" && i != meta.NullInstance {
+		return nil // a version that the null version's removal left current
+	}
+	return verifyDeleteLock(ctx, r, o.src.Key, o.src, false)
 }
 
 // checkStorageClass is RGWCopyObj_ObjStore_S3::check_storage_class
@@ -257,7 +347,36 @@ func (o *CopyObject) checkStorageClass(r *Request) error {
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L4787-L4795 at v19.2.7)
 // and v20.2.4 opens the decryption of first
 // (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5792-L5816 at v20.2.4).
+//
+// A copy onto itself whose source changed while it ran (ErrCopySourceChanged)
+// begins again from the source as it is by then, up to copyRetries times, and
+// then is InternalError, as on Ceph main
+// (https://github.com/ceph/ceph/blob/77766ca18e761406f0bf9996231e148a877ce522/src/rgw/driver/rados/rgw_rados.cc#L5616-L5636).
+// Each round makes every check of the request again (beginAgain, copyOnce), where
+// Ceph's checks the source's conditions alone.
 func (o *CopyObject) Execute(ctx context.Context, r *Request) error {
+	for try := 0; ; try++ {
+		err := o.copyOnce(ctx, r, try)
+		switch {
+		case !errors.Is(err, ErrCopySourceChanged):
+			return err
+		case try == copyRetries:
+			return fmt.Errorf("%w: copying %s onto itself: %v", ErrInternalError, o.SrcKey.Name, err) //nolint:errorlint // the cause must not answer for the copy
+		}
+		if err := o.beginAgain(ctx, r); err != nil {
+			return err
+		}
+	}
+}
+
+// copyRetries is how many times a copy onto itself begins again.
+const copyRetries = 2
+
+// copyOnce is the round try of Execute. The request's id is the tag of the
+// first round's write alone, and each later round has one of its own: its index
+// op would otherwise be taken for the op of the round before, whose cancel may
+// still be on its way.
+func (o *CopyObject) copyOnce(ctx context.Context, r *Request, try int) error {
 	if o.Authorized != nil {
 		if err := o.Authorized(ctx, o); err != nil {
 			return err
@@ -320,9 +439,13 @@ func (o *CopyObject) Execute(ctx context.Context, r *Request) error {
 		attrs[tags.Attr] = encodeAt(*o.TagSet, release)
 	}
 	key := writeKey(r)
+	tag := r.ID
+	if try > 0 {
+		tag = ""
+	}
 	res, err := r.Env.Objects.CopyObject(ctx, o.src, r.BucketRec, key, CopyParams{
 		Attrs: attrs, ReplaceAttrs: o.Replace, ReplaceTags: o.ReplaceTags, StorageClass: o.StorageClass,
-		IfMatch: storeCondition(o.IfMatch), IfNoneMatch: storeCondition(o.IfNoneMatch), Tag: r.ID,
+		IfMatch: storeCondition(o.IfMatch), IfNoneMatch: storeCondition(o.IfNoneMatch), Tag: tag,
 	})
 	if err != nil {
 		return err

@@ -967,7 +967,11 @@ func (s *Store) cancelWrite(hw *headWrite, x *indexOp, err error) (headResult, e
 	if hw.expect != nil {
 		// A replaced head is ECANCELED, ConcurrentModification, and a removed
 		// one ENOENT, NoSuchKey.
-		return res, op.FromRADOS(err, op.ScopeObject)
+		answer := op.FromRADOS(err, op.ScopeObject)
+		if errors.Is(err, radosclient.ErrCanceled) || errors.Is(err, radosclient.ErrNotFound) {
+			answer = fmt.Errorf("%w: %w", op.ErrCopySourceChanged, answer)
+		}
+		return res, answer
 	}
 	if hw.ifMatch == "" && hw.ifNoneMatch == "" {
 		if errors.Is(err, radosclient.ErrCanceled) || errors.Is(err, radosclient.ErrNotFound) || errors.Is(err, radosclient.ErrExists) {

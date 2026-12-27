@@ -288,7 +288,8 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 			return err
 		}
 		named(sources(), "leaves the PutObject that ends "+during, func(ctx SpecContext, _ bucketKind, _ source) {
-			Expect(race(ctx, prefetch(ctx), func() { mustPut(ctx, key, "tag-new", newBody, "") })).To(MatchError(op.ErrConcurrentModification))
+			Expect(race(ctx, prefetch(ctx), func() { mustPut(ctx, key, "tag-new", newBody, "") })).
+				To(And(MatchError(op.ErrConcurrentModification), MatchError(op.ErrCopySourceChanged)))
 			Expect(stored(ctx)).To(Equal(abbreviated(newBody)), "the write answered 200 has its data")
 			Expect(stat(ctx).WriteTag).To(Equal("tag-new\x00"))
 			intact(ctx)
@@ -324,6 +325,18 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 			intact(ctx)
 		})
 	}
+
+	// Under memory pressure the read of the source brings none of the head's
+	// data, and the copy reads it, from the head it was told of alone.
+	eachNamed(append(sharing(), streamed()...), "leaves the PutObject that ends before it reads the head's data", func(ctx SpecContext, _ bucketKind, _ source) {
+		from := prefetch(ctx)
+		from.ReleaseHead()
+		mustPut(ctx, key, "tag-new", newBody, "")
+		Expect(copyFrom(ctx, from)).To(MatchError(op.ErrCopySourceChanged))
+		settle(s)
+		Expect(stored(ctx)).To(Equal(abbreviated(newBody)))
+		intact(ctx)
+	})
 
 	// A head radosgw wrote before it had write tags and manifests has neither.
 	each([]source{{"an object with no manifest and no write tag", "old", 0, without(meta.AttrManifest, meta.AttrIDTag, meta.AttrTailTag)}},

@@ -50,7 +50,8 @@ var (
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L4847-L4879).
 // Either way a copy onto itself (ontoItself) lands only on the head src was
 // read from: a write since fails it with ConcurrentModification, a removal
-// with NoSuchKey.
+// with NoSuchKey, each an op.ErrCopySourceChanged, on which the op reads the
+// source and copies again.
 // src is the state the op read with PrefetchObject, as radosgw's object
 // context holds it from read_obj_policy, so the head's bytes come from its
 // Head without a second read: a named version, or the version current on
@@ -291,7 +292,7 @@ func (s *Store) shareTails(ctx context.Context, src *op.ObjectState, dst *op.Buc
 		var err error
 		if data, err = s.headData(ctx, src, mem); err != nil {
 			s.unrefTails(refs, tag)
-			return nil, err
+			return nil, sourceRead(itself, err)
 		}
 	}
 	ctx = context.WithoutCancel(ctx)
@@ -341,6 +342,17 @@ func (s *Store) shareTails(ctx context.Context, src *op.ObjectState, dst *op.Buc
 		ETag: rgwBlStr(attrs[meta.AttrETag]), Size: src.Size, Mtime: res.mtime, Epoch: res.epoch,
 		Tags: attrs[tags.Attr], OrigSize: src.OrigSize(),
 	}, nil
+}
+
+// sourceRead is err, the end of a copy's read of its source's data, for a copy
+// that is onto itself or not: the refusal of a head replaced since the source
+// was read says op.ErrCopySourceChanged for one that is, as the refusal of its
+// head write does.
+func sourceRead(itself bool, err error) error {
+	if itself && errors.Is(err, radosclient.ErrCanceled) {
+		return fmt.Errorf("%w: %w", op.ErrCopySourceChanged, err)
+	}
+	return err
 }
 
 // ontoItself reports whether a copy of src to dstKey of dst writes over the
@@ -660,7 +672,7 @@ func (s *Store) copyData(ctx context.Context, src *op.ObjectState, dst *op.Bucke
 		defer close(read)
 		// An error closes the pipe with it, which consume returns as the
 		// body's error, so the tails already written are deleted.
-		pw.CloseWithError(s.readStored(ctx, src, 0, src.Size, pw, s.mem.coveredStage(true)))
+		pw.CloseWithError(sourceRead(!raw && w.expect != nil, s.readStored(ctx, src, 0, src.Size, pw, s.mem.coveredStage(true))))
 	}()
 	res, err := s.putStream(ctx, dst, dstKey, pr, l, w)
 	pr.CloseWithError(errCopyStreamDone)

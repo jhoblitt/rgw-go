@@ -205,7 +205,7 @@ its checks against the source at a named tag.
 | [radosgw's copy drops its tail references after a head write that timed out](#radosgws-copy-drops-its-tail-references-after-a-head-write-that-timed-out) | [#80899](https://tracker.ceph.com/issues/80899) | [ceph/ceph#72098](https://github.com/ceph/ceph/pull/72098) |  |
 | [radosgw's copy keeps its tail references when its head write loses a race](#radosgws-copy-keeps-its-tail-references-when-its-head-write-loses-a-race) | [#80899](https://tracker.ceph.com/issues/80899), [#80902](https://tracker.ceph.com/issues/80902) | [ceph/ceph#72098](https://github.com/ceph/ceph/pull/72098) |  |
 | [Squid labels a copy to another storage class with its source's class](#squid-labels-a-copy-to-another-storage-class-with-its-sources-class) | [#23264](https://tracker.ceph.com/issues/23264) | [ceph/ceph#63794](https://github.com/ceph/ceph/pull/63794), [ceph/ceph#69277](https://github.com/ceph/ceph/pull/69277) |  |
-| [radosgw's copy of an object onto itself can land its old manifest on tails queued for the GC](#radosgws-copy-of-an-object-onto-itself-can-land-its-old-manifest-on-tails-queued-for-the-gc) | [#80900](https://tracker.ceph.com/issues/80900) | [ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101), [ceph/ceph#75043](https://github.com/ceph/ceph/pull/75043), [ceph/ceph#75044](https://github.com/ceph/ceph/pull/75044) | ✓ |
+| [radosgw's copy of an object onto itself can land its old manifest on tails queued for the GC](#radosgws-copy-of-an-object-onto-itself-can-land-its-old-manifest-on-tails-queued-for-the-gc) | [#80900](https://tracker.ceph.com/issues/80900) | [ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101), [ceph/ceph#75043](https://github.com/ceph/ceph/pull/75043), [ceph/ceph#75044](https://github.com/ceph/ceph/pull/75044), [ceph/ceph#75156](https://github.com/ceph/ceph/pull/75156) | ✓ |
 | [radosgw fails every tail-sharing copy on a zero rgw_max_copy_obj_concurrent_io](#radosgw-fails-every-tail-sharing-copy-on-a-zero-rgw_max_copy_obj_concurrent_io) | pending | pending | ✓ |
 | [radosgw's bucket creation retry leaks the abandoned instance and repeats its log layout](#radosgws-bucket-creation-retry-leaks-the-abandoned-instance-and-repeats-its-log-layout) | none | none | ✓ |
 | [radosgw reports a bucket whose owner link failed as created](#radosgw-reports-a-bucket-whose-owner-link-failed-as-created) | none | none | ✓ |
@@ -10998,8 +10998,8 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw's copy of an object onto itself can land its old manifest on tails queued for the GC
 
-- **Kind:** defect, unfixed at v20.2.4. Unreproduced: derived from the
-  source.
+- **Kind:** defect, unfixed at v20.2.4. The copy whose source names
+  `versionId=null` was run on radosgw; the rest is derived from the source.
 - **Evidence:** paths are under `src/rgw/`; each pair of lines is
   v19.2.6's, then v20.2.4's.
   - `RGWCopyObj::execute` loads the source's state once
@@ -11043,16 +11043,28 @@ Every new entry adds its row to this table, in document order.
     A PUT or a DELETE that begins and ends between the copy's read and its
     head write is answered 200 or 204, and the copy then lands the old bytes
     over the new object or creates the deleted one again, and answers 200.
-  - By reading, not run: a copy whose source names `versionId=null`, on a
-    bucket whose versioning is suspended or was never set, reads and writes the
-    same head, but
-    `copy_obj` compares the two keys as the request named them, `null` with
-    none
+  - A copy whose source names `versionId=null`, on a bucket whose versioning is
+    suspended or was never set, reads and writes the same head, but `copy_obj`
+    compares the two keys as the request named them, `null` with none
     ([rgw_rados.cc:4922](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L4922),
     [rgw_rados.cc:5150](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5150)),
     and so takes it for a copy of another object. It takes references on the
     tails, and its write undoes the PUT or the DELETE as the form that streams
     does.
+  - Run on a radosgw of each release, 19.2.7 and 20.2.4, against a disposable
+    cluster: 100 rounds each of a copy of a key onto itself from
+    `versionId=null`, with new metadata, beside a PUT or a DELETE of the key
+    that began at a random time around it. Every PUT was answered 200, every
+    DELETE 204. These are the rounds after which the null version held the old
+    bytes over the PUT's, or could still be read after the DELETE, for objects
+    of 64 KiB, 1 MiB and 5 MiB. The first two have no tail.
+
+    | Release | Bucket | PUT undone | DELETE undone |
+    |---|---|---|---|
+    | 19.2.7 | never versioned | 48, 20, 31 | 62, 50, 41 |
+    | 19.2.7 | suspended | 38, 26, 28 | 16, 13, 23 |
+    | 20.2.4 | never versioned | 43, 36, 32 | 11, 45, 36 |
+    | 20.2.4 | suspended | 38, 37, 27 | 17, 25, 19 |
 - **Impact:** data loss: after `rgw_gc_obj_min_wait` the object keeps
   only its head chunk while its manifest names tails that are gone, and a
   PUT the copy overwrote leaks its tails. In the form that streams the
@@ -11061,34 +11073,54 @@ Every new entry adds its row to this table, in document order.
   with a self-copy that changes metadata
   (`x-amz-metadata-directive: REPLACE`) racing a PUT or DELETE of the same
   key; the window is the whole copy.
-- **Releases:** checked at v19.2.6 and v20.2.4, the form that streams at
-  v19.2.7 and v20.2.4.
-- **rgw-go:** guards a copy onto itself on the head it read, without an
-  exclusive create, and answers a lost race with 409
-  ConcurrentModification or 404 NoSuchKey, leaving the newer object or the
-  deletion (`shareTails` and `copyData`, `internal/driver/copy.go`, and
-  `headWrite.expect`, `internal/driver/headwrite.go`; `docs/differences.md`,
-  "A copy onto itself is guarded on the head it read"). Plan task V51's second
-  pull request tries such a copy again, as the fix does.
-- **Upstream:** [#80900](https://tracker.ceph.com/issues/80900), whose fix,
+- **Releases:** checked at v19.2.6 and v20.2.4, the form that streams
+  and the source that names `versionId=null` at v19.2.7 and v20.2.4.
+- **rgw-go:** guards a copy onto itself on the head it read, of either form and
+  however its source names the null version, without an exclusive create
+  (`shareTails` and `copyData`, `internal/driver/copy.go`, and
+  `headWrite.expect`, `internal/driver/headwrite.go`). A lost race leaves the
+  newer object or the deletion, but for a DELETE on a suspended bucket that is
+  still under way as the copy writes, and the copy begins again up to twice, as the
+  fix does, each round judged on the source and the bucket as they are by then
+  (`CopyObject.Execute`, `internal/op/copyobject.go`; `docs/differences.md`,
+  "A copy onto itself is guarded on the head it read").
+- **Upstream:** [#80900](https://tracker.ceph.com/issues/80900) reports the
+  metadata-only copy onto itself, which writes the manifest back, and no other
+  form; its Backport field names tentacle and umbrella. Its fix,
   [ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101), merged to main
-  on 2026-12-09 (77766ca18e7). It guards the copy on the ID tag it read, starts
-  again from a fresh read up to twice when the guard fails, and then answers
-  500 InternalError. By reading, it leaves two forms as they were: one that
-  streams its data, which `copy_obj` hands to `copy_obj_data` before the guard
-  is set
-  ([rgw_rados.cc:5486-5497](https://github.com/ceph/ceph/blob/77766ca18e761406f0bf9996231e148a877ce522/src/rgw/driver/rados/rgw_rados.cc#L5486-L5497)),
-  and one whose source names `versionId=null`, which is still no copy onto
-  itself there
-  ([rgw_rados.cc:5509](https://github.com/ceph/ceph/blob/77766ca18e761406f0bf9996231e148a877ce522/src/rgw/driver/rados/rgw_rados.cc#L5509)).
-  Its backports,
-  [ceph/ceph#75043](https://github.com/ceph/ceph/pull/75043) and
-  [ceph/ceph#75044](https://github.com/ceph/ceph/pull/75044), are open.
+  on 2026-12-09 (77766ca18e7): it guards such a copy on the ID tag it read,
+  begins again from a fresh read up to twice when the guard fails, and then
+  answers 500 InternalError. Its backports,
+  [ceph/ceph#75043](https://github.com/ceph/ceph/pull/75043) to tentacle and
+  [ceph/ceph#75044](https://github.com/ceph/ceph/pull/75044) to umbrella, are
+  open. A follow-up by the fix's author,
+  [ceph/ceph#75156](https://github.com/ceph/ceph/pull/75156), is open: it
+  compares the destination with the version the source resolved to, taking an
+  instance of `null` for none, and has a round that begins again keep tags set
+  meanwhile.
+  - By source at main (5bbea4fe4ff), not run, two forms are left as they were.
+    `copy_obj` returns into `copy_obj_data` before it sets the guard
+    ([rgw_rados.cc:5538-5550](https://github.com/ceph/ceph/blob/5bbea4fe4ffa27344606db11c07e8f1dd77a3ddd/src/rgw/driver/rados/rgw_rados.cc#L5538-L5550)),
+    for every object without a tail, by default one of up to 4 MiB, and for a
+    copy to another storage class, or one that changes the compression or
+    encrypts or decrypts
+    ([rgw_rados.cc:5498-5523](https://github.com/ceph/ceph/blob/5bbea4fe4ffa27344606db11c07e8f1dd77a3ddd/src/rgw/driver/rados/rgw_rados.cc#L5498-L5523)).
+    And it compares the keys as they were named
+    ([rgw_rados.cc:5561](https://github.com/ceph/ceph/blob/5bbea4fe4ffa27344606db11c07e8f1dd77a3ddd/src/rgw/driver/rados/rgw_rados.cc#L5561)),
+    so a source that names `versionId=null` is never a copy onto itself. By its
+    diff, ceph/ceph#75156 guards the second form for an object with tails, and
+    leaves the form that streams.
+  - By source too, a round that begins again goes by the destination's record as
+    the request loaded it and checks no object lock
+    ([rgw_rados.cc:5668-5688](https://github.com/ceph/ceph/blob/5bbea4fe4ffa27344606db11c07e8f1dd77a3ddd/src/rgw/driver/rados/rgw_rados.cc#L5668-L5688)),
+    so versioning enabled or a legal hold put on the null version while the
+    copy runs does not stop it from writing over that version.
 - **Found:** phase 1 unit W, Task 8 review, 2026-10-05, reading
   `copy_obj`'s self-copy path with `write_meta`; derived from the source,
   not reproduced. The form that streams: V44's implementation and review,
   2026-12-22, which ran it on rgw-go's own copy, then unguarded, on an
-  in-memory stand-in for RADOS since removed; radosgw's is by reading.
+  in-memory stand-in for RADOS since removed. The source that names
+  `versionId=null`: plan task V51, 2026-12-27, run on both releases.
 
 ## radosgw fails every tail-sharing copy on a zero rgw_max_copy_obj_concurrent_io
 

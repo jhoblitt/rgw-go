@@ -203,7 +203,7 @@ func sameRequester(ctx context.Context, r *Request) error {
 	case reflect.DeepEqual(now.Info, *u) && maps.EqualFunc(now.Attrs, r.Identity.Attrs, bytes.Equal):
 		return nil
 	}
-	return fmt.Errorf("%w: the requester's record changed during the delete", ErrSlowDown)
+	return fmt.Errorf("%w: the requester's record changed during the request", ErrSlowDown)
 }
 
 // SameDeleteRules reports whether a and b, two records of one bucket, have the

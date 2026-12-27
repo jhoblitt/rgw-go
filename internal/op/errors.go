@@ -198,6 +198,14 @@ var ErrCompletionInProgress = ErrInternalError.WithMessage("This multipart compl
 // deleteUnderLock makes the delete again under the stored record.
 var ErrVersioningSet = fmt.Errorf("%w: the bucket's versioning or object lock was set since its record was read", ErrConcurrentModification)
 
+// ErrCopySourceChanged marks the answer of a copy onto itself whose head write,
+// or whose read of the source's data, was refused because the head is not the
+// one its source was read from:
+// ErrConcurrentModification for one replaced, ErrNoSuchKey for one gone.
+// Nothing of the copy is left. CopyObject.Execute copies again from the source
+// as it is by then.
+var ErrCopySourceChanged = errors.New("the copy's source, which it writes over, changed since it was read")
+
 // Errors returns every sentinel above, for tests and for the ops log's table.
 func Errors() []*Error { return slices.Clone(errorSet) }
 

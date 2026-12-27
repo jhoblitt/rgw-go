@@ -17960,25 +17960,65 @@ does the following.
   rgw-go writes a copy onto itself, of either form, in one guarded write,
   compared with the write tag the copy read, or, on a head without one, with
   the tag's absence and the stored manifest, or the ETag where there is no
-  manifest either, and without the exclusive create. A head replaced since answers 409
-  ConcurrentModification, as radosgw answers a read whose head guard fails
-  (ECANCELED, `rgw_common.cc:141` at v19.2.6, `:143` at v20.2.4); a head
-  removed since answers 404 NoSuchKey, as a copy of a missing source does.
-  Either way the newer object, or the deletion, stands, where radosgw
-  answers 200, and the tails a copy streamed are freed.
+  manifest either, and without the exclusive create. A head replaced or removed
+  since refuses the write, the tails a copy streamed are freed, and the copy
+  begins again from the source as it is by then, up to twice, as on Ceph main
+  ([ceph/ceph#72101](https://github.com/ceph/ceph/pull/72101),
+  [rgw_rados.cc:5616-5636](https://github.com/ceph/ceph/blob/77766ca18e761406f0bf9996231e148a877ce522/src/rgw/driver/rados/rgw_rados.cc#L5616-L5636)).
+  A third refusal is 500 InternalError there and here. So the newer object, or
+  the deletion, stands, where a radosgw of either release undoes it and answers
+  200.
   - An attribute write of the object, a reader's fence and another copy onto
-    itself also replace the head, so the copy answers 409 over them too, and
-    the client sends it again. rgw-go does not read the source anew itself:
-    the request's copy-source conditions were judged on the object it read.
+    itself also replace the head, so the copy begins again over them too, and
+    keeps the tags set meanwhile unless the request replaces them. Ceph's
+    rounds can put back the tags the first one read
+    ([ceph/ceph#75156](https://github.com/ceph/ceph/pull/75156), open on
+    2026-12-25).
+  - A later round is made as a request sent then would be, since the object it
+    reads may be another client's. Ceph's judges the copy-source conditions
+    alone on it, by the bucket's record as the request loaded it. rgw-go's
+    reads the bucket's stored record again and judges the source and the
+    destination, one bucket, by it: the read by the object's ACL and tags, the
+    write, the quota, the block of public ACLs and the default encryption. So a
+    source that is gone answers 404, one whose ETag a condition no longer
+    matches 412, and a copy the requester may no longer make 403. A requester
+    whose own record changed while the copy ran answers 503 SlowDown. Such a
+    round costs three reads more, of the head and of the bucket's two records.
+  - A later round writes over the null version only while that is what the
+    bucket asks for. When the bucket's stored record, read after the head, has
+    versioning or object lock set otherwise than the request loaded it, or is
+    another bucket's under the name, the copy answers 409
+    ConcurrentModification, and the client sends it again. A null version put
+    under a retention or a legal hold meanwhile answers 403 AccessDenied. Ceph's
+    rounds go by the record the request loaded and check no lock, so by reading
+    they can replace a held null version. A version put meanwhile is not written
+    over the null one there either: the guard compares that version's write tag
+    with the null version's head, and the third refusal is 500
+    ([rgw_rados.cc:5606-5610](https://github.com/ceph/ceph/blob/77766ca18e761406f0bf9996231e148a877ce522/src/rgw/driver/rados/rgw_rados.cc#L5606-L5610)).
+  - A later round does not check again that the copy changes the object's
+    storage class, which radosgw asks of a copy onto itself that replaces no
+    metadata. Ceph's does not either. When another request has moved the object
+    to the class the copy names, the copy writes it there again and answers 200,
+    where a request sent then answers 400 InvalidRequest.
   - A DELETE of the null version that leaves the key's OLH head for its other
-    versions answers 409, as the head is there.
+    versions makes one of them current. A copy that names no version then copies
+    that one onto the null version, as a request sent then does, and one that
+    names `versionId=null` answers 404.
+  - The copy begins again in the same way when the read of the source's data is
+    refused, which a copy makes of what its first read of the head did not bring.
+  - What is left, on a bucket whose versioning is suspended: a DELETE takes the
+    null version in the index first and its data from the head after, so a copy
+    onto that version can pass its compare over a DELETE that is under way. The
+    DELETE answers 204 and the copy 200, and the object stays, or the copy
+    answers 503 SlowDown with its data stored and in no list of versions. This
+    holds for a source that names no version too.
   - A copy that streamed and whose compare is refused reads the head once
     more before it frees its tails. When the head is its own, as an OSD that
     ran its op twice leaves it, or cannot be read, it answers 408
     RequestTimeout and keeps them, as it does when its head write times out. A
     lifecycle transition does the same, and the object is decided again at a
-    later pass. A copy that shares its tails has none to free, and answers
-    409.
+    later pass. A copy that shares its tails has none to free, and begins
+    again.
   - The copy is onto itself when the version its source's OLH was followed to
     is its destination (the next entry), one whose source names
     `versionId=null` included, since the null version is the head the copy
