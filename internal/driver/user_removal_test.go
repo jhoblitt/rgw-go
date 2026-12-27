@@ -879,7 +879,7 @@ var _ = Describe("taking a user's keys away", cephtest.CheckCluster, func() {
 					Expect(disagree()).To(BeEmpty())
 				}
 				Expect(names(emailNS, "new@example.com")).To(Equal("bob"))
-				Expect(f.logs.String()).To(ContainSubstring("email's index does not name the user written"))
+				Expect(f.logs.String()).To(ContainSubstring("email's index, does not name the user written"))
 			})
 
 			It("leaves nothing claimed for a removed user by a write whose Swift key's index is written and not answered for", func(ctx SpecContext) {

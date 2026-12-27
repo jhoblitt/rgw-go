@@ -356,8 +356,8 @@ func (o *RemoveAccount) Execute(ctx context.Context, r *Request) error {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L1399-L1437 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L1938-L1976 at v20.2.4):
 // each id the users index lists is loaded as a user of the account's
-// tenant, and an id whose user is gone is skipped, so an entry a removal
-// left behind holds nothing off. A user that does not name the account
+// tenant, past the store's cache, and an id whose user is gone is skipped, so an
+// entry a removal left behind holds nothing off. A user that does not name the account
 // counts, as there: a join adds the user's entry before it stores the user
 // (writeUser), and that entry holds the removal off while the join is in
 // flight.
@@ -369,7 +369,7 @@ func accountHasUser(ctx context.Context, env *Env, info meta.AccountInfo) (bool,
 			return false, err
 		}
 		for _, uid := range ids {
-			_, err := env.Users.GetUser(ctx, meta.UserID{Tenant: info.Tenant, ID: uid})
+			_, err := env.Users.GetUserUncached(ctx, meta.UserID{Tenant: info.Tenant, ID: uid})
 			switch {
 			case err == nil:
 				return true, nil

@@ -266,7 +266,7 @@ func linkOf(info *meta.UserInfo) accountLink {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L272-L290 at v19.2.6):
 // some other user of the account holds the name, compared as cls_user keys
 // it, lowercased. The AccountStore names no user by display name, so the
-// account's users are read one by one.
+// account's users are read one by one, past the store's cache.
 func accountNameTaken(ctx context.Context, env *Env, info *meta.UserInfo) (bool, error) {
 	marker := ""
 	for {
@@ -278,7 +278,7 @@ func accountNameTaken(ctx context.Context, env *Env, info *meta.UserInfo) (bool,
 			if id == info.UserID.ID {
 				continue
 			}
-			rec, err := env.Users.GetUser(ctx, meta.UserID{Tenant: info.UserID.Tenant, ID: id})
+			rec, err := env.Users.GetUserUncached(ctx, meta.UserID{Tenant: info.UserID.Tenant, ID: id})
 			if errors.Is(err, ErrNoSuchUser) {
 				continue
 			}
@@ -583,7 +583,7 @@ func joinAccount(ctx context.Context, env *Env, info *meta.UserInfo, accountID s
 	if !meta.ValidAccountID(accountID) {
 		return ErrInvalidArgument
 	}
-	acct, err := env.Accounts.GetAccount(ctx, accountID)
+	acct, err := env.Accounts.GetAccountUncached(ctx, accountID)
 	if errors.Is(err, ErrNoSuchEntity) {
 		return missing
 	}

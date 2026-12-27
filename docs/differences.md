@@ -1010,11 +1010,11 @@ review and verified against the tree.
     it. So does a write of the user that finds the user gone, however it ends.
     Each is released only when the user, read past the cache after it, is still
     gone, so a user made again keeps its keys. radosgw leaves such an index
-    behind. One release does not look: a write that gives up an email or a key
-    removes its index, and the key's holder entry, while they name the user. When
-    another write of the user has taken them back by then, or a user made again
-    has them, the user holds an email another user can take, or a key that does
-    not authenticate (plan task F67).
+    behind. A write that gives up an email or a key looks the same way: it removes
+    the index, and the key's holder entry, only when the user, read past the cache
+    after it, does not hold what it names. So another write of the user that has
+    taken the email or the key back by then keeps it, where radosgw leaves the
+    user an email another user can take, or a key that does not authenticate.
 
     The user goes last. A removal that stops or fails between two steps leaves
     the user, and a second one finishes. Until then the keys whose index it
@@ -1173,6 +1173,16 @@ review and verified against the tree.
   had it. A user create sent again, which answers 409 as the user exists, writes it too
   when the user holds that key id active with the same secret. An index that names
   another user refuses the request before the user is written.
+- **An account and its users are decided on as RADOS holds them.** Where radosgw reads
+  through its metadata cache, which misses a change whose notify was lost, rgw-go reads
+  past it: the users an account's removal looks for and those whose display name a new
+  one is compared with, the account a user joins, and the user or account a bucket is
+  linked to. So an account is not removed while a user made since is in it, no user joins
+  an account that is gone, two users of an account do not get one name, and no bucket is
+  linked to an owner that is gone. An account that changes its name or email, or is
+  removed, releases the old one by its redirect as RADOS holds it, whether or not the
+  redirect has a version. One of these reads that fails refuses the request with nothing
+  written. Each is one RADOS read more for the record it decides on.
 - **The admin key, subuser, caps and quota routes differ from radosgw in
   eight ways.** On `/admin/user?key`, `?subuser`, `?caps` and `?quota`
   (`driver/rados/rgw_rest_user.cc` and `driver/rados/rgw_user.cc` at

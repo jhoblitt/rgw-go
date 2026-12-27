@@ -206,6 +206,12 @@ func DropCachedEntryPoint(s *Store, b meta.BucketID) {
 	s.sysobj.cache.invalidateRemove(normalName(o.pool, o.oid))
 }
 
+// DropCachedAccount drops the account's record from s's metadata cache.
+func DropCachedAccount(s *Store, id string) {
+	o := s.accountObj(id)
+	s.sysobj.cache.invalidateRemove(normalName(o.pool, o.oid))
+}
+
 // DropCachedInstance drops b's instance from s's metadata cache, as an eviction
 // does.
 func DropCachedInstance(s *Store, b meta.BucketID) {

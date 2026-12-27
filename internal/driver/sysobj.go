@@ -394,28 +394,41 @@ func (s *sysobjs) removeAt(ctx context.Context, o sysObj, ver uint64) error {
 	return nil
 }
 
+// rewriteAt writes data, which o holds at the RADOS version ver, over itself, so
+// that a removal which read o before fails its check.
+func (s *sysobjs) rewriteAt(ctx context.Context, o sysObj, data []byte, ver uint64) error {
+	wop := radosclient.NewWriteOp()
+	wop.AssertVersion(ver)
+	wop.WriteFull(data)
+	if err := s.run(ctx, o, normalName(o.pool, o.oid), wop); err != nil {
+		return fmt.Errorf("rewriting %s: %w", s.hidden.name(o.pool, o.oid), s.hidden.hide(o.pool, err))
+	}
+	return nil
+}
+
 // removeIf removes o, read past the cache, while mine, given its data, says
-// so. It is no failure when o is missing, not mine, or written since the read.
+// so. It is no failure when o is missing, not mine, or written since the read,
+// which lost reports.
 // The local entry is dropped first, so a stale one does not outlive what the
 // read found.
-func (s *sysobjs) removeIf(ctx context.Context, o sysObj, mine func(data []byte) (bool, error)) error {
+func (s *sysobjs) removeIf(ctx context.Context, o sysObj, mine func(data []byte) (bool, error)) (lost bool, err error) {
 	s.cache.invalidateRemove(normalName(o.pool, o.oid))
 	res, err := s.read(ctx, o, readParams{data: true, past: true})
 	switch {
 	case errors.Is(err, radosclient.ErrNotFound):
-		return nil
+		return false, nil
 	case err != nil:
-		return err
+		return false, err
 	}
 	ok, err := mine(res.data)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
 	err = s.removeAt(ctx, o, res.rados)
 	if radosclient.ReplyVersion(err) {
-		return nil
+		return true, nil
 	}
-	return err
+	return false, err
 }
 
 // lateChange bounds the wait for the answer to a change whose request has

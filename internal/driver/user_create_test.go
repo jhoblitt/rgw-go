@@ -222,8 +222,8 @@ var _ = Describe("an admin's creation of a user", cephtest.CheckCluster, func() 
 				Expect(f.indexed("users.email", "erin@example.com")).To(Equal("erin"))
 			})
 
-			It("costs no read more than a write over what is there did", func(ctx SpecContext) {
-				for account, want := range map[string][2]int{"": {13, 4}, movedTo: {16, 5}} {
+			It("costs no read more than a create that did not look did", func(ctx SpecContext) {
+				for account, want := range map[string][2]int{"": {11, 6}, movedTo: {14, 7}} {
 					f := newRemovalSite(ctx)
 					f.createAccount(ctx)
 					reads, writes := f.c.Record(cephtap.Reads), f.c.Record(cephtap.Writes)

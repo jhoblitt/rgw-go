@@ -24,6 +24,8 @@ type PutAccountOptions struct{ Exclusive bool }
 type AccountStore interface {
 	// GetAccount returns the account with id, or ErrNoSuchEntity.
 	GetAccount(ctx context.Context, id string) (*AccountRecord, error)
+	// GetAccountUncached is GetAccount past the store's cache.
+	GetAccountUncached(ctx context.Context, id string) (*AccountRecord, error)
 	// GetAccountByName and GetAccountByEmail follow the name and email index
 	// objects
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/account.cc#L200-L240),

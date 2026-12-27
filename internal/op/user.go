@@ -63,6 +63,9 @@ var ErrUserNotStored = errors.New("the user was not stored")
 // UserStore reads and writes users and their index objects.
 type UserStore interface {
 	GetUser(ctx context.Context, id meta.UserID) (*UserRecord, error)
+	// GetUserUncached is GetUser past the store's cache, which can miss another
+	// gateway's write: for a decision that must rest on the user as stored.
+	GetUserUncached(ctx context.Context, id meta.UserID) (*UserRecord, error)
 	GetUserByAccessKey(ctx context.Context, key string) (*UserRecord, error)
 	GetUserByEmail(ctx context.Context, email string) (*UserRecord, error)
 	// PutUser writes the user, maintains the email index and the active

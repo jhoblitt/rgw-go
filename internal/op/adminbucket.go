@@ -80,7 +80,7 @@ func loadAdminBucket(ctx context.Context, env *Env, uid meta.UserID, bucket stri
 	if err != nil {
 		return nil, err
 	}
-	if _, err := loadInitUser(ctx, env, uid); err != nil {
+	if _, err := loadInitUser(ctx, env.Users.GetUser, uid); err != nil {
 		return nil, err
 	}
 	return rec, nil
@@ -121,11 +121,13 @@ func loadInitBucket(ctx context.Context, env *Env, uid meta.UserID, bucket, buck
 }
 
 // loadInitUser is RGWBucket::init's user load, nil when the uid names none.
-func loadInitUser(ctx context.Context, env *Env, uid meta.UserID) (*UserRecord, error) {
+// get is the store's GetUser, or its GetUserUncached for a user the caller is to
+// give something.
+func loadInitUser(ctx context.Context, get func(context.Context, meta.UserID) (*UserRecord, error), uid meta.UserID) (*UserRecord, error) {
 	if uid.ID == "" {
 		return nil, nil
 	}
-	u, err := env.Users.GetUser(ctx, uid)
+	u, err := get(ctx, uid)
 	switch {
 	case errors.Is(err, ErrNoSuchUser):
 		return nil, ErrNoSuchKey
@@ -535,14 +537,14 @@ func (o *LinkBucket) Execute(ctx context.Context, r *Request) error {
 	if missing != nil && (!errors.Is(missing, ErrNoSuchKey) || o.BucketID != "") {
 		return missing
 	}
-	user, err := loadInitUser(ctx, env, o.UID)
+	user, err := loadInitUser(ctx, env.Users.GetUserUncached, o.UID)
 	if missing == nil && err != nil {
 		return err
 	}
 	var displayName, tenant string
 	switch {
 	case o.AccountID != "":
-		a, aerr := env.Accounts.GetAccount(ctx, o.AccountID)
+		a, aerr := env.Accounts.GetAccountUncached(ctx, o.AccountID)
 		switch {
 		case errors.Is(aerr, ErrNoSuchEntity) || errors.Is(aerr, ErrNoSuchKey):
 			return ErrNoSuchKey
@@ -710,7 +712,7 @@ func (o *UnlinkBucket) Execute(ctx context.Context, r *Request) error {
 		rec, err = r.Env.Buckets.GetBucketUncached(ctx, tenant, name)
 	}
 	if err == nil {
-		if _, err = loadInitUser(ctx, r.Env, o.UID); err == nil {
+		if _, err = loadInitUser(ctx, r.Env.Users.GetUser, o.UID); err == nil {
 			err = r.Env.BucketAdmin.UnlinkBucketOwner(ctx, rec, owner)
 		}
 	}

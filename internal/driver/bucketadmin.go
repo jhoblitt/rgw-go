@@ -430,7 +430,7 @@ func (s *Store) ownerGone(ctx context.Context, owner string) (bool, error) {
 	if o.User == nil {
 		return false, nil
 	}
-	_, err := s.getUserUncached(ctx, *o.User)
+	_, err := s.GetUserUncached(ctx, *o.User)
 	if errors.Is(err, op.ErrNoSuchUser) {
 		return true, nil
 	}

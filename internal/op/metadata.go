@@ -242,7 +242,7 @@ func checkMetadataUser(ctx context.Context, users UserStore, accounts AccountSto
 	}
 	switch {
 	case info.AccountID != "":
-		acct, err := accounts.GetAccount(ctx, info.AccountID)
+		acct, err := accounts.GetAccountUncached(ctx, info.AccountID)
 		if errors.Is(err, ErrNoSuchEntity) {
 			return fmt.Errorf("%w: account %s does not exist", ErrInvalidArgument, info.AccountID)
 		}

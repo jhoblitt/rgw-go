@@ -505,7 +505,7 @@ func (s *Store) suspendWithOwner(ctx context.Context, owner meta.Owner, rec *op.
 	if owner.User == nil {
 		return nil, nil
 	}
-	u, err := s.getUserUncached(ctx, *owner.User)
+	u, err := s.GetUserUncached(ctx, *owner.User)
 	if err == nil && u.Info.Suspended == 0 {
 		return nil, nil
 	}
