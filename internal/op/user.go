@@ -27,6 +27,10 @@ type PutUserOptions struct {
 	// left is written over. A refusal, joined with ErrUserNotStored, gives up
 	// what the write claimed, but for what the user who is there holds.
 	Create bool
+	// Named is the key the request names. Its index is written though the stored
+	// user has the key: an earlier write may have stored the user and failed
+	// before the index.
+	Named NamedKey
 	// IfVersion, when non-nil with a non-zero Ver, fails with
 	// ErrConcurrentModification unless the stored version matches.
 	IfVersion *meta.ObjVersion
@@ -48,6 +52,9 @@ type PutUserOptions struct {
 	// and v20.2.4).
 	SharedEmail bool
 }
+
+// NamedKey is the access key id or the Swift key's name a request names.
+type NamedKey struct{ Access, Swift string }
 
 // ErrUserNotStored marks an error of a PutUser under PutUserOptions.Create that
 // stored nothing. Without it the user may be there.

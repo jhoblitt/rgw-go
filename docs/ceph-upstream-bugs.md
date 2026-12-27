@@ -45448,7 +45448,10 @@ Every new entry adds its row to this table, in document order.
 - **Impact:** the user's record shows an active key that no request can use, since a request finds its user by the
   index. Only removing the key and making it again helps.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** the same today; plan task F74 mends it.
+- **rgw-go:** does not reproduce it: a request writes the index of the key it names
+  whether or not the user had the key (`PutUserOptions.Named`, `internal/op/user.go`).
+  `docs/differences.md`, "A key that a request names is indexed even when the user has
+  it already".
 - **Upstream:** none found on 2026-12-24. The tracker was searched for `s3_key_active`, for a missing key index and for a
   key that is refused after a failed create, and ceph/ceph's pull requests for `s3_key_active` and the key index. We
   have filed nothing.

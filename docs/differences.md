@@ -1168,6 +1168,16 @@ review and verified against the tree.
   hold it, so another user can have them. One whose write of the user times out keeps
   them, since the user may be there. A metadata put of a user writes over one, as
   radosgw's does.
+- **A key that a request names is indexed even when the user has it already.** radosgw
+  indexes only a key the stored user did not have active, so when the index's write
+  failed after the user's, the same request again answers 200 and the key still finds
+  no user ([radosgw's key create answers success on a retry though the key was never
+  indexed](ceph-upstream-bugs.md#radosgws-key-create-answers-success-on-a-retry-though-the-key-was-never-indexed)).
+  In rgw-go a key create, a user modify with a key and a subuser create or modify with a
+  key write the index of the key they name again, one RADOS write more when the user
+  had it. A user create sent again, which answers 409 as the user exists, writes it too
+  when the user holds that key id active with the same secret. An index that names
+  another user refuses the request before the user is written.
 - **The admin key, subuser, caps and quota routes differ from radosgw in
   eight ways.** On `/admin/user?key`, `?subuser`, `?caps` and `?quota`
   (`driver/rados/rgw_rest_user.cc` and `driver/rados/rgw_user.cc` at

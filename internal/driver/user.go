@@ -222,7 +222,9 @@ func activeKeys(m map[string]meta.AccessKey) map[string]bool {
 // (releaseRemoved). Under opts.Create, a write refused before it stored the user
 // gives up its claims, but for what the user who is there holds
 // (releaseClaims); one whose storing failed any other way keeps them, as the
-// user may be there. What the write gains and drops is told from the stored
+// user may be there. The key opts.Named names is checked and indexed as one the
+// write gains, where radosgw writes no index for a key the stored user has. What
+// the write gains and drops is told from the stored
 // record, read again past the cache unless the cached one is at opts.IfVersion,
 // which the write checks. From the uid object's write on, a client that leaves
 // does not stop the write, as it does not stop radosgw's.
@@ -252,6 +254,8 @@ func (s *Store) PutUser(ctx context.Context, rec *op.UserRecord, opts op.PutUser
 	var oldKeys, oldSwift map[string]bool
 	if old != nil {
 		oldKeys, oldSwift = activeKeys(old.AccessKeys), activeKeys(old.SwiftKeys)
+		delete(oldKeys, opts.Named.Access)
+		delete(oldSwift, opts.Named.Swift)
 	}
 	if err := s.checkKeys(ctx, id, rec.Info.SwiftKeys, oldSwift, s.swiftIndexObj); err != nil {
 		return err
