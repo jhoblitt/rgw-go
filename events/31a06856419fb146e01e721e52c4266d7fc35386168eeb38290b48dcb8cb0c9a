@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"undepended","actor":"phase2-controller","reason":"F40 is folded into F72","dependencies":["F40"],"parent":"3c756da99ee9ec5a0da2d29c868a3d45ebf03c10"}
