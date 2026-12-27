@@ -128,6 +128,15 @@ func seedUser(c cluster, info meta.UserInfo, attrs map[string][]byte, v meta.Obj
 	}
 }
 
+// seedOwners puts the users the owners are, for whom alone a bucket is made.
+func seedOwners(c cluster, owners ...meta.Owner) {
+	for _, o := range owners {
+		u := meta.NewUserInfo()
+		u.UserID, u.DisplayName = *o.User, o.User.ID
+		seedUser(c, u, nil, meta.ObjVersion{Ver: 1, Tag: o.User.ID})
+	}
+}
+
 // lowerASCII is boost::to_lower in the C locale radosgw runs in, which
 // lower-cases ASCII letters alone.
 func lowerASCII(s string) string {

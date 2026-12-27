@@ -357,6 +357,9 @@ func (o *CreateBucket) create(ctx context.Context, r *Request, want CreateBucket
 			return cerr
 		}
 		o.Existed = true
+	case errors.Is(err, ErrNoSuchUser):
+		// The user was removed since the request was authenticated.
+		return fmt.Errorf("creating bucket %s: %w: %w", want.Name, ErrInvalidAccessKeyID, err)
 	case err != nil:
 		return err
 	}

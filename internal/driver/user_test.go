@@ -289,7 +289,9 @@ var _ = Describe("UserStore", cephtest.CheckCluster, func() {
 			rec := create(ctx, info)
 			c.Put(rookMetaPool, "users.uid", "alice.buckets", nil)
 			Expect(s.RemoveUser(ctx, rec)).To(Succeed())
-			Expect(object("users.uid", "alice.buckets")).NotTo(BeNil(), ":592-600")
+			list := object("users.uid", "alice.buckets")
+			Expect(list).NotTo(BeNil(), ":592-600")
+			Expect(list.Xattrs).NotTo(HaveKey(op.RemovingAttr))
 			Expect(object("users.uid", "alice")).To(BeNil())
 		})
 

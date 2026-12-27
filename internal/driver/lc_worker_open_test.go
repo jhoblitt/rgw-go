@@ -26,7 +26,10 @@ var _ = Describe("the lifecycle worker of an opened Store", cephtest.CheckCluste
 		Expect(err).NotTo(HaveOccurred())
 		return st
 	}
-	BeforeEach(func(ctx SpecContext) { c = newIndexSite(ctx) })
+	BeforeEach(func(ctx SpecContext) {
+		c = newIndexSite(ctx)
+		seedOwners(c, aliceOwner)
+	})
 
 	DescribeTable("is a worker Open registers with rgw_enable_lc_threads and a positive rgw_lc_max_worker",
 		func(ctx SpecContext, kv map[string]string, registered bool) {

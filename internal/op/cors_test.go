@@ -795,6 +795,7 @@ var _ = Describe("bucket CORS ops", cephtest.CheckCluster, func() {
 		BeforeEach(func(ctx SpecContext) {
 			f.env.Now = func() time.Time { return time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC) }
 			setCORS(ctx, appCORS())
+			f.store.AddOwner(meta.UserOwner(meta.UserID{Tenant: "t", ID: "towner"}))
 			_, err := f.store.CreateBucket(ctx, op.CreateBucketParams{
 				Tenant: "t", Name: "plain", Owner: meta.UserOwner(meta.UserID{Tenant: "t", ID: "towner"}),
 				Placement: meta.PlacementRule{Name: "default-placement"},

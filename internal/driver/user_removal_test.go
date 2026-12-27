@@ -1079,18 +1079,18 @@ var _ = Describe("taking a user's keys away", cephtest.CheckCluster, func() {
 			)
 
 			DescribeTable("refuses to remove a user who has been given a bucket, whose list stays",
-				func(ctx SpecContext, kind, ns, oid string) {
+				func(ctx SpecContext, kind, ns, oid string, refusal *op.Error) {
 					create(ctx, s)
 					c.Put(rookMetaPool, uidNS, "alice.buckets", nil)
 					ran := step(kind, ns, oid, func() { f.otherCreates(ctx, "bbb", aliceOwner) })
-					Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(MatchError(op.ErrBucketAlreadyExists))
+					Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(MatchError(refusal))
 					Expect(*ran).To(BeTrue())
 					Expect(f.listing("bbb")).To(ConsistOf("alice"))
 					works()
 				},
-				Entry("before the removal takes the keys", "read", uidNS, "alice"),
-				Entry("while it takes the keys", "write", holdersNS, "AKTWO"),
-				Entry("while it takes the list", "write", uidNS, "alice.buckets"),
+				Entry("before the removal takes the keys", "read", uidNS, "alice", op.ErrBucketAlreadyExists),
+				Entry("as it marks the list", "write", uidNS, "alice.buckets", op.ErrBucketAlreadyExists),
+				Entry("while it takes the keys", "write", holdersNS, "AKTWO", op.ErrConcurrentModification),
 			)
 
 			It("refuses to remove a user given a bucket its cache holds as another's", func(ctx SpecContext) {
@@ -1128,14 +1128,14 @@ var _ = Describe("taking a user's keys away", cephtest.CheckCluster, func() {
 				Entry("the bucket's instance", "", func(rec *op.BucketRecord) {
 					c.FailNextRead(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID(), syscall.EIO)
 				}),
-				Entry("the list's object", "", func(*op.BucketRecord) { c.FailNextRead(rookMetaPool, uidNS, "alice.buckets", syscall.EIO) }),
-				Entry("the list's entries", "", func(*op.BucketRecord) {
+				Entry("the list", "", func(*op.BucketRecord) { c.FailNextRead(rookMetaPool, uidNS, "alice.buckets", syscall.EIO) }),
+				Entry("the bucket's entry point, of a user in an account", movedTo, func(*op.BucketRecord) { c.FailNextRead(rookMetaPool, rookRoot, "bbb", syscall.EIO) }),
+				Entry("the list, of a user in an account", movedTo, func(*op.BucketRecord) { c.FailNextRead(rookMetaPool, uidNS, "alice.buckets", syscall.EIO) }),
+				Entry("the list's entries, of a user in an account", movedTo, func(*op.BucketRecord) {
 					step("read", uidNS, "alice.buckets", func() {
 						step("read", uidNS, "alice.buckets", func() { c.FailNextRead(rookMetaPool, uidNS, "alice.buckets", syscall.EIO) })
 					})
 				}),
-				Entry("the bucket's entry point, of a user in an account", movedTo, func(*op.BucketRecord) { c.FailNextRead(rookMetaPool, rookRoot, "bbb", syscall.EIO) }),
-				Entry("the list's entries, of a user in an account", movedTo, func(*op.BucketRecord) { c.FailNextRead(rookMetaPool, uidNS, "alice.buckets", syscall.EIO) }),
 			)
 
 			It("refuses to remove a user whose bucket a delete that stopped left without its name, until a link by its id", func(ctx SpecContext) {
@@ -1153,11 +1153,11 @@ var _ = Describe("taking a user's keys away", cephtest.CheckCluster, func() {
 				gone()
 			})
 
-			It("puts the keys back when the user's list changes each time the removal would take it", func(ctx SpecContext) {
+			It("puts the keys back when the user is given a bucket as the removal would take the user", func(ctx SpecContext) {
 				create(ctx, s)
 				c.Put(rookMetaPool, uidNS, "alice.buckets", nil)
 				changes, inside := 0, false
-				c.BeforeWrite(rookMetaPool, uidNS, "alice.buckets", func(*cephstate.Object) {
+				c.BeforeWrite(rookMetaPool, uidNS, "alice", func(*cephstate.Object) {
 					if inside {
 						return
 					}
@@ -1167,9 +1167,9 @@ var _ = Describe("taking a user's keys away", cephtest.CheckCluster, func() {
 					inside = false
 				})
 				Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(MatchError(op.ErrConcurrentModification))
-				Expect(changes).To(BeNumerically(">", 1))
+				Expect(changes).To(Equal(1))
 				works()
-				c.BeforeWrite(rookMetaPool, uidNS, "alice.buckets", nil)
+				c.BeforeWrite(rookMetaPool, uidNS, "alice", nil)
 				Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(Succeed())
 				gone()
 			})
@@ -1208,7 +1208,7 @@ var _ = Describe("taking a user's keys away", cephtest.CheckCluster, func() {
 					create(ctx, other)
 					f.otherCreates(ctx, "bbb", aliceOwner)
 				})
-				Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(MatchError(op.ErrBucketAlreadyExists))
+				Expect(s.RemoveUser(ctx, get(ctx, s, alice))).To(MatchError(op.ErrConcurrentModification))
 				Expect(f.listing("bbb")).To(ConsistOf("alice"))
 				works()
 			})

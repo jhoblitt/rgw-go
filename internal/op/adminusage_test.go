@@ -58,6 +58,7 @@ var _ = Describe("admin usage ops", cephtest.CheckCluster, func() {
 			{"plain", meta.UserOwner(meta.UserID{ID: "alice"})},
 			{"acctb", meta.AccountOwner(acct)},
 		} {
+			store.AddOwner(b.owner)
 			_, err := store.CreateBucket(ctx, op.CreateBucketParams{
 				Name: b.name, Owner: b.owner, Placement: meta.PlacementRule{Name: "default-placement"},
 			})

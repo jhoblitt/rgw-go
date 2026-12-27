@@ -60,6 +60,7 @@ var _ = Describe("LogUsage", cephtest.CheckCluster, func() {
 			Expect(err).NotTo(HaveOccurred(), "bucket %q", name)
 			return rec
 		}
+		store.AddOwner(alice)
 		for _, name := range []string{"plain", "rp"} {
 			_, err := store.CreateBucket(ctx, op.CreateBucketParams{Name: name, Owner: alice})
 			Expect(err).NotTo(HaveOccurred(), "bucket %q", name)

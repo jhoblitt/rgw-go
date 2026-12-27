@@ -45,6 +45,7 @@ var _ = Describe("the owner's bucket list", cephtest.CheckCluster, func() {
 	BeforeEach(func(ctx SpecContext) {
 		c = newSite(ctx)
 		seedRookZone(c, "ceph-objectstore", true)
+		seedOwners(c, aliceOwner)
 		s = open(ctx, c, nil)
 	})
 	bucket := func(name string) meta.BucketID {
@@ -118,6 +119,7 @@ var _ = Describe("the owner's bucket list", cephtest.CheckCluster, func() {
 
 		It("gives listed buckets the owner's tenant", func(ctx SpecContext) {
 			t1 := meta.UserOwner(meta.UserID{Tenant: "t1", ID: "alice"})
+			seedOwners(c, t1)
 			Expect(driver.LinkBucket(s, ctx, t1, meta.BucketID{Tenant: "t1", Name: "x", Marker: "m", ID: "m"}, time.Now())).To(Succeed())
 			Expect(c.Object(rookMetaPool, uids, "t1$alice.buckets")).NotTo(BeNil())
 			ents, _, _, err := s.ListUserBuckets(ctx, t1, "", 10)

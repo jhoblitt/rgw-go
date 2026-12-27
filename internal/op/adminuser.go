@@ -736,6 +736,12 @@ func (o *ModifyUser) Execute(ctx context.Context, r *Request) error {
 			if err := joinAccount(ctx, env, &info, o.AccountID, ErrNoSuchUser); err != nil {
 				return err
 			}
+			// Stopped by its client between two buckets, or before the user is
+			// written, an adoption would leave the account with a part of them.
+			if err := ctx.Err(); err != nil {
+				return storeErr(err)
+			}
+			ctx = context.WithoutCancel(ctx)
 			if err := adoptBuckets(ctx, env, info.UserID, info.AccountID); err != nil {
 				return err
 			}

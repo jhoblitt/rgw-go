@@ -23,6 +23,7 @@ var _ = Describe("the removal a purge ends with", cephtest.CheckCluster, func() 
 	It("refuses a bucket whose listing shows an object, keeping the bucket", func(ctx SpecContext) {
 		const indexPool = "ceph-objectstore.rgw.buckets.index"
 		c := newIndexSite(ctx)
+		seedOwners(c, aliceOwner)
 		s, err := openOn(ctx, c, nil, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
 		rec, err := s.CreateBucket(ctx, op.CreateBucketParams{

@@ -118,6 +118,7 @@ var _ = Describe("CreateBucket and DeleteBucket", cephtest.CheckCluster, func() 
 	writesTo := func(oid string) int { return c.Writes(rookMetaPool, rookRoot, oid) }
 	BeforeEach(func(ctx SpecContext) {
 		c = newIndexSite(ctx)
+		seedOwners(c, aliceOwner, bobOwner)
 		s = open(ctx, nil)
 	})
 

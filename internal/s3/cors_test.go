@@ -567,7 +567,10 @@ var _ = Describe("the CORS preflight route", cephtest.CheckCluster, func() {
 			other := &cors.Configuration{Rules: []cors.Rule{
 				{ID: "other", MaxAge: 30, Methods: cors.MethodGet, AllowedOrigins: []string{"https://other.example"}},
 			}}
-			w.createBucket(ctx, "t", "plain", meta.UserOwner(meta.UserID{Tenant: "t", ID: "towner"}), other)
+			u := meta.NewUserInfo()
+			u.UserID = meta.UserID{Tenant: "t", ID: "towner"}
+			w.store.AddUser(u)
+			w.createBucket(ctx, "t", "plain", meta.UserOwner(u.UserID), other)
 			fromOther := setHeader("Origin", "https://other.example")
 			tenanted := w.serve(preflightRequest(ctx, "/t:plain/k?x=1"), fromOther)
 			Expect(tenanted.Status).To(Equal(http.StatusOK), "%s: %s", releaseName(rel), tenanted.Body)

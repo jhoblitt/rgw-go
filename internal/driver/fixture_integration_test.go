@@ -297,6 +297,7 @@ var _ = Describe("the driver's fixtures on a cluster", cephtest.CheckCluster, fu
 
 	DescribeTable("leave what a radosgw that died renaming a bucket left", func(ctx SpecContext, writes int) {
 		zg := s.ZoneGroup()
+		seedOwners(c, aliceOwner, bobOwner)
 		owned, err := s.CreateBucket(ctx, op.CreateBucketParams{
 			Name: "from", Owner: aliceOwner, Zonegroup: zg.ID, Placement: zg.DefaultPlacement, Attrs: attrsWithACL(aliceOwner), Exclusive: true,
 		})

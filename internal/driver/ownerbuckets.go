@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/user"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
@@ -52,44 +51,6 @@ func (s *Store) ownerEntry(ctx context.Context, owner meta.Owner, b meta.BucketI
 	return l.ent, l.val, err
 }
 
-// listRead is an owner's list as one op read it: whether it is there, the
-// version RADOS keeps for it, and the entry under the name asked for, nil for
-// none, with its stored bytes.
-type listRead struct {
-	there bool
-	at    uint64
-	ent   *user.BucketEntry
-	val   []byte
-}
-
-// readList reads owner's list and the entry under name.
-func (s *Store) readList(ctx context.Context, owner meta.Owner, name string) (listRead, error) {
-	pool, oid, err := s.ownerBucketsPool(ctx, owner)
-	if err != nil {
-		return listRead{}, err
-	}
-	rop := radosclient.NewReadOp()
-	res := rop.OmapGetValsByKeys([]string{name})
-	at, err := pool.Read(ctx, oid, rop, radosclient.OpFlagNone)
-	if errors.Is(err, radosclient.ErrNotFound) {
-		return listRead{}, nil
-	}
-	if err != nil {
-		return listRead{}, err
-	}
-	l := listRead{there: true, at: at}
-	if l.val = res.Values[name]; l.val == nil {
-		return l, nil
-	}
-	d := denc.NewDecoder(l.val)
-	e := user.DecodeBucketEntry(d)
-	if err := d.Err(); err != nil {
-		return listRead{}, fmt.Errorf("%w: the entry of bucket %s in %s: %w", op.ErrUnknown, name, oid, err)
-	}
-	l.ent = &e
-	return l, nil
-}
-
 // setOwnerBucket is buckets.cc's set
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/buckets.cc#L27-L43):
 // cls_user_set_buckets of the one entry.
@@ -110,18 +71,12 @@ func (s *Store) setOwnerBucket(ctx context.Context, owner meta.Owner, entry user
 // bucket id and created, keeping its stats. A zero created is the clock's
 // time.
 func (s *Store) linkBucket(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time) error {
-	if created.IsZero() {
-		created = s.sysobj.now()
-	}
-	return s.setOwnerBucket(ctx, owner, user.BucketEntry{Bucket: clsBucket(b), CreationTime: created}, true)
+	return s.linkWithin(ctx, owner, b, created, nil)
 }
 
 // linkWithin is linkBucket for an owner who may have limit.Max buckets, nil for
 // any number (enter).
 func (s *Store) linkWithin(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time, limit *op.BucketLimit) error {
-	if limit == nil {
-		return s.linkBucket(ctx, owner, b, created)
-	}
 	return s.enter(ctx, owner, b, created, limit, false)
 }
 
@@ -146,14 +101,20 @@ func (s *Store) listNew(ctx context.Context, owner meta.Owner, b meta.BucketID, 
 // no place left is ErrTooManyBuckets. The count leaves out an entry under b's
 // name, which b's takes the place of. With fresh it is listNew.
 //
+// The list of a user whose removal has marked it takes the entry only once that
+// removal is stopped (keepOwner, ownermark.go), and a user who is gone is
+// ErrNoSuchUser: one a removal took had their list taken after them, so the user
+// is read when the list was made again here.
+//
 // The first try rests on what the caller counted, so a creation nothing
-// interferes with sends no more than one without a limit.
+// interferes with sends no more than one without a limit. The first bucket of a
+// user costs the read of the user, and without a limit a try more.
 func (s *Store) enter(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time, limit *op.BucketLimit, fresh bool) error {
 	pool, oid, err := s.ownerBucketsPool(ctx, owner)
 	if err != nil {
 		return err
 	}
-	entries := []user.BucketEntry{{Bucket: clsBucket(b), CreationTime: created}}
+	entries := []user.BucketEntry{{Bucket: clsBucket(b), CreationTime: s.createdOr(created)}}
 	create, over, at := false, false, uint64(0)
 	if limit != nil {
 		at = limit.Counted.At
@@ -167,18 +128,29 @@ func (s *Store) enter(ctx context.Context, owner meta.Owner, b meta.BucketID, cr
 			if at != 0 {
 				wop.AssertVersion(at)
 			}
+			if owner.User != nil {
+				wop.CmpXattr(op.RemovingAttr, radosclient.CmpEQ, nil)
+			}
 			if fresh && !over {
 				wop.OmapCmp(b.Name, radosclient.CmpEQ, nil)
 			}
 		}
 		user.SetBucketsInfo(wop, entries, true, s.sysobj.now(), s.release)
 		_, err := pool.Write(ctx, oid, wop, radosclient.OpFlagNone)
+		if err == nil && create && owner.User != nil {
+			return s.stillThere(ctx, owner, b)
+		}
 		if err == nil || !radosclient.ReplyVersion(err) {
 			return err
 		}
 		l, err := s.readList(ctx, owner, b.Name)
 		if err != nil {
 			return err
+		}
+		if len(l.mark) > 0 {
+			if err := s.keepOwner(ctx, owner); err != nil {
+				return err
+			}
 		}
 		if l.ent != nil && l.ent.Bucket.BucketID == b.ID {
 			return nil
@@ -208,6 +180,18 @@ func (s *Store) enter(ctx context.Context, owner meta.Owner, b meta.BucketID, cr
 		}
 	}
 	return fmt.Errorf("the bucket list of %s keeps changing: %w", owner, op.ErrConcurrentModification)
+}
+
+// stillThere reads the user whose list was made again for b, past the cache, and
+// takes b off it when the user is gone.
+func (s *Store) stillThere(ctx context.Context, owner meta.Owner, b meta.BucketID) error {
+	_, _, err := s.readUser(ctx, *owner.User, true)
+	if errors.Is(err, op.ErrNoSuchUser) {
+		if uerr := s.unlinkInstance(ctx, owner, b); uerr != nil {
+			slog.WarnContext(ctx, "leaving a bucket in the list of a removed user", slog.String("bucket", b.Name), slog.String("user", owner.String()), slog.Any("error", uerr))
+		}
+	}
+	return err
 }
 
 // CountUserBuckets implements op.UserStore. A list that is not there is at

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"math"
 	"slices"
 	"time"
 
@@ -896,9 +895,9 @@ func (s *Store) releaseClaims(ctx context.Context, info meta.UserInfo) {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L551-L630;
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L526-L604):
-// the indexes, the key holder entries and, for a user outside an account, its
-// bucket list go first, then the uid object. The account and group unlinks it
-// also makes
+// the indexes and the key holder entries go first, then the uid object, and
+// then, for a user outside an account, the bucket list. The account and group
+// unlinks it also makes
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L601-L622;
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L575-L596)
@@ -907,7 +906,7 @@ func (s *Store) releaseClaims(ctx context.Context, info meta.UserInfo) {
 // The user is read past the cache before anything goes: one that is not at
 // rec's version, when its Ver is not 0, is refused with every key as it was,
 // and what goes is what that read holds, each index only while it names the
-// user. The uid object goes last, at the version read, since it is the one
+// user. The uid object goes after them, at the version read, since it is the one
 // list of what a removal that stopped between two steps left for the next.
 // Once it is gone, what a write of the user claimed or indexed meanwhile is
 // released (settleIndexes).
@@ -918,10 +917,17 @@ func (s *Store) releaseClaims(ctx context.Context, info meta.UserInfo) {
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L614-L616);
 // RemoveUser reports the first as NoSuchUser and the second, a write of the
-// user since the read, as ConcurrentModification. That, and a bucket list the
-// removal may not take or leave (checkBucketList), refuse the removal once
-// settleIndexes has put back the keys and the email of the user as it now
-// stands.
+// user since the read, as ConcurrentModification, once settleIndexes has put
+// back the keys and the email of the user as it now stands.
+//
+// A bucket whose record names the user refuses the removal before any of it
+// (refuseHeld). A change that gives the user a bucket while the removal runs
+// wins over it (ownermark.go). radosgw takes the list whatever it names, and
+// before the user
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_user_rados.cc#L592-L599 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L566-L573 at v20.2.4).
+// Here it goes last, as the mark that tells such a change of the removal is on
+// it.
 func (s *Store) RemoveUser(ctx context.Context, rec *op.UserRecord) error {
 	id := rec.Info.UserID
 	o := s.userObj(id)
@@ -933,19 +939,25 @@ func (s *Store) RemoveUser(ctx context.Context, rec *op.UserRecord) error {
 		s.sysobj.cache.invalidateRemove(normalName(o.pool, o.oid))
 		return fmt.Errorf("removing user %s, written since it was read: %w", id, op.ErrConcurrentModification)
 	}
-	err = s.releaseOld(ctx, cur.Info, meta.UserInfo{}, false)
+	// radosgw leaves the list of a user in an account
+	// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L566-L573).
+	var keep bool
+	if cur.Info.AccountID != "" {
+		l, rerr := s.readList(ctx, meta.UserOwner(id), "")
+		if rerr != nil {
+			return mapUserErr(rerr)
+		}
+		keep = l.there
+	}
+	mark, err := s.markList(ctx, id)
 	if err != nil {
 		return err
 	}
-	if cur.Info.AccountID == "" {
-		err = s.removeBucketList(ctx, id)
-	} else {
-		err = s.checkBucketList(ctx, id)
+	if err = s.refuseHeld(ctx, id, true); err != nil {
+		s.unmarkList(ctx, id, mark)
+		return err
 	}
-	if errors.Is(err, op.ErrBucketAlreadyExists) || errors.Is(err, op.ErrConcurrentModification) {
-		s.settleIndexes(ctx, cur.Info)
-	}
-	if err != nil {
+	if err := s.releaseOld(ctx, cur.Info, meta.UserInfo{}, false); err != nil {
 		return err
 	}
 	err = s.sysobj.removeAt(ctx, o, ver)
@@ -954,78 +966,17 @@ func (s *Store) RemoveUser(ctx context.Context, rec *op.UserRecord) error {
 		return mapUserErr(err)
 	}
 	gone := s.settleIndexes(ctx, cur.Info)
+	if gone || !refused {
+		s.dropMarkedList(context.WithoutCancel(ctx), id, mark, keep)
+	}
 	switch {
 	case !refused:
 		return nil
 	case gone:
 		return fmt.Errorf("removing user %s: %w", id, op.ErrNoSuchUser)
 	}
+	s.unmarkList(ctx, id, mark)
 	return fmt.Errorf("removing user %s, written meanwhile: %w", id, op.ErrConcurrentModification)
-}
-
-// removeBucketList removes user id's bucket list, at the version whose entries
-// checkBucketList passed. radosgw removes the list whatever it names
-// (remove_user_info,
-// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_user_rados.cc#L592-L599 at v19.2.7,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L566-L573 at v20.2.4).
-func (s *Store) removeBucketList(ctx context.Context, id meta.UserID) error {
-	o := s.ownerBucketsObj(meta.UserOwner(id))
-	for range maxUnlinkRetries {
-		list, err := s.sysobj.read(ctx, o, readParams{past: true})
-		switch {
-		case errors.Is(err, radosclient.ErrNotFound):
-			return nil
-		case err != nil:
-			return mapUserErr(err)
-		}
-		err = s.checkBucketList(ctx, id)
-		if err != nil {
-			return err
-		}
-		err = s.sysobj.removeAt(ctx, o, list.rados)
-		switch {
-		case err == nil:
-			return nil
-		case !radosclient.ReplyVersion(err):
-			return mapUserErr(err)
-		}
-	}
-	return fmt.Errorf("removing user %s, whose bucket list keeps changing: %w", id, op.ErrConcurrentModification)
-}
-
-// checkBucketList is ErrBucketAlreadyExists when user id's own bucket list,
-// which a user in an account can still have, names a bucket whose instance or
-// entry point, read past the cache, names the user: the bucket would be left
-// with an owner that is gone. One of the two is enough, as a change of owner
-// writes them apart, and the order does not tell the new owner from the old:
-// rgw-go's changes and radosgw's link write the instance first, radosgw's chown
-// the entry point. A change that stopped between them refuses the user until a
-// link of the bucket finishes it, which takes the entry off the list of the
-// owner it is taken from. A bucket whose name is gone is judged by the instance
-// the entry names: a delete under way may still put the name back, and a link by
-// the bucket's id gives one that stopped its name again. An entry of a bucket
-// that is gone, or that others hold by both, passes.
-func (s *Store) checkBucketList(ctx context.Context, id meta.UserID) error {
-	owner := meta.UserOwner(id)
-	ents, _, _, err := s.ListUserBuckets(ctx, owner, "", math.MaxInt32)
-	if err != nil {
-		return mapUserErr(err)
-	}
-	for i := range ents {
-		rec, err := s.GetBucketUncached(ctx, ents[i].Bucket.Tenant, ents[i].Bucket.Name)
-		if errors.Is(err, op.ErrNoSuchBucket) {
-			rec, err = s.GetBucketInstanceUncached(ctx, ents[i].Bucket)
-		}
-		switch {
-		case errors.Is(err, op.ErrNoSuchBucket):
-		case err != nil:
-			return err
-		case rec.Info.Owner.String() == owner.String() || rec.EntryPoint.Owner.String() == owner.String():
-			return fmt.Errorf("removing user %s, whom bucket %s names as its owner (instance: %s, entry point: %s; a link of the bucket makes the two agree): %w",
-				id, rec.Info.Bucket.Name, rec.Info.Owner, rec.EntryPoint.Owner, op.ErrBucketAlreadyExists)
-		}
-	}
-	return nil
 }
 
 // settleRounds bounds the reads settleIndexes makes of a user that keeps

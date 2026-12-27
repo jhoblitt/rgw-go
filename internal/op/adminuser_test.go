@@ -496,6 +496,7 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 				old := bucket(ctx, "data", user("u"))
 				stale := entryOf(user("u"), "data")
 				Expect(store.DeleteBucket(ctx, old)).To(Succeed())
+				store.AddOwner(user("v"))
 				e := denc.NewEncoder()
 				acl.DefaultPolicy(user("v"), "V").Encode(e, store.Release())
 				_, err := store.CreateBucket(ctx, op.CreateBucketParams{
@@ -514,6 +515,7 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 				Expect(listed(ctx, meta.AccountOwner(acct2))).To(ConsistOf("live"))
 			})
 			It("leaves another owner's bucket whose instance the entry still names", func(ctx SpecContext) {
+				store.AddOwner(user("v"))
 				bucket(ctx, "data", user("v"))
 				relist(user("u"), "data", entryOf(user("v"), "data"))
 				theirs, err := store.GetBucket(ctx, "", "data")
@@ -526,6 +528,7 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 				Expect(listed(ctx, meta.AccountOwner(acct2))).To(ConsistOf("live"))
 			})
 			It("logs a bucket whose chown is refused, naming it and its instance", func(ctx SpecContext) {
+				store.AddOwner(user("v"))
 				live, err := store.GetBucket(ctx, "", "live")
 				Expect(err).NotTo(HaveOccurred())
 				// The move reads the instance that the list names, and the chown
@@ -571,6 +574,7 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 				old := bucket(ctx, "data", user("u"))
 				stale := entryOf(user("u"), "data")
 				Expect(store.DeleteBucket(ctx, old)).To(Succeed())
+				store.AddOwner(user("v"))
 				bucket(ctx, "data", user("v"))
 				relist(user("u"), "data", withoutID(stale))
 				theirs, err := store.GetBucket(ctx, "", "data")
@@ -755,6 +759,7 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 			create(ctx, "leseb", "", "", "")
 			theirs := bucket(ctx, "theirs", user("leseb"))
 			stale := entryOf(user("leseb"), "theirs")
+			store.AddOwner(user("other"))
 			taken(ctx, theirs, "other", "Other")
 			relist(user("leseb"), "theirs", stale)
 			d := op.NewRemoveUser()
