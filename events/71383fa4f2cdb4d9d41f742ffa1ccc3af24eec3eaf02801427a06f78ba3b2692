@@ -1,0 +1,1 @@
+{"v":3,"task":"V86","kind":"removed","actor":"phase2-controller","reason":"folded into V79 (null versions: writes beside removals); the owner asked on 2026-12-26 for a more aggressive coalescence","parent":"aec35301c0f8b008c390fac4a29d2895e42093ed"}
