@@ -23,8 +23,13 @@ import (
 // after taking about share/16 of a request's budget for an Allow, and twice that
 // for a Deny.
 func slowPolicy(effect, principal string, share int) string {
+	return doc(slowStmt(effect, principal, share))
+}
+
+// slowStmt is slowPolicy's statement.
+func slowStmt(effect, principal string, share int) string {
 	never := strings.Repeat(`"*a?N*", `, 270*share)
-	return doc(stmt(effect, principal, "s3:*", "*", `{"StringLike": {"aws:UserAgent": [`+never+`"a*"]}}`))
+	return stmt(effect, principal, "s3:*", "*", `{"StringLike": {"aws:UserAgent": [`+never+`"a*"]}}`)
 }
 
 var slowAgent = strings.Repeat("a", 16000)

@@ -48,6 +48,8 @@ type Env struct {
 	denyOr map[string][]reading
 	// denyUnknown are the keys SetForDenyUnknown names.
 	denyUnknown []string
+	// open is the prefix LeaveOpen names, "" for none.
+	open string
 	// other is what SetOtherForDeny sets, nil when it set nothing.
 	other *otherEnv
 	// budget is what SetBudget sets.
@@ -196,6 +198,7 @@ func (e *Env) Clone() Env {
 		budget: e.budget,
 
 		denyUnknown: slices.Clone(e.denyUnknown),
+		open:        e.open,
 	}
 	for key, v := range e.keys {
 		c.keys[key] = &envValues{added: slices.Clone(v.added), linked: slices.Clone(v.linked)}
@@ -381,6 +384,14 @@ func (e *Env) SetForDenyOrAbsent(key string) {
 func (e *Env) SetForDenyUnknown(key string) {
 	e.denyUnknown = append(e.denyUnknown, key)
 }
+
+// LeaveOpen makes the evaluations of e those most in the requester's favour that
+// any values of the keys that begin with prefix, whatever the case of ASCII's
+// letters, could give: a condition that reads one, as its own key or as a
+// variable, holds in a statement that allows and does not hold in one that
+// denies. What is refused so is refused whatever the values are, and needs none
+// of them found. What is allowed so is not decided.
+func (e *Env) LeaveOpen(prefix string) { e.open = prefix }
 
 func (e *Env) addDenyOr(key string, r reading) {
 	if e.denyOr == nil {

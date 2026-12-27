@@ -463,7 +463,7 @@ func (o *PostObject) VerifyPermission(ctx context.Context, r *Request) error {
 	if err := VerifyBucketPermission(ctx, r, policy.S3PutObject, acl.PermFor(policy.S3PutObject)); err != nil {
 		return err
 	}
-	return verifyACLAndTags(ctx, r, namesCannedACL(r.PostForm.CannedACL), o.tags != nil)
+	return verifyACLAndTags(ctx, r, namesCannedACL(r.PostForm.CannedACL), o.tags != nil, acl.PermNone)
 }
 
 // judgeStored makes, in radosgw's order, the refusals of get_params that need

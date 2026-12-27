@@ -8272,12 +8272,11 @@ rgw-go does the following.
   `s3:ResourceTag/<key>`, or a bucket's, under `s3:ResourceTag/<key>`. The
   writes that take a tag set from the request refuse one that names a key
   twice ("A tag set that names a key twice is refused"), but a CopyObject
-  that keeps its source's metadata copies its source's set as it is, and a
+  that keeps its source's tags copies its source's set as it is, and a
   CompleteMultipartUpload stores the set of the upload it completes, so a
-  set radosgw stored with a repeated key survives them. A request's
-  `x-amz-tagging` repeats a key only in the s3:PutObjectTagging check of a
-  CopyObject that keeps its source's metadata, which does not store the
-  header. An Allow reads that one value; a Deny's typed or negated
+  set radosgw stored with a repeated key survives them, and the copy is judged
+  with it, under `s3:RequestObjectTag/<key>` ("A copy is judged with the tags it
+  stores", below). An Allow reads that one value; a Deny's typed or negated
   condition holds where one value alone makes it hold (below).
 - **A Deny's typed condition on a repeated key holds where any of its
   values makes it hold, and so does its negated string or ARN condition.**
@@ -16090,7 +16089,9 @@ does the following.
   passes, as through any permission check. The PutObjectAcl check carries
   `s3:x-amz-acl` and the grant headers' keys, and the PutObjectTagging check
   `s3:RequestObjectTag/<key>` for each tag the header sets, so a policy that
-  conditions an action on them judges the write's own.
+  conditions an action on them judges the write's own. A copy that stores or
+  clears tags needs more of a requester who is not of the bucket's account ("A copy
+  is judged with the tags it stores", below).
 
   An `x-amz-acl` of `private`, or an empty one, builds the ACL a write
   without it gets, so it needs s3:PutObject alone, as CreateBucket's
@@ -16134,49 +16135,9 @@ does the following.
   it there unless a tag set replaces it
   ([rgw_op.h:2175-2237](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.h#L2175-L2237),
   [rgw_op.h:2338-2408](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.h#L2338-L2408)).
-  A CopyObject's header names its tags only under
-  `x-amz-tagging-directive: REPLACE`, whatever its metadata directive, the
-  one directive under which the copy stores the header's tags, an empty one
-  replacing its source's tags with none ("CopyObject honours
-  x-amz-tagging-directive", below). Under COPY, the default, the copy
-  carries its source's tag set and stores nothing of its header, and it needs
-  s3:PutObject alone, whatever its `x-amz-tagging` holds. Amazon's table
-  lists s3:PutObjectTagging "if you want to put the copied object with object
-  tagging", and no Amazon text rgw-go could read says whether a tag set the
-  copy carries from its source counts: the archived user guide says only
-  that the directive has Amazon S3 "either copy (default behavior) the tags
-  or replace tags by a new set of tags provided in the request"
-  ([object-tagging.md:92](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/object-tagging.md?plain=1#L92)),
-  and the SDK's CopyObject reference asks s3:GetObject of the source and
-  s3:PutObject of the destination alone
-  ([api_op_CopyObject.go:71-82](https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.114.7/service/s3/api_op_CopyObject.go#L71-L82)).
-  If Amazon S3 does ask for s3:PutObjectTagging there, rgw-go serves a copy
-  that it refuses, which a Deny of s3:PutObjectTagging does not reach
-  either. The same SDK reference does count a COPY from a tagged source as a
-  request that writes tags, where it refuses non-empty tags on a directory
-  bucket "When you attempt to COPY the tag-set from an S3 source object that
-  has non-empty tags" and "When you don't set the x-amz-tagging-directive
-  header and the source object has non-empty tags"
-  ([api_op_CopyObject.go:825-839](https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.114.7/service/s3/api_op_CopyObject.go#L825-L839)),
-  which names no permission and so settles nothing on its own. radosgw's fix
-  of the directive, at main
-  e82ccd0873677ffd0cac1d081ecdea512dbc05bd and in v21.1.2, asks for it of a
-  copy under COPY whose source has tags, and of every copy
-  under REPLACE, an empty or absent header included, and adds a COPY's
-  source tags to its s3:PutObject check as `s3:RequestObjectTag/<key>` keys
-  (`docs/ceph-upstream-bugs.md`, "[radosgw's CopyObject ignores
-  x-amz-tagging-directive](ceph-upstream-bugs.md#radosgws-copyobject-ignores-x-amz-tagging-directive)");
-  v19.2.7 and v20.2.4 ask for it of no copy, and rgw-go only of a copy under
-  REPLACE that sends the header, with no key for a source's tags. Two copies
-  the fix judges are therefore served here: a Deny of s3:PutObject
-  conditioned on `s3:RequestObjectTag/<key>` does not refuse a copy that
-  keeps a source carrying that tag, and a copy under REPLACE that sends no
-  header clears its destination's tags under a Deny of s3:PutObjectTagging.
-  Those two, and the tag header rgw-go refuses where the fix stores it
-  ("CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys
-  of the ACL and the tags they set", below), are the three places rgw-go's
-  copy differs from the fix. Plan task F45 has rgw-go do as the fix does in
-  the two copies, and keeps the refusal. An
+  A CopyObject needs s3:PutObjectTagging where it stores a tag set or clears
+  one, whichever its directive ("A copy is judged with the tags it stores",
+  below). An
   UploadPart's tag header, which only its part's head stores and nothing
   enforces, needs s3:PutObject alone, and its ACL headers are refused
   ("UploadPart and UploadPartCopy take no ACL header").
@@ -16233,13 +16194,12 @@ does the following.
   CopyObject adds the tag keys only under `x-amz-tagging-directive: REPLACE`,
   in any case, the one directive under which it stores its header's tags,
   whatever its `x-amz-metadata-directive` says ("CopyObject honours
-  x-amz-tagging-directive", below): under COPY it keeps its source's tag
-  set, and an Allow conditioned on a tag must not grant a copy that does not
-  set it, nor a Deny miss one that does. The copy and its check read the
+  x-amz-tagging-directive", below): an Allow conditioned on a tag must not
+  grant a copy that does not set it, nor a Deny miss one that does. The copy and its check read the
   directive through one function (`op.CopyTaggingDirective`), so the keys the
-  check holds are those of the tags the copy stores. The header needs
-  s3:PutObjectTagging under the same directive alone ("A write's ACL and tag
-  headers need s3:PutObjectAcl and s3:PutObjectTagging", above).
+  check holds are those of the tags the copy stores. Under COPY those are its
+  source's, and their keys are the ones the check holds ("A copy is judged with
+  the tags it stores", below).
   A POST object's keys, `s3:x-amz-storage-class` among them, come from its
   form's fields alone (`op.PostFormConditions`): no signature covers the
   headers or the query of the request that carries the form, so one there
@@ -16604,19 +16564,9 @@ does the following.
   ([rgw_rest_s3.cc:3570-3577](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3570-L3577),
   [rgw_rest_s3.cc:3821-3828](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3821-L3828)).
 
-  The copy's checks follow the same directive: its s3:PutObject check
-  carries the header's `s3:RequestObjectTag/<key>` keys, its header is
-  validated before it is authorized, and it needs s3:PutObjectTagging, only
-  under REPLACE ("A write's ACL and tag headers need s3:PutObjectAcl and
-  s3:PutObjectTagging" and "CopyObject and CreateMultipartUpload evaluate
-  s3:PutObject with the keys of the ACL and the tags they set", above). No
-  condition key names the tagging directive, so where rgw-go's earlier rule
-  let a policy confine a copy's tags by refusing every copy that does not
-  name `x-amz-metadata-directive: REPLACE`, since only such a copy stored
-  its header's tags, such a policy now leaves a copy under metadata REPLACE
-  free to carry its source's tags with no request-tag key and no
-  s3:PutObjectTagging check, as radosgw's copy under that directive stores
-  its header's tags with neither. The
+  The copy's checks follow the same directive ("A copy is judged with the tags
+  it stores", below), and its header is validated before it is authorized only
+  under REPLACE. No condition key names the tagging directive. The
   s3-tests `test_object_copy_replacing_tagging`,
   `test_object_copy_replacing_tagging_with_none` and
   `test_object_copy_replacing_metadata_and_copying_tagging`, which radosgw
@@ -16625,6 +16575,72 @@ does the following.
   `test_object_copy_tagging_directive_deny_request_tag` and
   `test_object_copy_tagging_directive_allow_request_tag` check the refusals
   and the mixed directives.
+- **A copy is judged with the tags it stores.** v19.2.7's and v20.2.4's
+  CopyObject adds no `s3:RequestObjectTag/<key>` key to its s3:PutObject check
+  and asks s3:PutObjectTagging of no copy
+  ([rgw_op.cc:5477-5494](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5477-L5494),
+  [rgw_op.cc:6043-6060](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6043-L6060);
+  `docs/ceph-upstream-bugs.md`, "[radosgw's CopyObject ignores
+  x-amz-tagging-directive](ceph-upstream-bugs.md#radosgws-copyobject-ignores-x-amz-tagging-directive)").
+  rgw-go does, on both releases, as radosgw's fix does at main
+  e82ccd0873677ffd0cac1d081ecdea512dbc05bd and in v21.1.2
+  ([rgw_op.cc:6327-6371](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_op.cc#L6327-L6371)):
+  - Its s3:PutObject and s3:PutObjectTagging checks hold a key for each tag the
+    copy stores: those of its `x-amz-tagging` header under
+    `x-amz-tagging-directive: REPLACE`, and those of the source version it reads
+    otherwise, whatever its header says.
+  - It needs s3:PutObjectTagging under REPLACE, with a tag header or without
+    one, since without one it clears its destination's tags, and otherwise
+    where the source has a tag set, an empty one included. A copy of a source
+    that has none needs s3:PutObject alone.
+  - A requester outside an account, an anonymous one and one of another account
+    than the bucket's need the bucket policy's Allow of s3:PutObjectTagging, or
+    WRITE on the destination's bucket ACL, to which radosgw's check of the action
+    falls back
+    ([rgw_op.cc:6366-6371](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_op.cc#L6366-L6371)).
+    A bucket policy that lets everyone write and read objects, and no more, serves
+    their copy of an untagged object and refuses that of a tagged one, as it
+    refuses their PutObjectTagging.
+  - Under COPY a source whose tag set does not decode is 500 UnknownError, once
+    the source allows its read, to an admin too. Under REPLACE it is copied.
+
+  Where the fix differs. The fix asks s3:PutObjectTagging of a copy alone. rgw-go
+  asks it of a PutObject, a CreateMultipartUpload and a browser upload that set
+  tags too, where of the bucket's side only a Deny refuses such a requester ("A write's
+  ACL and tag headers need s3:PutObjectAcl and s3:PutObjectTagging", above). So
+  under a bucket policy that lets everyone write objects they may
+  still store tags with an upload, as on radosgw, and not with a copy.
+
+  The fix reads the source before it checks the
+  destination. rgw-go checks the destination first, and answers at once a
+  requester whom no tags would have allowed. Where some tags would, it reads the
+  source, and until the destination allows the copy it answers whatever is wrong
+  with the source, or with the request's storage class, with the destination's
+  403 AccessDenied, so that a requester who may not write learns nothing of a
+  source (`CopyObject.VerifyPermission`, `internal/op/copyobject.go`). A source
+  whose tag attribute is the text of an empty header, one NUL byte, as a PutObject
+  with an empty `x-amz-tagging` leaves it on both gateways, has an empty tag set
+  here, where the fix does not decode it and refuses the copy. A tag header that a copy under REPLACE cannot store is 400
+  here ("CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys
+  of the ACL and the tags they set", above).
+
+  Amazon S3 asks for both ends' tag permissions. Its table of permissions lists
+  s3:PutObjectTagging for CopyObject "if you want to put the copied object with
+  object tagging"
+  (https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html,
+  retrieved 2026-11-14), and AWS's Knowledge Center, in its article on copies
+  between buckets
+  (https://repost.aws/knowledge-center/s3-troubleshoot-copy-between-buckets), asks
+  s3:GetObjectTagging on the source of a copy that takes its tags and
+  s3:PutObjectTagging on the destination. That article was read on 2026-12-27
+  through a search engine's extracts alone, since the page answers a program 403.
+  The SDK's reference names s3:GetObject and s3:PutObject only
+  ([api_op_CopyObject.go:71-82](https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.114.7/service/s3/api_op_CopyObject.go#L71-L82)).
+  So an account's user whose policies allow s3:GetObject and s3:PutObject alone
+  may not copy a tagged object here, where v19.2.7 and v20.2.4 serve the copy.
+  rgw-go asks no s3:GetObjectTagging on the source, as neither radosgw nor its fix
+  does: a requester refused GetObjectTagging of an object it may read can still
+  copy the object with its tags.
 - **A date whose time names a conversion rgw-go does not run is refused.**
   radosgw reads DeleteObject's `x-amz-delete-if-unmodified-since` and the
   admin API's date arguments, such as the usage API's `start` and `end`,

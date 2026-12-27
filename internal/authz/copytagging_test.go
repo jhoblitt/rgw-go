@@ -22,10 +22,11 @@ import (
 // A copy stores its x-amz-tagging header's tags under
 // x-amz-tagging-directive REPLACE alone, whatever its
 // x-amz-metadata-directive says, and keeps its source's tags otherwise. The
-// tags its checks judge are the tags it stores: its s3:PutObject check
-// carries the header's s3:RequestObjectTag keys, its tag header is
-// validated before it is authorized, and it needs s3:PutObjectTagging,
-// exactly under REPLACE.
+// tags its checks judge are the tags it stores: its s3:PutObject check carries
+// the s3:RequestObjectTag keys of the header's under REPLACE and of the source's
+// otherwise, and it needs s3:PutObjectTagging where it stores a tag set or
+// clears one. Its tag header is validated before it is authorized exactly under
+// REPLACE.
 var _ = Describe("a copy's tags behind the S3 handler, by its tagging directive", cephtest.CheckCluster, func() {
 	for _, rel := range []struct {
 		name    string
@@ -116,7 +117,7 @@ var _ = Describe("a copy's tags behind the S3 handler, by its tagging directive"
 				return withUserPolicy(accountIdentity(ownAcct, "u1", meta.IdentityRGW), doc(policyStmt("Allow", "Action", "*", "s3:*")))
 			}
 
-			It("needs s3:PutObjectTagging for the tag header of a copy under REPLACE alone, under either metadata directive", func(ctx SpecContext) {
+			It("needs s3:PutObjectTagging under either tagging directive, for a source with tags, under either metadata directive", func(ctx SpecContext) {
 				who = allowAll()
 				f.setPolicy("acctbkt", doc(`{"Effect": "Deny", "Principal": "*", "Action": "s3:PutObjectTagging", "Resource": "arn:aws:s3:::acctbkt/*"}`))
 				for _, m := range []string{"", "COPY", "REPLACE"} {
@@ -130,22 +131,29 @@ var _ = Describe("a copy's tags behind the S3 handler, by its tagging directive"
 					expectCases(ctx, "acctbkt", []copyCase{
 						{"REPLACE with tags" + in, with(td, "REPLACE", setTags, "project=a"), 403, nil},
 						{"REPLACE with an empty tag header" + in, with(td, "REPLACE", setTags, ""), 403, nil},
-						{"REPLACE without a tag header" + in, with(td, "REPLACE"), 200, nil},
-						{"COPY with a tag header" + in, with(td, "COPY", setTags, "project=a"), 200, source},
-						{"no tagging directive with a tag header" + in, with(setTags, "project=a"), 200, source},
+						{"REPLACE without a tag header" + in, with(td, "REPLACE"), 403, nil},
+						{"COPY with a tag header" + in, with(td, "COPY", setTags, "project=a"), 403, nil},
+						{"no tagging directive with a tag header" + in, with(setTags, "project=a"), 403, nil},
 					})
 				}
 			})
 
-			It("carries the source's tags under COPY with s3:PutObject alone, the permission Amazon S3 documents for a copy", func(ctx SpecContext) {
-				who = withUserPolicy(accountIdentity(ownAcct, "u1", meta.IdentityRGW), doc(policyStmt("Allow", "Action", "*", "s3:PutObject", "s3:GetObject")))
-				expectCases(ctx, "acctbkt", []copyCase{
+			It("asks an account's user for a policy that allows s3:PutObjectTagging, under either tagging directive", func(ctx SpecContext) {
+				user := accountIdentity(ownAcct, "u1", meta.IdentityRGW)
+				directives := []copyCase{
 					{"the default directive", nil, 200, source},
 					{"COPY named", []string{td, "COPY"}, 200, source},
 					{"COPY under metadata REPLACE", []string{md, "REPLACE", td, "COPY"}, 200, source},
-					{"REPLACE with tags", []string{td, "REPLACE", setTags, "project=a"}, 403, nil},
-					{"REPLACE without tags, which sets none", []string{td, "REPLACE"}, 200, nil},
-				})
+					{"REPLACE with tags", []string{td, "REPLACE", setTags, "project=a"}, 200, encodeTags("project", "a")},
+					{"REPLACE without tags, which clears them", []string{td, "REPLACE"}, 200, nil},
+				}
+				who = withUserPolicy(user, doc(policyStmt("Allow", "Action", "*", "s3:PutObject", "s3:GetObject", "s3:PutObjectTagging")))
+				expectCases(ctx, "acctbkt", directives)
+				who = withUserPolicy(user, doc(policyStmt("Allow", "Action", "*", "s3:PutObject", "s3:GetObject")))
+				for i := range directives {
+					directives[i].want, directives[i].tags = 403, nil
+				}
+				expectCases(ctx, "acctbkt", directives)
 			})
 
 			Describe("mixed directives under a bucket policy conditioning s3:PutObject on a request tag", func() {
@@ -162,13 +170,14 @@ var _ = Describe("a copy's tags behind the S3 handler, by its tagging directive"
 					expectCases(ctx, "acctbkt", []copyCase{
 						{"metadata COPY, tagging REPLACE, the one value served", []string{md, "COPY", td, "REPLACE", setTags, "project=a"}, 200, encodeTags("project", "a")},
 						{"metadata COPY, tagging REPLACE, another value", []string{md, "COPY", td, "REPLACE", setTags, "project=b"}, 403, nil},
-						{"metadata REPLACE, tagging COPY, which adds no tag key", []string{md, "REPLACE", td, "COPY", setTags, "project=a"}, 403, nil},
+						{"metadata REPLACE, tagging COPY, which stores its source's value", []string{md, "REPLACE", td, "COPY", setTags, "project=a"}, 403, nil},
 					})
 				})
 
 				It("grants by an Allow, as the only grant, the copy that stores the tag it names, and no other", func(ctx SpecContext) {
 					who = bob()
-					f.setPolicy("polbkt", doc(readPolbkt, condition("Allow", "StringEquals", "s3:RequestObjectTag/project", "a")))
+					f.setPolicy("polbkt", doc(readPolbkt, stmt("Allow", `"*"`, "s3:PutObjectTagging", "arn:aws:s3:::polbkt/*", ""),
+						condition("Allow", "StringEquals", "s3:RequestObjectTag/project", "a")))
 					expectCases(ctx, "polbkt", []copyCase{
 						{"metadata COPY, tagging REPLACE, the tag allowed", []string{md, "COPY", td, "REPLACE", setTags, "project=a"}, 200, encodeTags("project", "a")},
 						{"metadata COPY, tagging REPLACE, another value", []string{md, "COPY", td, "REPLACE", setTags, "project=b"}, 403, nil},

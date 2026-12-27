@@ -136,8 +136,9 @@ func markUnsent(env *policy.Env, r *op.Request) {
 // (docs/differences.md). A copy sets
 // the tags of its x-amz-tagging header only under x-amz-tagging-directive
 // REPLACE, whatever its x-amz-metadata-directive says, and keeps the
-// source's otherwise, so only then does it add their keys, reading the
-// directive as the copy does (op.CopyTaggingDirective): a Deny conditioned
+// source's otherwise. Its op says which tags those are, once it knows them
+// (r.Tags), and where it does not, the directive is read as the copy reads it
+// (op.CopyTaggingDirective): a Deny conditioned
 // on a tag must judge every copy that sets it, and an Allow conditioned on
 // one must not grant a copy that does not.
 func writeKeys(r *op.Request, a policy.Action) []envPair {
@@ -152,6 +153,7 @@ func writeKeys(r *op.Request, a policy.Action) []envPair {
 	switch {
 	case r.Method == http.MethodPut && isCopyObject(r):
 		withTags, _ = op.CopyTaggingDirective(r.Header)
+		withTags = withTags || r.Tags != nil
 	case r.PostForm != nil, isCreateMultipartUpload(r):
 		withTags = true
 	default:
@@ -876,6 +878,10 @@ func partKeys(cfg Config, r *op.Request) []envPair {
 	return append(ps, cryptKeys(cfg, r, true)...)
 }
 
+// requestObjectTagPrefix is what the condition keys of a request's own tags
+// begin with.
+const requestObjectTagPrefix = "s3:RequestObjectTag/"
+
 // requestTagKeys are the s3:RequestObjectTag/<key> keys of the tags the
 // request sets (requestTags).
 func requestTagKeys(r *op.Request) []envPair {
@@ -885,7 +891,7 @@ func requestTagKeys(r *op.Request) []envPair {
 	}
 	ps := make([]envPair, 0, len(set.Tags))
 	for _, t := range set.Tags {
-		ps = append(ps, envPair{"s3:RequestObjectTag/" + t.Key, t.Value})
+		ps = append(ps, envPair{requestObjectTagPrefix + t.Key, t.Value})
 	}
 	return ps
 }

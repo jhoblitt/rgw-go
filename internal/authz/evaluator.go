@@ -516,12 +516,9 @@ func (e *Evaluator) verifyBucket(ctx context.Context, r *op.Request, a policy.Ac
 	if f == formBucketIn {
 		v = keyVersion(key)
 	}
-	c := check{
-		a: a, perm: perm, arn: arn, ids: ids, bucket: b, reqBlock: reqBlock,
-		env: buildEnv(e.cfg, r, a, ts, v), ownerOnly: ownerOnly,
-	}
-	ok, rule := e.permit(ctx, r, &c)
-	return e.decided(ctx, a, rule, denial(ok))
+	return e.judge(ctx, r, ts, v, &check{
+		a: a, perm: perm, arn: arn, ids: ids, bucket: b, reqBlock: reqBlock, ownerOnly: ownerOnly,
+	})
 }
 
 func (e *Evaluator) verifyObject(ctx context.Context, r *op.Request, a policy.Action, perm acl.Permission,
@@ -537,13 +534,40 @@ func (e *Evaluator) verifyObject(ctx context.Context, r *op.Request, a policy.Ac
 	if f == formObjectIn {
 		v = stateVersion(obj)
 	}
-	c := check{
+	return e.judge(ctx, r, ts, v, &check{
 		a: a, perm: perm, arn: policy.ObjectARN(bid.Tenant, bid.Name, key), ids: ids,
 		bucket: b, reqBlock: reqBlock, object: &oacl,
-		env: buildEnv(e.cfg, r, a, ts, v),
+	})
+}
+
+// judge decides c in the environment of its request, whose tag keys ts adds,
+// on version v. Tags the request sets that its op has yet to find
+// (op.TagConditions.Read) are asked for only where a policy reads them and the
+// request would be allowed for some set of them, which a first evaluation that
+// leaves them open tells. That evaluation has a budget of its own, so that a
+// request keeps what it had left for the one that decides.
+func (e *Evaluator) judge(ctx context.Context, r *op.Request, ts envTags, v objectVersion, c *check) error {
+	if t := r.Tags; t != nil && t.Read != nil && c.readsRequestTags() {
+		c.env = buildEnv(e.cfg, r, c.a, ts, v)
+		c.env.LeaveOpen(requestObjectTagPrefix)
+		open := *r
+		open.PolicyBudget = policy.NewBudget()
+		if ok, rule := e.permit(ctx, &open, c); !ok {
+			return e.decided(ctx, c.a, rule, denial(ok))
+		}
+		t.Set, t.Read = t.Read(), nil
 	}
-	ok, rule := e.permit(ctx, r, &c)
-	return e.decided(ctx, a, rule, denial(ok))
+	c.env = buildEnv(e.cfg, r, c.a, ts, v)
+	ok, rule := e.permit(ctx, r, c)
+	return e.decided(ctx, c.a, rule, denial(ok))
+}
+
+// readsRequestTags is whether a policy that decides c asks for a tag the request
+// sets.
+func (c *check) readsRequestTags() bool {
+	return slices.ContainsFunc(append([]*policy.Policy{c.bucket.policy}, c.ids...), func(p *policy.Policy) bool {
+		return p != nil && p.ReadsUnder(requestObjectTagPrefix, c.a)
+	})
 }
 
 // maxTagErrorLog bounds the cause tagReadError logs, in characters.

@@ -152,51 +152,120 @@ func (o *CopyObject) Init(ctx context.Context, r *Request) error {
 // marker's version is refused ahead of the missing source's rule
 // (copySourceMarker). Last come the permissions the request's object-lock,
 // ACL and tag headers need on the destination (verifyWriteHeaders), which
-// radosgw does not check. The tag header needs s3:PutObjectTagging only under
-// ReplaceTags, the one directive under which the copy stores it; a copy that
-// keeps its source's tags needs no more than s3:PutObject, the destination's
-// permission Amazon S3 documents for a copy
-// (https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.114.7/service/s3/api_op_CopyObject.go#L71-L82;
-// docs/differences.md).
+// radosgw does not check.
+//
+// The destination is judged with the tags the copy stores, as radosgw's later
+// releases judge it
+// (https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_op.cc#L6327-L6371;
+// docs/differences.md, "A copy is judged with the tags it stores"): the request's
+// under ReplaceTags, and otherwise the source's, which are known only once the
+// source is read. So the destination's first check is without them, and
+// s3:PutObject is checked again with them where the source has any. A refusal
+// that some set of tags would lift waits for the source, and is then the answer
+// to whatever refuses the source too, so that a requester the destination does
+// not let write learns nothing of it. s3:PutObjectTagging is needed under
+// ReplaceTags, whose copy sets its destination's tags with a tag header and
+// clears them without one, and for a source that has a tag set.
 func (o *CopyObject) VerifyPermission(ctx context.Context, r *Request) error {
-	destErr := VerifyBucketPermission(ctx, r, policy.S3PutObject, acl.PermFor(policy.S3PutObject))
-	if destErr != nil && !adminPasses(r, destErr) {
-		return destErr
-	}
-	if err := verifyOpMask(o, r); err != nil {
-		return err
-	}
-	if err := checkDestPlacement(r, o.StorageClass); err != nil {
-		return err
-	}
-	var err error
-	if o.srcRec, err = r.Env.Buckets.GetBucket(ctx, o.SrcTenant, o.SrcBucket); err != nil {
-		return err
-	}
-	if err := o.readSource(ctx, r); err != nil {
-		return err
-	}
-	return o.verifyCopy(ctx, r, destErr, o.CheckStorageClass)
+	return o.authorize(ctx, r, false)
 }
 
-// verifyCopy is VerifyPermission once the source is read, destErr being the
-// answer of the destination's own check.
-func (o *CopyObject) verifyCopy(ctx context.Context, r *Request, destErr error, checkClass bool) error {
-	if err := o.judgeSource(ctx, r); err != nil {
-		return err
+// authorize is VerifyPermission, and with again set the decision a later round of
+// the copy makes on a source it has read (beginAgain), when what the request asks
+// for whatever its source is has been checked. Each round judges the source's tags
+// and version anew.
+func (o *CopyObject) authorize(ctx context.Context, r *Request, again bool) error {
+	var waits bool
+	r.Tags = &TagConditions{Set: o.TagSet}
+	if !o.ReplaceTags {
+		r.Tags = &TagConditions{Read: func() *tags.Set { waits = true; return nil }}
 	}
-	if checkClass {
-		if err := o.checkStorageClass(r); err != nil {
-			return err
+	verifyDest := func() error {
+		return VerifyBucketPermission(ctx, r, policy.S3PutObject, acl.PermFor(policy.S3PutObject))
+	}
+	destErr := verifyDest()
+	denied := destErr != nil && !IsBeforeVerify(destErr) && isAccessDenial(destErr)
+	waits = waits && denied && !r.Identity.Admin
+	if !o.ReplaceTags {
+		// The tags are no key of the source's check, which must not ask for them.
+		r.Tags = &TagConditions{}
+	}
+	if destErr != nil && !waits && !adminPasses(r, destErr) {
+		return destErr
+	}
+	var requestErr error
+	if !again {
+		if requestErr = verifyOpMask(o, r); requestErr == nil {
+			requestErr = checkDestPlacement(r, o.StorageClass)
 		}
 	}
-	if err := o.verifySource(ctx, r); err != nil {
+	if requestErr != nil && !waits {
+		return requestErr
+	}
+	keepsTags, err := o.verifyCopy(ctx, r, again)
+	if err != nil {
+		if waits {
+			return destErr
+		}
 		return err
+	}
+	if keepsTags && r.Tags.Set.Len() > 0 {
+		destErr = verifyDest()
 	}
 	if destErr != nil {
 		return destErr
 	}
-	return verifyWriteHeaders(ctx, r, o.ReplaceTags && namesTags(r.Header))
+	if requestErr != nil {
+		return requestErr
+	}
+	return verifyWriteHeaders(ctx, r, o.ReplaceTags || keepsTags, acl.PermFor(policy.S3PutObjectTagging))
+}
+
+// verifyCopy reads the source, unless again is set, and authorizes its read.
+// Under a directive that keeps the source's tags it then gives r the ones the
+// copy will store, and reports whether the source has a tag set, an empty one
+// included.
+func (o *CopyObject) verifyCopy(ctx context.Context, r *Request, again bool) (bool, error) {
+	if !again {
+		var err error
+		if o.srcRec, err = r.Env.Buckets.GetBucket(ctx, o.SrcTenant, o.SrcBucket); err != nil {
+			return false, err
+		}
+		if err := o.readSource(ctx, r); err != nil {
+			return false, err
+		}
+	}
+	if err := o.judgeSource(ctx, r); err != nil {
+		return false, err
+	}
+	if o.CheckStorageClass && !again {
+		if err := o.checkStorageClass(r); err != nil {
+			return false, err
+		}
+	}
+	if err := o.verifySource(ctx, r); err != nil {
+		return false, err
+	}
+	if o.ReplaceTags {
+		return false, nil
+	}
+	set, has, err := storedTags(o.src)
+	if err != nil {
+		return false, err
+	}
+	r.Tags = &TagConditions{Set: &set}
+	return has, nil
+}
+
+// storedTags is the tag set st's attrs hold and whether they hold one, an
+// empty one included (tags.DecodeAttr). One that does not decode is ErrUnknown,
+// radosgw's -EIO, since a check cannot judge tags that cannot be read.
+func storedTags(st *ObjectState) (set tags.Set, has bool, err error) {
+	b, has := st.Attrs[tags.Attr]
+	if set, err = tags.DecodeAttr(b); err != nil {
+		return tags.Set{}, true, fmt.Errorf("%w: decoding the tags of %.256s: %w", ErrUnknown, st.Key.Name, err)
+	}
+	return set, has, nil
 }
 
 // adminPasses reports whether err is a refusal that Run lets r's admin
@@ -289,11 +358,7 @@ func (o *CopyObject) beginAgain(ctx context.Context, r *Request) error {
 		return fmt.Errorf("%w: the versioning or object lock of bucket %s was set during the copy", ErrConcurrentModification, o.SrcBucket)
 	}
 	o.srcRec, r.BucketRec = rec, rec
-	destErr := VerifyBucketPermission(ctx, r, policy.S3PutObject, acl.PermFor(policy.S3PutObject))
-	if destErr != nil && !adminPasses(r, destErr) {
-		return destErr
-	}
-	if err = o.verifyCopy(ctx, r, destErr, false); err != nil && !adminPasses(r, err) {
+	if err = o.authorize(ctx, r, true); err != nil && !adminPasses(r, err) {
 		return err
 	}
 	if i := o.src.Key.Instance; i != "" && i != meta.NullInstance {

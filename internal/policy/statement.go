@@ -254,6 +254,12 @@ func (s *Statement) conditionsHold(env *readings, sem Semantics) bool {
 			return false
 		}
 		c.budget = env.budget
+		if open := env.env.open; open != "" && c.readsUnder(open) {
+			if s.Effect == Deny {
+				return false
+			}
+			continue
+		}
 		if s.Effect != Deny {
 			if !c.EvalFor(env.env, sem, s.Effect) ||
 				(c.readsAny(env.setApart) && !c.EvalFor(env.forAllow(), sem, s.Effect)) {

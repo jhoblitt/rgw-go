@@ -39183,7 +39183,8 @@ Every new entry adds its row to this table, in document order.
   user needs its own identity policy's Allow, and another account's root
   needs none; the account's own root passes. Where none decides, no ACL
   permission is asked of a requester outside an account, a role outside one
-  included, nor of the anonymous user. A denial is 403 AccessDenied with
+  included, nor of the anonymous user, but for a copy's tags (`docs/differences.md`,
+  "A copy is judged with the tags it stores"). A denial is 403 AccessDenied with
   nothing written (`verifyACLAndTags`,
   `internal/op/writeacltags.go`; `docs/differences.md`, "A write's ACL and
   tag headers need s3:PutObjectAcl and s3:PutObjectTagging", which records
@@ -40162,13 +40163,12 @@ Every new entry adds its row to this table, in document order.
   names a key twice before it is authorized, 400 InvalidArgument
   (`requestTags`, `internal/s3/putobject.go`; `docs/differences.md`, "A tag
   set that names a key twice is refused"), so its checks hold no
-  `s3:RequestObjectTag` key with several values; a CopyObject that keeps its
-  source's tags, under `x-amz-tagging-directive: COPY` or with no tagging
-  directive, parses its header for neither check and stores no tags from it
-  (`docs/differences.md`, "CopyObject honours x-amz-tagging-directive"). A
+  `s3:RequestObjectTag` key with several values from a header. A
   key with several values still reaches a check from a stored tag set, an
   object's that radosgw stored, under `s3:ExistingObjectTag/<key>` and
-  `s3:ResourceTag/<key>`, or a bucket's, under `s3:ResourceTag/<key>`.
+  `s3:ResourceTag/<key>`, and under `s3:RequestObjectTag/<key>` where a
+  CopyObject keeps that object's tags (`docs/differences.md`, "A copy is judged
+  with the tags it stores"), or a bucket's, under `s3:ResourceTag/<key>`.
   There a Deny's negated string or ARN operator holds where
   one value alone makes it hold, on both releases
   (`policy.Condition.EvalFor`, `internal/policy/condition.go`;
@@ -40598,10 +40598,9 @@ Every new entry adds its row to this table, in document order.
   copy's tags follow it whatever the metadata directive: the source's under
   COPY, the `x-amz-tagging` header's set under REPLACE, stored in RGWObjTags'
   encoding (`op.CopyTaggingDirective`, `internal/op/request.go`;
-  `copyObjectParams`, `internal/s3/copyobject.go`). The copy's request-tag
-  keys, its header's validation and its s3:PutObjectTagging check follow the
-  same directive (`docs/differences.md`, "CopyObject honours
-  x-amz-tagging-directive").
+  `copyObjectParams`, `internal/s3/copyobject.go`). The copy is authorized as the
+  fix below authorizes it (`docs/differences.md`, "CopyObject honours
+  x-amz-tagging-directive" and "A copy is judged with the tags it stores").
 - **Upstream:** [#72646](https://tracker.ceph.com/issues/72646), fixed on main by
   [ceph/ceph#70051](https://github.com/ceph/ceph/pull/70051), at main
   e82ccd0873677ffd0cac1d081ecdea512dbc05bd ("rgw: honor CopyObject
@@ -40613,7 +40612,7 @@ Every new entry adds its row to this table, in document order.
   ([rgw_rest_s3.cc:3977-4001](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_rest_s3.cc#L3977-L4001)),
   and stores a replaced tag set in RGWObjTags' encoding
   ([rgw_op.cc:6410-6412](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_op.cc#L6410-L6412)).
-  Its authorization goes further than rgw-go's: under COPY it adds the
+  It authorizes the tags too: under COPY it adds the
   source's tags as `s3:RequestObjectTag/<key>` keys to the s3:PutObject
   check, and it requires s3:PutObjectTagging of a copy under REPLACE, an
   empty or absent header included, and of one under COPY whose source has

@@ -5,6 +5,7 @@ package op_test
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -63,16 +64,20 @@ var _ = Describe("the permissions a write's ACL and tag headers need", cephtest.
 		return r
 	}
 	// checks are the actions beside s3:PutObject that each VerifyBucket call
-	// since the call numbered from evaluated, on the key each named, with no
-	// ACL permission asked.
-	checks := func(from int) []string {
+	// since the call numbered from evaluated for the write name, on the key each
+	// named. No ACL permission is asked but a copy's for its tags.
+	checks := func(name string, from int) []string {
 		var got []string
 		for i := from; i < authz.VerifyBucketCallCount(); i++ {
 			_, r, a, perm := authz.VerifyBucketArgsForCall(i)
 			if a == policy.S3PutObject {
 				continue
 			}
-			Expect(perm).To(Equal(acl.PermNone), "no ACL permission for %s", a)
+			want := acl.PermNone
+			if name == "CopyObject" && a == policy.S3PutObjectTagging {
+				want = acl.PermWrite
+			}
+			Expect(perm).To(Equal(want), "the ACL permission for %s of a %s", a, name)
 			got = append(got, a.String()+" "+r.Object.Name)
 		}
 		return got
@@ -83,7 +88,12 @@ var _ = Describe("the permissions a write's ACL and tag headers need", cephtest.
 			for name, write := range writes {
 				from := authz.VerifyBucketCallCount()
 				Expect(write(ctx, headerReq(hdr...))).To(Succeed(), name)
-				Expect(checks(from)).To(Equal(want), name)
+				if name == "CopyObject" && !slices.Contains(want, "s3:PutObjectTagging k") {
+					// The copy replaces its tags with none.
+					Expect(checks(name, from)).To(Equal(append(slices.Clone(want), "s3:PutObjectTagging k")), name)
+					continue
+				}
+				Expect(checks(name, from)).To(Equal(want), name)
 			}
 		},
 		Entry("none", nil, nil),
@@ -140,8 +150,10 @@ var _ = Describe("the permissions a write's ACL and tag headers need", cephtest.
 	)
 	DescribeTable("serve an x-amz-acl that needs no action though both actions are refused",
 		func(ctx SpecContext, canned string) {
-			denied[policy.S3PutObjectAcl], denied[policy.S3PutObjectTagging] = true, true
+			denied[policy.S3PutObjectAcl] = true
 			for name, write := range writes {
+				// The copy, which replaces its tags with none, needs the other.
+				denied[policy.S3PutObjectTagging] = name != "CopyObject"
 				Expect(write(ctx, headerReq("X-Amz-Acl", canned))).To(Succeed(), name)
 			}
 		},
@@ -153,7 +165,7 @@ var _ = Describe("the permissions a write's ACL and tag headers need", cephtest.
 		for name, write := range writes {
 			Expect(write(ctx, headerReq("X-Amz-Acl", "public-read", "X-Amz-Tagging", "a=b"))).To(MatchError(op.ErrAccessDenied), name)
 		}
-		Expect(checks(0)).To(BeEmpty())
+		Expect(checks("", 0)).To(BeEmpty())
 		Expect(authz.VerifyBucketOwnerOrPolicyCallCount()).To(BeZero())
 	})
 	It("let an admin through a refusal, as Run lets one through every permission check's", func(ctx SpecContext) {
@@ -170,7 +182,7 @@ var _ = Describe("the permissions a write's ACL and tag headers need", cephtest.
 		for _, hdr := range [][]string{{"X-Amz-Tagging", "a=b"}, {"X-Amz-Tagging", ""}} {
 			Expect(op.Run(ctx, f.copyOf("small"), headerReq(hdr...))).To(Succeed(), "%q", hdr)
 		}
-		Expect(checks(0)).To(BeEmpty())
+		Expect(checks("", 0)).To(BeEmpty())
 		Expect(f.stat(ctx, "k").Exists).To(BeTrue())
 	})
 	It("leave UploadPart's tag header, which only its part's head stores, to s3:PutObject", func(ctx SpecContext) {
@@ -179,7 +191,7 @@ var _ = Describe("the permissions a write's ACL and tag headers need", cephtest.
 		r := f.bodyReq(http.MethodPut, "k", "x")
 		r.Header.Set("X-Amz-Tagging", "a=b")
 		Expect(op.Run(ctx, &op.UploadPart{UploadID: id, PartNumber: 1, Body: r.Body, Size: 1}, r)).To(Succeed())
-		Expect(checks(0)).To(BeEmpty())
+		Expect(checks("", 0)).To(BeEmpty())
 		Expect(authz.VerifyBucketOwnerOrPolicyCallCount()).To(BeZero())
 	})
 })

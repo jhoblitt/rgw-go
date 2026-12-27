@@ -132,7 +132,7 @@ func (o *PutObject) VerifyPermission(ctx context.Context, r *Request) error {
 	if err := VerifyBucketPermission(ctx, r, policy.S3PutObject, acl.PermFor(policy.S3PutObject)); err != nil {
 		return err
 	}
-	return verifyWriteHeaders(ctx, r, namesTags(r.Header))
+	return verifyWriteHeaders(ctx, r, namesTags(r.Header), acl.PermNone)
 }
 
 // Execute first makes, in radosgw's order, the checks of stored state that

@@ -1,0 +1,53 @@
+package authz_test
+
+import (
+	"net/http"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	"github.com/jhoblitt/rgw-go/internal/acl"
+	"github.com/jhoblitt/rgw-go/internal/authz"
+	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/storeless"
+)
+
+var _ = Describe("a write's check", storeless.Spec, func() {
+	// into is a PUT by id into the bucket b of tenant's, owned by its alice, under
+	// a policy.
+	into := func(tenant string, id op.Identity, text string, hdr ...string) *op.Request {
+		owner := userOwner(tenant, "alice")
+		r := envRequest(http.MethodPut, "b", "o", "", hdr...)
+		r.Identity, r.Env = id, &op.Env{}
+		r.BucketRec = &op.BucketRecord{
+			Info:  meta.BucketInfo{Bucket: meta.BucketID{Tenant: tenant, Name: "b"}, Owner: owner},
+			Attrs: map[string][]byte{meta.AttrACL: aclAttr(ownerACL(owner)), op.AttrIAMPolicy: []byte(text)},
+		}
+		return r
+	}
+	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
+		put := func(ctx SpecContext, r *op.Request) error {
+			return authz.New(evalConfig(rel)).VerifyBucket(ctx, r, policy.S3PutObject, acl.PermWrite)
+		}
+
+		// share is more than half of a request's budget.
+		const share = 10
+		slow := func(cond string) string {
+			return doc(slowStmt("Allow", `"*"`, share), stmt("Deny", `"*"`, "s3:PutObject", "*", cond))
+		}
+
+		It("spends nothing of the request's budget on asking whether the tags decide, on "+rel.String(), func(ctx SpecContext) {
+			r := into("", bob(), slow(`{"StringEquals": {"s3:RequestObjectTag/k": "9"}}`), "User-Agent", slowAgent)
+			r.PolicyBudget = policy.NewBudget()
+			reads := 0
+			r.Tags = &op.TagConditions{Read: func() *tags.Set { reads++; return nil }}
+			Expect(put(ctx, r)).To(Succeed())
+			Expect(reads).To(Equal(1))
+			Expect(put(ctx, r)).To(MatchError(op.ErrAccessDenied), "the budget holds one evaluation")
+		})
+	}
+})
