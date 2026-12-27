@@ -110,9 +110,10 @@ var _ = Describe("admin handler behind the auth verifier", cephtest.CheckCluster
 		signer := v4.NewSigner(func(o *v4.SignerOptions) { o.DisableHeaderHoisting = true })
 		for _, presigned := range []bool{false, true} {
 			for sent, want := range map[string]int{"a b": http.StatusNoContent, "a  b": http.StatusBadRequest, "a b ": http.StatusBadRequest} {
-				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1/admin/info?X-Amz-Expires=300", nil)
+				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1/admin/info", nil)
 				req.Header.Set("X-Amz-Expected-Bucket-Owner", "a b")
 				if presigned {
+					req.URL.RawQuery = "X-Amz-Expires=300"
 					signed, _, err := signer.PresignHTTP(ctx, creds, req, "UNSIGNED-PAYLOAD", "s3", "us-east-1", now)
 					Expect(err).NotTo(HaveOccurred())
 					req = httptest.NewRequestWithContext(ctx, http.MethodGet, signed, nil)

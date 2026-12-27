@@ -132,6 +132,7 @@ its checks against the source at a named tag.
 | [radosgw's date conditions wrap past 2554 and before 1970](#radosgws-date-conditions-wrap-past-2554-and-before-1970) | none | none | ✓ |
 | [radosgw swaps aws:CurrentTime and aws:EpochTime](#radosgw-swaps-awscurrenttime-and-awsepochtime) | [#82377](https://tracker.ceph.com/issues/82377) | [ceph/ceph#73317](https://github.com/ceph/ceph/pull/73317) | ✓ |
 | [radosgw never expires a presigned SigV4 URL dated before 1970](#radosgw-never-expires-a-presigned-sigv4-url-dated-before-1970) | none | none | ✓ |
+| [radosgw does not hold a presigned URL to its expiry when its signature is sent in the Authorization header](#radosgw-does-not-hold-a-presigned-url-to-its-expiry-when-its-signature-is-sent-in-the-authorization-header) | none | none | ✓ |
 | [radosgw does not check aws-chunked framing against x-amz-decoded-content-length](#radosgw-does-not-check-aws-chunked-framing-against-x-amz-decoded-content-length) | none | none | ✓ |
 | [radosgw answers GetObjectTagging with 200 and no body when the tags do not decode](#radosgw-answers-getobjecttagging-with-200-and-no-body-when-the-tags-do-not-decode) | none | none | ✓ |
 | [radosgw counts and pages a multipart object's parts as if their numbers had no gaps](#radosgw-counts-and-pages-a-multipart-objects-parts-as-if-their-numbers-had-no-gaps) | [#82424](https://tracker.ceph.com/issues/82424) | none | ✓ |
@@ -6880,6 +6881,66 @@ Every new entry adds its row to this table, in document order.
 - **Found:** phase 1 unit A, Task 4, 2026-10-02, transcribing
   `parse_v4_query_string`; derived from the source, not reproduced.
 
+## radosgw does not hold a presigned URL to its expiry when its signature is sent in the Authorization header
+
+- **Kind:** defect, security-relevant, unfixed through main at 5bbea4fe4ff
+  (2026-12-26). Reproduced on radosgw v19.2.7 and v20.2.4.
+- **Evidence:**
+  - A request with a non-empty Authorization header is authenticated by it,
+    whatever its query holds
+    ([rgw_rest_s3.cc:5109-5121](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L5109-L5121),
+    [rgw_rest_s3.cc:5639-5651](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5639-L5651)).
+  - `X-Amz-Expires` is read by `parse_v4_query_string` alone
+    ([rgw_auth_s3.cc:301-319](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L301-L319),
+    [rgw_auth_s3.cc:304-322](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L304-L322)).
+    `parse_v4_auth_header` holds the request's date to the clock's skew, 15
+    minutes, and to nothing else
+    ([rgw_auth_s3.cc:441-459](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L441-L459),
+    [rgw_auth_s3.cc:444-462](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L444-L462)).
+  - The two ways sign the same string. `get_v4_canonical_qs` takes every
+    parameter into it but, for a presigned request, `X-Amz-Signature`
+    ([rgw_auth_s3.cc:633-636](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L633-L636),
+    [rgw_auth_s3.cc:639-642](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L639-L642)).
+    A URL without that parameter, sent with its signature, credential and
+    signed headers in an Authorization header and its `X-Amz-Date` as `Date`,
+    therefore verifies.
+  - Run on 2026-12-26 on both releases, with an `X-Amz-Expires` of 10. A GET
+    dated 5 and 14 minutes ago is 403 AccessDenied as a presigned URL and 200
+    with the object when its signature is in the header; at 16 minutes the
+    second is 403 RequestTimeTooSkewed. A PUT and the admin API's GET
+    `/admin/user`, 5 minutes old, are 200 too.
+- **Impact:** whoever holds a presigned URL can use it until 15 minutes after
+  its date, however short its `X-Amz-Expires`. It needs no secret. A URL
+  meant to die in seconds, or one read from a log after it expired, is good
+  for the rest of the 15 minutes. One whose expiry is longer than that gains
+  nothing.
+- **Releases:** v19.2.7, v20.2.4 and main at 5bbea4fe4ff
+  ([rgw_auth_s3.cc:461-463](https://github.com/ceph/ceph/blob/5bbea4fe4ffa27344606db11c07e8f1dd77a3ddd/src/rgw/rgw_auth_s3.cc#L461-L463)); older
+  releases not checked.
+- **rgw-go:** refuses a request that has an Authorization header and any of a
+  presigned URL's parameters with 400 InvalidArgument, on both releases
+  (`presignedForm`, `internal/auth/verifier.go`; `docs/differences.md`, "A
+  request that carries a presigned URL's parameters is not authenticated by
+  its Authorization header").
+- **Upstream:** none for the expiry. A search on 2026-12-26 found no report and
+  no fix. The tracker's full text was searched for "presigned Authorization
+  header expired", "X-Amz-Expires header", "presigned url signature header
+  replay", "parse_v4_auth_header", "X-Amz-Algorithm" and "presigned expiry
+  bypass", and ceph/ceph's pull requests for the same names. The search was
+  checked on a known one,
+  [ceph/ceph#73600](https://github.com/ceph/ceph/pull/73600), merged, whose
+  description already tells of the move, "a presigned v4 url whose signature is
+  replayed in the Authorization header", and not of the expiry. That change, at
+  main 5bbea4fe4ff, refuses such a request where its query holds
+  `x-amz-algorithm`, and only with `rgw_s3_auth_disable_signature_url` on
+  ([rgw_rest_s3.cc:6690-6697](https://github.com/ceph/ceph/blob/5bbea4fe4ffa27344606db11c07e8f1dd77a3ddd/src/rgw/rgw_rest_s3.cc#L6690-L6697)).
+  By reading and not run, a query that spells the name `X-Amz-Algorithm%`
+  passes that check: the signature reads the name whole and the arguments lose
+  it ("[radosgw's SigV4 canonical query and its argument parser split and decode a query token in opposite orders](#radosgws-sigv4-canonical-query-and-its-argument-parser-split-and-decode-a-query-token-in-opposite-orders)").
+- **Found:** phase 2 task S17's adversarial review, 2026-12-26, on rgw-go,
+  which carried it from `parse_v4_auth_header`; reproduced on radosgw in task
+  S46.
+
 ## radosgw does not check aws-chunked framing against x-amz-decoded-content-length
 
 - **Kind:** defect. Unreproduced: derived from the source.
@@ -10637,7 +10698,7 @@ Every new entry adds its row to this table, in document order.
     preflight is signed over the method it asks for on Squid too").
   - Once the key resolves as `LocalEngine` resolves it, it grants the
     preflight without comparing its signature, SigV2 and SigV4 alike
-    (`internal/auth/verifier.go:115-142`), and marks the identity as
+    (`internal/auth/verifier.go:121-148`), and marks the identity as
     granted on its key's id alone.
   - It keeps the identity so granted to the preflight: `op.Run`, the S3
     handler and the admin handler refuse it everywhere else with 500
@@ -10758,7 +10819,7 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v19.1.0 on, with the preflight's signature skip; checked
   at v19.2.7 and v20.2.4.
 - **rgw-go:** differs: a preflight's identity takes no `rgwx-uid`
-  (`internal/auth/verifier.go:132-137`; `docs/differences.md`, "A
+  (`internal/auth/verifier.go:138-143`; `docs/differences.md`, "A
   preflight's answer says nothing of its key's user").
 - **Upstream:** we filed [#83761](https://tracker.ceph.com/issues/83761), whose fix,
   [ceph/ceph#74521](https://github.com/ceph/ceph/pull/74521), is open: a preflight gets a
@@ -11381,7 +11442,7 @@ Every new entry adds its row to this table, in document order.
   v20.2.4 and main 8aa24c51928.
 - **rgw-go:** carries main's fix (dd4c7a4d7f4) on both releases: with the
   option on it refuses a request whose signature is in its query or whose
-  query holds `x-amz-algorithm`, and serves other header-signed ones
+  query holds a SigV4 presigned URL's parameter, and serves other header-signed ones
   (`presignedForm`, `internal/auth/verifier.go`; `docs/differences.md`,
   "`rgw_s3_auth_disable_signature_url` refuses presigned URLs alone").
 - **Upstream:** [#82341](https://tracker.ceph.com/issues/82341), whose fix,
@@ -25804,7 +25865,7 @@ Every new entry adds its row to this table, in document order.
   that do not touch the claim.
 - **rgw-go:** differs on both: a system user's `rgwx-uid` is taken from a
   SigV4 request alone, whose canonical query signs it
-  (`internal/auth/verifier.go:124-137`), and a POST object form's identity
+  (`internal/auth/verifier.go:130-143`), and a POST object form's identity
   takes nothing from the query (`docs/differences.md`, "A SigV2 request's
   rgwx-uid is not read" and "A browser upload's identity takes nothing from
   the query"). A multisite peer signs SigV2 only when
@@ -40766,8 +40827,8 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw sets few of the condition keys Amazon S3 sets on S3 requests
 
-- **Kind:** defect, possibly security-relevant. Unreproduced: derived from
-  the source.
+- **Kind:** defect, possibly security-relevant. Reproduced for `s3:authType` on
+  radosgw v19.2.7 and v20.2.4; the other keys are derived from the source.
 - **Evidence:** the keys below are those whose value radosgw holds; AWS
   infrastructure keys, such as the VPC, organization, MFA, service-chain and
   EC2-instance ones, are left out.
@@ -40790,7 +40851,13 @@ Every new entry adds its row to this table, in document order.
     `aws:PrincipalArn`, `aws:PrincipalAccount`, `aws:ResourceAccount` and
     `aws:RequestedRegion`, nor `aws:userid` for a request that is not a role
     session. The keyword table lists the S3 ones but `s3:TlsVersion` in rows
-    it comments out (`rgw_iam_policy_keywords.gperf`).
+    it comments out, `s3:authType` among them
+    ([rgw_iam_policy_keywords.gperf:115](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy_keywords.gperf#L115),
+    [rgw_iam_policy_keywords.gperf:116](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy_keywords.gperf#L116)).
+  - Run on 2026-12-26 on both releases: under a bucket policy's Deny of
+    `s3:GetObject` on `StringEquals` `s3:authType` `REST-QUERY-STRING`, and
+    under one on `REST-HEADER`, a presigned GET and a header-signed one are
+    all 200.
   - radosgw holds each value for its own use: the headers and parameters
     `x-amz-storage-class`, `x-amz-content-sha256` and `versionId`, the
     `LocationConstraint` of CreateBucket's document, the signature and date a
@@ -40862,7 +40929,8 @@ Every new entry adds its row to this table, in document order.
   authorizes; and the global keys.
 - **Upstream:** pending; prior art not searched.
 - **Found:** phase 2 task S9's implementation, 2026-11-15, listing the keys a
-  Deny's negated operator meets; derived from the source, not reproduced.
+  Deny's negated operator meets; derived from the source. `s3:authType` run on
+  radosgw in task S46, 2026-12-26.
 
 ## radosgw refuses a condition value that starts with a policy variable and goes on after it
 
