@@ -286,12 +286,16 @@ type PostFormConditions struct {
 type TagConditions struct {
 	// Set is the tags, nil for none.
 	Set *tags.Set
-	// Read, when set, finds the tags. The authorizer calls it at most once, in
+	// Unknown is that the request sets tags that cannot be told, as those of a
+	// document that does not parse. A Deny on any of them holds.
+	Unknown bool
+	// Read, when set, finds the tags, and whether they can be told. The
+	// authorizer calls it at most once, in
 	// place of taking Set as it is, and only where the tags decide a check: a
 	// policy asks for them, and one set of them or another would have the
 	// request allowed. So a request that is refused whatever its tags are is
 	// refused before they are looked for.
-	Read func() *tags.Set
+	Read func() (set *tags.Set, known bool)
 }
 
 // HeaderValue is a request header as radosgw's RGWEnv holds it: beast sets

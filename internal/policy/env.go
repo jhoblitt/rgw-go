@@ -48,6 +48,8 @@ type Env struct {
 	denyOr map[string][]reading
 	// denyUnknown are the keys SetForDenyUnknown names.
 	denyUnknown []string
+	// denyUnknownUnder are the prefixes SetForDenyUnknownUnder names.
+	denyUnknownUnder []string
 	// open is the prefix LeaveOpen names, "" for none.
 	open string
 	// other is what SetOtherForDeny sets, nil when it set nothing.
@@ -83,6 +85,34 @@ type envValues struct {
 // by std::string, which GCC 13.3 has and GCC 11.5 lacks: up to this many
 // pairs, emplace links a value after the first one of its key.
 const smallSizeThreshold = 20
+
+// RequestObjectTagKeys is the condition key that holds the key of each tag a
+// request sets, which no radosgw sets. It is the one key a request may hold
+// several values of by its meaning, which take a set operator: "Multivalued
+// condition keys require a set operator"
+// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_multi-value-conditions.md?plain=1#L46).
+const RequestObjectTagKeys = "s3:RequestObjectTagKeys"
+
+// semantics is sem for c. A radosgw that sets RequestObjectTagKeys on no request
+// gives no answer to keep on it, so a condition on it has Amazon S3's on either
+// release: Null reads its values, and a negated operator holds only when the key
+// matches none of them (onAmazon). Any other key has sem, the release's rules; a
+// Deny on an UploadPartCopy's source is judged otherwise, by denies.
+func (c Condition) semantics(sem Semantics) Semantics {
+	if !rgwtext.EqualFold(c.Key, RequestObjectTagKeys) {
+		return sem
+	}
+	sem.NullTestsValues = true
+	return c.onAmazon(sem)
+}
+
+// namesTagKeys is whether one of c's values names, as a variable, the
+// RequestObjectTagKeys that e holds, which has no meaning: "You can't use a
+// multivalued condition key as a variable"
+// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_variables.md?plain=1#L56).
+func (e *Env) namesTagKeys(c Condition) bool {
+	return e.keys[RequestObjectTagKeys] != nil && c.valueNames([]string{RequestObjectTagKeys})
+}
 
 // SetBudget makes the evaluations of the environment share budget, that of
 // their request. Without it an evaluation costs whatever its policy makes it
@@ -199,6 +229,8 @@ func (e *Env) Clone() Env {
 
 		denyUnknown: slices.Clone(e.denyUnknown),
 		open:        e.open,
+
+		denyUnknownUnder: slices.Clone(e.denyUnknownUnder),
 	}
 	for key, v := range e.keys {
 		c.keys[key] = &envValues{added: slices.Clone(v.added), linked: slices.Clone(v.linked)}
@@ -385,7 +417,14 @@ func (e *Env) SetForDenyUnknown(key string) {
 	e.denyUnknown = append(e.denyUnknown, key)
 }
 
-// LeaveOpen makes the evaluations of e those most in the requester's favour that
+// SetForDenyUnknownUnder is SetForDenyUnknown for every key that begins with
+// prefix, whatever the case of ASCII's letters: which of them the request has is
+// not known either.
+func (e *Env) SetForDenyUnknownUnder(prefix string) {
+	e.denyUnknownUnder = append(e.denyUnknownUnder, prefix)
+}
+
+// LeaveOpen makes the evaluations of e those most in the requester's favor that
 // any values of the keys that begin with prefix, whatever the case of ASCII's
 // letters, could give: a condition that reads one, as its own key or as a
 // variable, holds in a statement that allows and does not hold in one that

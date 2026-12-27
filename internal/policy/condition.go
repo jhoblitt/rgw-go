@@ -321,8 +321,10 @@ func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
 // amazonAllows is whether c, a condition of an Allow that radosgw's evaluation
 // holds, holds as Amazon S3 reads env too, where the two find different keys
 // or values:
+//
 //   - env holds a key MarkUnsent names, which radosgw adds empty for a header
 //     the request does not send, and Amazon S3 finds it absent (absentAllows).
+//
 //   - The request sends the key under another spelling, one that differs from
 //     c's in case alone, which Amazon S3 finds and radosgw does not. Each such
 //     spelling must hold by Amazon S3's answer over its own values
@@ -330,8 +332,16 @@ func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
 //     Amazon S3 evaluates one of them, and the guide does not say which. The
 //     guide does not say either how the case of a letter outside ASCII folds,
 //     so a key that is c's by some fold and not by ASCII's has no answer.
+//
 //   - Either is true of the key of the variable radosgw compares c.Key's values
 //     with (runtimeKey). c.Key's own values then need Amazon S3's answer.
+//
+//   - c reads several values of RequestObjectTagKeys without a set operator, or
+//     that key as a variable.
+//
+//   - c is a negated operator on RequestObjectTagKeys over several values, one of
+//     which names a policy variable. radosgw's evaluation compares the key with
+//     the variable's values alone and not with the others c lists.
 //
 // Where the guide gives no answer the condition does not hold. amazonAllows is
 // true for a condition that reads no such key, and grants nothing by itself:
@@ -339,6 +349,20 @@ func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
 func (c Condition) amazonAllows(env Env) bool {
 	if env.onlyUnsent(c.Key, c.budget) {
 		return c.absentAllows()
+	}
+	if env.namesTagKeys(c) {
+		return false
+	}
+	if keys := env.Lookup(c.Key); c.Key == RequestObjectTagKeys && c.Op != OpNull && len(keys) > 0 {
+		if len(keys) > 1 && !c.Op.forSet() {
+			return false
+		}
+		if c.IsRuntime && c.Op.negated() && len(c.Values) > 1 {
+			// One the guide gives no answer for does not hold either.
+			if holds, _ := c.amazonAnswer(env); !holds {
+				return false
+			}
+		}
 	}
 	spellings, settled := env.otherSpellings(c.Key, c.budget)
 	if _, _, ok := variableForm(c.Op); ok && c.IsRuntime {

@@ -66,6 +66,14 @@ func buildEnv(cfg Config, r *op.Request, a policy.Action, ts envTags, v objectVe
 	env := baseEnvFor(cfg, r, a, v)
 	keys, tagsFirst := opKeys(cfg, r, a)
 	added := append(writeKeys(r, a), lockKeys(cfg, r, a)...)
+	if r.Tags != nil && r.Tags.Unknown && holdsRequestTags(a) {
+		env.SetForDenyUnknownUnder(anyRequestTagKey)
+	}
+	for _, p := range slices.Concat(keys, added) {
+		if key, ok := strings.CutPrefix(p.key, requestObjectTagPrefix); ok {
+			added = append(added, envPair{policy.RequestObjectTagKeys, key})
+		}
+	}
 	fill := func(env *policy.Env, addTags func(*policy.Env)) {
 		if tagsFirst && addTags != nil {
 			addTags(env)
@@ -124,7 +132,10 @@ func markUnsent(env *policy.Env, r *op.Request) {
 // not make, holds the s3:RequestObjectTag keys RGWPutObj adds for them. Nothing
 // in the request's shape tells that check from PutObjectTagging's own, whose op
 // says in r.Tags what tags it sets: a CreateMultipartUpload may send a tagging
-// query key, which the dispatch does not read there.
+// query key, which the dispatch does not read there. PutObjectTagging's own holds
+// the keys of the tags its body sets, of the object or of a version, which
+// radosgw leaves out too (docs/differences.md, "PutObjectTagging is judged with
+// the tags its body sets").
 //
 // For the s3:PutObject check of a CopyObject, a
 // CreateMultipartUpload or a POST object, they are the keys RGWPutObj adds for the
@@ -144,7 +155,7 @@ func markUnsent(env *policy.Env, r *op.Request) {
 func writeKeys(r *op.Request, a policy.Action) []envPair {
 	switch a {
 	case policy.S3PutObject:
-	case policy.S3PutObjectTagging:
+	case policy.S3PutObjectTagging, policy.S3PutObjectVersionTagging:
 		return requestTagKeys(r)
 	default:
 		return nil
@@ -881,6 +892,19 @@ func partKeys(cfg Config, r *op.Request) []envPair {
 // requestObjectTagPrefix is what the condition keys of a request's own tags
 // begin with.
 const requestObjectTagPrefix = "s3:RequestObjectTag/"
+
+// anyRequestTagKey is what policy.RequestObjectTagKeys and each key under
+// requestObjectTagPrefix begin with.
+const anyRequestTagKey = "s3:RequestObjectTag"
+
+// holdsRequestTags is whether a check of a may hold the tags its request sets.
+func holdsRequestTags(a policy.Action) bool {
+	switch a {
+	case policy.S3PutObject, policy.S3PutObjectTagging, policy.S3PutObjectVersionTagging:
+		return true
+	}
+	return false
+}
 
 // requestTagKeys are the s3:RequestObjectTag/<key> keys of the tags the
 // request sets (requestTags).

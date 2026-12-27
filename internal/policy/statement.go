@@ -221,7 +221,8 @@ func (s *Statement) EvalPrincipal(id Identity) Effect {
 // Amazon's texts leave open (env.SetForDenyOr, env.SetForDenyOrAbsent) and on
 // Amazon S3's reading of the keys env.MarkAbsent and env.SetAlso name, in every
 // combination; and as radosgw does on env as built; and the condition holds
-// where any holds, and wherever it reads a key env.SetForDenyUnknown names.
+// where any holds, and wherever it reads a key env.SetForDenyUnknown or
+// env.SetForDenyUnknownUnder names.
 // So a Deny reads the keys Amazon S3 sets beside radosgw's, and a key radosgw
 // leaves out is not absent to it where Amazon S3's request context holds it.
 // A Deny statement is also judged on env without the keys env.MarkUnsent
@@ -254,33 +255,30 @@ func (s *Statement) conditionsHold(env *readings, sem Semantics) bool {
 			return false
 		}
 		c.budget = env.budget
-		if open := env.env.open; open != "" && c.readsUnder(open) {
-			if s.Effect == Deny {
-				return false
-			}
-			continue
-		}
-		if s.Effect != Deny {
-			if !c.EvalFor(env.env, sem, s.Effect) ||
-				(c.readsAny(env.setApart) && !c.EvalFor(env.forAllow(), sem, s.Effect)) {
-				return false
-			}
-			continue
-		}
-		if c.denies(env, sem) {
-			continue
-		}
-		if env.other == nil || !c.readsUnder(env.env.other.prefix) || !c.denies(env.other(), sem) {
+		if !c.holdsIn(s.Effect, env, c.semantics(sem)) {
 			return false
 		}
 	}
 	return true
 }
 
+// holdsIn is whether c holds in a statement of effect judged on env.
+func (c Condition) holdsIn(effect Effect, env *readings, sem Semantics) bool {
+	if open := env.env.open; open != "" && c.readsUnder(open) {
+		return effect != Deny
+	}
+	if effect != Deny {
+		return c.EvalFor(env.env, sem, effect) &&
+			(!c.readsAny(env.setApart) || c.EvalFor(env.forAllow(), sem, effect))
+	}
+	return c.denies(env, sem) ||
+		env.other != nil && c.readsUnder(env.env.other.prefix) && c.denies(env.other(), sem)
+}
+
 // denies is whether c, a condition of a Deny, holds on one of the readings a
 // Deny has of env's own environment.
 func (c Condition) denies(env *readings, sem Semantics) bool {
-	if c.readsAny(env.env.denyUnknown) {
+	if c.readsAny(env.env.denyUnknown) || env.env.namesTagKeys(c) || slices.ContainsFunc(env.env.denyUnknownUnder, c.readsUnder) {
 		return true
 	}
 	onAmazon := c.onAmazon(sem)

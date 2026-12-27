@@ -178,7 +178,7 @@ func (o *CopyObject) authorize(ctx context.Context, r *Request, again bool) erro
 	var waits bool
 	r.Tags = &TagConditions{Set: o.TagSet}
 	if !o.ReplaceTags {
-		r.Tags = &TagConditions{Read: func() *tags.Set { waits = true; return nil }}
+		r.Tags = &TagConditions{Read: func() (*tags.Set, bool) { waits = true; return nil, true }}
 	}
 	verifyDest := func() error {
 		return VerifyBucketPermission(ctx, r, policy.S3PutObject, acl.PermFor(policy.S3PutObject))

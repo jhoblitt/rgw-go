@@ -16486,9 +16486,9 @@ does the following.
     ([rgw_op.cc:6302](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6302),
     [rgw_op.cc:6968](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6968));
   - PutObjectTagging's body, 400 InvalidTag once authorized, as it refuses
-    an eleven-tag body. Its tags add no `s3:RequestObjectTag` key on either
-    gateway, so no condition reads them, repeated or not; the refusal
-    follows Amazon's rule about the set an object holds;
+    an eleven-tag body. A Deny on a tag of the request refuses it first, 403,
+    whichever tag it names ("PutObjectTagging is judged with the tags its body
+    sets", below);
   - PutBucketTagging's body, 400 InvalidTag once authorized, as it refuses
     a body of 51 tags. Its tags add no condition key to its own check
     either; a bucket's set reaches later checks as `s3:ResourceTag/<key>`.
@@ -16641,6 +16641,117 @@ does the following.
   rgw-go asks no s3:GetObjectTagging on the source, as neither radosgw nor its fix
   does: a requester refused GetObjectTagging of an object it may read can still
   copy the object with its tags.
+- **PutObjectTagging is judged with the tags its body sets.** radosgw's checks
+  s3:PutObjectTagging, or s3:PutObjectVersionTagging of a version, before it
+  reads its body and adds no `s3:RequestObjectTag/<key>` key
+  ([rgw_op.cc:1076-1097](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L1076-L1097),
+  [rgw_op.cc:1275-1296](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L1275-L1296);
+  `docs/ceph-upstream-bugs.md`, "[radosgw's PutObjectTagging evaluates
+  s3:PutObjectTagging without the tags it
+  sets](ceph-upstream-bugs.md#radosgws-putobjecttagging-evaluates-s3putobjecttagging-without-the-tags-it-sets)").
+  Amazon documents the key for this operation, and its example is an Allow of
+  s3:PutObjectTagging under `StringEquals` on `s3:RequestObjectTag/Project`
+  ([tagging-and-policies.md:12](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/tagging-and-policies.md?plain=1#L12),
+  [tagging-and-policies.md:72-89](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/tagging-and-policies.md?plain=1#L72-L89)).
+  rgw-go's check holds a key for each tag of the body, for an Allow and for a
+  Deny, after radosgw's own keys (`writeKeys`, `internal/authz/env.go`). So
+  Amazon's example grants a request that sets the tag, which radosgw refuses, and
+  a Deny on a tag refuses one, which radosgw serves; an Allow under an IfExists
+  or a ForAllValues operator no longer grants a request whose body sets a tag it
+  leaves out.
+
+  The body is read before the answer only where it decides: a policy that covers
+  the action has a condition on a tag of the request, and the request would be
+  allowed for some tags (`Evaluator.judge`, `internal/authz/evaluator.go`). A
+  request refused whatever its tags are, one no policy or ACL allows among them,
+  is refused with its body unread, as on radosgw, so that a caller without the
+  permission cannot have the gateway wait for a slow body or hold a large one.
+  A body that does not read, passes rgw_max_put_param_size, does not parse or
+  names a key twice has tags that cannot be told: every condition of a Deny on
+  a request tag holds for it, whatever its operator, and an Allow finds no such
+  key. Where the request is allowed all the same, the body's own error is the
+  answer, as before, and a missing object is NoSuchKey with the body unread.
+- **`s3:RequestObjectTagKeys` holds the keys of the tags a request sets.** Amazon
+  documents it "to restrict the tag keys that you want to allow on objects"
+  ([tagging-and-policies.md:11](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/tagging-and-policies.md?plain=1#L11)).
+  No radosgw sets it (`docs/ceph-upstream-bugs.md`, "[radosgw never sets
+  s3:RequestObjectTagKeys](ceph-upstream-bugs.md#radosgw-never-sets-s3requestobjecttagkeys)"),
+  so a condition on it is judged there on an absent key. rgw-go adds it, for an
+  Allow and for a Deny, to each check that has `s3:RequestObjectTag/<key>` keys:
+  those of a PutObject, a browser upload, a CreateMultipartUpload, a
+  PutObjectTagging and a CopyObject, whether it keeps its source's tags or
+  replaces them (`buildEnv`, `internal/authz/env.go`). It is absent where the
+  request sets no tag. So, on both releases, Squid's own rules for a negated
+  operator and for `Null` left aside ("On Squid a condition on
+  `s3:RequestObjectTagKeys` has Amazon's answer alone", below):
+  - `ForAnyValue`: a Deny refuses a request that sets a tag of a key it names, which
+    radosgw serves. An Allow grants one, as Amazon's example does
+    ([tagging-and-policies.md:42-60](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/tagging-and-policies.md?plain=1#L42-L60)),
+    which radosgw refuses.
+  - `ForAllValues`: the condition holds "if every key value in the request matches
+    at least one value in the policy" and "also returns true if there are no keys in
+    the request"
+    ([reference_policies_multi-value-conditions.md:49](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_multi-value-conditions.md?plain=1#L49)).
+    A Deny so refuses a request without tags and one whose keys are all in its
+    list, and serves one with a key outside it; radosgw refuses all three. An Allow
+    grants the first two alone; radosgw grants all three.
+  - An operator who moves such a policy from radosgw therefore sees a Deny under
+    `ForAllValues`, which refused every request there, serve those that set a key
+    outside its list, and one under `ForAnyValue`, which refused nothing, take effect.
+  - `Null` with `true` holds for a request that sets no tag alone, where radosgw's
+    holds for every one, and with `false` for one that sets a tag, where Squid's
+    radosgw holds it for every request and Tentacle's for none. So the Allow the
+    guide recommends, `ForAllValues` with a `Null` of `false` "to check if the
+    context key exists and its value is not null"
+    (https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_condition-single-vs-multi-valued-context-keys.html,
+    read on 2026-12-28), grants the requests that set tags, all of keys in its list.
+  - Without a set operator the guide gives a key of several values no meaning:
+    "Multivalued condition keys require a set operator"
+    ([:46](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_multi-value-conditions.md?plain=1#L46)).
+    A request that sets one tag is judged by its key. For one that sets several, a
+    Deny holds where it holds for any of the keys, and an Allow grants nothing. AWS's
+    policy checks report such a condition: "The request context key ${key} has
+    multiple values. Use the ForAllValues or ForAnyValue condition key qualifiers in
+    your policy"
+    ([access-analyzer-reference-policy-checks.md:795](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/access-analyzer-reference-policy-checks.md?plain=1#L795)).
+  - "You can't use a multivalued condition key as a variable"
+    ([reference_policies_variables.md:56](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_variables.md?plain=1#L56)).
+    On a request that sets a tag, a Deny's condition that names it as one holds, and
+    an Allow's does not (`Env.namesTagKeys`, `internal/policy/env.go`).
+  - Differs from AWS: `ForAnyValue:StringNotEquals`, which would deny a request that
+    sets any key outside a list, is not supported, nor are the other negated
+    operators under `ForAnyValue` or `ForAllValues`. Neither release's radosgw has
+    them, and a policy that uses one does not parse.
+
+  The s3-tests tests are `test_bucket_policy_deny_request_tag_keys`,
+  `test_bucket_policy_deny_request_tag_keys_copy_and_multipart` and
+  `test_bucket_policy_request_tag_keys_for_all_values`.
+- **On Squid a condition on `s3:RequestObjectTagKeys` has Amazon's answer alone.**
+  On v19.2.7 a negated operator holds where any of the
+  listed values differs, and `Null` holds on an absent key whatever its value
+  (`docs/ceph-upstream-bugs.md`, "[Squid's negated condition operators hold when any
+  pair differs, and its Null ignores its
+  values](ceph-upstream-bugs.md#squids-negated-condition-operators-hold-when-any-pair-differs-and-its-null-ignores-its-values)").
+  rgw-go keeps both on Squid, beside Amazon's answer for a Deny ("A Deny's condition
+  holds where Amazon S3's evaluation or radosgw's holds", above), for the keys
+  its radosgw gives a check and for those listed below.
+  `s3:RequestObjectTagKeys` no radosgw sets on any request, so
+  there is no answer to keep: on it an operator holds on Squid as on Tentacle, for an
+  Allow and for a Deny, a negated one where the key is none of the listed values, and
+  `Null` by its value (`policy.Condition.semantics`, `internal/policy/env.go`). Under
+  an Allow on `StringNotEquals` of it and `["a", "secret"]` a write that sets either
+  tag is refused, and a Deny on it serves them. Where one of an Allow's listed values
+  names a policy variable, which makes radosgw compare the key with that variable
+  alone, the key must differ from the others too, on both releases.
+
+  These keys, which rgw-go sets on routes where radosgw does not, have on them the
+  rules of the routes where radosgw does, and the object-lock keys the release's too,
+  so on Squid Squid's:
+  - `s3:RequestObjectTag/<key>` on a CopyObject, a CreateMultipartUpload, a browser
+    upload, a PutObjectTagging and a write's s3:PutObjectTagging;
+  - `s3:x-amz-acl` and the `s3:x-amz-grant-*` keys on a CopyObject, a
+    CreateMultipartUpload and a browser upload;
+  - the object-lock keys on every write that sets a lock.
 - **A date whose time names a conversion rgw-go does not run is refused.**
   radosgw reads DeleteObject's `x-amz-delete-if-unmodified-since` and the
   admin API's date arguments, such as the usage API's `start` and `end`,

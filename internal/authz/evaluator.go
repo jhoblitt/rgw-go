@@ -549,25 +549,18 @@ func (e *Evaluator) verifyObject(ctx context.Context, r *op.Request, a policy.Ac
 func (e *Evaluator) judge(ctx context.Context, r *op.Request, ts envTags, v objectVersion, c *check) error {
 	if t := r.Tags; t != nil && t.Read != nil && c.readsRequestTags() {
 		c.env = buildEnv(e.cfg, r, c.a, ts, v)
-		c.env.LeaveOpen(requestObjectTagPrefix)
+		c.env.LeaveOpen(anyRequestTagKey)
 		open := *r
 		open.PolicyBudget = policy.NewBudget()
 		if ok, rule := e.permit(ctx, &open, c); !ok {
 			return e.decided(ctx, c.a, rule, denial(ok))
 		}
-		t.Set, t.Read = t.Read(), nil
+		set, known := t.Read()
+		t.Set, t.Unknown, t.Read = set, !known, nil
 	}
 	c.env = buildEnv(e.cfg, r, c.a, ts, v)
 	ok, rule := e.permit(ctx, r, c)
 	return e.decided(ctx, c.a, rule, denial(ok))
-}
-
-// readsRequestTags is whether a policy that decides c asks for a tag the request
-// sets.
-func (c *check) readsRequestTags() bool {
-	return slices.ContainsFunc(append([]*policy.Policy{c.bucket.policy}, c.ids...), func(p *policy.Policy) bool {
-		return p != nil && p.ReadsUnder(requestObjectTagPrefix, c.a)
-	})
 }
 
 // maxTagErrorLog bounds the cause tagReadError logs, in characters.
@@ -651,6 +644,14 @@ type check struct {
 	// ownerOnly puts the bucket owner in place of the ACL fallback, as
 	// BucketOwnerEnforced does for every check.
 	ownerOnly bool
+}
+
+// readsRequestTags is whether a policy that decides c asks for a tag the request
+// sets, and c is one of the checks that hold such tags.
+func (c *check) readsRequestTags() bool {
+	return holdsRequestTags(c.a) && slices.ContainsFunc(append([]*policy.Policy{c.bucket.policy}, c.ids...), func(p *policy.Policy) bool {
+		return p != nil && p.ReadsUnder(anyRequestTagKey, c.a)
+	})
 }
 
 // permit is verify_bucket_permission and verify_object_permission through

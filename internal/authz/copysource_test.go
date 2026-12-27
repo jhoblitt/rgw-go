@@ -34,6 +34,20 @@ var _ = Describe("a write's check", storeless.Spec, func() {
 			return authz.New(evalConfig(rel)).VerifyBucket(ctx, r, policy.S3PutObject, acl.PermWrite)
 		}
 
+		It("holds the keys of a browser upload's tags for a Deny, on "+rel.String(), func(ctx SpecContext) {
+			for key, want := range map[string]error{"secret": op.ErrAccessDenied, "open": nil} {
+				r := into("", bob(), doc(stmt("Allow", `"*"`, "s3:PutObject", "*", ""),
+					stmt("Deny", `"*"`, "s3:PutObject", "*", `{"ForAnyValue:StringEquals": {"s3:RequestObjectTagKeys": "secret"}}`)))
+				r.Method = http.MethodPost
+				r.PostForm = &op.PostFormConditions{Tags: &tags.Set{Tags: []tags.Tag{{Key: "a", Value: "1"}, {Key: key, Value: "1"}}}}
+				if want == nil {
+					Expect(put(ctx, r)).To(Succeed(), key)
+				} else {
+					Expect(put(ctx, r)).To(MatchError(want), key)
+				}
+			}
+		})
+
 		// share is more than half of a request's budget.
 		const share = 10
 		slow := func(cond string) string {
@@ -44,7 +58,7 @@ var _ = Describe("a write's check", storeless.Spec, func() {
 			r := into("", bob(), slow(`{"StringEquals": {"s3:RequestObjectTag/k": "9"}}`), "User-Agent", slowAgent)
 			r.PolicyBudget = policy.NewBudget()
 			reads := 0
-			r.Tags = &op.TagConditions{Read: func() *tags.Set { reads++; return nil }}
+			r.Tags = &op.TagConditions{Read: func() (*tags.Set, bool) { reads++; return nil, true }}
 			Expect(put(ctx, r)).To(Succeed())
 			Expect(reads).To(Equal(1))
 			Expect(put(ctx, r)).To(MatchError(op.ErrAccessDenied), "the budget holds one evaluation")

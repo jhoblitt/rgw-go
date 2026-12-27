@@ -46,8 +46,11 @@ func tagOperators(rel denc.Release) []tagOperator {
 		return tagOperator{operator, value, isNot, tagHolds{one: true}}
 	}
 	present := same("Null", `"false"`, tagHolds{nine: true, one: true})
+	noneOf := tagOperator{"StringNotEquals", `["9", "1"]`, tagHolds{absent: true}, tagHolds{}}
 	if rel == denc.Squid {
 		present = tagOperator{"Null", `"false"`, always, tagHolds{}}
+		// There a negated condition holds where any of its values differs.
+		noneOf = tagOperator{"StringNotEquals", `["9", "1"]`, always, tagHolds{nine: true, one: true}}
 	}
 	return []tagOperator{
 		same("StringEquals", `"9"`, is),
@@ -67,6 +70,7 @@ func tagOperators(rel denc.Release) []tagOperator {
 		same("NumericLessThanIfExists", `"5"`, isNot),
 		same("Null", `"true"`, tagHolds{absent: true}),
 		present,
+		noneOf,
 	}
 }
 
