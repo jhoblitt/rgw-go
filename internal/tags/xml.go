@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/jhoblitt/rgw-go/internal/xmltext"
 )
 
 // ErrMalformedXML is radosgw's -ERR_MALFORMED_XML: a Tagging document
-// xmltext.Parse refuses, one under another root, or one that lacks an element
-// decode_xml requires.
+// xmltext.Parse refuses, or one that is not as S3's schema has it.
 var ErrMalformedXML = errors.New("tags: malformed xml")
 
 // ParseXML is RGWObjTagging_S3::decode_xml then rebuild
@@ -30,20 +31,22 @@ var ErrMalformedXML = errors.New("tags: malformed xml")
 // decoder allows, and docs/differences.md records the bodies the two read
 // differently. Element names are matched as written, prefix included, because
 // expat runs without namespace processing, so the xmlns attribute plays no
-// part. Of repeated elements only the first TagSet, Key and Value count. An
-// element's text is its own character data, untrimmed, without its
-// children's.
+// part. A Key's or a Value's text is its character data, untrimmed.
 //
 // A root other than Tagging is refused, as Ceph's main refuses it
 // (https://github.com/ceph/ceph/blob/2eb25b53f82b1e2b3d0840ff48cfc9a88fcec0fa/src/rgw/rgw_rest_s3.cc#L1026-L1033);
 // v19.2.7 and v20.2.4 look it up as an optional field and read the empty set,
-// which clears the tags (docs/differences.md). Under it, TagSet is mandatory
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_tag_s3.cc#L56)
-// and may be empty, and every Tag needs both Key and Value. A document
-// xmltext.Parse refuses, or a missing element, is ErrMalformedXML. Every
-// Tag is read before any is checked, so a missing element anywhere wins
-// over a limit; the tags are then added in multimap order through Add
-// with limit, ErrInvalidTag on the first it refuses.
+// which clears the tags (docs/differences.md). Under it stands one TagSet, which
+// may be empty, in it Tags alone, and in each Tag one Key and one Value, in
+// either order, with nothing but text in them. Every other element, a repeated
+// one and any text but white space elsewhere is refused, as S3's schema has it,
+// where radosgw drops what its lookups do not find, and so clears the tags for a
+// misspelled Tag (docs/differences.md, "A tagging document with anything S3 does
+// not define is refused"). A document xmltext.Parse refuses, or one that is not
+// so, is ErrMalformedXML. Every Tag is read before any is checked, so what is
+// wrong with the document's form anywhere wins over a limit; the tags are then
+// added in multimap order through Add with limit, ErrInvalidTag on the first it
+// refuses.
 func ParseXML(doc []byte, limit int) (Set, error) {
 	root, err := xmltext.Parse(doc)
 	if err != nil {
@@ -52,20 +55,25 @@ func ParseXML(doc []byte, limit int) (Set, error) {
 	if root.Name != "Tagging" {
 		return Set{}, fmt.Errorf("%w: missing mandatory field Tagging", ErrMalformedXML)
 	}
-	tagSet := root.FindFirst("TagSet")
-	if tagSet == nil {
-		return Set{}, fmt.Errorf("%w: missing mandatory field TagSet", ErrMalformedXML)
+	tagSet, err := oneEach(root, "TagSet")
+	if err != nil {
+		return Set{}, err
 	}
-	var parsed []Tag
-	for tag := range tagSet.Find("Tag") {
-		key, value := tag.FindFirst("Key"), tag.FindFirst("Value")
-		switch {
-		case key == nil:
-			return Set{}, fmt.Errorf("%w: TagSet: Tag: missing mandatory field Key", ErrMalformedXML)
-		case value == nil:
-			return Set{}, fmt.Errorf("%w: TagSet: Tag: missing mandatory field Value", ErrMalformedXML)
+	if err := onlyHolds(tagSet[0], "Tag"); err != nil {
+		return Set{}, err
+	}
+	parsed := make([]Tag, 0, len(tagSet[0].Children))
+	for _, tag := range tagSet[0].Children {
+		pair, err := oneEach(tag, "Key", "Value")
+		if err != nil {
+			return Set{}, err
 		}
-		parsed = append(parsed, Tag{Key: key.Text, Value: value.Text})
+		for _, e := range pair {
+			if len(e.Children) > 0 {
+				return Set{}, fmt.Errorf("%w: an element %s in %s", ErrMalformedXML, xmltext.Quote(e.Children[0].Name), e.Name)
+			}
+		}
+		parsed = append(parsed, Tag{Key: pair[0].Text, Value: pair[1].Text})
 	}
 	multimapOrder(parsed)
 	var s Set
@@ -75,6 +83,40 @@ func ParseXML(doc []byte, limit int) (Set, error) {
 		}
 	}
 	return s, nil
+}
+
+// onlyHolds refuses an e that holds an element none of names names, or text other
+// than white space.
+func onlyHolds(e *xmltext.Element, names ...string) error {
+	if text := strings.Trim(e.Text, " \t\r\n"); text != "" {
+		return fmt.Errorf("%w: text %s in %s", ErrMalformedXML, xmltext.Quote(text), e.Name)
+	}
+	for _, c := range e.Children {
+		if !slices.Contains(names, c.Name) {
+			return fmt.Errorf("%w: an element %s in %s", ErrMalformedXML, xmltext.Quote(c.Name), e.Name)
+		}
+	}
+	return nil
+}
+
+// oneEach returns the element of each of names that e holds, and refuses an e
+// that holds none or several of one, or anything else (onlyHolds).
+func oneEach(e *xmltext.Element, names ...string) ([]*xmltext.Element, error) {
+	if err := onlyHolds(e, names...); err != nil {
+		return nil, err
+	}
+	found := make([]*xmltext.Element, len(names))
+	for _, c := range e.Children {
+		i := slices.Index(names, c.Name)
+		if found[i] != nil {
+			return nil, fmt.Errorf("%w: %s holds more than one %s", ErrMalformedXML, e.Name, c.Name)
+		}
+		found[i] = c
+	}
+	if i := slices.Index(found, nil); i >= 0 {
+		return nil, fmt.Errorf("%w: %s: missing mandatory field %s", ErrMalformedXML, e.Name, names[i])
+	}
+	return found, nil
 }
 
 const xmlnsS3 = "http://s3.amazonaws.com/doc/2006-03-01/"

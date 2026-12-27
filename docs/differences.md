@@ -6715,6 +6715,27 @@ v20.2.4 tags, rgw-go does the following.
   [api.go:10041](https://github.com/aws/aws-sdk-go/blob/v1.55.8/service/s3/api.go#L10041)).
   Whether it takes a prefixed root bound to its own namespace was not
   checked; rgw-go, like Ceph's fix, refuses one.
+- **A tagging document with anything S3 does not define is refused.** Below the
+  root radosgw takes what its lookups find in the same three documents and drops
+  the rest, on every release and at main 2eb25b53f82
+  ([rgw_tag_s3.cc:32-57](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag_s3.cc#L32-L57),
+  [rgw_tag_s3.cc:32-57](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag_s3.cc#L32-L57);
+  `docs/ceph-upstream-bugs.md`, "[radosgw drops the elements of a tagging
+  document that it does not know, and clears the
+  tags](ceph-upstream-bugs.md#radosgw-drops-the-elements-of-a-tagging-document-that-it-does-not-know-and-clears-the-tags)"):
+  a misspelt `Tag` that is the only one clears every tag with a 200. rgw-go takes
+  one `TagSet` in `Tagging`, any number of `Tag`s in it, and one `Key` and one
+  `Value` in each, in either order, and refuses any other element, a repeated
+  `TagSet`, `Key` or `Value`, an element in a `Key` or a `Value`, and text other
+  than white space anywhere else (`tags.ParseXML`, `internal/tags/xml.go`). The
+  PUTs answer 400 MalformedXML, as Amazon S3 documents for a body that "does not
+  match the schema" (the entry above), and leave the tags as they were; a POST
+  object answers 400 InvalidArgument and stores nothing. So a client that writes
+  such an element beside valid tags, and that every radosgw serves, is refused.
+  An empty `TagSet` still clears the tags; attributes, a default namespace,
+  comments and processing instructions are read as before; and a document wrong
+  in its form and past a limit is MalformedXML. Tags already stored are read as
+  before. The rule is the owner's (2026-12-26).
 
 ### Request authentication differences
 

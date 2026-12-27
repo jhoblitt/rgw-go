@@ -651,6 +651,7 @@ var _ = Describe("PostObject", storeless.Spec, func() {
 			},
 			Entry("for an empty field", "", op.ErrInvalidArgument, "Invalid Tagging XML"),
 			Entry("for a document whose root is not Tagging", "<Taging><TagSet/></Taging>", op.ErrInvalidArgument, "Invalid Tagging XML"),
+			Entry("for a misspelled Tag", "<Tagging><TagSet><Tg/></TagSet></Tagging>", op.ErrInvalidArgument, "Invalid Tagging XML"),
 			Entry("for a document cut short", "<Tagging><TagSet>", op.ErrInvalidArgument, "Invalid Tagging XML"),
 			Entry("for a tag without a value", "<Tagging><TagSet><Tag><Key>a</Key></Tag></TagSet></Tagging>", op.ErrInvalidArgument, "Invalid Tagging XML"),
 			Entry("for eleven tags", tagging(eleven()...), op.ErrInvalidTag, ""),

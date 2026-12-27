@@ -73,7 +73,7 @@ var _ = Describe("ParseXML", func() {
 		},
 		Entry("self-closing", "<TagSet/>"),
 		Entry("with an end tag", "<TagSet></TagSet>"),
-		Entry("holding only elements other than Tag", "<TagSet><Other><Key>k</Key><Value>v</Value></Other></TagSet>"),
+		Entry("holding white space, a comment and a processing instruction", "\n <TagSet a='b'> \t<!-- c --><?p i?>\r\n</TagSet> "),
 	)
 	DescribeTable("takes element text as expat delivers it",
 		func(tag string, want tags.Tag) {
@@ -85,18 +85,43 @@ var _ = Describe("ParseXML", func() {
 		Entry("entities and character references decoded", "<Key>a&amp;b&lt;&#x41;</Key><Value>&quot;&apos;&#66;</Value>",
 			tags.Tag{Key: "a&b<A", Value: `"'B`}),
 		Entry("CDATA read as text", "<Key><![CDATA[<k>]]></Key><Value>v</Value>", tags.Tag{Key: "<k>", Value: "v"}),
-		Entry("a child element's text left out", "<Key>a<b>x</b>c</Key><Value>v</Value>", tags.Tag{Key: "ac", Value: "v"}),
+		Entry("a comment and a processing instruction left out", "<Key>a<!-- c -->b<?p i?>c</Key><Value>v</Value>", tags.Tag{Key: "abc", Value: "v"}),
 		Entry("an empty Value", "<Key>k</Key><Value/>", tags.Tag{Key: "k", Value: ""}),
-		Entry("only the first Key and Value", "<Key>a</Key><Key>b</Key><Value>1</Value><Value>2</Value>", tags.Tag{Key: "a", Value: "1"}),
-		Entry("elements other than Key and Value ignored", "<Other>x</Other><Key>k</Key><Value>v</Value>", tags.Tag{Key: "k", Value: "v"}),
+		Entry("the Value first", "<Value>v</Value><Key>k</Key>", tags.Tag{Key: "k", Value: "v"}),
+		Entry("attributes on each", `<Key a="1">k</Key><Value xml:space="preserve">v</Value>`, tags.Tag{Key: "k", Value: "v"}),
 	)
-	It("reads only the first TagSet", func() {
-		s, err := tags.ParseXML(tagging(
-			"<TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet><TagSet><Tag><Key>b</Key><Value>2</Value></Tag></TagSet>"),
-			tags.MaxObjectTags)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(s.Tags).To(Equal([]tags.Tag{{Key: "a", Value: "1"}}))
-	})
+	DescribeTable("refuses with ErrMalformedXML what S3's schema does not define, alone and beside a valid Tag, which radosgw drops",
+		func(form string) {
+			const valid = "<Tag><Key>k</Key><Value>v</Value></Tag>"
+			Expect(form).To(ContainSubstring("%s"))
+			for _, beside := range []string{"", valid} {
+				doc := tagging(strings.ReplaceAll(form, "%s", beside))
+				s, err := tags.ParseXML(doc, tags.MaxObjectTags)
+				Expect(err).To(MatchError(tags.ErrMalformedXML), string(doc))
+				Expect(s).To(Equal(tags.Set{}))
+			}
+		},
+		Entry("a misspelled Tag", "<TagSet>%s<Tg><Key>a</Key><Value>1</Value></Tg></TagSet>"),
+		Entry("a Tag in another case", "<TagSet><tag><Key>a</Key><Value>1</Value></tag>%s</TagSet>"),
+		Entry("a Tag under a prefix", `<TagSet>%s<s:Tag xmlns:s="`+ns+`"><Key>a</Key><Value>1</Value></s:Tag></TagSet>`),
+		Entry("a Tag one level deeper", "<TagSet>%s<Tags><Tag><Key>a</Key><Value>1</Value></Tag></Tags></TagSet>"),
+		Entry("an unknown element beside the TagSet", "<Other/><TagSet>%s</TagSet>"),
+		Entry("a Tag beside the TagSet", "<TagSet>%s</TagSet><Tag><Key>a</Key><Value>1</Value></Tag>"),
+		Entry("a second TagSet", "<TagSet>%s</TagSet><TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet>"),
+		Entry("a second, empty TagSet", "<TagSet/><TagSet>%s</TagSet>"),
+		Entry("another name for the TagSet", "<Tagset>%s</Tagset>"),
+		Entry("an unknown element in a Tag", "<TagSet>%s<Tag><Key>a</Key><Value>1</Value><Other/></Tag></TagSet>"),
+		Entry("another name for a Key", "<TagSet>%s<Tag><key>a</key><Value>1</Value></Tag></TagSet>"),
+		Entry("a second Key", "<TagSet>%s<Tag><Key>a</Key><Key>b</Key><Value>1</Value></Tag></TagSet>"),
+		Entry("a second Value", "<TagSet>%s<Tag><Key>a</Key><Value>1</Value><Value>1</Value></Tag></TagSet>"),
+		Entry("an element in a Key", "<TagSet>%s<Tag><Key>a<b>x</b></Key><Value>1</Value></Tag></TagSet>"),
+		Entry("an element in a Value", "<TagSet>%s<Tag><Key>a</Key><Value><b/>1</Value></Tag></TagSet>"),
+		Entry("text beside the TagSet", "x<TagSet>%s</TagSet>"),
+		Entry("text in the TagSet", "<TagSet>%sk=v</TagSet>"),
+		Entry("text in a Tag", "<TagSet>%s<Tag><Key>a</Key>x<Value>1</Value></Tag></TagSet>"),
+		Entry("a CDATA section in the TagSet", "<TagSet>%s<![CDATA[x]]></TagSet>"),
+		Entry("a no-break space, which is no white space of XML's", "<TagSet>\u00a0%s</TagSet>"),
+	)
 	It("keeps equal keys in document order across a large TagSet", func() {
 		in, want := interleaved(tags.MaxBucketTags)
 		var b strings.Builder
@@ -215,10 +240,12 @@ var _ = Describe("ParseXML", func() {
 		Entry("a 129-byte Key", "<Key>"+strings.Repeat("k", 129)+"</Key><Value>v</Value>"),
 		Entry("a 257-byte Value", "<Key>k</Key><Value>"+strings.Repeat("v", 257)+"</Value>"),
 	)
-	It("reports a missing element before a limit, as decode_xml runs before rebuild", func() {
-		doc := tagging(strings.TrimSuffix(tagSetOf(11), "</TagSet>") + "<Tag><Key>z</Key></Tag></TagSet>")
-		_, err := tags.ParseXML(doc, tags.MaxObjectTags)
-		Expect(err).To(MatchError(tags.ErrMalformedXML))
+	It("reports what is wrong with the form before a limit, as decode_xml runs before rebuild", func() {
+		for _, last := range []string{"<Tag><Key>z</Key></Tag>", "<Tg/>"} {
+			doc := tagging(strings.TrimSuffix(tagSetOf(11), "</TagSet>") + last + "</TagSet>")
+			_, err := tags.ParseXML(doc, tags.MaxObjectTags)
+			Expect(err).To(MatchError(tags.ErrMalformedXML), last)
+		}
 	})
 })
 

@@ -5261,7 +5261,7 @@ Every new entry adds its row to this table, in document order.
     POST, sent each document below to PutObjectTagging, PutBucketTagging and a
     POST object's `tagging` field, and read back with GetObjectTagging and
     GetBucketTagging. Both releases gave the same answers, and rgw-go gave
-    them too.
+    them too, until task F97.
 
     | Document | PUTs, POST | Tags afterwards |
     | --- | --- | --- |
@@ -5289,8 +5289,10 @@ Every new entry adds its row to this table, in document order.
   `Tag` is taken since v17.1.0 and v16.2.12, which made `Tag` optional so that
   an empty tag set is accepted
   ([ceph/ceph#38532](https://github.com/ceph/ceph/pull/38532)).
-- **rgw-go:** mirrors it (`tags.ParseXML`, `internal/tags/xml.go`). Whether it
-  refuses such a document is the owner's decision, in plan task F97.
+- **rgw-go:** does not reproduce it since task F97: it refuses such a document
+  and changes nothing (`tags.ParseXML`, `internal/tags/xml.go`;
+  `docs/differences.md`, "A tagging document with anything S3 does not define is
+  refused").
 - **Upstream:** none of its own, searched on 2026-12-26 in the tracker's full
   text (`TagSet`, `RGWObjTagSet_S3`, `RGWXMLDecoder mandatory`, and `tagging`
   with `MalformedXML`, `misspelled`, `schema` and `empty tag set`) and in

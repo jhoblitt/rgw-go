@@ -172,12 +172,12 @@ var _ = Describe("bucket policy and tagging routes", cephtest.CheckCluster, func
 			Expect(rec.Code).To(Equal(400))
 			Expect(rec.Body.String()).To(ContainSubstring("<Code>MalformedXML</Code>"))
 		})
-		It("refuses a document whose root is not Tagging with MalformedXML and leaves the bucket as it was, where radosgw clears its tags", func(ctx SpecContext) {
+		It("refuses a document with anything S3 does not define with MalformedXML and leaves the bucket as it was, where radosgw drops it", func(ctx SpecContext) {
 			expectEmptyXML(w.send(w.alice, http.MethodPut, "/plain?tagging", doc), 200)
 			pool, ns, oid := w.store.Instance(w.bucket(ctx).Info.Bucket)
 			before := w.store.Site.Object(pool, ns, oid)
 			Expect(before.Xattrs).To(HaveKey(tags.Attr))
-			for name, other := range otherRoots {
+			for name, other := range undefinedTaggings {
 				By(name)
 				rec := w.send(w.alice, http.MethodPut, "/plain?tagging", other)
 				Expect(rec.Code).To(Equal(400))
