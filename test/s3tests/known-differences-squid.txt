@@ -446,3 +446,12 @@
 # A read by partNumber answered with the object's ETag; radosgw answers with the part's (differences: "A read by partNumber names the object's ETag")
 ^s3tests\.functional\.test_s3::test_multipart_get_part$
 ^s3tests\.functional\.test_s3::test_multipart_single_get_part$
+
+# A read by partNumber answered 206 with a Content-Range, also of a part in another storage class; radosgw answers 200 without one, and 400 to that part (differences: "A read by partNumber answers 206 and where its part lies")
+^s3tests\.functional\.test_s3::test_non_multipart_get_part_content_range$
+^s3tests\.functional\.test_s3::test_multipart_get_part_content_range$
+^s3tests\.functional\.test_s3::test_multipart_get_part_storage_class$
+
+# If-Match and If-None-Match with * on GET and HEAD, which any object that exists matches; radosgw compares * with the ETag (differences: "`*` in If-Match and If-None-Match matches any object that exists")
+^s3tests\.functional\.test_s3::test_get_object_ifmatch_star$
+^s3tests\.functional\.test_s3::test_get_object_ifnonematch_star$
