@@ -97,6 +97,29 @@ func retryBucketWrite(ctx context.Context, r *Request, o Op, f func() error) err
 	return RetryRacedWriteReauthorized(ctx, r, nil, func() error { return o.VerifyPermission(ctx, r) }, f)
 }
 
+// RefuseSuspended is refuseSuspended, for the admin ops that read a body: a user
+// may be suspended while it arrives.
+func RefuseSuspended(ctx context.Context, r *Request) error { return refuseSuspended(ctx, r) }
+
+// refuseSuspended is ErrUserSuspended for a request of a user suspended since it
+// was authenticated, by the store's cache, as the authentication judges it. An
+// identity whose user the store does not hold passes.
+func refuseSuspended(ctx context.Context, r *Request) error {
+	if r.Identity.User == nil {
+		return nil
+	}
+	u, err := r.Env.Users.GetUser(ctx, r.Identity.User.UserID)
+	switch {
+	case errors.Is(err, ErrNoSuchUser):
+		return nil
+	case err != nil:
+		return err
+	case u.Info.Suspended != 0:
+		return ErrUserSuspended
+	}
+	return nil
+}
+
 // GetBucketACL is RGWGetACLs at bucket scope
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5695-L5734 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6275-L6314 at v20.2.4):

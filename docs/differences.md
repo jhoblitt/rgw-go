@@ -1740,9 +1740,10 @@ review and verified against the tree.
       with the same `bucket` and `uid`, puts it back. An entry may name an instance
       that is left, as after that rename, and the log then gives the instance's id,
       as nothing else leads to it.
-      Do not send the unlink while a link, a rename or a delete of the bucket runs,
-      through either gateway or `radosgw-admin`: even with `gone-only` it can then
-      take a live bucket off the list. The same link of the bucket to its owner puts
+      Do not send the unlink while a creation, a link, a rename or a delete of the
+      bucket runs, through either gateway or `radosgw-admin`: with `gone-only` it puts
+      the entry of a bucket back that got its name meanwhile, but one still running can
+      then lose a live bucket its place in the list. The same link of the bucket to its owner puts
       it back.
   - A bucket rename moves the lifecycle entry to the new name. An entry is
     keyed by the bucket's tenant, name and marker, and radosgw's rename
@@ -1805,6 +1806,17 @@ review and verified against the tree.
     owner's entry by name and logs a failure. An unlink removes the named
     owner's entry by name, as radosgw does, and returns a failure that
     radosgw logs and skips.
+  - A change of a bucket's owner or name to a user who is suspended suspends the
+    bucket. radosgw leaves its flag as it was, so the bucket stays open to whomever
+    its ACL or policy lets in while the rest of the user's are closed
+    (docs/ceph-upstream-bugs.md, "[radosgw leaves a bucket's suspension as it was when
+    its owner
+    changes](ceph-upstream-bugs.md#radosgw-leaves-a-buckets-suspension-as-it-was-when-its-owner-changes)").
+    rgw-go reads the user past its cache after the change's last record, one read
+    more, so a suspension that runs beside the change does not miss the bucket. A
+    bucket that is suspended stays so whoever gets it, as in radosgw: nothing in its
+    record tells one that was closed with its owner from one an administrator closed
+    (`radosgw-admin bucket suspend`). Enabling the new owner opens it.
   - An unlink reads the bucket's entry point and instance past the metadata
     cache before it writes anything. radosgw takes the user's list entry and
     then judges the entry point through its cache
@@ -1896,6 +1908,11 @@ review and verified against the tree.
   the buckets it reached enabled, open to whomever their policies let in. Send the
   enable again to finish it, or the suspension to go back.
 
+  A suspension or an enable reads the entry point and the instance of each listed
+  bucket, one bucket after another as radosgw does, and writes the instance of each it
+  changes. A list of 100,000 names took it 88 to 158 s on a test cluster, so give the
+  client of such a request a timeout to match.
+
   In rgw-go, a suspension and an enable skip, with a warning that names it, a
   listed name that loads no bucket when read past the metadata cache. radosgw
   answers NoSuchUser there and changes nothing of the user.
@@ -1904,14 +1921,34 @@ review and verified against the tree.
   - A gateway that missed the notify of the user's write serves the user until its
     cached record expires, 900 s by default.
   - A request is checked when it is authenticated, before its body is read. One whose
-    body is still on its way goes on: a PUT of an object or its tags and a
-    DeleteObjects in any bucket, and a change of the settings of a bucket another
-    owner holds. A change of a suspended bucket's settings is refused. A CreateBucket
-    makes a bucket that is not suspended, which others can use as its ACL allows,
-    until the suspension is sent again. The next paragraph has one that this does not
-    reach (docs/ceph-upstream-bugs.md, "[radosgw lets a CreateBucket under way outlive its user's
-    suspension](ceph-upstream-bugs.md#radosgw-lets-a-createbucket-under-way-outlive-its-users-suspension)").
-    Plan task F68 has rgw-go suspend it.
+    body is still on its way goes on: a write of an object, of its tags, its
+    retention or its legal hold, a multipart completion, and a DeleteObjects, in a
+    bucket another owner holds. Each finishes only what was begun. It can take as
+    long as the client likes: a gateway waits 65 s for each read of a body
+    (`request_timeout_ms`) and sets no limit on the whole, so a client that sends a few
+    bytes a minute keeps the request open. Restart the gateways to end such requests.
+
+  Three more go on in radosgw. A change of the settings of a bucket another owner
+  holds, or of the ACL of an object in it, is stored, and so is a metadata put, `PUT
+  /admin/metadata`: with the cap `metadata=write` a user who holds one of its own
+  record over its suspension is enabled again by it (docs/ceph-upstream-bugs.md,
+  "[radosgw carries out a metadata put of a user suspended while its body
+  arrives](ceph-upstream-bugs.md#radosgw-carries-out-a-metadata-put-of-a-user-suspended-while-its-body-arrives)").
+  rgw-go judges the user again, by its cached record, once the body
+  is read, and answers 403 UserSuspended. That cap still replaces any user's whole
+  record, caps included, so whoever has it is an administrator, and a second user of
+  theirs undoes a suspension of the first: take the cap away, or remove the user. And a
+  CreateBucket makes a bucket that is
+  not suspended, which others can use as its ACL allows, until the suspension is sent
+  again (docs/ceph-upstream-bugs.md, "[radosgw lets a CreateBucket under way outlive
+  its user's
+  suspension](ceph-upstream-bugs.md#radosgw-lets-a-createbucket-under-way-outlive-its-users-suspension)").
+  rgw-go reads the user past its cache once the new bucket is in the user's list and
+  has its name, one read more for each creation, and suspends the bucket of a user who
+  is suspended or cannot be read. The create then answers 403 UserSuspended, or the
+  read's error, and the bucket stays, for an enable of the user to open. An enable that
+  runs beside such a create can miss the bucket and leave it suspended; the enable sent
+  again clears it. An account's bucket is left alone, as a suspension leaves it.
 
   No suspension, in either gateway, reaches a bucket that is in no list: one whose
   radosgw died between the write of the entry point and that of the owner's list, or

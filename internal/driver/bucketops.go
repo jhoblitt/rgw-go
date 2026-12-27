@@ -411,7 +411,12 @@ func (s *Store) CreateBucket(ctx context.Context, p op.CreateBucketParams) (*op.
 				}
 			}
 			if err == nil {
-				return &op.BucketRecord{EntryPoint: ep, Info: info, Attrs: p.Attrs, Version: v.read, EPVersion: epv.read, Mtime: mtime}, nil
+				rec := &op.BucketRecord{EntryPoint: ep, Info: info, Attrs: p.Attrs, Version: v.read, EPVersion: epv.read, Mtime: mtime}
+				err = errors.Join(s.suspendWithOwner(kept, p.Owner, rec))
+				if err != nil {
+					return nil, err
+				}
+				return rec, nil
 			}
 			if mayHaveLanded(err) {
 				slog.WarnContext(kept, "leaving a new bucket whose entry point may have been stored",
@@ -479,9 +484,81 @@ func (s *Store) existingBucket(ctx context.Context, p op.CreateBucketParams, exi
 		return nil, fmt.Errorf("linking bucket %s to %s: %w", p.Name, p.Owner, op.FromRADOS(err, op.ScopeBucket))
 	}
 	if linked {
-		s.unlinkIfRemoved(context.WithoutCancel(ctx), p.Owner, b)
+		ctx = context.WithoutCancel(ctx)
+		s.unlinkIfRemoved(ctx, p.Owner, b)
+		if err := errors.Join(s.suspendWithOwner(ctx, p.Owner, existing)); err != nil {
+			return nil, err
+		}
 	}
 	return existing, exists
+}
+
+// suspendWithOwner suspends rec's bucket, which has just come into the list of
+// owner under a name that loads, when owner is a user who is suspended. why is
+// then ErrUserSuspended, and failed the error of a bucket it left open. A suspension writes the user before it walks the
+// list, so it finds the bucket there, or this read, past the cache, finds the
+// suspension. It skips a name that does not load yet, so the read comes after
+// the entry point as well as after the list. A user who cannot be read, or is
+// gone, leaves the bucket suspended too. An account's bucket is left alone, as a
+// suspension leaves it.
+func (s *Store) suspendWithOwner(ctx context.Context, owner meta.Owner, rec *op.BucketRecord) (why, failed error) {
+	if owner.User == nil {
+		return nil, nil
+	}
+	u, err := s.getUserUncached(ctx, *owner.User)
+	if err == nil && u.Info.Suspended == 0 {
+		return nil, nil
+	}
+	if err == nil {
+		err = op.ErrUserSuspended
+	}
+	b := rec.Info.Bucket
+	err = fmt.Errorf("suspending the new bucket %s of %s: %w", b.Name, owner, err)
+	cur := *rec
+	for range maxRemoveRetries {
+		if cur.Info.Bucket.ID != b.ID || cur.Info.Owner.String() != owner.String() || cur.Info.Flags&meta.BucketSuspended != 0 {
+			return err, nil
+		}
+		cur.Info.Flags |= meta.BucketSuspended
+		werr := s.PutBucketInfo(ctx, &cur)
+		if werr == nil {
+			return err, nil
+		}
+		if errors.Is(werr, op.ErrConcurrentModification) {
+			next, rerr := s.GetBucketUncached(ctx, b.Tenant, b.Name)
+			if errors.Is(rerr, op.ErrNoSuchBucket) {
+				return err, nil
+			}
+			if rerr == nil {
+				cur = *next
+				continue
+			}
+			werr = rerr
+		}
+		slog.ErrorContext(ctx, "a new bucket of a suspended user stays open to whomever its ACL lets in; suspend the user again",
+			slog.String("bucket", b.Name), slog.String("owner", owner.String()), slog.Any("error", werr))
+		return err, werr
+	}
+	return err, fmt.Errorf("bucket %s kept changing: %w", b.Name, op.ErrConcurrentModification)
+}
+
+// suspendMoved suspends rec's bucket, which a change has just given to owner or to
+// a name, when owner is suspended: a suspension of theirs may have walked the list
+// before the bucket was in it. The user is read past the cache after the last
+// record is written, so one that comes later finds the bucket. A suspended bucket
+// stays so whoever gets it: nothing tells one that was closed with its owner from
+// one an administrator closed. Enabling the new owner opens it.
+func (s *Store) suspendMoved(ctx context.Context, owner meta.Owner, rec *op.BucketRecord) error {
+	why, failed := s.suspendWithOwner(ctx, owner, rec)
+	return errors.Join(ignoring(why, op.ErrUserSuspended), failed)
+}
+
+// ignoring is err, or nil when it is not's.
+func ignoring(err, not error) error {
+	if errors.Is(err, not) {
+		return nil
+	}
+	return err
 }
 
 // unlinkIfRemoved reads the entry point of b once its link is written and,

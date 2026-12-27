@@ -139,7 +139,16 @@ func (o *PutObjectACL) Execute(ctx context.Context, r *Request) error {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.h#L197-L210 at v20.2.4),
 // so a retry can write for a requester whom the change it lost to refused;
 // rgw-go writes nothing for them (docs/differences.md).
+//
+// Every write of a bucket's settings and of an object's ACL runs through here, and
+// only here is its user judged again, before the first try: a suspension may have
+// been answered while the request's body was on its way (refuseSuspended), and what
+// such a write lets others do outlasts it. A write of an object, its tags, its
+// retention or its legal hold is not judged again: one request's worth.
 func RetryRacedWriteReauthorized(ctx context.Context, r *Request, reread, verify, f func() error) error {
+	if err := refuseSuspended(ctx, r); err != nil {
+		return err
+	}
 	retry := false
 	return RetryRacedBucketWrite(ctx, r, func() error {
 		if retry {

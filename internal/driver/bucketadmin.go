@@ -391,7 +391,7 @@ func (s *Store) ChangeBucketOwner(ctx context.Context, rec *op.BucketRecord, own
 		cur.EPVersion = epv.read
 	}
 	*rec = cur
-	return nil
+	return s.suspendMoved(ctx, owner, rec)
 }
 
 // formerOwnersAttr is the xattr a link writes the entry point with, and removes
@@ -729,7 +729,7 @@ func (s *Store) moveBucket(ctx context.Context, rec *op.BucketRecord, pol acl.Po
 	s.settleClaim(ctx, r.dst)
 	s.moveLCEntry(ctx, &cur, r.src)
 	*rec = cur
-	return nil
+	return s.suspendMoved(ctx, r.owner, rec)
 }
 
 // moveCopies is renameBucket's steps 2 to 8. The claim of dst's entry point
@@ -1836,7 +1836,11 @@ func (s *Store) UnlinkBucketOwner(ctx context.Context, rec *op.BucketRecord, own
 
 // UnlinkGoneBucket implements op.BucketAdminStore. The name is read past the
 // cache after the entry, and the entry removed in an op that compares it with what
-// was read, so the entry of a bucket created under the name in between stays. A
+// was read, so the entry of a bucket created under the name in between stays. The
+// name is read once more then, and a bucket of owner's gets its entry back, and is
+// suspended with its owner, whose suspension may have walked the list meanwhile. An
+// entry whose name cannot be read then is put back. A client that leaves stops none
+// of it once the entry's removal is sent. A
 // link, a rename or a delete of the bucket that runs meanwhile can still lose a live
 // bucket its entry: radosgw's link and rename write the list before the entry point,
 // a rename here can leave the bytes compared as they were, and a delete that fails
@@ -1869,6 +1873,10 @@ func (s *Store) UnlinkGoneBucket(ctx context.Context, owner meta.Owner, tenant, 
 		case !errors.Is(err, op.ErrNoSuchBucket):
 			return err
 		}
+		if err = ctx.Err(); err != nil {
+			return op.FromRADOS(err, op.ScopeBucket)
+		}
+		kept := context.WithoutCancel(ctx)
 		wop := radosclient.NewWriteOp()
 		wop.OmapCmp(name, radosclient.CmpEQ, val)
 		user.RemoveBucket(wop, clsBucket(b), s.release)
@@ -1881,10 +1889,39 @@ func (s *Store) UnlinkGoneBucket(ctx context.Context, owner meta.Owner, tenant, 
 		case err != nil:
 			return op.FromRADOS(err, op.ScopeBucket)
 		}
+		// A rename, a creation or a delete that failed may have given the name its
+		// bucket meanwhile.
+		rec, err := s.GetBucketUncached(kept, tenant, name)
+		switch {
+		case err == nil && rec.Info.Owner.String() == owner.String():
+			if err = s.linkBucket(kept, owner, rec.Info.Bucket, rec.Info.CreationTime.Time); err != nil {
+				return op.FromRADOS(err, op.ScopeBucket)
+			}
+			if err = s.suspendMoved(kept, owner, rec); err != nil {
+				return err
+			}
+			return fmt.Errorf("unlinking only a bucket that is gone: bucket %s exists: %w", name, op.ErrBucketAlreadyExists)
+		case err != nil && !errors.Is(err, op.ErrNoSuchBucket):
+			return errors.Join(err, s.putBackEntry(kept, pool, oid, *ent))
+		}
 		s.logInstanceLeft(ctx, meta.BucketID{Tenant: tenant, Name: name, ID: ent.Bucket.BucketID, Marker: ent.Bucket.Marker})
 		return nil
 	}
 	return fmt.Errorf("the entry of bucket %s in the list of %s kept changing: %w", name, owner, op.ErrConcurrentModification)
+}
+
+// putBackEntry puts ent, just taken off the list oid, back on it, unless the list
+// has gone or names the bucket again.
+func (s *Store) putBackEntry(ctx context.Context, pool radosclient.Pool, oid string, ent user.BucketEntry) error {
+	wop := radosclient.NewWriteOp()
+	wop.AssertExists()
+	wop.OmapCmp(ent.Bucket.Name, radosclient.CmpEQ, nil)
+	user.SetBucketsInfo(wop, []user.BucketEntry{ent}, true, s.sysobj.now(), s.release)
+	_, err := pool.Write(ctx, oid, wop, radosclient.OpFlagNone)
+	if err == nil || errors.Is(err, radosclient.ErrCanceled) || errors.Is(err, radosclient.ErrNotFound) {
+		return nil
+	}
+	return op.FromRADOS(err, op.ScopeBucket)
 }
 
 // logInstanceLeft logs b's instance when it exists: the list entry just removed
@@ -2003,7 +2040,7 @@ func (s *Store) ChownBucket(ctx context.Context, rec *op.BucketRecord, owner met
 			return err
 		}
 		*rec = *cur
-		return nil
+		return s.suspendMoved(ctx, owner, rec)
 	}
 	return op.ErrConcurrentModification
 }

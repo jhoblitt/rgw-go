@@ -725,6 +725,8 @@ its checks against the source at a named tag.
 | [radosgw's copy ignores If-Match and If-None-Match on its destination](#radosgws-copy-ignores-if-match-and-if-none-match-on-its-destination) | [#79570](https://tracker.ceph.com/issues/79570) | [ceph/ceph#71588](https://github.com/ceph/ceph/pull/71588) |  |
 | [radosgw's main answers 200 to a copy with If-Match: * whose data it dropped](#radosgws-main-answers-200-to-a-copy-with-if-match--whose-data-it-dropped) | [#80906](https://tracker.ceph.com/issues/80906) | [ceph/ceph#72109](https://github.com/ceph/ceph/pull/72109) |  |
 | [radosgw lets CreateBuckets at the same moment past max_buckets](#radosgw-lets-createbuckets-at-the-same-moment-past-max_buckets) | none | none | ✓ |
+| [radosgw leaves a bucket's suspension as it was when its owner changes](#radosgw-leaves-a-buckets-suspension-as-it-was-when-its-owner-changes) | none | none | ✓ |
+| [radosgw carries out a metadata put of a user suspended while its body arrives](#radosgw-carries-out-a-metadata-put-of-a-user-suspended-while-its-body-arrives) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -17290,10 +17292,13 @@ Every new entry adds its row to this table, in document order.
 ## radosgw lets a CreateBucket under way outlive its user's suspension
 
 - **Kind:** possible security defect, unfixed at v19.2.7 and v20.2.4: a suspended
-  user gets a new bucket that is not suspended. Unreproduced on radosgw: derived from
-  the source. rgw-go has it too, run on an in-memory stand-in for RADOS since
-  removed.
+  user gets a new bucket that is not suspended. Reproduced on a radosgw of each
+  release.
 - **Evidence:**
+  - Run on v19.2.7 and v20.2.4: a user is suspended between the first bytes of the
+    body of its CreateBucket and the rest. The suspension answers 200, and so does the
+    create after it. The user's next request answers 403 UserSuspended, and an object
+    PUT without a key into the new bucket 200.
   - The user's suspension is checked once, after authentication and before the op
     runs
     ([rgw_process.cc:372-376](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_process.cc#L372-L376),
@@ -17313,9 +17318,11 @@ Every new entry adds its row to this table, in document order.
   the bucket, until an administrator sends the suspension again. Each request held
   open gives one more bucket.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** the same. Plan task F68 has the create read the user again after it has
-  written the owner's list, and suspend the bucket. `docs/differences.md`, "A user is
-  suspended whatever the user's bucket list names", states it.
+- **rgw-go:** does not reproduce it: the create reads the user past the cache once the
+  bucket is in the owner's list and has its name, and suspends the bucket of a user who
+  is suspended (`suspendWithOwner`, `internal/driver/bucketops.go`).
+  `docs/differences.md`, "A user is suspended whatever the user's bucket list names",
+  states it.
 - **Upstream:** no issue or pull request. A search of tracker.ceph.com and of
   ceph/ceph's pull requests on 2026-12-23, by the operation and by
   `set_buckets_enabled`, found
@@ -47055,3 +47062,66 @@ Every new entry adds its row to this table, in document order.
   requests (the same) found nothing nearer.
 - **Found:** the review of [#967](https://github.com/jhoblitt/rgw-go/pull/967),
   2026-12-26, on rgw-go; run on radosgw for plan task F93, 2026-12-27.
+
+## radosgw leaves a bucket's suspension as it was when its owner changes
+
+- **Kind:** defect: a bucket moved to a suspended user stays open. Reproduced on
+  radosgw v20.2.6; v19.2.7 and v20.2.4 by source.
+- **Evidence:**
+  - Only `set_buckets_enabled`, which a user's suspension or enable and `bucket
+    suspend` or `enable` call, writes the flag
+    ([rgw_rados.cc:5405-5441](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5405-L5441),
+    [rgw_rados.cc:6052-6088](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6052-L6088)).
+    A link and a chown rewrite the owner and the ACL and store the rest of the record,
+    the flag included, as they read it
+    ([rgw_bucket.cc:1117-1183](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1117-L1183),
+    [rgw_bucket.cc:1268-1334](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1268-L1334);
+    [rgw_sal_rados.cc:699-751](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L699-L751),
+    [rgw_sal_rados.cc:717-769](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L717-L769)).
+  - Run on v20.2.6: a bucket moved to a user who was suspended before, by `bucket
+    link`, by `bucket chown` and by `bucket link --bucket-new-name`, keeps `suspended`
+    false and answers an anonymous GET its ACL allows with 200. The buckets the user
+    owned when it was suspended answer 403 BucketSuspended.
+  - Run on v20.2.6: a bucket moved from a suspended user to an active one keeps
+    `suspended` true, and the new owner's own GET answers 403.
+- **Impact:** a suspension of the new owner has to be sent again to close the bucket,
+  and nothing says so. The other way round fails closed: enabling the new owner opens
+  the bucket. The flag does not record why it was set, so a change cannot clear it
+  without opening a bucket that an administrator suspended on purpose.
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6, and main at 5bbea4fe4ff.
+- **rgw-go:** suspends a bucket moved to a suspended user, and leaves a suspended one
+  suspended (`suspendMoved`, `internal/driver/bucketops.go`; `docs/differences.md`,
+  "Bucket link and unlink write differently from radosgw").
+- **Upstream:** no report and no fix. The nearest are
+  [#79320](https://tracker.ceph.com/issues/79320),
+  [#70561](https://tracker.ceph.com/issues/70561) and
+  [#79540](https://tracker.ceph.com/issues/79540).
+- **Found:** plan task F72, 2026-12-27.
+
+## radosgw carries out a metadata put of a user suspended while its body arrives
+
+- **Kind:** defect of small worth: a suspension is undone by its subject. Reproduced on
+  radosgw v19.2.7, v20.2.4 and v20.2.6.
+- **Evidence:**
+  - radosgw looks at a user's suspension once, before it runs the op
+    ([rgw_process.cc:372-376](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_process.cc#L372-L376),
+    [rgw_process.cc:374-378](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_process.cc#L374-L378)),
+    and `RGWOp_Metadata_Put` reads its body only then, and stores it
+    ([rgw_rest_metadata.cc:234-288](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_metadata.cc#L234-L288),
+    [rgw_rest_metadata.cc:234-288](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_metadata.cc#L234-L288)).
+  - Run on v19.2.7, v20.2.4 and v20.2.6: a user with the cap `metadata=*` sends the head
+    and half of the body of a `PUT /admin/metadata/user` of its own record as it stands.
+    The user is suspended, and then the rest is sent. It answers 204, and the stored
+    user is enabled. On v20.2.6 the gateway went on answering 403 until its cached
+    record of the user expired, which takes 900 s at most.
+  - Run on v20.2.6: a held `PUT /admin/user?quota` answers 409 ConcurrentModification,
+    and the user stays suspended.
+- **Impact:** small. `metadata=write` replaces any user's whole record, the admin and
+  system flags included, so whoever has it is an administrator, and a second user
+  made beforehand enables the first again without any held request.
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6.
+- **rgw-go:** does not reproduce it: it judges the user again once the body is in
+  (`metadataPut.Execute`, `internal/admin/metadata.go`; `docs/differences.md`, "A user
+  is suspended whatever the user's bucket list names").
+- **Upstream:** no report and no fix known.
+- **Found:** the review of plan task F72, 2026-12-27.
