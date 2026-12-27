@@ -14143,6 +14143,44 @@ does the following.
   an id other than `null` reads the version's head for this, 6 reads where it
   made 5 on a cluster of each release, and no delete reads the bucket's record
   again unless the version carries a lock or its removal was refused.
+- **DeleteObjects deletes the versions of one key one at a time.** radosgw runs
+  the deletes of one request side by side, up to `rgw_multi_obj_del_max_aio` of
+  them, those of one key too, and leaves the update of the key's OLH to the last
+  ([rgw_op.cc:6924-6979](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6924-L6979),
+  [rgw_op.cc:7857-7892](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7857-L7892)).
+  rgw-go runs the deletes of different keys side by side, and those of one key
+  in the request's order (`deleteKeys`, `internal/op/deleteobjects.go`). Its
+  delete of a version is held to that version's write tag, in its own update of
+  the OLH ("A delete decides object lock on the bucket's current record"), and
+  updates that run at once carry out each other's removals, each at the cost of
+  them all. One at a time a delete makes 6 reads and 7 writes, or 8 and 7 on a
+  bucket with object lock, however many the request names.
+
+  Without object lock a delete made 4 reads and 5 writes before both rules: the
+  last one carried out every removal, and none looked at a lock. The two reads
+  more are of the version's head, for its lock and its write tag, and of the
+  key's log; the two writes more are the update of the OLH head and the trim of
+  the log. They buy the refusal of a removal whose version was locked meanwhile,
+  which only the delete that holds the tag can make. For 100 versions of one key
+  in one request, reads and writes on v19.2.7:
+
+  | | before | now |
+  |---|---|---|
+  | without object lock | 403 and 503 | 602 and 701 |
+  | with object lock, three runs before | 5,900 to 7,249 and 1,600 to 1,922 | 802 and 701 |
+
+  The price is time: a request that names many versions of one key takes longer
+  than radosgw's. The versions of one key in one request, each run once in
+  process on 2026-12-27, radosgw's requests being reads and writes together:
+
+  | | v19.2.7, rgw-go | v19.2.7, radosgw | v20.2.4, rgw-go | v20.2.4, radosgw |
+  |---|---|---|---|---|
+  | 32, reads and writes | 194 and 225 | 312 | 194 and 225 | 311 |
+  | 100 | 602 and 701 | 923 | 602 and 701 | 923 |
+  | 1,000 | 6002 and 7001 | 9024 | 6002 and 7001 | 9023 |
+  | 32, ms | 809 | 199 | 306 | 115 |
+  | 100, ms | 3024 | 590 | 932 | 321 |
+  | 1,000, ms | 26729 | 7654 | 7580 | 5377 |
 - **A delete under a record older than MFA delete asks for no code (known
   gap).** A delete that names a version asks for the owner's code when the
   bucket's record, as the request loaded it, has MFA delete, as radosgw's does
@@ -14169,7 +14207,8 @@ does the following.
   replays the others, so the key ends as one update a delete would leave
   it. A delete held to what it read of its version makes its own update all the
   same: on a bucket with object lock, or of a version by its id on one without
-  ("A delete decides object lock on the bucket's current record"). A last delete that makes no update, one the permission refuses, one
+  ("A delete decides object lock on the bucket's current record"). So the skip
+  is left to the deletes that write a delete marker or remove one. A last delete that makes no update, one the permission refuses, one
   whose condition fails or one naming a version that does not exist, is
   followed by the name's own update when an earlier delete of the name
   passed its key's checks, so no version the request reported deleted

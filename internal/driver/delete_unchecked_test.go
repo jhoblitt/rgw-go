@@ -5,6 +5,9 @@ package driver_test
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -160,4 +163,45 @@ var _ = Describe("the store's delete of a locked version, on a bucket without ob
 		AddReportEntry("deletes of one key", fmt.Sprintf("%d versions: %s, %d reads, %d writes", versions, took, len(reads.Ops()), len(writes.Ops())), ReportEntryVisibilityAlways)
 		Expect(d.listed()).To(BeEmpty())
 	})
+
+	// Each delete replays the key's log, so deletes that ran at once would pay
+	// for each other's.
+	DescribeTable("deletes the versions of one key through DeleteObjects at a cost that each adds alone", func(ctx SpecContext, flags uint32, reads, writes int) {
+		cost := func(versions int) (int, int) {
+			GinkgoHelper()
+			d.store(ctx, func(rec *op.BucketRecord) {
+				rec.Info.Flags |= meta.BucketVersioned | flags
+				rec.Info.Quota = meta.Quota{MaxSize: -1, MaxObjects: -1, Enabled: true}
+			})
+			entries := make([]op.DeleteObjectsEntry, versions)
+			for i := range entries {
+				entries[i].Key = versionOfK(fmt.Sprintf("v%d", i))
+				d.put(ctx, entries[i].Key.Instance, "")
+			}
+			d.env.Conf = conf(map[string]string{"rgw_multi_obj_del_max_aio": "16"})
+			var errs []error
+			r, w := d.c.Record(cephtap.Reads), d.c.Record(cephtap.Writes)
+			Expect(op.Run(ctx, &op.DeleteObjects{
+				Parse:  func([]byte) ([]op.DeleteObjectsEntry, error) { return entries, nil },
+				Status: func(err error) { Expect(err).NotTo(HaveOccurred()) },
+				Begin:  func() error { return nil },
+				Result: func(res op.DeleteResult) { errs = append(errs, res.Err) },
+			}, &op.Request{
+				Method: http.MethodPost, Bucket: "b", Identity: d.alice, Env: d.env, Header: http.Header{"Content-Length": {"1"}},
+				Query: url.Values{"delete": {""}}, Body: strings.NewReader("x"), ContentLength: 1,
+			})).To(Succeed())
+			settle(d.s)
+			Expect(errs).To(And(HaveLen(versions), HaveEach(BeNil())))
+			Expect(d.listed()).To(BeEmpty())
+			return len(r.Ops()), len(w.Ops())
+		}
+		fewReads, fewWrites := cost(8)
+		manyReads, manyWrites := cost(40)
+		AddReportEntry("requests", fmt.Sprintf("8 versions: %d reads, %d writes; 40: %d, %d", fewReads, fewWrites, manyReads, manyWrites), ReportEntryVisibilityAlways)
+		Expect(manyReads-fewReads).To(BeNumerically("<=", 32*reads), "reads of 32 more versions")
+		Expect(manyWrites-fewWrites).To(BeNumerically("<=", 32*writes), "writes of 32 more versions")
+	},
+		Entry("without object lock", uint32(0), 6, 7),
+		Entry("with object lock", uint32(meta.BucketObjLockEnabled), 8, 7),
+	)
 })
