@@ -1,0 +1,1 @@
+{"v":5,"task":"F105","kind":"prioritized","actor":"phase2-controller","reason":"by the rule: harm only after a failure (a timeout or an ended context)","parent":"60a34175b0a22520104f33926ae04bff7a6d73a6","priority":50}
