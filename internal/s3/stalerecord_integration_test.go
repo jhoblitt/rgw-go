@@ -109,6 +109,48 @@ var _ = Describe("a request after a change that another gateway announced", ceph
 		})
 	}
 
+	const deny = `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:ListBucket","Resource":"arn:aws:s3:::plain"}]}`
+
+	It("is refused once a Deny in the bucket's policy lands, when the request that put it had ended before", func(ctx SpecContext) {
+		rec, err := second.GetBucketUncached(ctx, "", "plain")
+		Expect(err).NotTo(HaveOccurred())
+		pool, ns, oid := first.Instance(rec.Info.Bucket)
+		gate := second.Tap.On(cephtap.Writes, site.At(pool, ns, oid)).Hold()
+		request, end := context.WithCancel(ctx)
+		answered := make(chan error, 1)
+		go func() {
+			answered <- second.PutBucketAttrs(request, rec, map[string][]byte{op.AttrIAMPolicy: []byte(deny)}, nil)
+		}()
+		held := gate.Next(ctx)
+		end()
+		Expect(get(ctx)).To(Equal(ownOK), "the policy has not landed")
+		held.Send()
+		Eventually(ctx, answered).Should(Receive(Succeed()))
+		Expect(get(ctx)).To(Equal(ownDenied))
+	}, NodeTimeout(time.Minute), GracePeriod(time.Second))
+
+	// Repeating such a removal mends nothing: the user has no such key to remove.
+	for step, code := range map[string]string{
+		"change of the user's record": "AccessDenied", // the index stays, and finds a user without the key
+		"removal of the key's index":  "InvalidAccessKeyId",
+	} {
+		It("is refused once its access key was removed, when the answer to the "+step+" is lost", func(ctx SpecContext) {
+			rec, err := second.GetUser(ctx, meta.UserID{ID: "alice"})
+			Expect(err).NotTo(HaveOccurred())
+			at := site.At(second.User(rec.Info.UserID))
+			if step != "change of the user's record" {
+				at = site.At(second.AccessKey("alice"))
+			}
+			second.Tap.On(cephtap.Writes, at).LoseReply()
+			delete(rec.Info.AccessKeys, "alice")
+			Expect(second.PutUser(ctx, rec, op.PutUserOptions{})).To(MatchError(op.ErrRequestTimedOut))
+			Expect(get(ctx)).To(Equal(ownAnswer{http.StatusForbidden, code}))
+			left, err := second.GetUser(ctx, meta.UserID{ID: "alice"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(left.Info.AccessKeys).To(BeEmpty())
+		}, NodeTimeout(time.Minute), GracePeriod(time.Second))
+	}
+
 	It("is refused when the bucket's policy came to deny it", func(ctx SpecContext) {
 		set := func(ctx context.Context, name string, value []byte) {
 			GinkgoHelper()
@@ -121,7 +163,7 @@ var _ = Describe("a request after a change that another gateway announced", ceph
 		Expect(err).NotTo(HaveOccurred())
 		pool, ns, oid := first.Instance(rec.Info.Bucket)
 		answered(func(ctx context.Context) {
-			set(ctx, op.AttrIAMPolicy, []byte(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:ListBucket","Resource":"arn:aws:s3:::plain"}]}`))
+			set(ctx, op.AttrIAMPolicy, []byte(deny))
 		}, pool, ns, oid)
 		Expect(get(ctx)).To(Equal(ownOK))
 		Expect(get(ctx)).To(Equal(ownDenied))

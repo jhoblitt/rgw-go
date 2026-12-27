@@ -224,6 +224,13 @@ func openZone(ctx context.Context, conf *cephconf.Options, pools *poolCache, nam
 // Open was given.
 func (s *Store) MaxConcurrentRequests() int64 { return s.w.opts.maxRequests }
 
+// EndWaits has a metadata change whose request has ended wait for its answer no
+// longer, now and from here on. Such a change may still land: its record is
+// invalidated on every gateway at once, and one that reads the record before the
+// change lands serves the old one until the entry expires. It is for a gateway
+// whose time to stop is running out.
+func (s *Store) EndWaits() { s.sysobj.endWaits() }
+
 // Close cancels the stats caches' refreshes under way and waits for them,
 // stops the free list's pending trim, logs the version replies still to be
 // counted, then closes the pools the Store opened. The workers stop with

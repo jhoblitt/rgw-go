@@ -85,7 +85,7 @@ var _ = Describe("sysobjs", cephtest.CheckCluster, func() {
 			Eventually(done).WithTimeout(soon).Should(Receive())
 		})
 		Eventually(func() bool { return cacheEnabled(cache) }).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeTrue())
-		s = &sysobjs{pools: pools, cache: cache, notify: n, release: cephlink.Release(), now: func() time.Time { return now }}
+		s = &sysobjs{pools: pools, cache: cache, notify: n, release: cephlink.Release(), now: func() time.Time { return now }, lateWait: lateChange}
 	})
 
 	It("writes exclusively with a fresh version, caches the record, distributes it, and drops it on its own notify", func(ctx SpecContext) {
@@ -225,7 +225,7 @@ var _ = Describe("sysobjs", cephtest.CheckCluster, func() {
 			changeCtx, cancel := context.WithCancel(ctx)
 			c.On(cephtap.Writes, c.At("zone.rgw.meta", "root", "plain")).
 				After(func(context.Context, cephtap.Op) { cancel() }).LoseReply()
-			Expect(change(changeCtx, kind)).To(MatchError(context.Canceled))
+			Expect(change(changeCtx, kind)).To(MatchError(radosclient.ErrTimedOut))
 			Expect(c.Notifies(control, "", oid)).To(HaveLen(before + 1))
 			last := lastNotify(c, oid)
 			Expect(last.Op).To(Equal(meta.CacheInvalidateObj))

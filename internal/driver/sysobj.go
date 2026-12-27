@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -46,6 +47,10 @@ type sysobjs struct {
 	hidden  hiddenPools
 	release denc.Release
 	now     func() time.Time
+
+	lateWait time.Duration // lateChange, but in specs
+	stopping chan struct{} // closed by endWaits
+	stopOnce sync.Once
 }
 
 // openSysObj builds the metadata cache and the notifier on the zone's
@@ -73,7 +78,7 @@ func openSysObj(ctx context.Context, pools *poolCache, params meta.ZoneParams, o
 	if err := n.createControlObjects(ctx); err != nil {
 		return nil, err
 	}
-	return &sysobjs{pools: pools, cache: cache, notify: n, hidden: hidden, release: r, now: time.Now}, nil
+	return &sysobjs{pools: pools, cache: cache, notify: n, hidden: hidden, release: r, now: time.Now, lateWait: lateChange, stopping: make(chan struct{})}, nil
 }
 
 // readParams says what a read returns. attrs are the user.rgw. xattrs
@@ -257,7 +262,9 @@ func filterRGWAttrs(attrs map[string][]byte) map[string][]byte {
 // an exclusive create, or a remove that may fail and a create, then v's
 // version steps, the mtime, the data and each attr with a value, in one op.
 // It returns the mtime stored, which is now when mtime is zero. A failed
-// write invalidates the entry (see failed); a written one is cached and
+// write invalidates the entry here, as radosgw's does
+// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_sys_obj_cache.cc#L349-L351),
+// and one that may have landed everywhere (run); a written one is cached and
 // distributed.
 func (s *sysobjs) write(ctx context.Context, o sysObj, data []byte, attrs map[string][]byte, exclusive bool, mtime time.Time, v *objv) (time.Time, error) {
 	name := normalName(o.pool, o.oid)
@@ -285,8 +292,8 @@ func (s *sysobjs) write(ctx context.Context, o sysObj, data []byte, attrs map[st
 	setXattrs(wop, attrs)
 	writing := s.cache.begin(name)
 	defer s.cache.end(writing)
-	if err := s.run(ctx, o, wop); err != nil {
-		s.failed(ctx, o, name, err)
+	if err := s.run(ctx, o, name, wop); err != nil {
+		s.cache.invalidateRemove(name)
 		return time.Time{}, fmt.Errorf("writing %s: %w", s.hidden.name(o.pool, o.oid), s.hidden.hide(o.pool, err))
 	}
 	if v != nil {
@@ -309,8 +316,9 @@ func (s *sysobjs) write(ctx context.Context, o sysObj, data []byte, attrs map[st
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_sys_obj_core.cc#L237-L291):
 // an exclusive create when asked, v's version steps, the removals, then
 // each attr with a value, in one op that is not sent when it holds no step.
-// A failed change invalidates the entry (see failed); an applied one is
-// merged into it and distributed.
+// A failed change invalidates the entry as a failed write does
+// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_sys_obj_cache.cc#L305-L307);
+// an applied one is merged into it and distributed.
 func (s *sysobjs) setAttrs(ctx context.Context, o sysObj, set map[string][]byte, rm []string, exclusive bool, v *objv) error {
 	name := normalName(o.pool, o.oid)
 	wop := radosclient.NewWriteOp()
@@ -331,8 +339,8 @@ func (s *sysobjs) setAttrs(ctx context.Context, o sysObj, set map[string][]byte,
 	writing := s.cache.begin(name)
 	defer s.cache.end(writing)
 	if len(wop.Steps()) > 0 {
-		if err := s.run(ctx, o, wop); err != nil {
-			s.failed(ctx, o, name, err)
+		if err := s.run(ctx, o, name, wop); err != nil {
+			s.cache.invalidateRemove(name)
 			return fmt.Errorf("setting attrs of %s: %w", s.hidden.name(o.pool, o.oid), s.hidden.hide(o.pool, err))
 		}
 		if v != nil {
@@ -354,7 +362,7 @@ func (s *sysobjs) setAttrs(ctx context.Context, o sysObj, set map[string][]byte,
 // v's version steps and the removal in one op; once it succeeds the entry
 // is invalidated here and on every gateway. radosgw leaves the entry
 // alone when the removal fails, and so does remove, unless the removal
-// may have applied (see failed).
+// may have landed (run).
 func (s *sysobjs) remove(ctx context.Context, o sysObj, v *objv) error {
 	wop := radosclient.NewWriteOp()
 	if v != nil {
@@ -362,10 +370,7 @@ func (s *sysobjs) remove(ctx context.Context, o sysObj, v *objv) error {
 	}
 	wop.Remove()
 	name := normalName(o.pool, o.oid)
-	if err := s.run(ctx, o, wop); err != nil {
-		if contextEnded(err) {
-			s.failed(ctx, o, name, err)
-		}
+	if err := s.run(ctx, o, name, wop); err != nil {
 		return fmt.Errorf("removing %s: %w", s.hidden.name(o.pool, o.oid), s.hidden.hide(o.pool, err))
 	}
 	s.invalidate(ctx, o, name)
@@ -381,8 +386,8 @@ func (s *sysobjs) removeAt(ctx context.Context, o sysObj, ver uint64) error {
 	wop.AssertVersion(ver)
 	wop.Remove()
 	name := normalName(o.pool, o.oid)
-	if err := s.run(ctx, o, wop); err != nil {
-		s.failed(ctx, o, name, err)
+	if err := s.run(ctx, o, name, wop); err != nil {
+		s.cache.invalidateRemove(name)
 		return fmt.Errorf("removing %s: %w", s.hidden.name(o.pool, o.oid), s.hidden.hide(o.pool, err))
 	}
 	s.invalidate(ctx, o, name)
@@ -413,15 +418,53 @@ func (s *sysobjs) removeIf(ctx context.Context, o sysObj, mine func(data []byte)
 	return err
 }
 
-// run runs wop on o.
-func (s *sysobjs) run(ctx context.Context, o sysObj, wop *radosclient.WriteOp) error {
+// lateChange bounds the wait for the answer to a change whose request has
+// ended.
+const lateChange = 30 * time.Second
+
+// run runs wop, a change of the object o whose entry is name's, and returns
+// once it is answered. A change that fails and may have landed all the same
+// invalidates the record on every gateway, since each may hold it as it was.
+//
+// A change is not cut off with ctx, as ending the client's wait for one does
+// not stop it (docs/cgo-limitations.md, "Cancellation stops only the client"),
+// and an invalidation sent while it is on its way can come before it: a
+// gateway that reads the record in between keeps the old one, with no further
+// notify to drop it. So the request that ctx ends stays for the answer, as
+// radosgw's does whatever becomes of the client, but for lateChange at most, or
+// until endWaits. It keeps its place under rgw_max_concurrent_requests
+// meanwhile, for its notify too, which bounds what the requests of clients that
+// left hold. radosgw sends nothing for a change answered with a timeout.
+func (s *sysobjs) run(ctx context.Context, o sysObj, name string, wop *radosclient.WriteOp) error {
 	pool, err := s.pools.get(ctx, o.pool)
 	if err != nil {
 		return err
 	}
-	_, err = pool.Write(ctx, o.oid, wop, radosclient.OpFlagNone)
+	if ctx.Err() != nil {
+		return ctx.Err() // nothing is sent
+	}
+	sent, stop := context.WithCancel(context.WithoutCancel(ctx))
+	defer stop()
+	defer context.AfterFunc(ctx, func() {
+		defer stop()
+		late := time.NewTimer(s.lateWait)
+		defer late.Stop()
+		select {
+		case <-sent.Done(): // answered
+		case <-late.C:
+		case <-s.stopping:
+		}
+	})()
+	_, err = pool.Write(sent, o.oid, wop, radosclient.OpFlagNone)
+	if outcomeUnknown(err) {
+		s.invalidate(ctx, o, name)
+	}
 	return err
 }
+
+// endWaits ends the waits of run for the changes whose request has ended, and
+// leaves later ones none.
+func (s *sysobjs) endWaits() { s.stopOnce.Do(func() { close(s.stopping) }) }
 
 // setXattrs adds a SetXattr for each attr with a value, in name order as
 // radosgw's map holds them; radosgw skips an empty one
@@ -456,20 +499,6 @@ func (s *sysobjs) update(ctx context.Context, o sysObj, writing *cacheOp, info c
 func (s *sysobjs) invalidate(ctx context.Context, o sysObj, name string) {
 	s.cache.invalidateRemove(name)
 	s.distribute(ctx, o, name, meta.CacheNotifyInfo{Op: meta.CacheInvalidateObj, Obj: meta.RawObj{Pool: o.pool, OID: o.oid}})
-}
-
-// failed handles a change that failed. radosgw invalidates the local entry
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_sys_obj_cache.cc#L305-L307,
-// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_sys_obj_cache.cc#L349-L351).
-// A change whose context ended may have applied all the same, since ending
-// the context stops only the client (docs/cgo-limitations.md, "Cancellation
-// stops only the client"), so every gateway is told to drop the entry too.
-func (s *sysobjs) failed(ctx context.Context, o sysObj, name string, err error) {
-	if contextEnded(err) {
-		s.invalidate(ctx, o, name)
-		return
-	}
-	s.cache.invalidateRemove(name)
 }
 
 // contextEnded reports whether err is a context's cancellation or deadline.

@@ -5420,6 +5420,82 @@ two of the table by the same rule.
 - **PR:** one. **Brief:** about 25 lines.
 
 
+### Task F105: a metadata write or removal whose notify is early, lost or never sent leaves no old record cached
+
+Found on 2026-12-27 by the review of [#994](https://github.com/jhoblitt/rgw-go/pull/994), run on both releases, and
+numbered here (PP-12).
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `run` and its callers (`internal/driver/sysobj.go`), `Store.EndWaits` (`internal/driver/store.go`) and its
+  caller (`internal/cli/serve.go`), their specs; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, as F71's: users, access keys, buckets and their policies are read through the metadata
+  cache. Adversarial review applies (PP-14).
+- **Why.** F71 keeps a record out of the cache when a notify crossed its read. Three kinds of change have no such
+  notify:
+  - The request ends while its write or removal is on its way. The client library gives the wait up, the gateway sends
+    its invalidation, and RADOS applies the change after that. Every gateway that read the record in between serves the
+    old one until the entry expires, 900 s by default.
+  - The change lands, and the gateway gets a timeout for an answer. It sends no notify.
+  - A removal answered so leaves the entry of its own gateway too.
+
+  A new Deny in a bucket's policy that went so is not applied. A user's write does not end with its request, so a
+  suspension meets the last two alone.
+- **What was seen,** with two gateways that had the record cached. After a write or a removal that landed late, both
+  served the old record. After a write answered with a timeout, the other gateway did, and after a removal answered so,
+  both.
+- **What radosgw does,** by reading: it does not end an operation when its client leaves, so the first case is not
+  its own. It has the other two when `rados_osd_op_timeout` is set.
+- **Behaviour:**
+  1. The notify of a change follows the change. A request whose client has left stays for the answer, as radosgw's
+     does, for 30 s at most (a user's write, which its request does not end, until RADOS answers), and is counted against `rgw_max_concurrent_requests` until its notify is done. So
+     what departed requests hold, their records, goroutines and the threads their notifies block, is bounded by
+     that cap, and a request past it answers 503 SlowDown before it writes anything. Work that outlived its request
+     had no bound: in review, 400 departed requests under a cap of 4 held 183 MiB, and 300 notifies 331 threads.
+  2. A change whose outcome is not known, after a timeout or a lost connection, may have landed: the gateway's own
+     entry goes and the invalidation is sent, for a removal as for a write.
+  3. A change that RADOS refused sends nothing, as today, and so does a request that had ended before its change was
+     sent.
+  4. A change answered in time sends what it sends today: itself and one notify.
+  5. A gateway that stops serves on until these requests are over, their notifies sent, for the drain's 20 s. A
+     change that has no answer by then is given up and its invalidation sent, so that the driver's last work still
+     fits in the 30 s Kubernetes grants. A user's write, which nothing ends, and a notify that a gateway does not
+     answer can outlast that, as before the task and as in radosgw.
+- **What stays open:** a change that RADOS applies after it was given up, or after the client library's timeout, follows its
+  notify. A gateway that reads the record in between keeps the old one until it expires. Only an entry that is checked
+  against RADOS would end that.
+- **Seam:** one place sends every change of a metadata object and judges its answer, so no caller can leave the notify
+  out.
+- **Specs, on a cluster of each release,** for a write, a change of attrs, a removal and a removal at a version, each
+  with two gateways that have the record cached:
+  - The change held past its request's end, then let go: the request does not answer before the change has its
+    answer, both gateways serve the old record while it is held, and both the new one once it has answered.
+  - The change landed and its answer lost: both gateways serve the new record at once. With the notify lost as well,
+    the gateway that made the change does.
+  - The change held for longer than the wait: the invalidation goes when the wait is over, and not before. The same at
+    once when the gateway ends its waits, and for a request that ends after that.
+  - An access key taken off its user, and its index removed, each with its answer lost: the other gateway refuses the
+    key at once.
+  - The operations sent: by a change in time, by one RADOS refuses, by one refused after its request ended, and by a
+    request that had ended.
+  - Through the S3 handler: a Deny put into a bucket's policy on the second gateway by a request that ends before the
+    write lands. The first gateway refuses the request it denies once it has.
+  - Through the S3 handler, 400 requests that change a bucket's tags and leave, under a cap of 4: no more than 4
+    changes are held, the others answer 503 SlowDown, and the goroutines stay level; with a watcher that answers no
+    notify, the process's threads do.
+  - A frontend stopped while a departed request's change is held: it returns once the change has its answer and its
+    notify is sent. `serve` ends the waits when the drain's time is over, and when the frontend has returned.
+  - The rgw-go binary, stopped while the answer to a departed client's change is held in it, answer and all RADOS's own:
+    another gateway serves the new record once the 20 s are over, and before the 30 s are.
+  - The wait a gateway opens with is 30 s.
+- **Deliberate breaks:** the change cut off with its request; its request answered before the change is; none sent
+  after a lost answer; the gateway's own entry kept then; the wait without a bound; an invalidation for a refused
+  change; a gateway that never ends its waits, and one that ends them as the drain begins; `Store.EndWaits` emptied;
+  `serve` given a no-op for it, and an hour for the drain; the 30 s changed.
+- **s3-tests (PP-19):** none: the state needs a second gateway and a write held on its way to RADOS.
+- **Exclusions and registry:** `docs/differences.md`, "Metadata cache invalidation, both directions", says when the
+  notify is sent. The registry gains "radosgw tells no gateway of a metadata change that timed out".
+- **PR:** one, with F71. **Brief:** about 15 lines.
+
 ## When the tasks were numbered, and their reviews
 
 The list is closed, and F92, F95 and F96 are not on it: they and every later task say in their own sections where they were

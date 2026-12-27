@@ -107,7 +107,28 @@ review and verified against the tree.
   (`docs/ceph-upstream-bugs.md`, "radosgw caches a record that a read
   fetched before its invalidation"). rgw-go sends `UPDATE_OBJ` with the
   written record after its own writes, so that a coexisting radosgw need
-  not re-read. A control watch that cannot be registered, at startup or
+  not re-read. The notify of a write or a removal follows it whatever
+  became of the request: one whose client has left waits for RADOS's answer all
+  the same, as radosgw's does, and keeps its place under
+  `rgw_max_concurrent_requests` until its notify is done. radosgw waits without
+  a bound. rgw-go waits 30 s after the client left, or until the 20 s in which
+  a stopping gateway drains are over, and then gives the change up as one
+  answered with a timeout. A write of a user's record is the exception: rgw-go
+  waits for it until RADOS answers, whether the client left or the gateway
+  stops, as radosgw does. What the wait costs is places: while changes that
+  RADOS does not answer hold all of them, every other request, a read among
+  them, gets 503 SlowDown before anything is written. With writes of bucket
+  records stalled, that lasts up to 30 s after the last of their clients left.
+  radosgw, by reading, holds the places of the same requests without that bound,
+  until RADOS answers. A change answered with a timeout may
+  have been applied, so rgw-go drops its own entry and sends
+  `INVALIDATE_OBJ` for it too, where radosgw sends nothing, and keeps even
+  its own entry after a removal (`docs/ceph-upstream-bugs.md`, "radosgw tells
+  no gateway of a metadata change that timed out"). One that RADOS applies
+  later still, after rgw-go gave it up or after the timeout, can be missed by
+  a gateway that reads the record in between, until the entry expires. A
+  gateway killed before its notify is sent leaves the others the same old
+  record, as a killed radosgw does. A control watch that cannot be registered, at startup or
   after it is lost, is retried after a pause that doubles from 1 s to
   30 s, for ever, with the cache disabled meanwhile. radosgw instead
   fails to start when a first registration fails (`init_watch`,

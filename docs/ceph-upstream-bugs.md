@@ -76,6 +76,7 @@ its checks against the source at a named tag.
 | [radosgw caches any control-pool UPDATE_OBJ notify payload unchecked](#radosgw-caches-any-control-pool-update_obj-notify-payload-unchecked) | none | none |  |
 | [radosgw caches a record that a read fetched before its invalidation](#radosgw-caches-a-record-that-a-read-fetched-before-its-invalidation) | [#77554](https://tracker.ceph.com/issues/77554) (part) | [ceph/ceph#69748](https://github.com/ceph/ceph/pull/69748) (part), [ceph/ceph#71060](https://github.com/ceph/ceph/pull/71060), [ceph/ceph#71059](https://github.com/ceph/ceph/pull/71059), [ceph/ceph#71061](https://github.com/ceph/ceph/pull/71061) |  |
 | [radosgw v20.2.5 and v20.2.6 serve the old record after a metadata put that lowers its version](#radosgw-v2025-and-v2026-serve-the-old-record-after-a-metadata-put-that-lowers-its-version) | [#80389](https://tracker.ceph.com/issues/80389) | [ceph/ceph#71779](https://github.com/ceph/ceph/pull/71779), [ceph/ceph#72531](https://github.com/ceph/ceph/pull/72531), [ceph/ceph#72340](https://github.com/ceph/ceph/pull/72340), [ceph/ceph#72532](https://github.com/ceph/ceph/pull/72532) |  |
+| [radosgw tells no gateway of a metadata change that timed out](#radosgw-tells-no-gateway-of-a-metadata-change-that-timed-out) | pending | pending | ✓ |
 | [radosgw aborts the process after 100 failed control-watch re-registrations](#radosgw-aborts-the-process-after-100-failed-control-watch-re-registrations) | [#80992](https://tracker.ceph.com/issues/80992) | [ceph/ceph#72251](https://github.com/ceph/ceph/pull/72251) |  |
 | [radosgw abandons a control watch whose control object is deleted](#radosgw-abandons-a-control-watch-whose-control-object-is-deleted) | [#59217](https://tracker.ceph.com/issues/59217) | none |  |
 | [radosgw keeps only the low 32 bits of rgw_num_control_oids](#radosgw-keeps-only-the-low-32-bits-of-rgw_num_control_oids) | none | none |  |
@@ -3500,6 +3501,54 @@ Every new entry adds its row to this table, in document order.
     which finds #71779 by `69748`: `ObjectCache version`, `skipping stale ver`,
     `rgw_cache.cc`, `rgw cache stale version` and `metadata put cache`.
 - **Found:** review of plan task F71, whose first form took the comparison over, 2026-12-27.
+
+## radosgw tells no gateway of a metadata change that timed out
+
+- **Kind:** possible security defect, at v19.2.7, v20.2.4, v20.2.6 and main at b2f7fff4efe:
+  a gateway goes on serving the record from before a write or removal that landed and was
+  answered with a timeout. Unreproduced on radosgw: derived from the source.
+- **Evidence:**
+  - `RGWSI_SysObj_Cache::write` and `set_attrs` send their notify only when the operation
+    succeeded. For any error they drop the entry of their own gateway alone
+    ([svc_sys_obj_cache.cc:344-353](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_sys_obj_cache.cc#L344-L353), [svc_sys_obj_cache.cc:295-307](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_sys_obj_cache.cc#L295-L307), [svc_sys_obj_cache.cc:344-353](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_sys_obj_cache.cc#L344-L353), [svc_sys_obj_cache.cc:295-307](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_sys_obj_cache.cc#L295-L307)).
+  - `RGWSI_SysObj_Cache::remove` returns the error before it does either, so its own gateway
+    keeps the record too ([svc_sys_obj_cache.cc:86-111](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_sys_obj_cache.cc#L86-L111), [svc_sys_obj_cache.cc:86-111](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_sys_obj_cache.cc#L86-L111)).
+  - With `rados_osd_op_timeout` set, the Objecter answers an operation ETIMEDOUT when no reply
+    came in time. An OSD may have applied it by then, or do so later. The option is 0 by
+    default, which waits for ever.
+  - A repeated `radosgw-admin key rm` does not mend it. The first one's write took the key off
+    the user's record, so the second fails with "unable to find access key" before it writes,
+    and no notify is sent
+    ([rgw_user.cc:792-796](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L792-L796), [rgw_user.cc:797-801](https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/driver/rados/rgw_user.cc#L797-L801)).
+- **Trigger:** `rados_osd_op_timeout` set; a gateway that has a user cached; a suspension of the
+  user, or `key rm`, whose write of the user's record an OSD applies and answers too late. One
+  gateway is enough when `radosgw-admin` is the writer, and two when a gateway is.
+- **Impact:** the command answers an error, and a read of the record shows the change made. The
+  gateways that did not write serve the user as before for up to `rgw_cache_expiry_interval`,
+  900 s by default, and after a removal so does the one that did it. The worst case is `key rm`:
+  the key that was taken away goes on being accepted, and repeating the command fails and mends
+  nothing until the entry expires. Repeating `user suspend` writes again, and does.
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6. Main at b2f7fff4efe has the same lines
+  ([svc_sys_obj_cache.cc:86-111](https://github.com/ceph/ceph/blob/b2f7fff4efe1eb7730842aa932156126a0268a66/src/rgw/services/svc_sys_obj_cache.cc#L86-L111), [svc_sys_obj_cache.cc:347-357](https://github.com/ceph/ceph/blob/b2f7fff4efe1eb7730842aa932156126a0268a66/src/rgw/services/svc_sys_obj_cache.cc#L347-L357), [rgw_user.cc:737-741](https://github.com/ceph/ceph/blob/b2f7fff4efe1eb7730842aa932156126a0268a66/src/rgw/driver/rados/rgw_user.cc#L737-L741)).
+- **rgw-go:** not affected since plan task F105. It drops its own entry and sends
+  `INVALIDATE_OBJ` for every change whose outcome it does not know (`docs/differences.md`,
+  "Metadata cache invalidation, both directions").
+  `internal/driver/sysobj_late_integration_test.go` loses the answer of each kind of change, and
+  `internal/s3/stalerecord_integration_test.go` those of a key's removal, on clusters of both
+  releases.
+- **Upstream:** no report found, and we have filed nothing.
+  - The nearest, [#77730](https://tracker.ceph.com/issues/77730) with
+    [ceph/ceph#71143](https://github.com/ceph/ceph/pull/71143), open, is about the notify of a
+    change that succeeded being lost.
+  - [#64480](https://tracker.ceph.com/issues/64480), fixed by
+    [ceph/ceph#55634](https://github.com/ceph/ceph/pull/55634), is why `remove` drops the entry
+    only after the delete.
+  - Searched on 2026-12-27. tracker.ceph.com's full-text search, every status, which finds
+    #77730 by "distribute_cache timeout": "distribute_cache ETIMEDOUT", "rados_osd_op_timeout
+    rgw cache", `RGWSI_SysObj_Cache` and "metadata write timeout notify". ceph/ceph's pull
+    requests by `gh search prs`, which finds #55634 by `RGWSI_SysObj_Cache`:
+    `distribute_cache`, `invalidate_remove` and `rgw notify timeout cache`.
+- **Found:** review of plan task F71, 2026-12-27.
 
 ## radosgw aborts the process after 100 failed control-watch re-registrations
 

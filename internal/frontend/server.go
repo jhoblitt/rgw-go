@@ -23,7 +23,13 @@ import (
 // DrainTimeout bounds Serve's graceful shutdown. Rook sets no termination
 // grace period on a radosgw pod, so Kubernetes' default of 30 s applies, and
 // the driver's workers stop only after the drain, the usage log's last
-// flush taking up to 10 s more: the two together fit inside the grace.
+// flush taking up to 10 s more: the two together fit inside the grace. A
+// metadata change that RADOS has not answered by the end of the drain is waited
+// for no longer (driver.Store.EndWaits). Two waits can still outlast the grace,
+// as in radosgw: a user's write, which no context ends, while RADOS does not
+// answer it, and a notify while a gateway that watches does not. The kill then
+// loses the last flush, and the notify of a write that landed unanswered: a
+// gateway that has the record cached serves the old one until its entry expires.
 const DrainTimeout = 20 * time.Second
 
 // Server is every listener one beast spec asks for, serving one handler.
