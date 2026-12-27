@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"undepended","actor":"phase2-controller","reason":"C26 is folded into C27","dependencies":["C26"],"parent":"618a4085d8130e06843ab26dc038979ea9818dd9"}
