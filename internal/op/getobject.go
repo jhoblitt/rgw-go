@@ -560,7 +560,7 @@ func (o *GetObject) prepare(ctx context.Context, r *Request, since, unmodSince *
 			count = &n
 		}
 	}
-	if err := o.websiteObjectRedirect(r, o.checkConditions(r, since, unmodSince)); err != nil {
+	if err := o.websiteObjectRedirect(r, o.checkConditions(since, unmodSince)); err != nil {
 		return err
 	}
 	o.PartsCount = count
@@ -574,8 +574,10 @@ func (o *GetObject) prepare(ctx context.Context, r *Request, since, unmodSince *
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L6880-L6917 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7728-L7765 at v20.2.4).
 // It reads part n's head (readPartHead) with the request's prefetch and serves
-// it with the object's crypt attrs where the part has none, and returns the
-// parts count.
+// it with the object's crypt attrs where the part has none and the object's
+// ETag for the part's
+// (https://github.com/ceph/ceph/blob/9100fd50c8bcdcc52fb5de821cc15806740ef53c/src/rgw/driver/rados/rgw_rados.cc#L7690-L7694),
+// and returns the parts count.
 // Part 1 of an object that is not multipart, or has no part 1, is the whole
 // object, as "the java sdk's TransferManager.download()" expects, with no
 // count. Any other part that is not there is InvalidPart. A failure to read
@@ -647,6 +649,9 @@ func (o *GetObject) redirectToPart(ctx context.Context, r *Request) (int, error)
 		if _, ok := part.Attrs[k]; !ok && strings.HasPrefix(k, meta.AttrCryptPrefix) {
 			part.Attrs[k] = v
 		}
+	}
+	if etag, ok := head.Attrs[meta.AttrETag]; ok {
+		part.ETag, part.Attrs[meta.AttrETag] = head.ETag, etag
 	}
 	o.State = &part
 	if start, ok := partOffset(head, ofs); ok {
@@ -778,10 +783,8 @@ func partManifest(m *meta.Manifest, n int, ofs, size uint64, head meta.Obj) (met
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7793-L7839 at v20.2.4).
 // The dates are compared with the served state's mtime at a second's
 // precision, as for any request that is not a system request. The etags are
-// compared with the object's ETag attr, which an unquoted If-Match must start
-// with and an If-None-Match must not; "*" is no wildcard. An object without
-// the attr fails get_attr with -ENODATA, which the S3 error table lacks.
-func (o *GetObject) checkConditions(r *Request, since, unmodSince *time.Time) error {
+// compared with the object's ETag attr (checkETags).
+func (o *GetObject) checkConditions(since, unmodSince *time.Time) error {
 	mtime := o.State.Mtime.Unix()
 	if since != nil && o.IfNoneMatch == "" && since.Unix() >= mtime {
 		return ErrNotModified
@@ -789,20 +792,14 @@ func (o *GetObject) checkConditions(r *Request, since, unmodSince *time.Time) er
 	if unmodSince != nil && o.IfMatch == "" && unmodSince.Unix() < mtime {
 		return ErrPreconditionFailed
 	}
-	if o.IfMatch == "" && o.IfNoneMatch == "" {
-		return nil
+	var match, noneMatch *string
+	if o.IfMatch != "" {
+		match = &o.IfMatch
 	}
-	etag, ok := o.CondState.Attrs[meta.AttrETag]
-	if !ok {
-		return fmt.Errorf("%w: %s has no etag to compare", ErrUnknown, r.Object.Name)
+	if o.IfNoneMatch != "" {
+		noneMatch = &o.IfNoneMatch
 	}
-	if o.IfMatch != "" && !strings.HasPrefix(Unquote(o.IfMatch), string(etag)) {
-		return ErrPreconditionFailed
-	}
-	if o.IfNoneMatch != "" && strings.HasPrefix(Unquote(o.IfNoneMatch), string(etag)) {
-		return ErrNotModified
-	}
-	return nil
+	return checkETags(o.CondState, match, noneMatch)
 }
 
 // torrent is execute's ?torrent branch

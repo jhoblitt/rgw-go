@@ -486,6 +486,11 @@ var _ = Describe("UploadPart", cephtest.CheckCluster, func() {
 			Entry("If-Match naming another ETag fails", func(o *op.UploadPart) { o.IfMatch = new(md5Hex([]byte("other"))) }, op.ErrPreconditionFailed),
 			Entry("an empty If-Match fails", func(o *op.UploadPart) { o.IfMatch = new("") }, op.ErrPreconditionFailed),
 			Entry("If-None-Match naming the source's ETag is NotModified", func(o *op.UploadPart) { o.IfNoneMatch = new(md5Hex(src)) }, op.ErrNotModified),
+			Entry("If-Match star copies", func(o *op.UploadPart) { o.IfMatch = new(`"*"`) }, nil),
+			Entry("If-None-Match star fails", func(o *op.UploadPart) { o.IfNoneMatch = new("*") }, op.ErrPreconditionFailed),
+			Entry("If-Match star turns If-Unmodified-Since off", func(o *op.UploadPart) {
+				o.IfUnmodifiedSince, o.IfMatch = new(smallMtime().Add(-48*time.Hour).Format(http.TimeFormat)), new("*")
+			}, nil),
 			Entry("If-None-Match naming another ETag copies", func(o *op.UploadPart) { o.IfNoneMatch = new("other") }, nil),
 			Entry("If-Modified-Since at the source's mtime is NotModified", func(o *op.UploadPart) {
 				o.IfModifiedSince = new(smallMtime().Format(http.TimeFormat))

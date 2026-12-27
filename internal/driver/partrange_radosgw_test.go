@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
@@ -94,6 +95,14 @@ func partSizes(ctx context.Context, g *awss3.Client, key string) []int64 {
 	return sizes
 }
 
+// partETag is the ETag g names for part n of key.
+func partETag(ctx context.Context, g *awss3.Client, key string, n int32) string {
+	GinkgoHelper()
+	out, err := g.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String("mixed"), Key: aws.String(key), PartNumber: aws.Int32(n)})
+	Expect(err).NotTo(HaveOccurred())
+	return aws.ToString(out.ETag)
+}
+
 var _ = Describe("a read by partNumber of what rgw-go and radosgw store", cephtest.CheckCluster, func() {
 	for _, compression := range []string{"", "zlib"} {
 		for _, class := range []string{"", cold} {
@@ -105,7 +114,9 @@ var _ = Describe("a read by partNumber of what rgw-go and radosgw store", cephte
 				}{{"rgw-go", w.rgwGo}, {"radosgw", w.radosgw}} {
 					for _, c := range partedObjects {
 						key := from.name + c.key
-						Expect(begin(ctx, from.g, key, class, c.parts...).complete(ctx, from.g)).Error().NotTo(HaveOccurred())
+						u := begin(ctx, from.g, key, class, c.parts...)
+						done, err := u.complete(ctx, from.g)
+						Expect(err).NotTo(HaveOccurred())
 						Expect(w.stat(ctx, key).Compression != nil).To(Equal(compression != ""), "%s is compressed as its class says", key)
 						total, ofs := len(strings.Join(c.parts, "")), 0
 						for i, body := range c.parts {
@@ -120,6 +131,10 @@ var _ = Describe("a read by partNumber of what rgw-go and radosgw store", cephte
 								want = partAnswer{status: http.StatusBadRequest}
 							}
 							Expect(getPart(ctx, w.radosgw, key, n, body)).To(Equal(want), "part %d of %s, from the release's radosgw", n, key)
+							Expect(partETag(ctx, w.rgwGo, key, n)).To(Equal(aws.ToString(done.ETag)), "part %d of %s names the object's ETag", n, key)
+							if class == "" {
+								Expect(partETag(ctx, w.radosgw, key, n)).To(Equal(aws.ToString(u.parts[i].ETag)), "a release's radosgw names the part's")
+							}
 							ofs += len(body)
 						}
 						sizes, stored := make([]int64, len(c.parts)), make([]int64, len(c.parts))
@@ -169,6 +184,100 @@ var _ = Describe("a read by partNumber of what rgw-go and radosgw store", cephte
 			Expect(io.Copy(io.Discard, out.Body)).To(BeEquivalentTo(len(parts[0])))
 			Expect(out.Body.Close()).To(Succeed())
 			Expect(log.Ops()).To(HaveLen(1+1+1), "%q: the object's head, the part's with its first stripe, and its second stripe", class)
+		}
+	})
+	It("takes * for any object that exists, whoever wrote it, where the release's radosgw compares it with the ETag", func(ctx SpecContext) {
+		w := newMixedSite(ctx, "")
+		up := begin(ctx, w.rgwGo, "part", "", "src")
+		read := func(g *awss3.Client, match, noneMatch *string) (get, head, copied, part int) {
+			GinkgoHelper()
+			out, err := g.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String("mixed"), Key: aws.String("k"), IfMatch: match, IfNoneMatch: noneMatch})
+			if get = statusOf(err); err == nil {
+				get = http.StatusOK
+				Expect(out.Body.Close()).To(Succeed())
+			}
+			_, err = g.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String("mixed"), Key: aws.String("k"), IfMatch: match, IfNoneMatch: noneMatch})
+			if head = statusOf(err); err == nil {
+				head = http.StatusOK
+			}
+			_, err = g.CopyObject(ctx, &awss3.CopyObjectInput{
+				Bucket: aws.String("mixed"), Key: aws.String("copy"), CopySource: aws.String("mixed/k"),
+				CopySourceIfMatch: match, CopySourceIfNoneMatch: noneMatch,
+			})
+			if copied = statusOf(err); err == nil {
+				copied = http.StatusOK
+			}
+			_, err = g.UploadPartCopy(ctx, &awss3.UploadPartCopyInput{
+				Bucket: aws.String("mixed"), Key: aws.String(up.key), UploadId: aws.String(up.id), PartNumber: aws.Int32(2),
+				CopySource: aws.String("mixed/k"), CopySourceIfMatch: match, CopySourceIfNoneMatch: noneMatch,
+			})
+			if part = statusOf(err); err == nil {
+				part = http.StatusOK
+			}
+			return get, head, copied, part
+		}
+		star := aws.String("*")
+		for _, from := range []*awss3.Client{w.rgwGo, w.radosgw} {
+			put(ctx, from, "k", "body", "")
+			for _, c := range []struct {
+				match, noneMatch *string
+				// of a GET, a HEAD, a CopyObject and an UploadPartCopy, whose
+				// conditions no radosgw reads
+				rgwGo, radosgw []int
+			}{
+				{star, nil, []int{200, 200, 200, 200}, []int{412, 412, 412, 200}},
+				{nil, star, []int{304, 304, 412, 412}, []int{200, 200, 200, 200}},
+				{star, star, []int{304, 304, 412, 412}, []int{412, 412, 412, 200}},
+			} {
+				for g, want := range map[*awss3.Client][]int{w.rgwGo: c.rgwGo, w.radosgw: c.radosgw} {
+					get, head, copied, part := read(g, c.match, c.noneMatch)
+					Expect([]int{get, head, copied, part}).To(Equal(want), "rgw-go %t, If-Match %v, If-None-Match %v", g == w.rgwGo, c.match, c.noneMatch)
+				}
+			}
+		}
+	})
+	It("answers a copy's other failed source conditions as radosgw's CopyObject, and a part's too, which no radosgw checks", func(ctx SpecContext) {
+		w := newMixedSite(ctx, "")
+		// radosgw sends its 304 to a copy a body, which the next request on the
+		// connection would read as its answer.
+		oneRequest := &http.Transport{DisableKeepAlives: true}
+		w.radosgw = awss3.New(w.radosgw.Options(), func(o *awss3.Options) { o.HTTPClient = &http.Client{Transport: oneRequest} })
+		up := begin(ctx, w.rgwGo, "part", "", "src")
+		put(ctx, w.rgwGo, "k", "body", "")
+		src, err := w.rgwGo.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String("mixed"), Key: aws.String("k")})
+		Expect(err).NotTo(HaveOccurred())
+		type conds struct {
+			match, noneMatch               *string
+			modifiedSince, unmodifiedSince *time.Time
+		}
+		for name, c := range map[string]struct {
+			conds
+			want int
+		}{
+			"If-Match with another ETag":                   {conds{match: aws.String(`"other"`)}, 412},
+			"If-None-Match with the source's ETag":         {conds{noneMatch: src.ETag}, 304},
+			"If-Modified-Since the source's own date":      {conds{modifiedSince: src.LastModified}, 304},
+			"If-Modified-Since a date in the future":       {conds{modifiedSince: aws.Time(time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC))}, 304},
+			"If-Unmodified-Since a date before the source": {conds{unmodifiedSince: aws.Time(time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC))}, 412},
+		} {
+			for g, part := range map[*awss3.Client]int{w.rgwGo: c.want, w.radosgw: 200} {
+				_, err := g.CopyObject(ctx, &awss3.CopyObjectInput{
+					Bucket: aws.String("mixed"), Key: aws.String("copy"), CopySource: aws.String("mixed/k"),
+					CopySourceIfMatch: c.match, CopySourceIfNoneMatch: c.noneMatch,
+					CopySourceIfModifiedSince: c.modifiedSince, CopySourceIfUnmodifiedSince: c.unmodifiedSince,
+				})
+				Expect(statusOf(err)).To(Equal(c.want), "CopyObject, rgw-go %t, %s", g == w.rgwGo, name)
+				_, err = g.UploadPartCopy(ctx, &awss3.UploadPartCopyInput{
+					Bucket: aws.String("mixed"), Key: aws.String(up.key), UploadId: aws.String(up.id), PartNumber: aws.Int32(2),
+					CopySource: aws.String("mixed/k"), CopySourceIfMatch: c.match, CopySourceIfNoneMatch: c.noneMatch,
+					CopySourceIfModifiedSince: c.modifiedSince, CopySourceIfUnmodifiedSince: c.unmodifiedSince,
+				})
+				if part == http.StatusOK {
+					Expect(err).NotTo(HaveOccurred(), "UploadPartCopy through radosgw, %s", name)
+					continue
+				}
+				Expect(statusOf(err)).To(Equal(part), "UploadPartCopy through rgw-go, %s", name)
+			}
 		}
 	})
 	It("answers 200 without a place for an empty part 1, and has no empty last part, as radosgw", func(ctx SpecContext) {

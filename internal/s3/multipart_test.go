@@ -665,7 +665,7 @@ var _ = Describe("multipart handlers", cephtest.CheckCluster, func() {
 			Expect(w.stat(ctx, "src").ETag).To(Equal(md5Hex("hello")))
 			Expect(w.send(w.alice, http.MethodPost, "/plain/src?uploadId="+id, completion(md5Hex("x")), "If-Match", `"`+md5Hex("hello")+`"`).Code).To(Equal(200))
 		})
-		DescribeTable("answers a copy-source condition a GET would answer 304 with 304, copying nothing",
+		DescribeTable("answers a failed copy-source condition on the source's ETag or date with 304, copying nothing",
 			func(ctx SpecContext, name, value string) {
 				id := w.initUpload(w.alice, "/plain/k")
 				rec := w.send(w.alice, http.MethodPut, "/plain/k?uploadId="+id+"&partNumber=1", "",

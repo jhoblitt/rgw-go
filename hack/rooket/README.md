@@ -624,9 +624,9 @@ make read-gate RELEASE=squid
 rgw-go however they end; `make gate` leaves those specs out. Each spec sends
 one signed request to both gateways and requires rgw-go's status, headers and
 body to be radosgw's, an error document's request and host ids aside, since
-they end in each process's librados instance id, and the 206 and
-`Content-Range` of a read by `partNumber`, which a release's radosgw does not
-send (`docs/differences.md`): every populated object read
+they end in each process's librados instance id, and what `docs/differences.md`
+gives of a read by `partNumber`, its 206, `Content-Range` and ETag, and of `*` in
+`If-Match` and `If-None-Match`: every populated object read
 whole and by HEAD, through a raw client and through
 aws-sdk-go-v2, ranges across the head, tail-stripe, part and compression
 boundaries, the conditional headers, `partNumber`, the `response-*`

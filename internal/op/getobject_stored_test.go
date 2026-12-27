@@ -51,6 +51,21 @@ var _ = Describe("GetObject of a stored head", cephtest.CheckCluster, func() {
 		_, _, err = serve(ctx, func(o *cephstate.Object) { delete(o.Xattrs, meta.AttrETag) }, nil)
 		Expect(err).NotTo(HaveOccurred(), "the etag is read only for If-Match and If-None-Match")
 	})
+	// main's get_attr fails first (docs/differences.md, "* in If-Match and
+	// If-None-Match matches any object that exists").
+	It("takes an object without an etag attr as one that exists for a star", func(ctx SpecContext) {
+		noETag := func(o *cephstate.Object) { delete(o.Xattrs, meta.AttrETag) }
+		_, _, err := serve(ctx, noETag, func(o *op.GetObject) { o.IfMatch = "*" })
+		Expect(err).NotTo(HaveOccurred())
+		_, _, err = serve(ctx, noETag, func(o *op.GetObject) { o.IfNoneMatch = "*" })
+		Expect(err).To(MatchError(op.ErrNotModified))
+		_, _, err = serve(ctx, noETag, func(o *op.GetObject) { o.IfMatch, o.IfNoneMatch = "*", "x" })
+		Expect(err).To(MatchError(op.ErrUnknown))
+		_, _, err = f.get(ctx, "nope", func(o *op.GetObject) { o.IfMatch = "*" })
+		Expect(err).To(MatchError(op.ErrNoSuchKey))
+		_, _, err = f.get(ctx, "nope", func(o *op.GetObject) { o.IfNoneMatch = "*" })
+		Expect(err).To(MatchError(op.ErrNoSuchKey))
+	})
 
 	Describe("compression", func() {
 		It("reports orig_size for a compressed object and asks ReadObject for the decompressed range", func(ctx SpecContext) {
@@ -375,8 +390,8 @@ var _ = Describe("GetObject of a stored head", cephtest.CheckCluster, func() {
 			o, sink, err := f.get(ctx, "k", part(2))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(*o.PartsCount).To(Equal(3))
-			Expect(o.State.ETag).To(Equal(md5Hex(partData())))
-			Expect(o.CondState.ETag).To(Equal(st.ETag))
+			Expect(o.State.ETag).To(Equal(st.ETag), "the object's, not the part's")
+			Expect(o.State.Attrs).To(HaveKeyWithValue(meta.AttrETag, []byte(st.ETag)))
 			Expect(o.State.Attrs).To(HaveKeyWithValue(meta.AttrCryptKeyID, []byte("k")))
 			Expect(o.State.Attrs).To(HaveKeyWithValue(meta.AttrCryptKeyMD5, []byte("part-md5")), "a crypt attr the part has is kept")
 			Expect(o.Length).To(BeEquivalentTo(8 << 10))
@@ -394,7 +409,7 @@ var _ = Describe("GetObject of a stored head", cephtest.CheckCluster, func() {
 			st := multipart(ctx, false)
 			o, sink, err := f.get(ctx, "k", part(2))
 			Expect(err).NotTo(HaveOccurred())
-			Expect(o.State.ETag).To(Equal(md5Hex(partData())))
+			Expect(o.State.ETag).To(Equal(st.ETag))
 			Expect(o.State.Size).To(BeEquivalentTo(8<<10), "get_part_obj_state sizes the part from the manifest")
 			Expect(o.ObjSize).To(BeEquivalentTo(8 << 10))
 			Expect([]uint64{o.Offset, o.Length}).To(Equal([]uint64{0, 8 << 10}))
@@ -466,7 +481,26 @@ var _ = Describe("GetObject of a stored head", cephtest.CheckCluster, func() {
 				o.IfModifiedSince = time.Unix(1700000150, 0).UTC().Format(http.TimeFormat)
 			})
 			Expect(err).To(MatchError(op.ErrNotModified), "the part's mtime is before the date, the head's after")
-			Expect(o.State.ETag).To(Equal(md5Hex(partData())), "a 304 renders the part's headers")
+			Expect(string(o.State.Attrs[meta.AttrETag])).To(Equal(st.ETag), "a 304 renders the part's headers and the object's ETag")
+			_, _, err = f.get(ctx, "k", func(o *op.GetObject) { part(2)(o); o.IfNoneMatch = "*" })
+			Expect(err).To(MatchError(op.ErrNotModified))
+			_, _, err = f.get(ctx, "k", func(o *op.GetObject) { part(2)(o); o.IfMatch = "*" })
+			Expect(err).NotTo(HaveOccurred())
+		})
+		It("names the part's etag where the object has none, as main does, and judges no condition on it", func(ctx SpecContext) {
+			multipart(ctx, true)
+			f.editHead(k, func(o *cephstate.Object) { delete(o.Xattrs, meta.AttrETag) })
+			o, _, err := f.get(ctx, "k", part(2))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(o.State.ETag).To(Equal(md5Hex(partData())))
+			Expect(o.State.Attrs).To(HaveKeyWithValue(meta.AttrETag, []byte(md5Hex(partData()))))
+			for _, cond := range []func(o *op.GetObject){
+				func(o *op.GetObject) { o.IfMatch = md5Hex(partData()) },
+				func(o *op.GetObject) { o.IfNoneMatch = md5Hex(partData()) },
+			} {
+				_, _, err := f.get(ctx, "k", func(o *op.GetObject) { part(2)(o); cond(o) })
+				Expect(err).To(MatchError(op.ErrUnknown))
+			}
 		})
 		It("reads the part head through the manifest's bucket", func(ctx SpecContext) {
 			f = newColdReadSite(ctx)

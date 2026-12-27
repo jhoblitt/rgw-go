@@ -12828,6 +12828,52 @@ does the following.
     which an SDK does not send again, and ends GetObjectAttributes' list of the
     parts there with 200
     ([rgw_sal_rados.cc:2902-2907](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L2902-L2907)).
+- **A read by partNumber names the object's ETag.** A GET or HEAD with
+  `partNumber` answers with the ETag of the whole object, on both releases, in a
+  304 too, as v21.0.0 does
+  ([rgw_rados.cc:7690-7694](https://github.com/ceph/ceph/blob/9100fd50c8bcdcc52fb5de821cc15806740ef53c/src/rgw/driver/rados/rgw_rados.cc#L7690-L7694)).
+  A release's radosgw answers with the part's own, though it judges
+  `If-Match` and `If-None-Match` by the object's (`docs/ceph-upstream-bugs.md`,
+  "[radosgw answers a partNumber read with the part's
+  ETag](ceph-upstream-bugs.md#radosgw-answers-a-partnumber-read-with-the-parts-etag)").
+  So a client that sends the ETag of one part's answer as the `If-Match` of the
+  next part's request is served by rgw-go, and refused with 412 by a release's
+  radosgw. The dates, metadata and checksum of the answer are still the part's
+  own, as in every radosgw.
+- **`*` in If-Match and If-None-Match matches any object that exists.** For GET
+  and HEAD, and for the source conditions of CopyObject and UploadPartCopy,
+  rgw-go takes `*`, with or without quotes, as v21.0.0 does
+  ([rgw_rados.cc:7746-7770](https://github.com/ceph/ceph/blob/beba28f2f4da12bd572325d80469709037009d98/src/rgw/driver/rados/rgw_rados.cc#L7746-L7770);
+  `checkETags`, `internal/op/readconds.go`). So `If-Match: *` holds for an object
+  that exists, and `If-None-Match: *` fails: a GET or HEAD with 304 NotModified, a
+  copy with 412 (the next entry).
+  A release's radosgw compares `*` with the ETag, answers 412 to the first and
+  serves the second (`docs/ceph-upstream-bugs.md`, "[radosgw's GET compares
+  If-Match and If-None-Match as prefixes and takes `*`
+  literally](ceph-upstream-bugs.md#radosgws-get-compares-if-match-and-if-none-match-as-prefixes-and-takes--literally)").
+  No radosgw reads the conditions of UploadPartCopy ("UploadPartCopy checks the
+  copy-source conditions" below). A key without an object is 404 NoSuchKey
+  whatever the condition. An object without a stored ETag exists too, and
+  matches `*`, where v21.0.0 still reads the ETag first and fails the request.
+  Any other value is compared as before, by prefix.
+- **A copy whose If-None-Match is a failed `*` answers 412.** CopyObject and
+  UploadPartCopy answer 412 PreconditionFailed to
+  `x-amz-copy-source-if-none-match: *`, with or without quotes, for a source that
+  exists, as Amazon S3 does
+  ([aws-emulator-evaluation-suite](https://github.com/aws/aws-emulator-evaluation-suite/tree/f50b34c641b6bf6672ece25e44e6ac269475d276))
+  and as RFC 9110 section 13.1.2 has it, which gives 304 to GET and HEAD alone
+  (`readConds.check`, `internal/op/readconds.go`). A release's radosgw copies the
+  object, and ceph main, at 8274733cec9, answers CopyObject with 304
+  ([rgw_rados.cc:8691-8696](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/driver/rados/rgw_rados.cc#L8691-L8696)).
+- **A copy's other failed source conditions answer 304, as radosgw and unlike
+  Amazon S3.** An `x-amz-copy-source-if-none-match` that names the source's ETag,
+  and an `x-amz-copy-source-if-modified-since` the source has not passed, are 304
+  NotModified on CopyObject, as on every radosgw, and on UploadPartCopy. Amazon S3
+  answers 412 PreconditionFailed to the ETag and to the source's own date, and
+  copies the source where the date is in the future (`docs/ceph-upstream-bugs.md`,
+  "[radosgw's CopyObject answers 304 where a source condition
+  fails](ceph-upstream-bugs.md#radosgws-copyobject-answers-304-where-a-source-condition-fails)").
+  Both become Amazon S3's answers with plan task F100.
 - **A partNumber read shows its part's checksum bare.** A checksum-mode
   GET or HEAD with `partNumber` reports the part head's own
   `user.rgw.cksum` as its armor alone, with
@@ -16523,10 +16569,13 @@ does the following.
   part copies whatever version the source holds. rgw-go checks them on
   UploadPartCopy as it checks them on CopyObject, against the one state it
   copies: a failing If-Match or If-Unmodified-Since answers 412
-  PreconditionFailed, a matching If-None-Match or an If-Modified-Since the
-  source has not passed answers 304 NotModified, and a date `parse_time`
-  does not read answers 400 InvalidArgument, each before anything is
-  copied, where radosgw copies the part.
+  PreconditionFailed, as does an If-None-Match of `*`; an If-None-Match that
+  names the ETag or an If-Modified-Since the source has not passed answers
+  304 NotModified, and a date `parse_time` does not read answers 400
+  InvalidArgument, each before anything is copied, where radosgw copies the
+  part (`docs/ceph-upstream-bugs.md`, "[radosgw's UploadPartCopy ignores every
+  source
+  condition](ceph-upstream-bugs.md#radosgws-uploadpartcopy-ignores-every-source-condition)").
 - **UploadPartCopy does not look at a body it is sent.** The operation takes
   none, and rgw-go copies the part without reading one: a request signed over
   the hash of `hello` that sends `HELLO` is 200. radosgw reads no body either,
