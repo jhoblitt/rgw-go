@@ -544,22 +544,32 @@ func (e *Evaluator) verifyObject(ctx context.Context, r *op.Request, a policy.Ac
 // on version v. Tags the request sets that its op has yet to find
 // (op.TagConditions.Read) are asked for only where a policy reads them and the
 // request would be allowed for some set of them, which a first evaluation that
-// leaves them open tells. That evaluation has a budget of its own, so that a
-// request keeps what it had left for the one that decides.
+// leaves them open tells. Where a policy reads a copy's source whose version is
+// not known yet, the op is told to have the check made again once it is
+// (op.CopySource.JudgeAgain). An evaluation another follows has a budget of its
+// own, so that a request keeps what it had left for the one that decides.
 func (e *Evaluator) judge(ctx context.Context, r *op.Request, ts envTags, v objectVersion, c *check) error {
-	if t := r.Tags; t != nil && t.Read != nil && c.readsRequestTags() {
+	apart := func() *op.Request {
+		own := *r
+		own.PolicyBudget = policy.NewBudget()
+		return &own
+	}
+	if t := r.Tags; t != nil && t.Read != nil && holdsRequestTags(c.a) && c.reads(anyRequestTagKey) {
 		c.env = buildEnv(e.cfg, r, c.a, ts, v)
 		c.env.LeaveOpen(anyRequestTagKey)
-		open := *r
-		open.PolicyBudget = policy.NewBudget()
-		if ok, rule := e.permit(ctx, &open, c); !ok {
+		if ok, rule := e.permit(ctx, apart(), c); !ok {
 			return e.decided(ctx, c.a, rule, denial(ok))
 		}
 		set, known := t.Read()
 		t.Set, t.Unknown, t.Read = set, !known, nil
 	}
 	c.env = buildEnv(e.cfg, r, c.a, ts, v)
-	ok, rule := e.permit(ctx, r, c)
+	on := r
+	if s, ok := copySource(r, c.a); ok && s.Version == "" && c.reads(copySourceKey) {
+		r.CopySource.JudgeAgain = true
+		on = apart()
+	}
+	ok, rule := e.permit(ctx, on, c)
 	return e.decided(ctx, c.a, rule, denial(ok))
 }
 
@@ -646,11 +656,11 @@ type check struct {
 	ownerOnly bool
 }
 
-// readsRequestTags is whether a policy that decides c asks for a tag the request
-// sets, and c is one of the checks that hold such tags.
-func (c *check) readsRequestTags() bool {
-	return holdsRequestTags(c.a) && slices.ContainsFunc(append([]*policy.Policy{c.bucket.policy}, c.ids...), func(p *policy.Policy) bool {
-		return p != nil && p.ReadsUnder(anyRequestTagKey, c.a)
+// reads is whether a policy that decides c reads a condition key that begins with
+// prefix.
+func (c *check) reads(prefix string) bool {
+	return slices.ContainsFunc(append([]*policy.Policy{c.bucket.policy}, c.ids...), func(p *policy.Policy) bool {
+		return p != nil && p.ReadsUnder(prefix, c.a)
 	})
 }
 

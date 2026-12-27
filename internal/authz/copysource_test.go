@@ -34,6 +34,23 @@ var _ = Describe("a write's check", storeless.Spec, func() {
 			return authz.New(evalConfig(rel)).VerifyBucket(ctx, r, policy.S3PutObject, acl.PermWrite)
 		}
 
+		It("takes a source without a tenant in a policy for the requester's tenant's or the bucket's, on "+rel.String(), func(ctx SpecContext) {
+			id := identityOf(meta.UserInfo{UserID: meta.ParseUserID("t2$bob"), DisplayName: "Bob", Type: meta.IdentityRGW})
+			id.Tenant = "t2"
+			for tenant, want := range map[string]bool{"t1": false, "t2": false, "t3": true} {
+				r := into("t1", id, doc(stmt("Allow", `"*"`, "s3:PutObject", "*", ""),
+					stmt("Deny", `"*"`, "s3:PutObject", "*", `{"StringEquals": {"s3:x-amz-copy-source": "src/k"}}`)),
+					"X-Amz-Copy-Source", "/"+tenant+":src/k")
+				r.CopySource = &op.CopySource{Tenant: tenant, Bucket: "src", Key: meta.ObjKey{Name: "k"}}
+				err := put(ctx, r)
+				if want {
+					Expect(err).NotTo(HaveOccurred(), tenant)
+				} else {
+					Expect(err).To(MatchError(op.ErrAccessDenied), tenant)
+				}
+			}
+		})
+
 		It("holds the keys of a browser upload's tags for a Deny, on "+rel.String(), func(ctx SpecContext) {
 			for key, want := range map[string]error{"secret": op.ErrAccessDenied, "open": nil} {
 				r := into("", bob(), doc(stmt("Allow", `"*"`, "s3:PutObject", "*", ""),
@@ -62,6 +79,25 @@ var _ = Describe("a write's check", storeless.Spec, func() {
 			Expect(put(ctx, r)).To(Succeed())
 			Expect(reads).To(Equal(1))
 			Expect(put(ctx, r)).To(MatchError(op.ErrAccessDenied), "the budget holds one evaluation")
+		})
+
+		It("spends nothing of it on a copy judged again once its source's version is known, on "+rel.String(), func(ctx SpecContext) {
+			r := into("", bob(), slow(`{"StringEquals": {"s3:x-amz-copy-source": "src/other"}}`), "User-Agent", slowAgent, "X-Amz-Copy-Source", "src/k")
+			r.PolicyBudget = policy.NewBudget()
+			r.CopySource = &op.CopySource{Bucket: "src", Key: meta.ObjKey{Name: "k"}}
+			Expect(put(ctx, r)).To(Succeed())
+			Expect(r.CopySource.JudgeAgain).To(BeTrue())
+			r.CopySource = &op.CopySource{Bucket: "src", Key: meta.ObjKey{Name: "k", Instance: "v1"}}
+			Expect(put(ctx, r)).To(Succeed())
+			Expect(r.CopySource.JudgeAgain).To(BeFalse(), "a version the request names")
+			Expect(put(ctx, r)).To(MatchError(op.ErrAccessDenied), "the budget holds one evaluation")
+		})
+
+		It("is judged once where no policy reads the source, on "+rel.String(), func(ctx SpecContext) {
+			r := into("", bob(), doc(stmt("Allow", `"*"`, "s3:PutObject", "*", "")), "X-Amz-Copy-Source", "src/k")
+			r.CopySource = &op.CopySource{Bucket: "src", Key: meta.ObjKey{Name: "k"}}
+			Expect(put(ctx, r)).To(Succeed())
+			Expect(r.CopySource.JudgeAgain).To(BeFalse())
 		})
 	}
 })

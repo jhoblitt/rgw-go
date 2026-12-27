@@ -576,5 +576,25 @@ var _ = Describe("a CopyObject of a key onto itself whose source changes while i
 			Expect(st.Key.Instance).To(BeEmpty(), "the null version is current")
 			Expect(st.Attrs).To(HaveKey(newMeta))
 		})
+		DescribeTable("judges the write by the version it copies by then",
+			func(ctx SpecContext, named string, want error) {
+				f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
+				f.setBucketAttrs(ctx, policyOf(allow, `{"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::plain/*",`+
+					`"Condition":{"StringEquals":{"s3:x-amz-copy-source":"plain/k?versionId=`+named+`"}}}`))
+				r := f.req(http.MethodPut, "plain", "k")
+				r.Identity = f.bob
+				r.Header.Set("X-Amz-Copy-Source", "plain/k")
+				err := loses(ctx, itself(""), r, 1, deletesNull)
+				if want == nil {
+					Expect(err).NotTo(HaveOccurred())
+					return
+				}
+				Expect(op.AsError(err)).To(Equal(want))
+				_, st := stored(ctx)
+				Expect(st.Key.Instance).To(Equal("v1"), "the version current again")
+			},
+			Entry("which a Deny names", "v1", op.ErrAccessDenied),
+			Entry("which it does not", "v2", nil),
+		)
 	})
 })

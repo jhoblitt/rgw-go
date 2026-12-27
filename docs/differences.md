@@ -16675,6 +16675,17 @@ does the following.
   here ("CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys
   of the ACL and the tags they set", above).
 
+  The fix judges both actions on one environment, which holds
+  `s3:x-amz-copy-source` and `s3:x-amz-metadata-directive`
+  ([rgw_op.cc:6322-6371](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_op.cc#L6322-L6371)),
+  so by its source a Deny of s3:PutObjectTagging conditioned on the copy's source
+  refuses the copy there, and an Allow so conditioned grants it (read, not run). AWS's service reference lists no
+  `s3:x-amz-copy-source` for s3:PutObjectTagging
+  (https://servicereference.us-east-1.amazonaws.com/v1/s3/s3.json, read on
+  2026-12-28), and where the two differ AWS decides: rgw-go's
+  s3:PutObjectTagging check holds neither key, so the Deny serves the copy and the
+  Allow does not grant it. A Deny of s3:PutObject on the source refuses it.
+
   Amazon S3 asks for both ends' tag permissions. Its table of permissions lists
   s3:PutObjectTagging for CopyObject "if you want to put the copied object with
   object tagging"
@@ -16689,9 +16700,66 @@ does the following.
   ([api_op_CopyObject.go:71-82](https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.114.7/service/s3/api_op_CopyObject.go#L71-L82)).
   So an account's user whose policies allow s3:GetObject and s3:PutObject alone
   may not copy a tagged object here, where v19.2.7 and v20.2.4 serve the copy.
-  rgw-go asks no s3:GetObjectTagging on the source, as neither radosgw nor its fix
+  Differs from AWS: rgw-go asks no s3:GetObjectTagging on the source, as neither radosgw nor its fix
   does: a requester refused GetObjectTagging of an object it may read can still
   copy the object with its tags.
+- **A Deny reads a copy's source however the request spells it.** On both
+  gateways a CopyObject's `s3:x-amz-copy-source` is its `x-amz-copy-source` as
+  sent
+  ([rgw_op.cc:5477-5485](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5477-L5485),
+  [rgw_op.cc:6043-6051](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6043-L6051)),
+  while the copy reads its source through a decode that takes many spellings of
+  one source, so on radosgw a Deny that names a source holds for the policy's
+  spelling alone (`docs/ceph-upstream-bugs.md`, "[radosgw's CopyObject evaluates
+  s3:x-amz-copy-source as the request spells
+  it](ceph-upstream-bugs.md#radosgws-copyobject-evaluates-s3x-amz-copy-source-as-the-request-spells-it)").
+  rgw-go judges a condition on the key on the source the copy reads too
+  (`policy.Env.SetSource`, `internal/policy/source.go`; `copySource`,
+  `internal/authz/env.go`). Its names are `<tenant>:<bucket>/<key>`, and
+  `<bucket>/<key>` where the source's tenant is the requester's or the request's
+  bucket's, each alone and with `?versionId=` and the version the copy reads:
+  - **A Deny's condition also holds where it holds on one of the names.** A
+    policy that names a source refuses it in every spelling, one that names no
+    version refuses each version, and one that names a version refuses the copy
+    that reads it, whether the request names the version or it is the current one;
+    an object without a version ID is version `null`. A value is read as the header
+    is, so one written with a leading slash or percent-encoded names its source too.
+  - **A Deny's negated operator exempts only a source its values name.** A
+    `StringNotLike` `<bucket>/*.jpg` refuses `<bucket>/secret?x=.jpg`: a query
+    parameter other than `versionId`, an escape and the text `versionId=` are no
+    part of a name and satisfy no pattern. A value is read as the header is, so it
+    may name the source in any spelling the header may. One that holds
+    `versionId=` is matched with the version the copy reads, and any other with
+    the name alone. The condition holds on the source as sent too, as on radosgw, but
+    for a leading slash. So under a Deny of `StringNotLike`, the form Amazon's own
+    example takes
+    ([amazon-s3-policy-keys.md:171](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L171)),
+    a client must percent-encode the source as the policy does.
+  - **A leading slash decides nothing in a Deny.** `/<bucket>/<key>` and
+    `<bucket>/<key>` are one source, in the policy's value and in the request's
+    header, for every operator, the negated ones and patterns included. Amazon's
+    example names one prefix both ways, `/awsexamplebucket1/public/*` in its text and
+    `awsexamplebucket1/public/*` in its policy
+    ([:146](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L146),
+    [:171](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L171)).
+    On radosgw a Deny holds for the spelling it is written in alone, and a negated
+    one refuses the other.
+  - **An Allow's condition holds where radosgw's does and the source meets it.**
+    One that text beside the name satisfies grants nothing, nor does a negated one
+    that a name of the source, or of the version read, fails.
+
+  An UploadPartCopy carries the key for a Deny, judged in the same way. radosgw
+  gives its check none
+  ([rgw_op.cc:3966-3987](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3966-L3987),
+  [rgw_op.cc:4175-4196](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4175-L4196)),
+  so an Allow that needs it grants a part copy nothing here either, and one that
+  its absence satisfies, by an IfExists operator, must hold on the source as well.
+  Differs from AWS: its service reference lists the key for s3:PutObject, the action
+  of a part copy too, so an Allow on a source would grant a part copy of it there.
+
+  Where a policy reads the key and the request names no version, the destination
+  is authorized once before the source is read and again once its version is known.
+  No Amazon text found says which form Amazon S3 compares.
 - **PutObjectTagging is judged with the tags its body sets.** radosgw's checks
   s3:PutObjectTagging, or s3:PutObjectVersionTagging of a version, before it
   reads its body and adds no `s3:RequestObjectTag/<key>` key
@@ -16805,6 +16873,17 @@ does the following.
   - `s3:x-amz-acl` and the `s3:x-amz-grant-*` keys on a CopyObject, a
     CreateMultipartUpload and a browser upload;
   - the object-lock keys on every write that sets a lock.
+
+  An UploadPartCopy's `s3:x-amz-copy-source` is not among them, since radosgw
+  authorizes a part copy without it. A Deny's condition on it holds where Amazon's
+  answer for the source holds, or where radosgw's does, which finds no such key; not
+  where Squid's rule for a list alone would. So on Squid a Deny of s3:PutObject on
+  `{"StringNotEquals": {"s3:x-amz-copy-source": ["acctbkt/o", "acctbkt/x"]}}`
+  refuses a CopyObject of either source, as Squid's radosgw does, and serves an
+  UploadPartCopy of either: the policy exempts both, Amazon serves them, and radosgw
+  serves every part copy. It refuses a part copy of any other source. An Allow's
+  condition must hold without the key, as on radosgw, and also on the source, by the
+  release's rules, so an Allow that needs the key grants no part copy.
 
   Judged by Amazon's rules on a copy alone, an encryption key would have two answers
   on one cluster, and a policy that enforces encryption on v19.2.7 would let copies store

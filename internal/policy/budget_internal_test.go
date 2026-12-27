@@ -556,6 +556,13 @@ var _ = Describe("The budget of a request's matching", func() {
 		Expect(r.bare().budget).To(BeIdenticalTo(r.budget))
 	})
 
+	It("is one for the readings of a source with and without its leading slash", func() {
+		env := Env{}
+		env.SetSource(Source{Key: "s3:x-amz-copy-source", Sent: "b/k", Names: []string{"b/k"}})
+		r := newReadings(env)
+		Expect(r.respelled().budget).To(BeIdenticalTo(r.budget))
+	})
+
 	It("is one for an environment and the other a Deny reads", func() {
 		var env Env
 		env.SetOtherForDeny("s3:ResourceTag/", env.Clone())

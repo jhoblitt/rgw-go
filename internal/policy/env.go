@@ -54,6 +54,8 @@ type Env struct {
 	open string
 	// other is what SetOtherForDeny sets, nil when it set nothing.
 	other *otherEnv
+	// source is what SetSource sets, nil when it set nothing.
+	source *Source
 	// budget is what SetBudget sets.
 	budget *Budget
 }
@@ -231,6 +233,7 @@ func (e *Env) Clone() Env {
 		open:        e.open,
 
 		denyUnknownUnder: slices.Clone(e.denyUnknownUnder),
+		source:           e.source,
 	}
 	for key, v := range e.keys {
 		c.keys[key] = &envValues{added: slices.Clone(v.added), linked: slices.Clone(v.linked)}
@@ -464,7 +467,8 @@ type denyReading struct {
 
 // forDenyOr is the request contexts a Deny reads beside forDeny: every
 // combination of Amazon S3's reading of the keys set apart with the second
-// readings SetForDenyOr and SetForDenyOrAbsent record, but the one forDeny is.
+// readings SetForDenyOr and SetForDenyOrAbsent record, but
+// the one forDeny is.
 func (e *Env) forDenyOr() []denyReading {
 	all := []denyReading{{env: e.forDeny()}}
 	if apart := e.setApart(); len(apart) > 0 {
@@ -563,7 +567,11 @@ type readings struct {
 	// other is the readings of the environment env.SetOtherForDeny set, nil
 	// when it set none.
 	other func() *readings
-	// budget is what the evaluation may cost: own, which bare and other share.
+	// respelled is the readings of env.respelled, nil when env has no
+	// source.
+	respelled func() *readings
+	// budget is what the evaluation may cost: own, which bare, other and
+	// respelled share.
 	budget *meter
 	own    meter
 }
@@ -583,6 +591,13 @@ func newReadings(env Env) *readings {
 		b.budget = r.budget
 		return b
 	})
+	if env.source != nil {
+		r.respelled = sync.OnceValue(func() *readings {
+			s := newReadings(r.env.respelled())
+			s.budget = r.budget
+			return s
+		})
+	}
 	if env.other != nil {
 		r.other = sync.OnceValue(func() *readings {
 			o := newReadings(r.env.other.env)

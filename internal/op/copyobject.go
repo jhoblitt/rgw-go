@@ -166,6 +166,10 @@ func (o *CopyObject) Init(ctx context.Context, r *Request) error {
 // not let write learns nothing of it. s3:PutObjectTagging is needed under
 // ReplaceTags, whose copy sets its destination's tags with a tag header and
 // clears them without one, and for a source that has a tag set.
+//
+// Where a policy reads the source and the request names no version of it, the
+// destination is checked again once the version read is known
+// (CopySource.JudgeAgain).
 func (o *CopyObject) VerifyPermission(ctx context.Context, r *Request) error {
 	return o.authorize(ctx, r, false)
 }
@@ -176,6 +180,7 @@ func (o *CopyObject) VerifyPermission(ctx context.Context, r *Request) error {
 // and version anew.
 func (o *CopyObject) authorize(ctx context.Context, r *Request, again bool) error {
 	var waits bool
+	r.CopySource = &CopySource{Tenant: o.SrcTenant, Bucket: o.SrcBucket, Key: o.SrcKey}
 	r.Tags = &TagConditions{Set: o.TagSet}
 	if !o.ReplaceTags {
 		r.Tags = &TagConditions{Read: func() (*tags.Set, bool) { waits = true; return nil, true }}
@@ -209,7 +214,7 @@ func (o *CopyObject) authorize(ctx context.Context, r *Request, again bool) erro
 		}
 		return err
 	}
-	if keepsTags && r.Tags.Set.Len() > 0 {
+	if r.CopySource.found(o.src) || keepsTags && r.Tags.Set.Len() > 0 {
 		destErr = verifyDest()
 	}
 	if destErr != nil {

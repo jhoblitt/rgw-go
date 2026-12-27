@@ -267,6 +267,9 @@ func baseEnvFor(cfg Config, r *op.Request, a policy.Action, v objectVersion) pol
 			env.SetForDenyOr(o.key, o.value)
 		}
 	}
+	if s, ok := copySource(r, a); ok {
+		env.SetSource(s)
+	}
 	markAnonymous(&env, r)
 	return env
 }
@@ -329,7 +332,7 @@ func stateVersion(st *op.ObjectState) objectVersion {
 // request leaves untold, which meet every condition of a Deny.
 func amazonKeys(cfg Config, r *op.Request, a policy.Action, v objectVersion, now time.Time) (ps []envPair, others []otherReading) {
 	// The capacity is room for every key below, so appending allocates once.
-	ps = append(make([]envPair, 0, 9),
+	ps = append(make([]envPair, 0, 10),
 		// "The request context returns true or false", and "This key is
 		// always included in the request context"
 		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L984-L990).
@@ -367,6 +370,11 @@ func amazonKeys(cfg Config, r *op.Request, a policy.Action, v objectVersion, now
 	if v, ok := payloadHash(r); ok && !unsignedContentUnlisted[a] {
 		ps = append(ps, envPair{"s3:x-amz-content-sha256", v})
 		others = append(others, payloadHashOthers(r)...)
+	}
+	if a == policy.S3PutObject {
+		if s, ok := copySource(r, a); ok && !isCopyObject(r) {
+			ps = append(ps, envPair{copySourceKey, s.Sent})
+		}
 	}
 	if v, ok := storageClass(r); ok && storageClassActions[a] {
 		ps = append(ps, envPair{"s3:x-amz-storage-class", v})
@@ -871,11 +879,35 @@ func isCreateMultipartUpload(r *op.Request) bool {
 	return r.Method == http.MethodPost && hasQuery(r, "uploads") && !hasQuery(r, "uploadId")
 }
 
+// copySourceKey is the condition key of a copy's source.
+const copySourceKey = "s3:x-amz-copy-source"
+
+// copySource is the source the check of a judges s3:x-amz-copy-source on, for the
+// s3:PutObject check of a CopyObject or an UploadPartCopy, whose
+// x-amz-copy-source has many spellings for one source (docs/differences.md, "A
+// Deny reads a copy's source however the request spells it"). Its names are
+// tenant:bucket/key, and bucket/key where the bucket is of the requester's tenant
+// or of the request's bucket's. They are of the source the op decoded
+// (op.Request.CopySource), so what a policy judges is what the copy reads.
+func copySource(r *op.Request, a policy.Action) (policy.Source, bool) {
+	src := r.CopySource
+	if src == nil || a != policy.S3PutObject {
+		return policy.Source{}, false
+	}
+	sent, _ := op.HeaderValue(r.Header, "X-Amz-Copy-Source")
+	named := src.Bucket + "/" + src.Key.Name
+	names := []string{src.Tenant + ":" + named}
+	if src.Tenant == r.Identity.Tenant || r.BucketRec != nil && src.Tenant == r.BucketRec.Info.Bucket.Tenant {
+		names = append(names, named)
+	}
+	return policy.Source{Key: copySourceKey, Sent: sent, Names: names, Version: src.ReadVersion()}, true
+}
+
 // copyKeys are RGWCopyObj's: the copy source header as sent, and the
 // metadata directive when present.
 func copyKeys(r *op.Request) []envPair {
 	src, _ := op.HeaderValue(r.Header, "X-Amz-Copy-Source")
-	ps := []envPair{{"s3:x-amz-copy-source", src}}
+	ps := []envPair{{copySourceKey, src}}
 	if v, ok := op.HeaderValue(r.Header, "X-Amz-Metadata-Directive"); ok {
 		ps = append(ps, envPair{"s3:x-amz-metadata-directive", v})
 	}

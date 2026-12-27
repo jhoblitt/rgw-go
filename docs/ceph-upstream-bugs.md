@@ -713,6 +713,7 @@ its checks against the source at a named tag.
 | [Ceph's main swaps the meaning of a max_buckets of 0 and of a negative one and converts no stored value](#cephs-main-swaps-the-meaning-of-a-max_buckets-of-0-and-of-a-negative-one-and-converts-no-stored-value) | [#82622](https://tracker.ceph.com/issues/82622) | [ceph/ceph#73449](https://github.com/ceph/ceph/pull/73449) | ✓ |
 | [radosgw refuses to complete a compressed upload whose last part is empty](#radosgw-refuses-to-complete-a-compressed-upload-whose-last-part-is-empty) | none | none | ✓ |
 | [radosgw forgets an empty last part of a completed upload](#radosgw-forgets-an-empty-last-part-of-a-completed-upload) | none | none | ✓ |
+| [radosgw's CopyObject evaluates s3:x-amz-copy-source as the request spells it](#radosgws-copyobject-evaluates-s3x-amz-copy-source-as-the-request-spells-it) | none | none |  |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -46700,3 +46701,36 @@ Every new entry adds its row to this table, in document order.
 - **Found:** phase 2 task WP-62, 2026-12-26, reading by part number an object
   with an empty last part, written through rgw-go and radosgw on v19.2.7 and
   v20.2.4.
+
+## radosgw's CopyObject evaluates s3:x-amz-copy-source as the request spells it
+
+- **Kind:** defect, possibly security-relevant (authorization). Unreproduced on
+  radosgw: derived from the source, and seen in rgw-go, which mirrored it.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - The destination's check adds the request's `x-amz-copy-source` header as
+    sent as the condition key `s3:x-amz-copy-source`
+    ([rgw_op.cc:5477-5485](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5477-L5485),
+    [rgw_op.cc:6043-6051](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6043-L6051)).
+  - The copy finds its source by `RGWCopyObj::parse_copy_location`, which
+    decodes the header
+    ([rgw_op.cc:5329-5374](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5329-L5374),
+    [rgw_op.cc:5895-5940](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5895-L5940)),
+    so several headers name one source, and a condition compares each as it is.
+    The header may hold text that is no part of the source, a query parameter
+    other than `versionId`, and may leave out the version, which is then the
+    current one.
+  - An UploadPartCopy's check has no such key
+    ([rgw_op.cc:3966-3987](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3966-L3987),
+    [rgw_op.cc:4175-4196](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4175-L4196)).
+- **Impact:** a condition on the key judges how the request spells its source and
+  not which source it is. The source's own permission is checked all the same.
+- **Releases:** v19.2.7 and v20.2.4; older releases not checked.
+- **rgw-go:** does not reproduce it for a Deny since task S26
+  (`docs/differences.md`, "A Deny reads a copy's source however the request
+  spells it"). There a Deny is also judged on the source and the version the copy
+  reads, a part copy's among them, and an Allow must hold on the source as well as
+  on the header as sent.
+- **Upstream:** none found on 2026-12-27, by a search of the tracker's full text
+  for `copy-source`, and with `policy`, and of ceph/ceph's pull requests for
+  `x-amz-copy-source policy`. We have filed nothing.
+- **Found:** the sweep of authorization, 2026-11-21; plan task S26.

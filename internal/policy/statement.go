@@ -230,7 +230,8 @@ func (s *Statement) EvalPrincipal(id Identity) Effect {
 // conditions hold where they all hold on either, so that a Deny written for
 // the header's absence, by Null or an IfExists operator, still refuses. Where
 // env.SetOtherForDeny sets another environment, a Deny's condition holds where
-// it holds on either.
+// it holds on either. A condition on the key env.SetSource names is judged on the
+// object it describes too, in either effect.
 func (s *Statement) EvalConditions(env Env, sem Semantics) Effect {
 	if s.evalConditions(newReadings(env), sem) {
 		return Allow
@@ -269,7 +270,7 @@ func (c Condition) holdsIn(effect Effect, env *readings, sem Semantics) bool {
 	}
 	if effect != Deny {
 		return c.EvalFor(env.env, sem, effect) &&
-			(!c.readsAny(env.setApart) || c.EvalFor(env.forAllow(), sem, effect))
+			(!c.readsAny(env.setApart) || c.EvalFor(env.forAllow(), sem, effect)) && c.allowsSource(env, sem)
 	}
 	return c.denies(env, sem) ||
 		env.other != nil && c.readsUnder(env.env.other.prefix) && c.denies(env.other(), sem)
@@ -281,6 +282,14 @@ func (c Condition) denies(env *readings, sem Semantics) bool {
 	if c.readsAny(env.env.denyUnknown) || env.env.namesTagKeys(c) || slices.ContainsFunc(env.env.denyUnknownUnder, c.readsUnder) {
 		return true
 	}
+	if c.deniesSource(env, c.onAmazon(sem)) {
+		return true
+	}
+	return c.deniesSent(env, sem) && (!c.excludesSource(env) || c.deniesSent(env.respelled(), sem))
+}
+
+// deniesSent is denies on what the request sends alone.
+func (c Condition) deniesSent(env *readings, sem Semantics) bool {
 	onAmazon := c.onAmazon(sem)
 	holds := func(ctx Env) bool { return c.EvalFor(ctx, onAmazon, Deny) }
 	return holds(env.forDeny()) || c.Eval(env.env, sem) ||
