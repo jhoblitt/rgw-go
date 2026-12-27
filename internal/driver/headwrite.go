@@ -18,7 +18,6 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/meta"
-	"github.com/jhoblitt/rgw-go/internal/objectlock"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 )
@@ -109,6 +108,8 @@ type headWrite struct {
 	// whose link then keeps the refusal of a version a delete took first, so
 	// a writer that sets it for another reason takes that answer too.
 	keepLock bool
+	// overwrite is op.PutParams.Overwrite.
+	overwrite op.OverwriteCheck
 	// incompressible marks data radosgw's compressor made: its write_full is
 	// followed by the incompressible hint, as _do_write_meta follows it for
 	// an object set_compressed marked
@@ -323,9 +324,6 @@ func (s *Store) writeMeta(ctx context.Context, hw *headWrite, x *indexOp) (headR
 	if err != nil && !assumeNoent {
 		return x.abandon(err)
 	}
-	if err == nil {
-		x.readTag = new(rawTag(st, meta.AttrIDTag))
-	}
 	for attempt := 0; ; attempt++ {
 		switch {
 		case err != nil:
@@ -390,28 +388,27 @@ func inDoubt(hw *headWrite, cause error) error {
 		versionName(hw.rec, hw.key), radosclient.ErrTimedOut, cause.Error()), op.ScopeObject)
 }
 
-// verifyLockSince refuses hw's pass over st when st, the head as read, is not
-// the one the write first read and carries an object lock: a write in place
-// takes the lock with the data, and one put there since the write's own read
-// was refused by the head write's compare until writeMeta sent it again. The
-// write names no governance bypass, so a GOVERNANCE retention refuses it too.
-// The bucket's record decides the answer: one with object lock answers as a
-// delete the lock refuses does; one without it was read before the lock could
-// be written, so the write answers SlowDown, and the client's next attempt
-// has the current record.
-func (s *Store) verifyLockSince(hw *headWrite, x *indexOp, st *op.ObjectState) error {
-	if x.readTag == nil || !st.Exists || rawTag(st, meta.AttrIDTag) == *x.readTag {
+// checkOverwrite is hw's Overwrite check on st, the head as read, which hw
+// would replace in place, its lock with its data. It is asked only over a head
+// that carries a retention or a legal hold, and a write without a check is
+// refused there with op.ErrLockUnchecked. A transition keeps the lock it finds
+// (headWrite.keepLock), and a completion replaces no head its own upload wrote
+// (completedUpload, completedOtherwise). The head write's compare refuses hw
+// when a lock is written after the read (guardHead), and the pass that reads
+// the head again checks it again.
+func (s *Store) checkOverwrite(ctx context.Context, hw *headWrite, st *op.ObjectState) error {
+	if !replacesHead(hw, st) || hw.keepLock || !carriesLock(st) ||
+		hw.hold != nil && (s.completedUpload(st, hw) || s.completedOtherwise(st, hw)) {
 		return nil
 	}
-	err := objectlock.VerifyDelete(st.Attrs, s.now(), false, false)
-	if err == nil {
-		return nil
+	err := op.ErrLockUnchecked
+	if hw.overwrite != nil {
+		err = hw.overwrite(ctx, st)
 	}
-	answer := op.ErrSlowDown
-	if hw.rec.Info.ObjLockEnabled() {
-		answer = op.ErrAccessDenied.WithMessage("forbidden by object lock")
+	if err != nil {
+		return fmt.Errorf("writing %s: %w", versionName(hw.rec, hw.key), err)
 	}
-	return fmt.Errorf("%w: writing %s: locked since the write began: %w", answer, versionName(hw.rec, hw.key), err)
+	return nil
 }
 
 // abandon ends a head write no attempt of which landed or may yet land with
@@ -621,7 +618,7 @@ func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, 
 		if gerr := s.guardHead(w, hw, st, cur, in); gerr != nil {
 			return x.abandon(gerr)
 		}
-		if lerr := s.verifyLockSince(hw, x, st); lerr != nil {
+		if lerr := s.checkOverwrite(ctx, hw, st); lerr != nil {
 			return x.abandon(lerr)
 		}
 		if hw.create {
@@ -819,9 +816,11 @@ func (s *Store) headWriteRef(ctx context.Context, hw *headWrite) (objRef, error)
 // a cmpxattr on the head's write tag when the head has a manifest or a tag
 // radosgw did not fake (tagGuarded). Both releases guard alike: neither
 // compares the tag for If-None-Match: *, which the exclusive create guards,
-// or for a versioned instance. in, when not nil, puts the guards of the
-// init the head write carries on the OLH head st ahead of that guard and of
-// an expected head's (nullInit).
+// or for a versioned instance. rgw-go compares it wherever hw replaces a head's
+// data, or that there is none: every attribute write gives the head a new tag, so
+// a lock written since the read refuses hw. in, when not nil, puts the guards of
+// the init the head write carries on the OLH head st ahead of that guard and of an
+// expected head's (nullInit).
 func (s *Store) guardHead(w *radosclient.WriteOp, hw *headWrite, st, cur *op.ObjectState, in *nullInit) error {
 	if err := s.checkPreconditions(cur, hw.ifMatch, hw.ifNoneMatch); err != nil {
 		return err
@@ -847,10 +846,16 @@ func (s *Store) guardHead(w *radosclient.WriteOp, hw *headWrite, st, cur *op.Obj
 		}
 		return nil
 	}
-	if tagGuarded(hw, st) {
+	if tagGuarded(hw, st) || replacesHead(hw, st) {
 		w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, st.Attrs[meta.AttrIDTag])
 	}
 	return nil
+}
+
+// replacesHead reports whether hw resets st, a head that holds an object's data
+// as read, in place: a version named by an instance has a head of its own.
+func replacesHead(hw *headWrite, st *op.ObjectState) bool {
+	return holdsData(st) && hw.create && !hw.nonAtomic && hw.key.Instance == ""
 }
 
 // tagGuarded reports whether hw's head write over st compares the head's

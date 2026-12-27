@@ -184,12 +184,18 @@ func lockUnchecked(rec *op.BucketRecord, p op.DeleteParams) bool {
 // when it carries a retention or a legal hold, whatever they say: what they
 // keep is for the check on the bucket's current record to say.
 func errLockUnchecked(rec *op.BucketRecord, key meta.ObjKey, st *op.ObjectState) error {
-	_, retained := st.Attrs[meta.AttrObjectRetention]
-	_, held := st.Attrs[meta.AttrObjectLegalHold]
-	if !retained && !held {
+	if !carriesLock(st) {
 		return nil
 	}
 	return fmt.Errorf("deleting %s: %w", versionName(rec, key), op.ErrLockUnchecked)
+}
+
+// carriesLock reports whether st, a head as read, has a retention or a legal
+// hold attribute, whatever it says.
+func carriesLock(st *op.ObjectState) bool {
+	_, retained := st.Attrs[meta.AttrObjectRetention]
+	_, held := st.Attrs[meta.AttrObjectLegalHold]
+	return retained || held
 }
 
 // deleteHead is one round of deleteUnversioned on st, key's head as read.

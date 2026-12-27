@@ -138,13 +138,13 @@ func (s *Store) CopyObject(ctx context.Context, src *op.ObjectState, dst *op.Buc
 	}
 	if copyData {
 		delete(attrs, meta.AttrTailTag)
-		return s.copyData(ctx, src, dst, dstKey, p.StorageClass, attrs, p.Mtime, 0, nil, false)
+		return s.copyData(ctx, src, dst, dstKey, p.StorageClass, attrs, p.Mtime, 0, nil, false, p.Overwrite)
 	}
 	tag := p.Tag
 	if tag == "" {
 		tag = s.w.randTag()
 	}
-	return s.shareTails(ctx, src, dst, dstKey, attrs, tag, p.Mtime, copyFirst)
+	return s.shareTails(ctx, src, dst, dstKey, attrs, tag, p.Mtime, copyFirst, p.Overwrite)
 }
 
 // copyAttrs is copy_obj's attr rewrite
@@ -262,7 +262,7 @@ func (s *Store) copyAttrs(src *op.ObjectState, req map[string][]byte, replace, r
 // copy runs to its end whether or not its client stays. radosgw's runs to
 // its end from the start (docs/differences.md, "A client that went away gets
 // nothing more").
-func (s *Store) shareTails(ctx context.Context, src *op.ObjectState, dst *op.BucketRecord, dstKey meta.ObjKey, attrs map[string][]byte, tag string, mtime time.Time, copyFirst bool) (*op.PutResult, error) {
+func (s *Store) shareTails(ctx context.Context, src *op.ObjectState, dst *op.BucketRecord, dstKey meta.ObjKey, attrs map[string][]byte, tag string, mtime time.Time, copyFirst bool, overwrite op.OverwriteCheck) (*op.PutResult, error) {
 	itself := ontoItself(src, dst, dstKey)
 	// The head's bytes the prefetch lacks are the copy's memory budget hold,
 	// its first draw.
@@ -304,7 +304,7 @@ func (s *Store) shareTails(ctx context.Context, src *op.ObjectState, dst *op.Buc
 	hw := &headWrite{
 		rec: dst, key: dstKey, tag: tag, data: data, manifest: &m, attrs: attrs, mtime: mtime,
 		create: true, modifyTail: !itself, keepTail: itself, size: src.Size, accountedSize: accounted,
-		olhEpoch: new(uint64(0)),
+		olhEpoch: new(uint64(0)), overwrite: overwrite,
 	}
 	if itself {
 		// The head keeps src's tails, which hold no reference of the copy's,
@@ -625,12 +625,12 @@ func (s *Store) unrefTails(refs []objRef, tag string) {
 // sides: the read window and the destination's head and compressor. The
 // read side then draws nothing, so its results, which wait in the pipe for
 // the write side's pieces, never hold a share those pieces wait for.
-func (s *Store) copyData(ctx context.Context, src *op.ObjectState, dst *op.BucketRecord, dstKey meta.ObjKey, storageClass string, attrs map[string][]byte, mtime time.Time, epoch uint64, olhTag []byte, raw bool) (*op.PutResult, error) {
+func (s *Store) copyData(ctx context.Context, src *op.ObjectState, dst *op.BucketRecord, dstKey meta.ObjKey, storageClass string, attrs map[string][]byte, mtime time.Time, epoch uint64, olhTag []byte, raw bool, overwrite op.OverwriteCheck) (*op.PutResult, error) {
 	l, err := s.planPut(ctx, dst, dstKey, storageClass)
 	if err != nil {
 		return nil, err
 	}
-	w := streamWrite{tag: s.w.randTag(), attrs: attrs, size: int64(src.Size), mtime: mtime, olhEpoch: &epoch} //nolint:gosec // an object size is far below 2^63
+	w := streamWrite{tag: s.w.randTag(), attrs: attrs, size: int64(src.Size), mtime: mtime, olhEpoch: &epoch, overwrite: overwrite} //nolint:gosec // an object size is far below 2^63
 	if raw {
 		w.expect, w.keepLock, w.olhTag = src, true, olhTag
 	} else {

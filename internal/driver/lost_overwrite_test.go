@@ -23,6 +23,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/objectlock"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/tags"
@@ -71,8 +72,21 @@ var _ = Describe("an overwrite whose compare is refused", cephtest.CheckCluster,
 	const headOID = putBucketID + "_k"
 	now := func() time.Time { return time.Unix(0, clock.Add(int64(time.Millisecond))).UTC() }
 
+	// lockCheck is an op's check under rec, or none under a record without
+	// object lock.
+	lockCheck := func() op.OverwriteCheck {
+		if !rec.Info.ObjLockEnabled() {
+			return nil
+		}
+		return func(_ context.Context, st *op.ObjectState) error {
+			if objectlock.VerifyDelete(st.Attrs, now(), false, false) != nil {
+				return op.ErrAccessDenied
+			}
+			return nil
+		}
+	}
 	put := func(ctx context.Context, k meta.ObjKey, tag, body string, p op.PutParams) error {
-		p.Attrs, p.Size, p.Tag = attrs, int64(len(body)), tag
+		p.Attrs, p.Size, p.Tag, p.Overwrite = attrs, int64(len(body)), tag, lockCheck()
 		_, err := s.PutObject(ctx, rec, k, strings.NewReader(body), p)
 		return err
 	}
@@ -124,7 +138,7 @@ var _ = Describe("an overwrite whose compare is refused", cephtest.CheckCluster,
 			from, err := s.PrefetchObject(ctx, rec, src)
 			Expect(err).NotTo(HaveOccurred())
 			return func(ctx context.Context) error {
-				_, cerr := s.CopyObject(ctx, from, rec, key, op.CopyParams{Attrs: attrs, ReplaceAttrs: true, Tag: "tx-copy"})
+				_, cerr := s.CopyObject(ctx, from, rec, key, op.CopyParams{Attrs: attrs, ReplaceAttrs: true, Tag: "tx-copy", Overwrite: lockCheck()})
 				return cerr
 			}
 		}
@@ -150,6 +164,7 @@ var _ = Describe("an overwrite whose compare is refused", cephtest.CheckCluster,
 				Expect(err).NotTo(HaveOccurred())
 				settle(s)
 				return func(ctx context.Context) error {
+					up.Overwrite = lockCheck()
 					_, cerr := s.Complete(ctx, up, []op.CompletePart{{Number: 1, ETag: `"` + part.ETag + `"`}})
 					return cerr
 				}
@@ -724,9 +739,8 @@ var _ = Describe("an overwrite whose compare is refused", cephtest.CheckCluster,
 				settle(s)
 				if current {
 					Expect(err).To(MatchError(op.ErrAccessDenied))
-					Expect(op.AsError(err).Message).To(Equal("forbidden by object lock"))
 				} else {
-					Expect(err).To(MatchError(op.ErrSlowDown), "the next attempt has a record with the lock")
+					Expect(err).To(MatchError(op.ErrLockUnchecked))
 				}
 				Expect(sent.Ops()).To(HaveLen(at), "head writes sent")
 				Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(oldBody)), "the locked data")
@@ -746,6 +760,22 @@ var _ = Describe("an overwrite whose compare is refused", cephtest.CheckCluster,
 		}
 	}
 	for _, r := range releases() {
+		It(fmt.Sprintf("leaves a null version behind a delete marker that was held since it read the head, on %s", r), cephtest.On(r), func(ctx SpecContext) {
+			open(ctx, r)
+			nullBehindMarker(ctx)
+			hold := locks()["a legal hold"]
+			atHeadWrite(1, func() {
+				st, rerr := s.ReadOLHHeadForTest(ctx, rec, key)
+				Expect(rerr).NotTo(HaveOccurred())
+				Expect(s.SetObjectAttrs(ctx, st, hold, nil)).To(Succeed())
+			})
+			Expect(put(ctx, key, "tag-w", newBody, op.PutParams{IfNoneMatch: "*"})).To(MatchError(op.ErrLockUnchecked))
+			settle(s)
+			st, err := s.ReadOLHHeadForTest(ctx, rec, key)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(st.ETag).To(Equal(md5hex(oldBody)))
+			Expect(st.Attrs).To(HaveKeyWithValue(meta.AttrObjectLegalHold, hold[meta.AttrObjectLegalHold]))
+		})
 		It(fmt.Sprintf("leaves a null version held since it read the head when an OLH guard refuses the write, on %s", r), cephtest.On(r), func(ctx SpecContext) {
 			open(ctx, r)
 			nullBehindMarker(ctx)
@@ -817,13 +847,15 @@ var _ = Describe("an overwrite whose compare is refused", cephtest.CheckCluster,
 		}
 	}
 
-	// Every bucket with object lock is versioned, so only a request with an
-	// old record writes over a locked version it read, as radosgw does.
-	each("judges a lock its first read of the head showed as before", func(ctx SpecContext, _ bucketKind, w writer) {
+	each("leaves a version its first read of the head showed under a legal hold", func(ctx SpecContext, _ bucketKind, w writer) {
 		Expect(setAttr(meta.AttrObjectLegalHold, string(locks()["a legal hold"][meta.AttrObjectLegalHold]))(ctx)).To(Succeed())
-		Expect(w.prepare(ctx)(ctx)).To(Succeed())
+		write := w.prepare(ctx)
+		sent := c.Record(headWrites)
+		Expect(write(ctx)).To(MatchError(op.ErrLockUnchecked))
 		settle(s)
-		Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(w.body)))
+		Expect(sent.Ops()).To(HaveLen(first(w)-1), "head writes sent, the exclusive create alone")
+		Expect(abbreviated(stored(ctx))).To(Equal(abbreviated(oldBody)))
+		intact(ctx)
 	})
 	for _, r := range releases() {
 		for errno, answer := range map[syscall.Errno]error{syscall.EIO: op.ErrUnknown, syscall.ETIMEDOUT: op.ErrRequestTimedOut} {

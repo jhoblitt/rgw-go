@@ -392,3 +392,31 @@ func versionName(rec *BucketRecord, key meta.ObjKey) string {
 	}
 	return fmt.Sprintf("%s/%s version %q", rec.Info.Bucket.Name, key.Name, key.Instance)
 }
+
+// overwriteCheck is the OverwriteCheck of r, a write naming no version: the
+// lock decides as it does for a delete naming no version, with no governance
+// bypass, which no write asks for. radosgw's writes read no lock.
+//
+// A record without object lock may be older than the lock, so the bucket's
+// record is then read past the cache. When its versioning is enabled the
+// version is not r's to replace: the answer is ErrSlowDown, and the client's
+// next attempt writes a version of its own. When it has no object lock either,
+// nothing protects the attributes and the write goes on, as radosgw's does.
+func overwriteCheck(r *Request) OverwriteCheck {
+	return func(ctx context.Context, st *ObjectState) error {
+		cur := r
+		if !r.BucketRec.Info.ObjLockEnabled() {
+			var err error
+			if cur, err = new(storedBucket).read(ctx, r); err != nil {
+				return err
+			}
+			switch info := &cur.BucketRec.Info; {
+			case info.VersioningEnabled():
+				return fmt.Errorf("%w: versioning was enabled since the write's bucket was read, and the version it would replace is locked", ErrSlowDown)
+			case !info.ObjLockEnabled():
+				return nil
+			}
+		}
+		return verifyDeleteLock(ctx, cur, st.Key, st, false)
+	}
+}

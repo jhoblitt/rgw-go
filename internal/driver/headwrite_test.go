@@ -97,7 +97,7 @@ var _ = Describe("the head write's guard", cephtest.CheckCluster, func() {
 		c.Edit(testDataPool, "", headOID, func(o *cephstate.Object) { delete(o.Xattrs, meta.AttrIDTag) })
 	}
 
-	DescribeTable("checks the conditions of a head whose tag radosgw would fake, without the guard",
+	DescribeTable("checks the conditions of a head whose tag radosgw would fake, which it holds to having none",
 		func(ctx SpecContext, rel denc.Release) {
 			s := openPutStore(ctx, c, rel, nil, time.Now())
 			seedTagless(ctx, s)
@@ -108,7 +108,9 @@ var _ = Describe("the head write's guard", cephtest.CheckCluster, func() {
 			Expect(c.Object(testDataPool, "", headOID).Data).To(HaveLen(4<<20), "the old head stands")
 			_, err = s.PutObject(ctx, rec, key, strings.NewReader("new"), op.PutParams{Size: 3, Tag: "new", IfMatch: "*"})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(c.LastWrite(testDataPool, "", headOID).Steps()[0]).To(Equal(&radosclient.CreateStep{Exclusive: false}), "a fake tag is never compared")
+			steps := c.LastWrite(testDataPool, "", headOID).Steps()
+			Expect(steps[0]).To(Equal(&radosclient.CmpXattrStep{Name: meta.AttrIDTag, Op: radosclient.CmpEQ}), "no fake tag is compared, only that there is none")
+			Expect(steps[1]).To(Equal(&radosclient.CreateStep{Exclusive: false}))
 			settle(s)
 		},
 		Entry("on Squid, which v20.2.4's check governs too (docs/differences.md)", cephtest.On(denc.Squid), denc.Squid),

@@ -14181,6 +14181,49 @@ does the following.
   | 32, ms | 809 | 199 | 306 | 115 |
   | 100, ms | 3024 | 590 | 932 | 321 |
   | 1,000, ms | 26729 | 7654 | 7580 | 5377 |
+- **A write replaces no version under an object lock.** A write that names no
+  version replaces the null version in place, and its lock with it, while the
+  bucket's versioning is not enabled, or was not when the request's record was
+  read. radosgw checks no lock there (`docs/ceph-upstream-bugs.md`, "[radosgw's
+  writes naming no version replace an object under object lock when the bucket's
+  versioning is not
+  enabled](ceph-upstream-bugs.md#radosgws-writes-naming-no-version-replace-an-object-under-object-lock-when-the-buckets-versioning-is-not-enabled)"
+  and "[radosgw decides a write's version on bucket info loaded before versioning
+  and object lock were
+  enabled](ceph-upstream-bugs.md#radosgw-decides-a-writes-version-on-bucket-info-loaded-before-versioning-and-object-lock-were-enabled)").
+  rgw-go's head write asks before it replaces a head that carries a retention or
+  a legal hold (`checkOverwrite`, `internal/driver/headwrite.go`), for PutObject,
+  POST object, CopyObject, onto itself too, and CompleteMultipartUpload
+  (`overwriteCheck`, `internal/op/objectlock.go`):
+  - under a record with object lock, a legal hold or a retention that has not
+    ended refuses the write with 403 AccessDenied, as it refuses a delete. A
+    write names no governance bypass, so a GOVERNANCE retention refuses it too;
+  - under a record without it, the bucket's record is read past the cache. When
+    versioning is enabled there, the write answers 503 SlowDown, and the next
+    attempt writes a version of its own. When only object lock is, the lock
+    decides as above. When neither is, no check protects the attributes, and the
+    write replaces the version, as radosgw's does.
+
+  A refused write replaces nothing and leaves nothing, and a completion keeps
+  its upload. The write lands only on the head so checked: a lock written after
+  the read refuses it, and the head is read and checked again, but for the one
+  state that the next paragraph names. For that, the head
+  write compares `user.rgw.idtag` with what was read of it, or its absence, where
+  radosgw compares nothing: over data without the attribute, and for
+  `If-None-Match: *` over a null version behind a delete marker. Every attribute
+  write gives the head a new one. A lifecycle transition stores
+  the version it read with its lock and is not asked. A write over a version
+  without a lock makes the requests it made before, and one over a version with a
+  lock reads the bucket's record once more, under a record without object lock.
+
+  One state is left. In a bucket with versioning suspended, the head of a key
+  with an OLH holds neither null data nor a write tag after a DELETE that names
+  no version, or one of `null`. A write that has read such a head compares no
+  write tag in its head write. When another write stores the null version before
+  that, and the version is then locked, the first replaces it, its lock with it,
+  and answers 200. That holds for PutObject, CopyObject and
+  CompleteMultipartUpload, and for a write with `If-None-Match: *` over a null
+  delete marker. Phase 2 task V69 closes it.
 - **A delete under a record older than MFA delete asks for no code (known
   gap).** A delete that names a version asks for the owner's code when the
   bucket's record, as the request loaded it, has MFA delete, as radosgw's does
@@ -18016,18 +18059,9 @@ does the following.
     overwrite's own too, it takes the other write for the winner and answers
     200, as radosgw does, so that many writers of one content send their heads
     no more often than writers of different ones.
-  - An object locked since the write first read it is not written over: a write
-    on a bucket record from before versioning and object lock were enabled, or
-    on a suspended bucket's, replaces the null version in place, and would take
-    a legal hold or a retention put there meanwhile with the data. The write
-    answers 403 AccessDenied, as a delete the lock refuses does, or, when its
-    bucket record has no object lock, 503 SlowDown, and the next attempt reads
-    the current record. It names no governance bypass, so a GOVERNANCE
-    retention refuses it too. radosgw's compare refuses such a write as well,
-    and answers 200 with its data dropped. A lock already there at the write's
-    first read stops neither gateway. Nor does one set meanwhile on a head
-    without `user.rgw.idtag`: neither gateway compares anything over such a
-    head, so the write takes the lock with the data and answers 200.
+  - An object locked since the write first read it is not written over ("A write
+    replaces no version under an object lock"). radosgw's compare refuses such
+    a write as well, and answers 200 with its data dropped.
   - A head removed since the read, or left an OLH head without data, holds no
     other write's data either, so the overwrite lands, where radosgw answers
     200 with nothing stored. A delete that did it overlapped the write, so a

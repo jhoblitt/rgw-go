@@ -83,10 +83,6 @@ type indexOp struct {
 	// guarded marks that a guarded pass of the head write ran under this op,
 	// so that a further one follows a refusal (renew).
 	guarded bool
-	// readTag is the write tag of the head as writeMeta first read it, which
-	// tells its later passes a head that moved since (verifyLockSince), nil
-	// until that read.
-	readTag *string
 	// wait is the write's one wait on other writers' pending OLH
 	// modifications, whatever the passes of writeNullVersion.
 	wait olhCondWait

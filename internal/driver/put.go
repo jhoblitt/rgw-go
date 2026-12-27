@@ -73,7 +73,7 @@ func (s *Store) putObject(ctx context.Context, rec *op.BucketRecord, key meta.Ob
 	return s.putStream(ctx, rec, key, body, l, streamWrite{
 		tag: tag, attrs: p.Attrs, size: p.Size, maxSize: p.MaxSize, mtime: p.Mtime, ifMatch: p.IfMatch, ifNoneMatch: p.IfNoneMatch,
 		client: true, etag: p.ETag, contentMD5: p.ContentMD5, checksum: ck, compression: s.compressionType(l.tailRule),
-		olhEpoch: &epoch,
+		olhEpoch: &epoch, overwrite: p.Overwrite,
 	})
 }
 
@@ -116,6 +116,8 @@ type streamWrite struct {
 	expect *op.ObjectState
 	// keepLock keeps the version's lock state (headWrite.keepLock).
 	keepLock bool
+	// overwrite is op.PutParams.Overwrite.
+	overwrite op.OverwriteCheck
 	// mem is the memory budget stage of a write within a copy, whose hold
 	// covers the head and the compressor; nil for a write that takes its
 	// own (putHold).
@@ -227,6 +229,7 @@ func (s *Store) putStream(ctx context.Context, rec *op.BucketRecord, key meta.Ob
 		rec: rec, key: key, tag: w.tag, data: data, manifest: &m, attrs: attrs, mtime: w.mtime,
 		ifMatch: w.ifMatch, ifNoneMatch: w.ifNoneMatch, create: true, modifyTail: true, size: size, accountedSize: accounted,
 		incompressible: incompressible, olhEpoch: w.olhEpoch, olhTag: w.olhTag, expect: w.expect, keepLock: w.keepLock,
+		overwrite: w.overwrite,
 	}
 	res, err := s.writeMeta(ctx, hw, s.newIndexOp(rec, key, w.tag))
 	if err != nil {

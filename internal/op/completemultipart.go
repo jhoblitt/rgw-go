@@ -202,6 +202,7 @@ func (o *CompleteMultipart) Execute(ctx context.Context, r *Request) error {
 	res, err := r.Env.Multipart.Complete(ctx, &Upload{
 		ID: o.UploadID, Bucket: r.BucketRec, Key: writeKey(r), WriteTag: r.ID, HeadACL: headACL,
 		IfMatch: storeCondition(o.IfMatch), IfNoneMatch: storeCondition(o.IfNoneMatch), SuppliedChecksum: supplied,
+		Overwrite: overwriteCheck(r),
 	}, o.Parts)
 	if err != nil {
 		return err

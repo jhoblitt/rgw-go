@@ -206,13 +206,15 @@ var ErrVersioningSet = fmt.Errorf("%w: the bucket's versioning or object lock wa
 // as it is by then.
 var ErrCopySourceChanged = errors.New("the copy's source, which it writes over, changed since it was read")
 
-// ErrLockUnchecked is a delete's answer, with nothing removed, when the version
+// ErrLockUnchecked is the answer of a write given no OverwriteCheck, with
+// nothing written, when the version it would replace carries a retention or a
+// legal hold, and a delete's answer, with nothing removed, when the version
 // it would remove for good carries a retention or a legal hold and the bucket's
 // record it was given has no object lock, so that its caller checked none: the
 // record may be older than the lock. deleteUnderLock decides the delete again on
 // the stored record. Unlike ErrVersioningSet it is no ErrConcurrentModification,
 // which DeleteObject answers as a success.
-var ErrLockUnchecked = fmt.Errorf("%w: the version carries an object lock that the bucket's record the delete was decided on does not have", ErrSlowDown)
+var ErrLockUnchecked = fmt.Errorf("%w: the version carries an object lock that the request has not checked", ErrSlowDown)
 
 // Errors returns every sentinel above, for tests and for the ops log's table.
 func Errors() []*Error { return slices.Clone(errorSet) }
