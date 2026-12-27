@@ -1,0 +1,1 @@
+{"v":4,"task":"WP-48","kind":"conflicted","actor":"phase2-controller","reason":"V77 is folded into WP-48, and V76 into C28; V77 and V76 change the same code","parent":"b83232d14411db7c3db48fb86695999ed20e620e","conflicts":["C28"]}
