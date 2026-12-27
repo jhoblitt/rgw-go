@@ -16,9 +16,11 @@ type Fake struct {
 // it: section 10 of docs/superpowers/specs/2026-09-25-rgw-go-design.md, and
 // PP-73 in docs/porting-process.md. A fake that goes takes its line with it.
 //
-// The check finds generated fakes alone. The stand-ins written by hand that
-// are known are the clusters of the tools' specs, which unruled's comment names
-// and which go with its fakes. None is allowed without the owner's yes either.
+// The check catches a generated fake, a directive that would generate one, and
+// the two deleted packages of removed or an import of them. It cannot catch what
+// is written by hand: a type that answers for Ceph, a script on a spec's PATH that
+// prints what ceph, radosgw-admin, rados, kubectl or rooket would, an HTTP server
+// that plays a gateway, or such an answer typed into a spec. Those need the owner's yes as much, and only a review finds them.
 
 // approved are the fakes the owner approved, which stand for rgw-go's own
 // parts.
@@ -37,17 +39,9 @@ var approved = []Fake{
 }
 
 // unruled are the fakes the owner did not approve, listed so that the check
-// passes on the tree as it is.
-var unruled = []Fake{
-	// The tooling's command runner and process launcher. The specs of the
-	// tools under hack/ answer ceph, radosgw-admin and rados commands with
-	// them, some from hand-written clusters: world_test.go in
-	// hack/bench/gateway/internal/gateway, hack/bench/seam/internal/seam and
-	// hack/s3tests/internal/clusterconf. No product code runs against them.
-	// The owner ruled on 2026-12-26 that they are removed, by task T-17.
-	{"hack/internal/harness", "FakeExecer"},
-	{"hack/bench/seam/internal/seam", "FakeLauncher"},
-}
+// passes on the tree as it is. There are none: the last, the tooling's
+// FakeExecer and FakeLauncher, are removed by their ruling of 2026-12-26 (T-17).
+var unruled []Fake
 
 // Listed are the generated fakes the tree may hold, and must.
 func Listed() []Fake { return slices.Concat(approved, unruled) }

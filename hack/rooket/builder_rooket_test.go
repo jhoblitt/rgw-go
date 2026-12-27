@@ -13,15 +13,10 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-// fakeKubectl prints the KUBECONFIG it runs under and its arguments.
-const fakeKubectl = `#!/usr/bin/env bash
-echo "KUBECONFIG=${KUBECONFIG}"
-printf '%s\n' "$@"
-`
-
 // builderHome is a HOME holding rooket's state for the cluster name, with
-// its kubeconfig, and a bin directory holding the fake kubectl, both in a
-// directory of the spec's own.
+// its kubeconfig, and a bin directory with a file named kubectl, which nothing
+// runs, for in-builder.sh to find and mount. Both are in a directory of the
+// spec's own.
 func builderHome(name string) (home, bin string) {
 	GinkgoHelper()
 	dir := GinkgoT().TempDir()
@@ -30,7 +25,7 @@ func builderHome(name string) (home, bin string) {
 	Expect(os.MkdirAll(state, 0o750)).To(Succeed())
 	Expect(os.WriteFile(filepath.Join(state, "kubeconfig"), []byte("apiVersion: v1\n"), 0o600)).To(Succeed())
 	Expect(os.MkdirAll(bin, 0o750)).To(Succeed())
-	Expect(os.WriteFile(filepath.Join(bin, "kubectl"), []byte(fakeKubectl), 0o700)).To(Succeed())
+	Expect(os.WriteFile(filepath.Join(bin, "kubectl"), nil, 0o700)).To(Succeed())
 	return home, bin
 }
 
@@ -45,24 +40,11 @@ func runScript(ctx context.Context, env []string, script string, args ...string)
 }
 
 var _ = Describe("builder-rooket.sh, which stands in for rooket in a builder", func() {
-	It("runs kubectl with KUBECONFIG at the kubeconfig of ROOKET_NAME's cluster, "+
-		"as rooket kubectl does, and prints nothing of its own", func(ctx SpecContext) {
-		home, bin := builderHome("rgw-go-squid")
-		for _, verb := range []string{"kubectl", "k"} {
-			stdout, stderr, err := runScript(ctx, []string{
-				"PATH=" + bin + ":" + os.Getenv("PATH"), "HOME=" + home, "ROOKET_NAME=rgw-go-squid",
-			}, "builder-rooket.sh", verb, "-n", "rook-ceph", "get", "pods")
-			Expect(err).NotTo(HaveOccurred(), stderr)
-			Expect(stdout).To(Equal("KUBECONFIG=" + filepath.Join(home, ".local/share/rooket/rgw-go-squid/kubeconfig") +
-				"\n-n\nrook-ceph\nget\npods\n"))
-		}
-	})
-
 	DescribeTable("refuses what it cannot do as rooket would, on stderr alone",
 		func(ctx SpecContext, name string, args []string, status int, want string) {
-			home, bin := builderHome("rgw-go-squid")
+			home, _ := builderHome("rgw-go-squid")
 			stdout, stderr, err := runScript(ctx, []string{
-				"PATH=" + bin + ":" + os.Getenv("PATH"), "HOME=" + home, "ROOKET_NAME=" + name,
+				"PATH=" + os.Getenv("PATH"), "HOME=" + home, "ROOKET_NAME=" + name,
 			}, "builder-rooket.sh", args...)
 			var exitErr *exec.ExitError
 			Expect(errors.As(err, &exitErr)).To(BeTrue(), "%v", err)

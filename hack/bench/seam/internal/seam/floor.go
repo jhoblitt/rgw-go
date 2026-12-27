@@ -26,7 +26,7 @@ import (
 // release.
 func (r *Runner) resolveFloorImage(ctx context.Context, st *state, lib librados) error {
 	engine := st.cfg.Engine
-	image := cmp.Or(st.cfg.FloorImage, "quay.io/ceph/ceph:v"+lib.version)
+	image := st.cfg.floorImage(lib)
 	if _, err := r.local(ctx, r.LocalTimeout, harness.Cmd{Name: engine, Args: []string{"image", "inspect", image}}); err != nil {
 		st.log.InfoContext(ctx, "pulling the floor image", slog.String("image", image))
 		out, err := r.local(ctx, r.PullTimeout, harness.Cmd{Name: engine, Args: []string{"pull", image}})
@@ -43,12 +43,7 @@ func (r *Runner) resolveFloorImage(ctx context.Context, st *state, lib librados)
 	if err != nil {
 		return fmt.Errorf("cannot run rados --version in %s: %w", image, err)
 	}
-	// ceph version 19.2.6 (<commit>) squid (stable)
-	line, _, _ := strings.Cut(string(out), "\n")
-	var version string
-	if f := strings.Fields(line); len(f) >= 3 {
-		version = f[2]
-	}
+	version := radosVersion(string(out))
 	if version != lib.version {
 		return fmt.Errorf("the floor image %s runs Ceph %s, but the benchmark links librados %s", image, version, lib.version)
 	}
@@ -58,45 +53,90 @@ func (r *Runner) resolveFloorImage(ctx context.Context, st *state, lib librados)
 	return nil
 }
 
-// floor measures a shape's floor at conc once with one image's rados and
-// removes what it wrote: a write over FloorSeconds, or of Write4mObjects
-// objects at 4 MiB once the pool has the room, or a rand among conc objects a
-// write wrote for it, as each seam worker reads its own object. A run from
-// the cluster's image is skipped where that is the floor image.
-func (r *Runner) floor(ctx context.Context, st *state, f floorStep) error {
+// floorImage is the image whose rados runs the floor of a benchmark that links
+// lib.
+func (c Config) floorImage(lib librados) string {
+	return cmp.Or(c.FloorImage, "quay.io/ceph/ceph:v"+lib.version)
+}
+
+// radosVersion is the version that out, what rados --version prints, names,
+// or empty: ceph version 19.2.7 (<commit>) squid (stable).
+func radosVersion(out string) string {
+	line, _, _ := strings.Cut(out, "\n")
+	if f := strings.Fields(line); len(f) >= 3 {
+		return f[2]
+	}
+	return ""
+}
+
+// floorRun is one floor step's runs of an image's rados: the write of the set
+// a rand reads, nil for a write's floor, the run that is measured, and the
+// removal of what they wrote.
+type floorRun struct {
+	set     []string
+	m       measured
+	cleanup []string
+	// wait names the run when it waits for the pool's free space first, and is
+	// empty when it does not.
+	wait string
+}
+
+// floorRun is f's: a write over FloorSeconds, or of Write4mObjects objects at
+// 4 MiB once the pool has the room, or a rand among conc objects a write wrote
+// for it, as each seam worker reads its own object. A run from the cluster's
+// image is skipped, with false, where that is the floor image.
+func (st *state) floorRun(f floorStep) (floorRun, bool) {
 	image := st.floorImage
 	if f.cluster {
 		if st.clusterImage == st.floorImage {
-			return nil
+			return floorRun{}, false
 		}
 		image = st.clusterImage
 	}
 	m := measured{
-		image: image, shape: f.shape, size: f.size(), conc: f.conc, seconds: f.window(st.cfg), bracket: f.bracket,
+		image: image, shape: f.shape, op: "write", size: f.size(), conc: f.conc, seconds: f.window(st.cfg), bracket: f.bracket,
 		run: fmt.Sprintf("floor-%s-%d-%s-%s", f.shape, f.conc, cmp.Or(f.bracket, "single"), imageTag(image)),
 	}
-	ns := m.namespace()
-	st.left.addFloor(ns)
-	switch {
-	case f.waits():
-		if err := r.waitAvail(ctx, st, fmt.Sprintf("the write4m floor at %d", f.conc)); err != nil {
-			return err
-		}
-		m.op, m.maxObjects = "write", st.cfg.Write4mObjects
-	case f.write():
-		m.op = "write"
-	default:
-		if err := r.unmeasured(ctx, st, image, floorCapSeconds, "-N", ns,
+	run := floorRun{cleanup: []string{"-N", m.namespace(), "cleanup", "--run-name", m.run, "-t", "64"}}
+	if f.waits() {
+		run.wait = fmt.Sprintf("the write4m floor at %d", f.conc)
+		m.maxObjects = st.cfg.Write4mObjects
+	}
+	if !f.write() {
+		run.set = []string{
+			"-N", m.namespace(),
 			"bench", strconv.Itoa(floorCapSeconds), "write", "-t", strconv.Itoa(f.conc), "-b", strconv.FormatInt(m.size, 10),
-			"--max-objects", strconv.Itoa(f.conc), "--no-cleanup", "--no-hints", "--run-name", m.run); err != nil {
-			return fmt.Errorf("writing the rand set of %s: %w", m.run, err)
+			"--max-objects", strconv.Itoa(f.conc), "--no-cleanup", "--no-hints", "--run-name", m.run,
 		}
 		m.op, m.objects = "rand", f.conc
+	}
+	run.m = m
+	return run, true
+}
+
+// floor measures a shape's floor at conc once with one image's rados and
+// removes what it wrote.
+func (r *Runner) floor(ctx context.Context, st *state, f floorStep) error {
+	run, ok := st.floorRun(f)
+	if !ok {
+		return nil
+	}
+	m := run.m
+	st.left.addFloor(m.namespace())
+	if run.wait != "" {
+		if err := r.waitAvail(ctx, st, run.wait); err != nil {
+			return err
+		}
+	}
+	if run.set != nil {
+		if err := r.unmeasured(ctx, st, m.image, floorCapSeconds, run.set...); err != nil {
+			return fmt.Errorf("writing the rand set of %s: %w", m.run, err)
+		}
 	}
 	if err := r.radosBench(ctx, st, m); err != nil {
 		return err
 	}
-	if err := r.unmeasured(ctx, st, image, 0, "-N", ns, "cleanup", "--run-name", m.run, "-t", "64"); err != nil {
+	if err := r.unmeasured(ctx, st, m.image, 0, run.cleanup...); err != nil {
 		return fmt.Errorf("rados cleanup of %s: %w", m.run, err)
 	}
 	return nil
@@ -146,9 +186,8 @@ type floorLine struct {
 	BandwidthMBps float64 `json:"bandwidth_mbps"`
 }
 
-// radosBench runs m, keeping its output in <run>.txt, and appends its
-// summary to floor.jsonl as the shape's floor.
-func (r *Runner) radosBench(ctx context.Context, st *state, m measured) error {
+// args are the rados arguments that run m.
+func (m measured) args() []string {
 	args := []string{"-N", m.namespace(), "bench", strconv.FormatInt(m.seconds, 10), m.op, "-t", strconv.Itoa(m.conc), "--run-name", m.run}
 	if m.op == "write" {
 		// rados bench otherwise sends an allocation hint with each write, and
@@ -160,12 +199,32 @@ func (r *Runner) radosBench(ctx context.Context, st *state, m measured) error {
 	} else {
 		args = append(args, "--no-verify")
 	}
+	return args
+}
+
+// line is what floor.jsonl says of m, whose output is out.
+func (m measured) line(out []byte) (floorLine, error) {
+	sum, err := parseSummary(out)
+	if err != nil {
+		return floorLine{}, err
+	}
+	return floorLine{
+		Kind: "floor", Tool: "rados bench", Image: m.image, Shape: m.shape, Op: m.op, Size: m.size, Conc: m.conc,
+		Bracket: m.bracket, Seconds: m.seconds, MaxObjects: m.maxObjects, Objects: m.objects,
+		Ops: sum.ops, ElapsedS: sum.elapsed, OpsPerSec: float64(sum.ops) / sum.elapsed,
+		MeanUs: sum.latency * 1e6, BandwidthMBps: sum.bandwidth,
+	}, nil
+}
+
+// radosBench runs m, keeping its output in <run>.txt, and appends its
+// summary to floor.jsonl as the shape's floor.
+func (r *Runner) radosBench(ctx context.Context, st *state, m measured) error {
 	raw := filepath.Join(st.dir, m.run+".txt")
 	out, err := os.Create(raw) //nolint:gosec // the path is in the run directory
 	if err != nil {
 		return fmt.Errorf("creating %s: %w", raw, err)
 	}
-	err = errors.Join(r.rados(ctx, st, m.image, m.seconds, out, args...), out.Close())
+	err = errors.Join(r.rados(ctx, st, m.image, m.seconds, out, m.args()...), out.Close())
 	data, rerr := os.ReadFile(raw) //nolint:gosec // the path is in the run directory
 	if err != nil {
 		if tail := lastLines(data, 5); tail != "" {
@@ -176,15 +235,9 @@ func (r *Runner) radosBench(ctx context.Context, st *state, m measured) error {
 	if rerr != nil {
 		return fmt.Errorf("reading %s: %w", raw, rerr)
 	}
-	sum, err := parseSummary(data)
+	line, err := m.line(data)
 	if err != nil {
 		return fmt.Errorf("no summary in %s: %w", raw, err)
-	}
-	line := floorLine{
-		Kind: "floor", Tool: "rados bench", Image: m.image, Shape: m.shape, Op: m.op, Size: m.size, Conc: m.conc,
-		Bracket: m.bracket, Seconds: m.seconds, MaxObjects: m.maxObjects, Objects: m.objects,
-		Ops: sum.ops, ElapsedS: sum.elapsed, OpsPerSec: float64(sum.ops) / sum.elapsed,
-		MeanUs: sum.latency * 1e6, BandwidthMBps: sum.bandwidth,
 	}
 	encoded, err := json.Marshal(line)
 	if err != nil {
@@ -288,28 +341,37 @@ func (r *Runner) floorHeader(st *state, what string) {
 	fmt.Fprintf(st.floorLog, "== %s %s\n", r.Now().UTC().Format("15:04:05"), what)
 }
 
+// container is a run of rados from image against the pool, the count-th of the
+// process pid's: named for both, so that a stuck one can be killed by name,
+// and bounded by its window, window seconds, and watchdogMargin, or
+// FloorTimeout. Where its output goes and its grace are the caller's.
+func (st *state) container(pid, count int, image string, window int64, args ...string) Container {
+	return Container{
+		Engine: st.cfg.Engine,
+		Name:   fmt.Sprintf("rgw-go-bench-floor-%d-%d", pid, count),
+		// rados bench names its objects after the host name, so every run takes
+		// the same one: rand and cleanup find what an earlier write wrote.
+		Args: append([]string{
+			"--network", "host", "--hostname", "rgw-go-bench-floor", "-v", st.cfg.clusterOut() + ":/etc/ceph:ro", image,
+			"rados", "-c", "/etc/ceph/ceph.conf", "-k", "/etc/ceph/ceph.client.admin.keyring",
+			"--rados-osd-op-timeout=120", "--rados-mon-op-timeout=120", "-p", pool,
+		}, args...),
+		Limit: st.cfg.floorLimit(window),
+	}
+}
+
 // rados runs rados from image against the pool in a container of its own,
 // bounded twice: librados fails an OSD or monitor operation that takes over
-// two minutes, and the watchdog stops the run once its window, window
-// seconds, and watchdogMargin have passed, or FloorTimeout. Each container is
-// named for this process and the run's count, so that a stuck one can be
-// killed by name.
+// two minutes, and the watchdog stops the run at its limit.
 func (r *Runner) rados(ctx context.Context, st *state, image string, window int64, out io.Writer, args ...string) error {
 	st.floorRuns++
-	name := fmt.Sprintf("rgw-go-bench-floor-%d-%d", r.Pid, st.floorRuns)
-	limit := st.cfg.floorLimit(window)
-	// rados bench names its objects after the host name, so every run takes
-	// the same one: rand and cleanup find what an earlier write wrote.
-	runArgs := append([]string{
-		"--network", "host", "--hostname", "rgw-go-bench-floor", "-v", st.cfg.clusterOut() + ":/etc/ceph:ro", image,
-		"rados", "-c", "/etc/ceph/ceph.conf", "-k", "/etc/ceph/ceph.client.admin.keyring",
-		"--rados-osd-op-timeout=120", "--rados-mon-op-timeout=120", "-p", pool,
-	}, args...)
-	st.log.InfoContext(ctx, "rados", slog.String("image", image), slog.String("container", name),
-		slog.String("args", strings.Join(args, " ")), slog.Int64("limit_s", int64(limit/time.Second)), slog.String("load", r.load()))
-	err := r.Launcher.Floor(ctx, Container{Engine: st.cfg.Engine, Name: name, Args: runArgs, Out: out, Limit: limit, Grace: r.Grace})
+	c := st.container(r.Pid, st.floorRuns, image, window, args...)
+	c.Out, c.Grace = out, r.Grace
+	st.log.InfoContext(ctx, "rados", slog.String("image", image), slog.String("container", c.Name),
+		slog.String("args", strings.Join(args, " ")), slog.Int64("limit_s", int64(c.Limit/time.Second)), slog.String("load", r.load()))
+	err := r.Launcher.Floor(ctx, c)
 	if errors.Is(err, ErrStopped) {
-		st.log.ErrorContext(ctx, "rados stopped past its limit", slog.String("container", name), slog.Int64("limit_s", int64(limit/time.Second)))
+		st.log.ErrorContext(ctx, "rados stopped past its limit", slog.String("container", c.Name), slog.Int64("limit_s", int64(c.Limit/time.Second)))
 	}
 	return err
 }

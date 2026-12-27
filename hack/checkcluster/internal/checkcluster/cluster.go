@@ -132,15 +132,24 @@ type facts struct {
 	Room *uint64
 }
 
+// readOSDs reads the OSDs of osd dump's output.
+func (f *facts) readOSDs(dump []byte) error {
+	in := struct {
+		OSDs any `json:"osds"`
+	}{&f.OSDs}
+	if err := json.Unmarshal(dump, &in); err != nil {
+		return fmt.Errorf("decoding the osd dump: %w", err)
+	}
+	return nil
+}
+
 func (c *cluster) facts(ctx context.Context) (facts, error) {
 	var f facts
 	var err error
 	if f.FSID, err = c.FSID(); err != nil {
 		return f, fmt.Errorf("reading the cluster's id: %w", err)
 	}
-	var dump struct {
-		OSDs json.RawMessage `json:"osds"`
-	}
+	var dump json.RawMessage
 	err = errors.Join(
 		c.mon(ctx, &f.Versions, "versions", nil),
 		c.mon(ctx, &dump, "osd dump", nil),
@@ -151,9 +160,9 @@ func (c *cluster) facts(ctx context.Context) (facts, error) {
 	if f.Used, err = c.used(ctx); err != nil {
 		return f, err
 	}
-	err = json.Unmarshal(dump.OSDs, &f.OSDs)
+	err = f.readOSDs(dump)
 	if err != nil {
-		return f, fmt.Errorf("decoding the osd dump: %w", err)
+		return f, err
 	}
 	if f.Harness, err = c.key(ctx, harnessKey); err != nil {
 		return f, err

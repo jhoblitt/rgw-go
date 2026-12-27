@@ -1,0 +1,92 @@
+{
+    "apiVersion": "ceph.rook.io/v1",
+    "kind": "CephObjectStore",
+    "metadata": {
+        "annotations": {
+            "meta.helm.sh/release-name": "rook-ceph-cluster",
+            "meta.helm.sh/release-namespace": "rook-ceph"
+        },
+        "creationTimestamp": "2026-12-25T21:19:44Z",
+        "finalizers": [
+            "cephobjectstore.ceph.rook.io"
+        ],
+        "generation": 1,
+        "labels": {
+            "app.kubernetes.io/managed-by": "Helm"
+        },
+        "name": "ceph-objectstore",
+        "namespace": "rook-ceph",
+        "resourceVersion": "1698",
+        "uid": "71a3a61f-be8b-499f-a3dc-93ee5053bd35"
+    },
+    "spec": {
+        "dataPool": {
+            "failureDomain": "host",
+            "parameters": {
+                "bulk": "true"
+            },
+            "replicated": {
+                "requireSafeReplicaSize": false,
+                "size": 1
+            }
+        },
+        "gateway": {
+            "instances": 1,
+            "port": 80,
+            "priorityClassName": "system-cluster-critical",
+            "resources": {
+                "limits": {
+                    "memory": "2Gi"
+                },
+                "requests": {
+                    "cpu": "500m",
+                    "memory": "1Gi"
+                }
+            },
+            "rgwCommandFlags": {
+                "rgw_frontends": "beast port=80 tcp_nodelay=1"
+            },
+            "rgwConfig": {
+                "rgw_d3n_l1_local_datacache_enabled": "false",
+                "rgw_dynamic_resharding": "false",
+                "rgw_enable_gc_threads": "false",
+                "rgw_enable_lc_threads": "false",
+                "rgw_enable_usage_log": "true",
+                "rgw_lc_debug_interval": "10",
+                "rgw_run_sync_thread": "false",
+                "rgw_usage_log_flush_threshold": "1",
+                "rgw_usage_log_tick_interval": "1"
+            }
+        },
+        "metadataPool": {
+            "failureDomain": "host",
+            "replicated": {
+                "requireSafeReplicaSize": false,
+                "size": 1
+            }
+        },
+        "preservePoolsOnDelete": true
+    },
+    "status": {
+        "cephx": {
+            "daemon": {
+                "keyCephVersion": "20.2.4-0",
+                "keyGeneration": 1
+            }
+        },
+        "endpoints": {
+            "insecure": [
+                "http://rook-ceph-rgw-ceph-objectstore.rook-ceph.svc:80"
+            ],
+            "secure": []
+        },
+        "info": {
+            "endpoint": "http://rook-ceph-rgw-ceph-objectstore.rook-ceph.svc:80"
+        },
+        "message": "Object store configured successfully",
+        "observedGeneration": 1,
+        "phase": "Ready",
+        "replicas": 1,
+        "selector": "app=rook-ceph-rgw,ceph_daemon_id=ceph-objectstore,rgw=ceph-objectstore,rook_cluster=rook-ceph,rook_object_store=ceph-objectstore"
+    }
+}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -63,49 +64,70 @@ var _ = Describe("the packages of a run", func() {
 	})
 })
 
-// sound are the facts of a cluster fit to run specs on.
-var sound = checkcluster.Facts{
-	FSID: "f", Harness: "h", Used: 0.1,
-	Versions: `{"mon":{"ceph version 19.2.7 (abc) squid (stable)":1},"osd":{"ceph version 19.2.7 (abc) squid (stable)":1}}`,
-	OSDs:     `[{"osd":0,"up":1,"in":1}]`,
+// sound are the facts of a cluster of the release that is fit to run specs on:
+// what its monitors answered, and the rest made up.
+func sound(release string) checkcluster.Facts {
+	GinkgoHelper()
+	answered := func(name string) string {
+		data, err := os.ReadFile(filepath.Join("testdata", release+"-"+name))
+		Expect(err).NotTo(HaveOccurred())
+		return string(data)
+	}
+	return checkcluster.Facts{FSID: "f", Harness: "h", Used: 0.1, Versions: answered("versions.json"), OSDDump: answered("osd-dump.json")}
 }
 
 var _ = Describe("the health check's judgement", func() {
 	judge := func(change func(*checkcluster.Facts)) checkcluster.Health {
 		GinkgoHelper()
-		f := sound
+		f := sound("squid")
 		change(&f)
 		h, err := checkcluster.Judge("f", "19.2.7", "h", f)
 		Expect(err).NotTo(HaveOccurred())
 		return h
 	}
+	// replace changes what the monitors answered in one place.
+	replace := func(answer *string, old, with string) {
+		GinkgoHelper()
+		changed := regexp.MustCompile(old)
+		Expect(changed.FindAllString(*answer, -1)).To(HaveLen(1), old)
+		*answer = changed.ReplaceAllString(*answer, with)
+	}
 
-	It("passes the cluster the checkout pins", func() {
-		Expect(judge(func(*checkcluster.Facts) {})).To(BeZero())
-	})
+	DescribeTable("passes the cluster the checkout pins", func(release, version string) {
+		Expect(checkcluster.Judge("f", version, "h", sound(release))).To(BeZero())
+	},
+		Entry("of Squid", "squid", "19.2.7"),
+		Entry("of Tentacle", "tentacle", "20.2.4"),
+	)
 
 	DescribeTable("names why no run can use it", func(change func(*checkcluster.Facts), want string) {
 		Expect(judge(change).Broken).To(MatchError(ContainSubstring(want)))
 	},
 		Entry("another cluster at the address", func(f *checkcluster.Facts) { f.FSID = "g" }, "it was replaced"),
-		Entry("no OSD", func(f *checkcluster.Facts) { f.Versions = `{"mon":{}}` }, "no OSD reports a version"),
-		Entry("an OSD that is down", func(f *checkcluster.Facts) { f.OSDs = `[{"osd":0,"up":0,"in":1}]` }, "osd.0 is not up and in"),
+		Entry("no OSD", func(f *checkcluster.Facts) { replace(&f.Versions, `"osd":\{[^}]*\}`, `"osd":{}`) }, "no OSD reports a version"),
+		Entry("an OSD that is down", func(f *checkcluster.Facts) { replace(&f.OSDDump, `"up":1`, `"up":0`) }, "osd.0 is not up and in"),
 		Entry("a full one", func(f *checkcluster.Facts) { f.Used = 0.85 }, "85 % of its space is used"),
 		Entry("a host with no room for its disk", func(f *checkcluster.Facts) { f.Room = new(uint64(200 << 20)) }, "the host has 200 MiB left"),
 		Entry("an OSD that is out, on one built from other values", func(f *checkcluster.Facts) {
-			f.Harness, f.OSDs = "old", `[{"osd":0,"up":1,"in":0}]`
+			f.Harness = "old"
+			replace(&f.OSDDump, `"in":1`, `"in":0`)
 		}, "osd.0 is not up and in"),
 	)
 
-	DescribeTable("tells a sound cluster that is not the checkout's from a broken one", func(change func(*checkcluster.Facts), want string) {
-		h := judge(change)
+	It("tells a sound cluster built from other chart values from a broken one", func() {
+		h := judge(func(f *checkcluster.Facts) { f.Harness = "old" })
 		Expect(h.Broken).NotTo(HaveOccurred())
-		Expect(h.Other).To(MatchError(ContainSubstring(want)))
+		Expect(h.Other).To(MatchError(ContainSubstring("built from other hack/rooket values")))
+	})
+
+	DescribeTable("tells a sound cluster of another Ceph version from a broken one", func(pinned string) {
+		h, err := checkcluster.Judge("f", pinned, "h", sound("squid"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(h.Broken).NotTo(HaveOccurred())
+		Expect(h.Other).To(MatchError(ContainSubstring(`its osd daemons run "ceph version 19.2.7 (`)))
 	},
-		Entry("other chart values", func(f *checkcluster.Facts) { f.Harness = "old" }, "built from other hack/rooket values"),
-		Entry("another Ceph version", func(f *checkcluster.Facts) {
-			f.Versions = `{"osd":{"ceph version 19.2.70 (abc) squid (stable)":1}}`
-		}, `its osd daemons run "ceph version 19.2.70`),
+		Entry("of another release", "20.2.4"),
+		Entry("that the pinned one only begins", "19.2"),
 	)
 
 	It("leaves a cluster that runs use, up to the share at which they stop", func() {

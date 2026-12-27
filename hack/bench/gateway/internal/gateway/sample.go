@@ -67,11 +67,7 @@ func (r *Runner) newSampler(st *state) sampler {
 		if err != nil {
 			return "", fmt.Errorf("cannot list the processes of pod %s: %w", name, err)
 		}
-		pids := strings.TrimRight(string(out), "\n")
-		if !pidPattern.MatchString(pids) {
-			return "", fmt.Errorf("pod %s runs no single process named radosgw: pids '%s'", name, strings.ReplaceAll(pids, "\n", " "))
-		}
-		return pids, nil
+		return radosgwPID(name, string(out))
 	}
 	cl := st.cl
 	cl.CallTimeout = r.SampleTimeout
@@ -80,6 +76,15 @@ func (r *Runner) newSampler(st *state) sampler {
 			"cat", "/proc/"+pid+"/stat", "/proc/"+pid+"/status")
 	}
 	return s
+}
+
+// radosgwPID is the one pid that pids, findRadosgw's output in pod, has.
+func radosgwPID(pod, pids string) (string, error) {
+	pids = strings.TrimRight(pids, "\n")
+	if !pidPattern.MatchString(pids) {
+		return "", fmt.Errorf("pod %s runs no single process named radosgw: pids '%s'", pod, strings.ReplaceAll(pids, "\n", " "))
+	}
+	return pids, nil
 }
 
 // startSampler samples st's target into path until the returned task is

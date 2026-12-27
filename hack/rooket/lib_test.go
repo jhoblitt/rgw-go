@@ -1,10 +1,9 @@
 package rooket_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,10 +11,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+
+	"github.com/jhoblitt/rgw-go/hack/internal/harness"
 )
 
 // libRun runs body in bash with lib.sh sourced, under errexit and pipefail
@@ -121,22 +123,25 @@ var _ = Describe("refuse_other_cluster", func() {
 		for name, body := range map[string]string{
 			// The host may run a cluster of the name, whose disk is not the spec's.
 			"lib.sh": string(lib) + "\nosd_image() { :; }\nremove_disk() { :; }\n", "down.sh": string(script),
-			"rgw-go-down.sh": "#!/bin/bash\n", "rooket": "#!/bin/bash\necho \"$ROOKET_NAME $*\"\n",
+			"rgw-go-down.sh": "#!/bin/bash\n",
 		} {
 			Expect(os.WriteFile(filepath.Join(dir, name), []byte(body), 0o700)).To(Succeed()) //nolint:gosec // scripts the spec runs
 		}
 		out := filepath.Join(dir, "out", "shared", "squid")
 		Expect(os.MkdirAll(out, 0o700)).To(Succeed())
-		cmd := exec.CommandContext(ctx, filepath.Join(dir, "down.sh"), "squid") //nolint:gosec // the copied script
-		cmd.Env = slices.Concat(os.Environ(), []string{"ROOKET=" + filepath.Join(dir, "rooket"), "RGW_GO_CLUSTER=shared"}, env)
+		// There is no rooket to remove a cluster with, and bash traces the command
+		// the script gives it.
+		cmd := exec.CommandContext(ctx, "bash", "-x", filepath.Join(dir, "down.sh"), "squid") //nolint:gosec // the copied script
+		cmd.Env = slices.Concat(os.Environ(), []string{"ROOKET=/bin/false", "RGW_GO_CLUSTER=shared"}, env)
 		said, err := cmd.CombinedOutput()
-		Expect(err == nil).To(Equal(!held), string(said))
+		Expect(err).To(HaveOccurred())
 		Expect(string(said)).To(ContainSubstring(want))
+		Expect(strings.Contains(string(said), "+ /bin/false ")).To(Equal(!held), string(said))
 		_, err = os.Stat(out)
 		Expect(err == nil).To(Equal(held))
 	},
 		Entry("not by hand", true, "make cluster-shared RELEASE=squid REPLACE=true"),
-		Entry("for make cluster-shared", false, "rgw-go-squid-shared down --delete-disks", "RGW_GO_SHARED_DOWN=true"),
+		Entry("for make cluster-shared", false, "\n+ /bin/false down --delete-disks\n", "RGW_GO_SHARED_DOWN=true"),
 	)
 
 	It("has nodes.sh list the containers of its cluster, those that stop too", func(ctx SpecContext) {
@@ -394,22 +399,23 @@ var _ = Describe("attach.sh", func() {
 		Expect(conf).To(BeAnExistingFile())
 	})
 
-	DescribeTable("tells no such cluster, which may be started, from one that does not answer",
-		func(ctx SpecContext, listed string, status int, message string) {
-			dir := copyTree(append(releaseFiles("squid"), "lib.sh", "attach.sh")...)
-			rooket := filepath.Join(dir, "rooket")
-			list := "NAME LIVE REGISTRY-PORT STATE-DIR\nrgw-go-squid podman 5001 /x\n" + listed
-			Expect(os.WriteFile(rooket, []byte("#!/bin/sh\n[ \"$1\" = list ] && printf '"+list+"'\n"), 0o700)).To(Succeed()) //nolint:gosec // a script the spec runs
-			cmd := exec.CommandContext(ctx, filepath.Join(dir, "attach.sh"), "squid")                                        //nolint:gosec // the copied script
-			cmd.Env = append(os.Environ(), "ROOKET="+rooket, "RGW_GO_CLUSTER=shared")
-			out, err := cmd.CombinedOutput()
-			Expect(err).To(HaveOccurred())
-			Expect(cmd.ProcessState.ExitCode()).To(Equal(status), string(out))
-			Expect(string(out)).To(ContainSubstring(message))
+	DescribeTable("tells no such cluster, which may be started, from one there is, by what rooket lists",
+		func(ctx SpecContext, suffix string, status int, message string) {
+			listed, err := os.ReadFile("testdata/rooket-list.txt")
+			Expect(err).NotTo(HaveOccurred())
+			_, stderr, err := libRun(ctx, `export RGW_GO_CLUSTER=$1; use_release squid; require_listed "$2"`, suffix, string(listed))
+			var exit *exec.ExitError
+			if status != 0 {
+				Expect(errors.As(err, &exit)).To(BeTrue(), "%v", err)
+				Expect(exit.ExitCode()).To(Equal(status))
+			} else {
+				Expect(err).NotTo(HaveOccurred())
+			}
+			Expect(stderr).To(Equal(message))
 		},
-		Entry("none, beside another cluster of the release", "", 3, "there is no cluster rgw-go-squid-shared"),
-		Entry("one that runs", "rgw-go-squid-shared podman 5002 /y\n", 1, "the cluster rgw-go-squid-shared does not answer"),
-		Entry("one whose nodes are gone", "rgw-go-squid-shared - 5002 /y\n", 1, "the cluster rgw-go-squid-shared does not answer"),
+		Entry("one it lists", "shared", 0, ""),
+		Entry("none, beside others of the release", "", 3, "spec: there is no cluster rgw-go-squid\n"),
+		Entry("none, though a name begins with it", "share", 3, "spec: there is no cluster rgw-go-squid-share\n"),
 	)
 })
 
@@ -528,99 +534,87 @@ echo "${pid}"`, "spec", here, dir)
 	})
 })
 
-// mapStubs, run once lib.sh is sourced, answer ceph_cmd's service dump with
-// the file $1, and make sleep advance bash's SECONDS rather than wait, so
-// that wait_rgw's 180 s pass at once.
-const mapStubs = `dump=$1
-ceph_cmd() { [[ "$*" == "service dump -f json" ]] && cat "${dump}"; }
-sleep() { SECONDS=$((SECONDS + $1)); }
-`
-
-// radosgwEntry is the service map entry of Rook's radosgw under gid: Rook
-// sets POD_NAME on it, which librados reports as pod_name.
-func radosgwEntry(gid int) string {
-	return podEntry(gid, "rook-ceph-rgw-ceph-objectstore-a-568b7fb698-z74ft")
-}
-
-// podEntry is radosgwEntry run with POD_NAME set to pod, which librados
-// reports as pod_name whenever it is set, empty or not.
-func podEntry(gid int, pod string) string {
-	return fmt.Sprintf(`{"gid": %d, "start_stamp": "2026-11-14T12:00:00.000000+0000", "metadata": {
-	  "id": "ceph.objectstore.a", "pod_name": %q,
-	  "pod_namespace": "rook-ceph", "realm_name": "ceph-objectstore", "zonegroup_name": "ceph-objectstore",
-	  "zone_name": "ceph-objectstore", "frontend_config#0": "beast port=80"}}`, gid, pod)
-}
-
-// rgwGoEntry is the service map entry, under gid, of an rgw-go the harness
-// runs on the host as client.rgw.<id> or client.<id>: no pod sets its
-// POD_NAME, so librados reports no pod_name.
-func rgwGoEntry(gid int, id string) string {
-	return fmt.Sprintf(`{"gid": %d, "start_stamp": "2026-11-14T12:05:00.000000+0000", "metadata": {
-	  "id": %q, "realm_name": "ceph-objectstore", "zonegroup_name": "ceph-objectstore",
-	  "zone_name": "ceph-objectstore", "frontend_config#0": "beast endpoint=127.0.0.1:7481"}}`, gid, id)
-}
-
-// serviceDump writes ceph service dump -f json's output listing entries
-// under their gids, and returns its path.
-func serviceDump(entries ...string) string {
-	GinkgoHelper()
-	daemons := map[string]json.RawMessage{"summary": json.RawMessage(`""`)}
-	for _, e := range entries {
-		var d struct {
-			GID int64 `json:"gid"`
-		}
-		Expect(json.Unmarshal([]byte(e), &d)).To(Succeed())
-		daemons[strconv.FormatInt(d.GID, 10)] = json.RawMessage(e)
+var _ = Describe("radosgw_entries", func() {
+	recorded := func(release string) string {
+		GinkgoHelper()
+		dump, err := os.ReadFile(filepath.Join("..", "internal", "harness", "testdata", release+"-service-dump.json"))
+		Expect(err).NotTo(HaveOccurred())
+		return string(dump)
 	}
-	data, err := json.Marshal(map[string]any{"services": map[string]any{"rgw": map[string]any{"daemons": daemons}}})
+	entries := func(ctx context.Context, dump string) string {
+		GinkgoHelper()
+		out := libLines(ctx, `radosgw_entries <<<"$1"`, dump)
+		Expect(out).To(HaveLen(1))
+		return out[0]
+	}
+
+	DescribeTable("are the radosgw's of a recorded service map, as the tools of hack read it, and no rgw-go's",
+		func(ctx SpecContext, release string) {
+			dump := recorded(release)
+			Expect(dump).To(ContainSubstring(`"id":"rgw-go-check-`), "the recorded map lists rgw-gos")
+			want, err := harness.RadosgwEntries([]byte(dump))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(want).To(HaveLen(1))
+			Expect(entries(ctx, dump)).To(MatchJSON("[" + want[0].Raw + "]"))
+		},
+		Entry("Squid's", "squid"),
+		Entry("Tentacle's", "tentacle"),
+	)
+
+	It("have one whose pod_name is empty, which only a pod sets", func(ctx SpecContext) {
+		dump := recorded("squid")
+		empty := regexp.MustCompile(`"pod_name":"[^"]+"`).ReplaceAllString(dump, `"pod_name":""`)
+		Expect(empty).NotTo(Equal(dump))
+		Expect(entries(ctx, empty)).To(HavePrefix(`[{"`))
+	})
+})
+
+// worker is a process whose command line names the entity of a worker of the
+// cluster, for the gateway spec. path is its command line's file.
+func worker(ctx context.Context, cluster string) (path string, end func()) {
+	GinkgoHelper()
+	cmd := exec.CommandContext(ctx, "sh", "-c", "read -r _", "--name=client.rgw.lc-worker."+cluster+".spec") //nolint:gosec // fixed names
+	stdin, err := cmd.StdinPipe()
 	Expect(err).NotTo(HaveOccurred())
-	path := filepath.Join(GinkgoT().TempDir(), "service-dump.json")
-	Expect(os.WriteFile(path, data, 0o600)).To(Succeed())
-	return path
+	Expect(cmd.Start()).To(Succeed())
+	end = sync.OnceFunc(func() {
+		_ = stdin.Close() //nolint:errcheck // the process may be gone
+		_ = cmd.Wait()    //nolint:errcheck // read exits 1 at the end of its input
+	})
+	DeferCleanup(end)
+	path = "/proc/" + strconv.Itoa(cmd.Process.Pid) + "/cmdline"
+	// Straight after Start it can still be this process's own, or empty, and the
+	// scan would miss the worker.
+	Eventually(os.ReadFile).WithArguments(path).WithTimeout(10 * time.Second).WithPolling(10 * time.Millisecond).
+		Should(Equal([]byte(strings.Join(cmd.Args, "\x00") + "\x00")))
+	return path, end
 }
 
-var _ = Describe("the radosgw entries wait_rgw reads, which skip every rgw-go's", func() {
-	It("rgw_daemon prints the radosgw's entry from a map listing rgw-gos on either side of it", func(ctx SpecContext) {
-		dump := serviceDump(rgwGoEntry(4100, "rgw-go"), radosgwEntry(4721), rgwGoEntry(4722, "admin"))
-		Expect(libLines(ctx, mapStubs+`rgw_daemon`, dump)).To(HaveExactElements(MatchJSON(radosgwEntry(4721))))
-	})
+var _ = Describe("lc_workers, on this host", func() {
+	// The cluster is this process's own, so that a worker of a real one, or of
+	// another run of the suite, is none of the scan's.
+	var cluster string
 
-	It("wait_rgw keeps an entry whose pod_name is empty beside one whose pod_name is set", func(ctx SpecContext) {
-		dump := serviceDump(radosgwEntry(4100), rgwGoEntry(4721, "rgw-go"), podEntry(4800, ""))
-		Expect(libLines(ctx, mapStubs+`wait_rgw spec spec 'length > 0'`, dump)).To(HaveExactElements(
-			MatchJSON("[" + radosgwEntry(4100) + ", " + podEntry(4800, "") + "]")))
-	})
+	BeforeEach(func() { cluster = "rgw-go-squid-spec" + strconv.Itoa(os.Getpid()) })
 
-	Context("in populate.sh's wait for the radosgw's reload", func() {
-		var waitReload string
+	scan := func(ctx context.Context) string {
+		GinkgoHelper()
+		out, stderr, err := libRun(ctx, `lc_workers "$1" sh`, cluster)
+		Expect(err).NotTo(HaveOccurred(), stderr)
+		return out
+	}
 
-		BeforeEach(func() {
-			data, err := os.ReadFile("populate.sh")
-			Expect(err).NotTo(HaveOccurred())
-			waitReload = regexp.MustCompile(`(?ms)^wait_reload\(\) \{$.*?^\}$`).FindString(string(data))
-			Expect(waitReload).To(ContainSubstring("wait_rgw "), "populate.sh's wait_reload")
-		})
+	DescribeTable("finds none beside another cluster's", func(ctx SpecContext, other func() string) {
+		worker(ctx, other())
+		Expect(scan(ctx)).To(BeEmpty())
+	},
+		Entry("of another release", func() string { return strings.Replace(cluster, "squid", "tentacle", 1) }),
+		Entry("of the release alone", func() string { return "rgw-go-squid" }),
+		Entry("of the release, its name longer", func() string { return cluster + "0" }),
+	)
 
-		// reload runs populate.sh's wait_reload after a use_site that read
-		// the radosgw under gid 4100, over the map dump lists.
-		reload := func(ctx context.Context, dump string) (stderr string, err error) {
-			_, stderr, err = libRun(ctx, mapStubs+`ROOKET_NAME=rgw-go-squid; rgw='{"gid": 4100}'; eval "$2"; wait_reload`,
-				dump, waitReload)
-			return stderr, err
-		}
-
-		It("goes on waiting while only rgw-gos have new gids, and leaves them out of its message", func(ctx SpecContext) {
-			var listed bytes.Buffer
-			Expect(json.Compact(&listed, []byte(radosgwEntry(4100)))).To(Succeed())
-			stderr, err := reload(ctx, serviceDump(radosgwEntry(4100), rgwGoEntry(4721, "rgw-go"), rgwGoEntry(4722, "admin")))
-			Expect(err).To(HaveOccurred())
-			Expect(stderr).To(HavePrefix("spec: the radosgw did not finish reloading the committed period in 180s " +
-				"(radosgw entries: [" + listed.String() + "]); restart it with "))
-		})
-
-		It("ends once the radosgw has a new gid, its old one still listed beside an rgw-go", func(ctx SpecContext) {
-			stderr, err := reload(ctx, serviceDump(radosgwEntry(4100), radosgwEntry(4800), rgwGoEntry(4721, "rgw-go")))
-			Expect(err).NotTo(HaveOccurred(), stderr)
-		})
+	It("finds the cluster's", func(ctx SpecContext) {
+		path, _ := worker(ctx, cluster)
+		Expect(scan(ctx)).To(Equal(path + "\n"))
 	})
 })

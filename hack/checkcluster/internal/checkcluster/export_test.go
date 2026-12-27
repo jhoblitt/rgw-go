@@ -51,7 +51,7 @@ func Judge(fsid, version, harness string, f Facts) (Health, error) {
 	if err := json.Unmarshal([]byte(f.Versions), &in.Versions); err != nil {
 		return Health{}, err
 	}
-	if err := json.Unmarshal([]byte(f.OSDs), &in.OSDs); err != nil {
+	if err := in.readOSDs([]byte(f.OSDDump)); err != nil {
 		return Health{}, err
 	}
 	h := judge(site{Dir: "out", fsid: fsid, Version: version, Harness: harness}, in)
@@ -95,11 +95,11 @@ func Verdict(ctx context.Context, root, out, focus string, check func(context.Co
 // Remedy is what a run says of a broken cluster of this name.
 func Remedy(name, release string) string { return site{Name: name}.remedy(release) }
 
-// Facts are a cluster's, Versions and OSDs as the mons print them.
+// Facts are a cluster's, Versions and OSDDump as the mons print them.
 type Facts struct {
-	FSID, Harness, Versions, OSDs string
-	Used                          float64
-	Room                          *uint64
+	FSID, Harness, Versions, OSDDump string
+	Used                             float64
+	Room                             *uint64
 }
 
 // Locks are the locks of a cluster in a directory.

@@ -1,7 +1,10 @@
 package clusterconf_test
 
 import (
-	"encoding/json"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -9,6 +12,21 @@ import (
 
 	"github.com/jhoblitt/rgw-go/hack/s3tests/internal/clusterconf"
 )
+
+const (
+	radosgwEntity = "client.rgw.ceph.objectstore.a"
+	rgwGoEntity   = "client.rgw.rgw-go"
+	lcOption      = "rgw_enable_lc_threads"
+)
+
+// recorded is a file of testdata, which has what a cluster of the release
+// answered.
+func recorded(release, name string) string {
+	GinkgoHelper()
+	data, err := os.ReadFile(filepath.Join("testdata", release+"-"+name))
+	Expect(err).NotTo(HaveOccurred())
+	return string(data)
+}
 
 var _ = Describe("Reads", func() {
 	DescribeTable("tells whether a config key sets the option for the entity",
@@ -34,8 +52,8 @@ var _ = Describe("StampTime", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(got.Equal(want)).To(BeTrue(), "%s read as %s, not %s", text, got, want)
 		},
-		Entry("the local time with its offset", "2026-10-08T21:58:20.402329+0000",
-			time.Date(2026, 10, 8, 21, 58, 20, 402329000, time.UTC)),
+		Entry("the local time with its offset", "2026-12-25T21:21:57.813646+0000",
+			time.Date(2026, 12, 25, 21, 21, 57, 813646000, time.UTC)),
 		Entry("with another offset", "2026-10-08T23:58:20.402329+0200", time.Date(2026, 10, 8, 21, 58, 20, 402329000, time.UTC)),
 		Entry("seconds, within ten years of the epoch", "12.000500", time.Unix(12, 500000).UTC()),
 	)
@@ -51,44 +69,77 @@ var _ = Describe("StampTime", func() {
 	)
 })
 
-var _ = Describe("ChangedSince", func() {
-	var start time.Time
-	BeforeEach(func() { start = time.Date(2026, 10, 22, 11, 0, 0, 0, time.UTC) })
-	set := func(at time.Time, keys ...string) map[string]any {
-		var changes []map[string]string
-		for _, k := range keys {
-			changes = append(changes, map[string]string{"name": k})
-		}
-		return map[string]any{"timestamp": stamp(at), "changes": changes}
-	}
-	changed := func(window int, sets ...map[string]any) bool {
-		log, err := json.Marshal(sets)
+var _ = Describe("ChangedSince, of a recorded config log", func() {
+	// Rook set the options of the radosgw's entity in the last of the log's six
+	// changesets. The one before it, of the monitors' own options, is over a
+	// minute older, and the first, which changes nothing, is the epoch's.
+	var log string
+	var set, before time.Time
+
+	at := func(n int) time.Time {
+		GinkgoHelper()
+		stamps := regexp.MustCompile(`"timestamp":"([^"]+)"`).FindAllStringSubmatch(log, -1)
+		Expect(stamps).To(HaveLen(6))
+		t, err := clusterconf.StampTime(stamps[n][1])
 		Expect(err).NotTo(HaveOccurred())
-		got, err := clusterconf.ChangedSince(log, window, lcOption, radosgwEntity, start)
+		return t
+	}
+	changed := func(window int, option, entity string, start time.Time) bool {
+		GinkgoHelper()
+		got, err := clusterconf.ChangedSince([]byte(log), window, option, entity, start)
 		Expect(err).NotTo(HaveOccurred())
 		return got
 	}
 
-	It("counts a change of the option for the entity after the start", func() {
-		Expect(changed(10, set(start.Add(-time.Hour), "client/"+lcOption), set(start.Add(time.Second), "client.rgw/"+lcOption))).
-			To(BeTrue())
-	})
+	for _, release := range []string{"squid", "tentacle"} {
+		Context("of "+release, func() {
+			BeforeEach(func() {
+				log = recorded(release, "config-log.json")
+				set, before = at(0), at(1)
+				Expect(set.Sub(before)).To(BeNumerically(">", time.Minute))
+				Expect(at(5)).To(Equal(time.Unix(0, 0).UTC()))
+			})
 
-	It("counts no change before the start, of another option or of another entity", func() {
-		Expect(changed(10,
-			set(start.Add(-time.Second), radosgwEntity+"/"+lcOption),
-			set(start.Add(time.Second), radosgwEntity+"/rgw_enable_gc_threads", rgwGoEntity+"/"+lcOption),
-		)).To(BeFalse())
-	})
+			It("counts a change of the option for the entity after the start, and none before it", func() {
+				Expect(changed(10, lcOption, radosgwEntity, set.Add(-time.Microsecond))).To(BeTrue())
+				Expect(changed(10, lcOption, radosgwEntity, set)).To(BeFalse())
+			})
 
-	It("counts a log as full as the window, every entry after the start, as a change older than it reaches", func() {
-		after := set(start.Add(time.Second), "global/mon_max_pg_per_osd")
-		Expect(changed(2, after, after)).To(BeTrue())
-		Expect(changed(3, after, after)).To(BeFalse(), "a log short of the window reaches back to its first change")
-	})
+			It("counts no change of another option or another entity", func() {
+				Expect(changed(10, "rgw_no_such_option", radosgwEntity, before)).To(BeFalse())
+				Expect(changed(10, lcOption, rgwGoEntity, before)).To(BeFalse())
+				Expect(changed(10, "mon_allow_pool_delete", rgwGoEntity, time.Unix(1, 0))).To(BeTrue(), "global is every entity's")
+			})
 
-	It("fails on a timestamp it cannot read rather than skipping the entry", func() {
-		_, err := clusterconf.ChangedSince([]byte(`[{"timestamp":"yesterday","changes":[]}]`), 10, lcOption, radosgwEntity, start)
-		Expect(err).To(MatchError(`the config log: unparsed timestamp "yesterday"`))
-	})
+			It("counts a log as full as the window, every entry after the start, as a change older than it reaches", func() {
+				old := time.Unix(-1, 0)
+				Expect(changed(6, "rgw_no_such_option", radosgwEntity, old)).To(BeTrue())
+				Expect(changed(7, "rgw_no_such_option", radosgwEntity, old)).To(BeFalse(), "a log short of the window reaches back to its first change")
+				Expect(changed(6, "rgw_no_such_option", radosgwEntity, before)).To(BeFalse(), "it reaches back past the start")
+			})
+
+			It("fails on a timestamp it cannot read rather than skipping the entry", func() {
+				torn := strings.Replace(log, "+0000", "", 1)
+				_, err := clusterconf.ChangedSince([]byte(torn), 10, lcOption, radosgwEntity, set)
+				Expect(err).To(MatchError(MatchRegexp(`^the config log: unparsed timestamp "[^"]+"$`)))
+			})
+		})
+	}
+})
+
+var _ = Describe("a recorded object store that Rook has reconciled", func() {
+	for _, release := range []string{"squid", "tentacle"} {
+		It("is reconciled with the option it holds, until its options change again, on "+release, func() {
+			store := recorded(release, "objectstore.json")
+			Expect(clusterconf.Reconciled([]byte(store), "false")).To(BeTrue())
+			Expect(clusterconf.Reconciled([]byte(store), "true")).To(BeFalse(), "it holds another value")
+
+			// The API server counts a change of the spec in the generation, and Rook
+			// has yet to observe it.
+			generation := regexp.MustCompile(`"generation": (\d+)`)
+			Expect(generation.FindAllString(store, -1)).To(HaveLen(1))
+			changed := generation.ReplaceAllString(store, `"generation": ${1}0`)
+			Expect(clusterconf.Reconciled([]byte(changed), "false")).To(BeFalse())
+		})
+	}
 })

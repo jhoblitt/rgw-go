@@ -1,0 +1,4 @@
+NAME                    LIVE           REGISTRY PORT  STATE DIR
+rgw-go-squid-s17        podman,docker  5013           /home/user/.local/share/rooket/rgw-go-squid-s17
+rgw-go-squid-shared     podman,docker  5011           /home/user/.local/share/rooket/rgw-go-squid-shared
+rgw-go-tentacle-shared  podman,docker  5007           /home/user/.local/share/rooket/rgw-go-tentacle-shared

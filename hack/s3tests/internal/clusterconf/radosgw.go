@@ -79,6 +79,11 @@ func (c *Configurer) store(ctx context.Context) (storeState, error) {
 	if err != nil {
 		return storeState{}, fmt.Errorf("reading the object store %s: %w", objectStore, err)
 	}
+	return decodeStore(out)
+}
+
+// decodeStore reads the object store that kubectl printed.
+func decodeStore(out []byte) (storeState, error) {
 	var s storeState
 	if err := json.Unmarshal(out, &s); err != nil {
 		return storeState{}, fmt.Errorf("decoding the object store %s: %w", objectStore, err)
@@ -141,6 +146,18 @@ func (c *Configurer) setRadosgw(ctx context.Context, rgw *radosgw, on bool) erro
 	return nil
 }
 
+// reconciled tells whether Rook has carried the object store's options to its
+// radosgw since they had lcOption set to want.
+func (s storeState) reconciled(want string) bool {
+	return s.Spec.Gateway.RgwConfig[lcOption] == want && s.Status.ObservedGeneration >= s.Metadata.Generation
+}
+
+// rgwConfigPatch sets the object store's lcOption to want, a bool's text,
+// which JSON takes as it is.
+func rgwConfigPatch(want string) string {
+	return `{"spec":{"gateway":{"rgwConfig":{"` + lcOption + `":"` + want + `"}}}}`
+}
+
 // setRgwConfig sets the object store's rgwConfig option to want and waits
 // until Rook has reconciled it, which it marks in the status's
 // observedGeneration once it has written the options and updated the
@@ -149,23 +166,17 @@ func (c *Configurer) setRadosgw(ctx context.Context, rgw *radosgw, on bool) erro
 // and then for any rollout that update started.
 func (c *Configurer) setRgwConfig(ctx context.Context, want string) error {
 	slog.InfoContext(ctx, "setting the object store's rgwConfig", slog.String("object_store", objectStore), slog.String(lcOption, want))
-	patch, err := json.Marshal(map[string]any{"spec": map[string]any{"gateway": map[string]any{
-		"rgwConfig": map[string]string{lcOption: want},
-	}}})
-	if err != nil {
-		return fmt.Errorf("encoding the patch: %w", err)
-	}
-	if _, err = c.Cluster.Kubectl(ctx, "-n", namespace, "patch", "cephobjectstore", objectStore,
-		"--type", "merge", "-p", string(patch)); err != nil {
+	if _, err := c.Cluster.Kubectl(ctx, "-n", namespace, "patch", "cephobjectstore", objectStore,
+		"--type", "merge", "-p", rgwConfigPatch(want)); err != nil {
 		return fmt.Errorf("patching the object store %s: %w", objectStore, err)
 	}
 	var s storeState
-	err = c.poll(ctx, c.RookWait, func() (bool, error) {
+	err := c.poll(ctx, c.RookWait, func() (bool, error) {
 		var serr error
 		if s, serr = c.store(ctx); serr != nil {
 			return false, serr
 		}
-		return s.Spec.Gateway.RgwConfig[lcOption] == want && s.Status.ObservedGeneration >= s.Metadata.Generation, nil
+		return s.reconciled(want), nil
 	}, func(last error) error {
 		if last != nil {
 			return fmt.Errorf("the Rook operator did not reconcile the object store %s in %ds: %w", objectStore,

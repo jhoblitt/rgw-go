@@ -457,13 +457,13 @@ The generated fakes the owner approved stand for rgw-go's own parts:
 `FakeAuthorizer`, `FakeMetrics`, `FakeLayoutDocument`, `FakeNotifier`;
 `FakeMFAVerifier`, for the one spec of a failed check that says yes; and, for
 now, `FakeProbe`, if every answer it gives has a real-cluster spec of the real
-code giving it, an external review to follow. Two more, `FakeExecer` and
-`FakeLauncher`, run commands and start processes for the specs of the tooling
-under `hack/`. They answer for `ceph`, `radosgw-admin` and `rados` there, and
-no product code runs against them; the owner ruled on 2026-12-26 that they
-are removed, by task T-17. `make standins-check`, part of `make check`,
+code giving it, an external review to follow. The tooling under `hack/` has
+none, by the owner's ruling of 2026-12-26 (T-17): a spec of what `ceph`,
+`radosgw-admin`, `rados` or a gateway does runs on a real cluster, and one of a tool's own
+logic calls a function that runs no command, on output recorded from a named
+release where it parses one. `make standins-check`, part of `make check`,
 fails when a deleted stand-in is back or imported, or a generated fake is not
-on its list (`hack/standins`). Any further test no cluster can run goes to the
+on its list (`hack/standins`); one written by hand only a review finds. Any further test no cluster can run goes to the
 owner by name first.
 
 The corpus archives span 15.2 through 19.2; a make target regenerates the

@@ -1,0 +1,73 @@
+# small-put
+space
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -d -t 1 bench-small
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive --lat --latpercent --latpercent9s 1 --lathisto --csvfile DIR/small-put.csv --jsonfile DIR/small-put.json -w -t 8 -n 0 -N 3000 -s 4k -b 4k --timelimit 5 bench-small
+# small-get
+space
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -d -w -t 8 -n 0 -N 50 -s 4k -b 4k bench-small
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive --lat --latpercent --latpercent9s 1 --lathisto --csvfile DIR/small-get.csv --jsonfile DIR/small-get.json -r -t 8 -n 0 -N 50 -s 4k -b 4k --timelimit 5 --infloop bench-small
+# noop
+REPO/hack/bench/out/httpload -url http://127.0.0.1:7481/ -threads 8 -duration 5s -out DIR/noop-8.json
+# large-put
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -d -t 1 bench-large bench-large-mpu
+space
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive --lat --latpercent --latpercent9s 1 --lathisto --csvfile DIR/large-put.csv --jsonfile DIR/large-put.json -w -t 4 -n 0 -N 1 -s 64m -b 64m --timelimit 5 bench-large
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -F -t 4 -n 0 -N 1 --nodelerr bench-large
+collect
+space
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive --lat --latpercent --latpercent9s 1 --lathisto --csvfile DIR/large-put.csv --jsonfile DIR/large-put.json -w -t 4 -n 0 -N 1 -s 64m -b 8m --timelimit 5 bench-large-mpu
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -F -t 4 -n 0 -N 1 --nodelerr bench-large-mpu
+collect
+# large-get
+space
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -d -w -t 4 -n 0 -N 1 -s 64m -b 64m bench-large
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive --lat --latpercent --latpercent9s 1 --lathisto --csvfile DIR/large-get.csv --jsonfile DIR/large-get.json -r -t 4 -n 0 -N 1 -s 64m -b 4m --timelimit 5 --infloop bench-large
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive --lat --latpercent --latpercent9s 1 --lathisto --csvfile DIR/large-get.csv --jsonfile DIR/large-get.json -r -t 4 -n 0 -N 1 -s 64m -b 64m --timelimit 5 --infloop bench-large
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -F -t 4 -n 0 -N 1 --nodelerr bench-large
+collect
+# list
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -d -w -t 64 -n 0 -N 16 -s 0 bench-list
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive --lat --latpercent --latpercent9s 1 --lathisto --csvfile DIR/list.csv --jsonfile DIR/list.json --s3listobj 1024 -t 1 --timelimit 5 --infloop bench-list
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive --lat --latpercent --latpercent9s 1 --lathisto --csvfile DIR/list.csv --jsonfile DIR/list.json --s3listobjpar -t 64 -n 0 -N 16 --timelimit 5 --infloop bench-list
+# comp-small-put
+space
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -d -t 1 bench-small
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/s3send -endpoint http://127.0.0.1:7481 -key BENCH0000000000000AK -region ceph-objectstore -request-timeout 30s -op put -duration 5s -out DIR/comp-small-put-8.json -bucket bench-small -threads 8 -objects 3000 -size 4096 -storage-class COMP_ZLIB -compressible
+# comp-small-get
+space
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -d -t 1 bench-small
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/s3send -endpoint http://127.0.0.1:7481 -key BENCH0000000000000AK -region ceph-objectstore -request-timeout 30s -op put -bucket bench-small -threads 8 -objects 50 -size 4096 -storage-class COMP_ZLIB -compressible
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive --lat --latpercent --latpercent9s 1 --lathisto --csvfile DIR/comp-small-get.csv --jsonfile DIR/comp-small-get.json -r -t 8 -n 0 -N 50 -s 4k -b 4k --timelimit 5 --infloop bench-small
+# comp-large-put
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -d -t 1 bench-large bench-large-mpu
+space
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/s3send -endpoint http://127.0.0.1:7481 -key BENCH0000000000000AK -region ceph-objectstore -request-timeout 30s -op put -duration 5s -out DIR/comp-large-put-whole.json -bucket bench-large -threads 4 -objects 1 -size 67108864 -storage-class COMP_ZLIB -compressible
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -F -t 4 -n 0 -N 1 --nodelerr bench-large
+collect
+space
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/s3send -endpoint http://127.0.0.1:7481 -key BENCH0000000000000AK -region ceph-objectstore -request-timeout 30s -op put -duration 5s -out DIR/comp-large-put-parts.json -bucket bench-large-mpu -threads 4 -objects 1 -size 67108864 -storage-class COMP_ZLIB -compressible -block 8388608
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -F -t 4 -n 0 -N 1 --nodelerr bench-large-mpu
+collect
+# comp-large-get
+space
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -d -t 1 bench-large
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/s3send -endpoint http://127.0.0.1:7481 -key BENCH0000000000000AK -region ceph-objectstore -request-timeout 30s -op put -bucket bench-large -threads 4 -objects 1 -size 67108864 -storage-class COMP_ZLIB -compressible
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive --lat --latpercent --latpercent9s 1 --lathisto --csvfile DIR/comp-large-get.csv --jsonfile DIR/comp-large-get.json -r -t 4 -n 0 -N 1 -s 64m -b 4m --timelimit 5 --infloop bench-large
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive --lat --latpercent --latpercent9s 1 --lathisto --csvfile DIR/comp-large-get.csv --jsonfile DIR/comp-large-get.json -r -t 4 -n 0 -N 1 -s 64m -b 64m --timelimit 5 --infloop bench-large
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -F -t 4 -n 0 -N 1 --nodelerr bench-large
+collect
+# crc-put
+space
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -d -t 1 bench-small
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/s3send -endpoint http://127.0.0.1:7481 -key BENCH0000000000000AK -region ceph-objectstore -request-timeout 30s -op put -duration 5s -out DIR/crc-put-8.json -bucket bench-small -threads 8 -objects 3000 -size 4096 -checksum crc32
+# ver-put
+space
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -d -t 1 bench-ver
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/s3send -endpoint http://127.0.0.1:7481 -key BENCH0000000000000AK -region ceph-objectstore -request-timeout 30s -op versioning -bucket bench-ver
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive --lat --latpercent --latpercent9s 1 --lathisto --csvfile DIR/ver-put.csv --jsonfile DIR/ver-put.json -w -t 8 -n 0 -N 3000 -s 4k -b 4k --timelimit 5 bench-ver
+# ver-get
+space
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -d -t 1 bench-ver
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/s3send -endpoint http://127.0.0.1:7481 -key BENCH0000000000000AK -region ceph-objectstore -request-timeout 30s -op versioning -bucket bench-ver
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive -w -t 8 -n 0 -N 50 -s 4k -b 4k bench-ver
+AWS_SECRET_ACCESS_KEY=bench-secret-0123456789abcdefghijklmnopqrstuv REPO/hack/bench/out/elbencho --s3endpoints http://127.0.0.1:7481 --s3key BENCH0000000000000AK --s3region ceph-objectstore --s3nocompress --s3reqtimeout 30000 --nolive --lat --latpercent --latpercent9s 1 --lathisto --csvfile DIR/ver-get.csv --jsonfile DIR/ver-get.json -r -t 8 -n 0 -N 50 -s 4k -b 4k --timelimit 5 --infloop bench-ver

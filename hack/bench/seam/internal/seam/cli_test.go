@@ -3,17 +3,13 @@ package seam_test
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
-	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/hack/bench/seam/internal/seam"
-	"github.com/jhoblitt/rgw-go/hack/internal/harness"
 )
 
 // settingEnv is every environment variable the command reads, unset in each
@@ -28,8 +24,10 @@ var settingEnv = []string{
 
 var _ = Describe("Run", func() {
 	var (
-		w              *world
+		repo           string
 		stdout, stderr *bytes.Buffer
+		// started is the run a command line came to, nil when it came to none.
+		started *seam.Config
 	)
 
 	BeforeEach(func() {
@@ -39,31 +37,27 @@ var _ = Describe("Run", func() {
 			GinkgoT().Setenv(name, "")
 			Expect(os.Unsetenv(name)).To(Succeed())
 		}
-		w = newWorld()
+		repo, started = repository("v19.2.7"), nil
 		stdout, stderr = &bytes.Buffer{}, &bytes.Buffer{}
 	})
 
-	// run runs the command against the fake world, keeping the streams and
-	// the log handler the command gave the Runner.
+	// run runs the command, up to where its run would start.
 	run := func(ctx context.Context, args ...string) error {
-		return seam.RunWith(ctx, append([]string{"--repo", w.repo}, args...), nil, stdout, stderr, func(r *seam.Runner) {
-			out, errOut, handler := r.Stdout, r.Stderr, r.Handler
-			w.runner(r)
-			r.Stdout, r.Stderr, r.Handler = out, errOut, handler
-		})
+		return seam.RunWith(ctx, append([]string{"--repo", repo}, args...), nil, stdout, stderr,
+			func(_ *seam.Runner, _ context.Context, cfg seam.Config) error {
+				started = &cfg
+				return nil
+			})
 	}
 
-	// untouched holds when nothing ran and nothing was created.
+	// untouched holds when no run started.
 	untouched := func() {
-		Expect(w.exec.OutputCallCount()).To(BeZero(), "commands run")
-		Expect(w.launch.BenchCallCount()).To(BeZero(), "benchmark processes run")
-		Expect(w.launch.FloorCallCount()).To(BeZero(), "floor runs run")
-		Expect(filepath.Join(w.repo, "hack", "bench")).NotTo(BeAnExistingFile())
+		Expect(started).To(BeNil(), "no run starts")
 	}
 
 	It("prints the sweep's plan from bench-seam's environment, touching nothing", func(ctx SpecContext) {
 		GinkgoT().Setenv("BENCH_PLAN", "1")
-		GinkgoT().Setenv("RGW_GO_TEST_CEPH_CONF", filepath.Join(w.repo, "hack/rooket/out/squid/ceph.conf"))
+		GinkgoT().Setenv("RGW_GO_TEST_CEPH_CONF", filepath.Join(repo, "hack/rooket/out/squid/ceph.conf"))
 		GinkgoT().Setenv("GO_TAGS", "ceph_preview")
 		Expect(run(ctx, "squid")).To(Succeed())
 		Expect(stdout.String()).To(Equal(golden("plan-sweep.txt")))
@@ -81,7 +75,7 @@ var _ = Describe("Run", func() {
 	It("prints the limiter plan from bench-seam's environment, touching nothing", func(ctx SpecContext) {
 		GinkgoT().Setenv("BENCH_LIMITER", "1")
 		GinkgoT().Setenv("BENCH_PLAN", "1")
-		GinkgoT().Setenv("RGW_GO_TEST_CEPH_CONF", filepath.Join(w.repo, "hack/rooket/out/squid/ceph.conf"))
+		GinkgoT().Setenv("RGW_GO_TEST_CEPH_CONF", filepath.Join(repo, "hack/rooket/out/squid/ceph.conf"))
 		Expect(run(ctx, "squid")).To(Succeed())
 		Expect(stdout.String()).To(Equal(plan("squid", "104857600", "-limited", "640", "364")))
 		untouched()
@@ -156,103 +150,52 @@ var _ = Describe("Run", func() {
 		Expect(stdout.String()).To(ContainSubstring("floor read4m at 16 (before)"))
 	})
 
-	It("builds with the tags bench-seam passes as GO_TAGS", func(ctx SpecContext) {
-		GinkgoT().Setenv("BENCH_LIMITER", "1")
-		GinkgoT().Setenv("GO_TAGS", "ceph_preview,extra")
-		Expect(run(ctx, "squid")).To(Succeed())
-		_, build := w.exec.OutputArgsForCall(0)
-		Expect(build.Args).To(ContainElement("-tags=ceph_preview,extra,integration"))
-		Expect(w.launch.BenchCallCount()).To(Equal(3))
-		Expect(stderr.String()).To(ContainSubstring(`"msg":"bench done","mode":"pipe"`), "the log goes to stderr too")
-		Expect(stdout.String()).To(Equal(strings.Repeat("BenchmarkSeam/shape=write4m/conc=64\n", 3)), "the processes' output goes to stdout")
-	})
-
-	// Each alias, were it read, would fail the run: a sweep setting under
-	// BENCH_LIMITER=1 is refused, another ceph.conf is refused, and the world
-	// answers no other rooket.
+	// Each alias, were it read, would show in the run's settings or refuse it:
+	// a sweep setting under BENCH_LIMITER=1 is refused, and so is another
+	// ceph.conf.
 	DescribeTable("reads its documented variables from those names only",
-		func(ctx SpecContext, env map[string]string, tags string) {
+		func(ctx SpecContext, env map[string]string, tags, rooket string) {
 			GinkgoT().Setenv("BENCH_LIMITER", "1")
 			for name, value := range env {
 				GinkgoT().Setenv(name, value)
 			}
 			Expect(run(ctx, "squid")).To(Succeed())
-			_, build := w.exec.OutputArgsForCall(0)
-			Expect(build.Args).To(ContainElement("-tags=" + tags + ",integration"))
+			Expect(started.Build().Args).To(ContainElement("-tags=" + tags + ",integration"))
+			Expect(started.Rooket).To(Equal(rooket))
 		},
 		Entry("a BENCH_ alias beside each, which overrides none of them",
 			map[string]string{
-				"GO_TAGS": "ceph_preview,doc", "BENCH_GO_TAGS": "alias", "ROOKET": "rooket", "BENCH_ROOKET": "/alias/rooket",
+				"GO_TAGS": "ceph_preview,doc", "BENCH_GO_TAGS": "alias", "ROOKET": "/opt/bin/rooket", "BENCH_ROOKET": "/alias/rooket",
 				"BENCH_CEPH_CONF": "/alias/ceph.conf", "BENCH_BENCH_TIME": "5s", "BENCH_CONC": "64",
 			},
-			"ceph_preview,doc"),
+			"ceph_preview,doc", "/opt/bin/rooket"),
 		Entry("a BENCH_ alias alone, which stands in for none of them",
 			map[string]string{
 				"BENCH_GO_TAGS": "alias", "BENCH_ROOKET": "/alias/rooket", "BENCH_CEPH_CONF": "/alias/ceph.conf",
 				"BENCH_BENCH_TIME": "5s", "BENCH_CONC": "64",
 			},
-			"ceph_preview"),
+			"ceph_preview", "rooket"),
 	)
 
-	It("records the config file it read and the repository, rooket and build tags in effect, in env.json and its first log record", func(ctx SpecContext) {
+	It("records the config file it read and the repository, rooket and build tags in effect, in env.json", func(ctx SpecContext) {
 		config := filepath.Join(GinkgoT().TempDir(), "seam.yaml")
 		Expect(os.WriteFile(config, []byte("go-tags: ceph_preview,fromfile\nover-objects: \"300\"\n"), 0o600)).To(Succeed())
 		GinkgoT().Setenv("BENCH_LIMITER", "1")
 		GinkgoT().Setenv("BENCH_CONFIG", config)
 		Expect(run(ctx, "squid")).To(Succeed())
-		env, err := os.ReadFile(filepath.Join(w.limiterDir(), "env.json"))
+		env, err := state(*started).Environment(proc(), runStart, os.Getenv, "/lib", "19.2.7")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(string(env)).To(SatisfyAll(
-			ContainSubstring(`"over_objects": 300,`),
-			HaveSuffix(fmt.Sprintf("  \"inflight_bytes\": 104857600,\n  \"repo\": %q,\n  \"rooket\": \"rooket\",\n"+
-				"  \"go_tags\": \"ceph_preview,fromfile\",\n  \"config\": %q\n}\n", w.repo, config))))
-		first := fmt.Sprintf(`"msg":"seam limiter re-run","release":"squid","cluster_image":"quay.io/ceph/ceph:v20.2.4","dir":%q,`+
-			`"inflight_bytes":104857600,"config":%q,"repo":%q,"rooket":"rooket","go_tags":"ceph_preview,fromfile"}`,
-			w.limiterDir(), config, w.repo)
-		Expect(stderr.String()).To(ContainSubstring(first))
-		sweep, err := os.ReadFile(filepath.Join(w.limiterDir(), "sweep.log"))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(string(sweep)).To(ContainSubstring(first))
+		Expect(env).To(And(HaveField("OverObjects", int64(300)), HaveField("Repo", repo), HaveField("Rooket", "rooket"),
+			HaveField("GoTags", "ceph_preview,fromfile"), HaveField("Config", config)))
 	})
 
-	It("runs the toolbox through ROOKET", func(ctx SpecContext) {
-		GinkgoT().Setenv("BENCH_LIMITER", "1")
-		GinkgoT().Setenv("ROOKET", "/opt/bin/rooket")
-		w.exec.OutputStub = func(ctx context.Context, c harness.Cmd) ([]byte, error) {
-			if c.Name == "/opt/bin/rooket" {
-				c.Name = "rooket"
-			}
-			return w.output(ctx, c)
-		}
-		Expect(run(ctx, "squid")).To(Succeed())
-		var names []string
-		for i := range w.exec.OutputCallCount() {
-			_, c := w.exec.OutputArgsForCall(i)
-			names = append(names, c.Name)
-		}
-		Expect(names).To(ContainElement("/opt/bin/rooket"))
-		Expect(names).NotTo(ContainElement("rooket"))
-	})
-
-	It("runs the quick sweep's floor through ROOKET_ENGINE from BENCH_FLOOR_IMAGE, renders its report and prints its answer", func(ctx SpecContext) {
+	It("runs the floor through ROOKET_ENGINE from BENCH_FLOOR_IMAGE", func(ctx SpecContext) {
 		GinkgoT().Setenv("BENCH_QUICK", "1")
 		GinkgoT().Setenv("ROOKET_ENGINE", "docker")
-		GinkgoT().Setenv("BENCH_FLOOR_IMAGE", "registry.local/ceph:v19.2.6")
-		w.exec.OutputStub = func(ctx context.Context, c harness.Cmd) ([]byte, error) {
-			if c.Name == "docker" {
-				c.Name = "podman"
-			}
-			return w.output(ctx, c)
-		}
+		GinkgoT().Setenv("BENCH_FLOOR_IMAGE", "registry.local/ceph:v19.2.7")
 		Expect(run(ctx, "squid")).To(Succeed())
-		Expect(w.commands()).To(ContainElements(
-			"docker image inspect registry.local/ceph:v19.2.6",
-			"docker run --rm registry.local/ceph:v19.2.6 rados --version",
-			"go -C "+w.repo+" run -tags=ceph_preview ./hack/bench/report seam --dir "+w.sweepDir()))
-		Expect(w.launch.BenchCallCount()).To(Equal(43), "the quick plan's benchmark processes")
-		_, floor := w.launch.FloorArgsForCall(0)
-		Expect([]string{floor.Engine, floor.Args[slices.Index(floor.Args, "rados")-1]}).To(Equal([]string{"docker", "registry.local/ceph:v19.2.6"}))
-		Expect(stdout.String()).To(HaveSuffix(filepath.Join(w.sweepDir(), "REPORT.md") + ": cgo is not the bottleneck\n"))
+		Expect(started.FloorImageFor("19.2.7")).To(Equal("registry.local/ceph:v19.2.7"))
+		Expect(state(*started).Container(1, 1, "registry.local/ceph:v19.2.7", 5).Engine).To(Equal("docker"))
 	})
 
 	DescribeTable("refuses before it touches anything",
@@ -300,14 +243,14 @@ var _ = Describe("Run", func() {
 			"BENCH_FLOOR_SECONDS applies only to the sweep, not with BENCH_LIMITER=1"),
 		Entry("an empty BENCH_LARGE_CONC in the limiter re-run", map[string]string{"BENCH_LIMITER": "1", "BENCH_LARGE_CONC": ""},
 			"BENCH_LARGE_CONC applies only to the sweep, not with BENCH_LIMITER=1"),
-		Entry("another floor image in the limiter re-run", map[string]string{"BENCH_LIMITER": "1", "BENCH_FLOOR_IMAGE": "quay.io/ceph/ceph:v19.2.6"},
+		Entry("another floor image in the limiter re-run", map[string]string{"BENCH_LIMITER": "1", "BENCH_FLOOR_IMAGE": "quay.io/ceph/ceph:v19.2.7"},
 			"BENCH_FLOOR_IMAGE applies only to the sweep, not with BENCH_LIMITER=1"),
 	)
 
 	It("refuses another ceph.conf, naming the release's", func(ctx SpecContext) {
 		GinkgoT().Setenv("RGW_GO_TEST_CEPH_CONF", "/elsewhere/ceph.conf")
 		Expect(run(ctx, "squid", "--plan")).To(MatchError("RGW_GO_TEST_CEPH_CONF is /elsewhere/ceph.conf, but the squid cluster is reached through " +
-			filepath.Join(w.repo, "hack/rooket/out/squid/ceph.conf") + ": unset it"))
+			filepath.Join(repo, "hack/rooket/out/squid/ceph.conf") + ": unset it"))
 		untouched()
 	})
 

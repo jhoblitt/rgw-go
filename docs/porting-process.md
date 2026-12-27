@@ -1368,6 +1368,12 @@ for something it did not cause.
   failed check that says yes, and `FakeProbe`, for now, on condition that every answer it gives has a
   spec on a real cluster of the real code giving it. The owner flagged `FakeProbe` for an external
   review later.
+- **Removed by the owner's ruling of 2026-12-26** (T-17): the tooling's two generated fakes, `FakeExecer` and
+  `FakeLauncher`, and the three clusters written by hand behind them, in the specs of the gateway comparison, the
+  seam sweep and the s3-tests cluster configuration. They answered `ceph`, `radosgw-admin` and `rados` commands.
+  The review found older answers written by hand, in `hack/rooket` and in specs of pure functions, and two HTTP
+  servers that played a gateway, in the specs of `s3send` and `httpload`. `make standins-check` cannot see such
+  ones; they went in the same pull request.
 - **Improvement:** a question to the owner when the first stand-in was planned would have caught it.
   A plan that adds something that answers in Ceph's place, or that tests a layer otherwise than the
   design's testing section says, puts that to the owner before any spec is written on it.

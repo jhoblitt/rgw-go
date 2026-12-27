@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -186,18 +185,4 @@ var _ = Describe("the sampler", func() {
 		Expect(strings.Split(string(report), "\n")).To(ContainElement("| GET 4 KiB | 8 | 2.00 | 4242 | 777 | 0 | 0 |"),
 			"the cost row in\n%s", report)
 	}, SpecTimeout(5*time.Minute))
-
-	It("fails the run after the profile when the radosgw pod runs no single radosgw, and still undoes it", func(ctx SpecContext) {
-		w := newWorld("radosgw")
-		w.exec.OutputStub = func(ctx context.Context, c harness.Cmd) ([]byte, error) {
-			if sampler(c) && slices.Contains(c.Args, "sh") {
-				return []byte("12\n34\n"), nil
-			}
-			return w.output(ctx, c)
-		}
-		Expect(w.run(ctx, w.config(gateway.Settings{Smoke: "1", Profiles: []string{"noop"}}))).To(MatchError(
-			"noop: the sampler of pod:" + pod + " failed: pod " + pod + " runs no single process named radosgw: pids '12 34'"))
-		Expect(w.trace()).To(ContainSubstring("noop-8.json"), "the profile ran")
-		Expect(w.trace()).To(HaveSuffix(exitTail("radosgw")), "noop wrote no bucket")
-	})
 })

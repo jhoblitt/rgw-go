@@ -18,10 +18,7 @@ use_release "${1:-}"
 refuse_other_cluster
 
 clusters=$("${rooket}" list) || die "rooket cannot list the clusters"
-if ! awk -v name="${ROOKET_NAME}" '$1 == name { found = 1 } END { exit !found }' <<<"${clusters}"; then
-	echo "${script}: there is no cluster ${ROOKET_NAME}" >&2
-	exit 3
-fi
+require_listed "${clusters}"
 image=$(cluster_image) || die "the cluster ${ROOKET_NAME} does not answer"
 use_site
 write_client_config "${image}"

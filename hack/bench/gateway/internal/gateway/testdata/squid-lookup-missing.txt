@@ -1,0 +1,3 @@
+failure: (2002) Unknown error 2002: 
+
+radosgw-admin-status=2

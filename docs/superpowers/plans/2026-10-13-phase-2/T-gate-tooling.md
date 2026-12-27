@@ -910,23 +910,44 @@ Added on 2026-12-26, from the third crash of radosgw-admin in the integration ga
 - **Exclusions and registry:** the crash's entry says what a core now yields.
 - **PR:** one. **Brief:** about 15 lines.
 
-### Task T-17: the fakes of Ceph's commands under hack/ are removed
+### Task T-17: the fakes of Ceph and of its gateway under hack/ are removed
 
 Added on 2026-12-26 by the owner, whose ruling it is: remove them.
 
 - **Layer:** test tooling. **Cluster:** yes, both releases, the shared ones.
-- **Files:** `hack/internal/harness`, `hack/bench/gateway`, `hack/bench/seam`, `hack/s3tests/internal/clusterconf` and
-  `hack/s3tests/internal/selection`; `hack/standins`; the design spec's section 10; `docs/porting-process.md`.
+- **Files:** `hack/internal/harness`, `hack/bench/gateway`, `hack/bench/seam`, `hack/bench/s3send`, `hack/bench/httpload`,
+  `hack/s3tests/internal/clusterconf` and `hack/s3tests/internal/selection`; `hack/rooket` and `hack/checkcluster`; `hack/standins`; the design spec's section 10; `docs/porting-process.md`.
 - **What is there:** two generated fakes, `FakeExecer` of the command runner and `FakeLauncher` of the benchmark's
   process launcher, and three clusters written by hand behind them, a `world_test.go` each in the gateway comparison,
   the seam sweep and the s3-tests cluster configuration. They answer `ceph`, `radosgw-admin`, `rados`, `kubectl` and
   `rooket` commands.
 - **Why:** a spec that passes on an imitation shows what the imitation does. T-12 removed the ones the gateway's specs
-  used. These are the last.
+  used. These are the last that were generated.
+- **Older ones, written by hand,** found by the review of 2026-12-27 and removed in the same pull request:
+  - `hack/rooket`: a shell function that answered `ceph service dump`, and a `rooket` script that answered for the
+    toolbox in the specs of `no-lc-worker.sh`. The filter and the scan are now functions of `lib.sh`, on recorded
+    service maps and on this host's processes, and what asks the cluster runs on one.
+  - Answers typed into a spec of a pure function: `ceph versions` and `ceph osd dump` in `hack/checkcluster`,
+    `ceph config log` in `clusterconf`, the bucket lookup and the pods' names in the gateway comparison, and three in
+    `hack/internal/harness`. They are recordings now. One had been wrong: `radosgw-admin` says of a missing bucket
+    "failure: (2002) Unknown error 2002: ", not "failure: no such bucket".
+  - Two HTTP servers that answered for a gateway: `fakeS3` in `hack/bench/s3send`, which answered S3 requests "the way
+    radosgw does", and the one in `hack/bench/httpload`, which answered an anonymous `GET /`. Their specs run against a
+    real radosgw and a real rgw-go on a site of the spec's own. Where the fake held an answer back, a real radosgw is
+    held at one of its requests to RADOS (`internal/testutil/rgwpause`), and what was sent is what net/http says it
+    wrote (`net/http/httptrace`). The CPU profile's fetch, from a server that stood for rgw-go's metrics address, is
+    from a real rgw-go.
+  - In `hack/rooket`, a `kubectl` that printed its environment, and two `rooket` scripts, of which one answered
+    `rooket list` with columns that rooket does not print. The first is a spec on the cluster, the list is a recording,
+    and the last is `/bin/false`, with the command that `down.sh` gives it read from bash's trace.
 - **Behaviour:**
-  1. No spec under `hack/` has an answer of Ceph's that Ceph did not give. Both fakes, their directives and the three
-     clusters are gone, and `unruled` in `hack/standins/internal/standins/list.go` is empty.
-  2. `make standins-check` fails when a generated fake comes back.
+  1. No spec under `hack/` has an answer of `ceph`, `radosgw-admin`, `rados`, `kubectl` or `rooket list`, nor one of a
+     gateway to an HTTP request, that the real one did not give, but for one that the spec itself cuts short or changes
+     in a named place. Both fakes, their directives and the three clusters are gone, and `unruled` in
+     `hack/standins/internal/standins/list.go` is empty.
+  2. `make standins-check` fails when a generated fake comes back, its directive alone, or one of T-12's two deleted
+     packages. It looks for nothing else, so it cannot catch a stand-in written by hand, whether a type, a script on a
+     spec's `PATH`, an HTTP server that plays a gateway or an answer typed into a spec. A review has to.
   3. A spec whose subject is the conversation with Ceph runs on a real cluster, in `make check-cluster`, on both
      releases.
   4. A spec whose subject is logic that needs no Ceph, such as a command line, a profile's order or arithmetic, is a
@@ -937,6 +958,10 @@ Added on 2026-12-26 by the owner, whose ruling it is: remove them.
 - **Decision:** the command runner and the launcher are plain types and no interfaces, since nothing but a stand-in
   needs a second one. Where a tool's work takes a spec onto a cluster, the site it works on is a parameter, so that a
   spec gives it one of its own (`internal/testutil/cephsite`).
+- **Stays, since it gives no answer of theirs:** the programs in specs that stand for the repository's own scripts, in
+  `hack/checkcluster`'s specs of `make cluster-shared`, which may not take a real shared cluster down, and in
+  `hack/s3tests/internal/selection`; a `rooket` there that ends the run which reaches it; and those that stand for the
+  container engine, Go, Ginkgo and Python.
 - **Must not:** run `radosgw-admin` on a shared cluster's default site or without a site; restart its radosgw, change
   its options or compact its OSD; add a stand-in of any kind to save a spec.
 - **Specs:** those of behaviours 3 and 4, and a break of each tool that one of them catches.

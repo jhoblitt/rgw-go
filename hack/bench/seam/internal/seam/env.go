@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jhoblitt/rgw-go/hack/internal/harness"
 )
@@ -65,56 +66,65 @@ var versionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 // the benchmark links, the client release the cells ran, and the sweep its
 // floor image.
 func (r *Runner) environment(ctx context.Context, st *state, lib librados) (Environment, error) {
-	cfg, cl := st.cfg, st.cl
+	env, err := st.environment(r.Proc, r.Now(), r.Getenv, lib)
+	if err != nil {
+		return Environment{}, err
+	}
+	if env.PoolMaxAvail, err = st.cl.poolAvail(ctx); err != nil {
+		return Environment{}, err
+	}
+	env.ObjecterInflightOps = st.cl.objecter(ctx, "objecter_inflight_ops")
+	env.ObjecterInflightOpBytes = st.cl.objecter(ctx, "objecter_inflight_op_bytes")
+	if env.RooketVersion == "" {
+		env.RooketVersion = r.firstLine(ctx, harness.Cmd{Name: st.cfg.Rooket, Args: []string{"version"}})
+	}
+	env.GoVersion = r.firstLine(ctx, harness.Cmd{Name: "go", Args: []string{"version"}})
+	env.HostLibrados = r.hostLibrados(ctx)
+	env.GitDescribe = r.firstLine(ctx, harness.Cmd{Name: "git", Args: []string{"-C", st.cfg.Repo, "describe", "--always", "--dirty"}})
+	return env, nil
+}
+
+// environment is st's Environment at now, from its settings, the host's proc
+// and getenv, without what only a command tells: the pool's space, the
+// client's objecter options, the versions of Go, of the host's librados and,
+// unless ROOKET_VERSION gives it, of rooket, and the repository's commit.
+func (st *state) environment(proc fs.FS, now time.Time, getenv func(string) string, lib librados) (Environment, error) {
+	cfg := st.cfg
 	cephVersion, err := harness.PinnedVersion(cfg.Repo, cfg.Release)
 	if err != nil {
 		return Environment{}, err
 	}
-	memTotal, err := harness.MemTotalKiB(r.Proc)
+	memTotal, err := harness.MemTotalKiB(proc)
 	if err != nil {
 		return Environment{}, err
 	}
-	load, err := harness.Loadavg(r.Proc)
+	load, err := harness.Loadavg(proc)
 	if err != nil {
 		return Environment{}, err
 	}
-	kernel, err := fs.ReadFile(r.Proc, "sys/kernel/osrelease")
+	kernel, err := fs.ReadFile(proc, "sys/kernel/osrelease")
 	if err != nil {
 		return Environment{}, fmt.Errorf("reading the kernel release: %w", err)
 	}
-	avail, err := cl.poolAvail(ctx)
-	if err != nil {
-		return Environment{}, err
-	}
-	rooketVersion := r.Getenv("ROOKET_VERSION")
-	if rooketVersion == "" {
-		rooketVersion = r.firstLine(ctx, harness.Cmd{Name: cfg.Rooket, Args: []string{"version"}})
-	}
 	env := Environment{
-		Release:                 cfg.Release,
-		CephVersion:             cephVersion,
-		ClusterImage:            st.clusterImage,
-		LibradosVersion:         lib.version,
-		LibradosPath:            lib.path,
-		Date:                    r.Now().UTC().Format("2006-01-02T15:04:05Z"),
-		RooketVersion:           rooketVersion,
-		NProc:                   runtime.NumCPU(),
-		MemTotalKiB:             memTotal,
-		CPU:                     harness.CPUModel(r.Proc),
-		Kernel:                  strings.TrimSpace(string(kernel)),
-		GoVersion:               r.firstLine(ctx, harness.Cmd{Name: "go", Args: []string{"version"}}),
-		HostLibrados:            r.hostLibrados(ctx),
-		GitDescribe:             r.firstLine(ctx, harness.Cmd{Name: "git", Args: []string{"-C", cfg.Repo, "describe", "--always", "--dirty"}}),
-		GOMAXPROCS:              cmp.Or(r.Getenv("GOMAXPROCS"), "unset"),
-		OverObjects:             cfg.OverObjects,
-		ObjecterInflightOps:     cl.objecter(ctx, "objecter_inflight_ops"),
-		ObjecterInflightOpBytes: cl.objecter(ctx, "objecter_inflight_op_bytes"),
-		PoolMaxAvail:            avail,
-		Load:                    load,
-		Repo:                    cfg.Repo,
-		Rooket:                  cfg.Rooket,
-		GoTags:                  cfg.GoTags,
-		Config:                  cfg.ConfigFile,
+		Release:         cfg.Release,
+		CephVersion:     cephVersion,
+		ClusterImage:    st.clusterImage,
+		LibradosVersion: lib.version,
+		LibradosPath:    lib.path,
+		Date:            now.UTC().Format("2006-01-02T15:04:05Z"),
+		RooketVersion:   getenv("ROOKET_VERSION"),
+		NProc:           runtime.NumCPU(),
+		MemTotalKiB:     memTotal,
+		CPU:             harness.CPUModel(proc),
+		Kernel:          strings.TrimSpace(string(kernel)),
+		GOMAXPROCS:      cmp.Or(getenv("GOMAXPROCS"), "unset"),
+		OverObjects:     cfg.OverObjects,
+		Load:            load,
+		Repo:            cfg.Repo,
+		Rooket:          cfg.Rooket,
+		GoTags:          cfg.GoTags,
+		Config:          cfg.ConfigFile,
 	}
 	if cfg.Limiter {
 		env.Limited, env.InflightBytes = true, cfg.InflightBytes
@@ -156,13 +166,7 @@ func (r *Runner) linkedLibrados(ctx context.Context, bin string) (librados, erro
 	if err != nil {
 		return librados{}, fmt.Errorf("listing the libraries %s links: %w", bin, err)
 	}
-	var lib string
-	for line := range strings.Lines(string(out)) {
-		if f := strings.Fields(line); len(f) >= 3 && f[0] == "librados.so.2" && f[1] == "=>" {
-			lib = f[2]
-			break
-		}
-	}
+	lib := linkedPath(string(out))
 	if lib == "" {
 		return librados{}, fmt.Errorf("%s links no librados.so.2", bin)
 	}
@@ -177,6 +181,26 @@ func (r *Runner) linkedLibrados(ctx context.Context, bin string) (librados, erro
 		return librados{}, fmt.Errorf("the librados %s links, %s, is version %q, not X.Y.Z", bin, lib, version)
 	}
 	return librados{path: lib, version: version}, nil
+}
+
+// linkedPath is the path of the librados.so.2 in out, ldd's output, or empty.
+func linkedPath(out string) string {
+	for line := range strings.Lines(out) {
+		if f := strings.Fields(line); len(f) >= 3 && f[0] == "librados.so.2" && f[1] == "=>" {
+			return f[2]
+		}
+	}
+	return ""
+}
+
+// debUpstream is version, a deb package's, without its epoch and its Debian
+// revision.
+func debUpstream(version string) string {
+	if _, rest, ok := strings.Cut(version, ":"); ok {
+		version = rest
+	}
+	version, _, _ = strings.Cut(version, "-")
+	return version
 }
 
 // packageVersion is the upstream version of the rpm or deb package that owns
@@ -194,12 +218,7 @@ func (r *Runner) packageVersion(ctx context.Context, path string) (string, error
 	if err != nil {
 		return "", fmt.Errorf("reading the version of %s: %w", pkg, err)
 	}
-	version := strings.TrimSpace(string(out))
-	if _, rest, ok := strings.Cut(version, ":"); ok {
-		version = rest
-	}
-	version, _, _ = strings.Cut(version, "-")
-	return version, nil
+	return debUpstream(strings.TrimSpace(string(out))), nil
 }
 
 // hostLibrados is the package version of the host's librados2, which can

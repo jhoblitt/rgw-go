@@ -68,33 +68,44 @@ func (c *Configurer) EnsureMFA(ctx context.Context, uid string) error {
 	if err != nil {
 		return err
 	}
+	return c.giveMFA(ctx, rgw.site(), uid)
+}
+
+// giveMFA is EnsureMFA on site.
+func (c *Configurer) giveMFA(ctx context.Context, site adminSite, uid string) error {
 	var before mfaList
-	if err := c.adminJSON(ctx, rgw, &before, "mfa", "list", "--uid", uid); err != nil {
+	if err := c.adminJSON(ctx, site, &before, "mfa", "list", "--uid", uid); err != nil {
 		return err
 	}
 	if _, ok := before.device(MFASerial); ok {
 		slog.InfoContext(ctx, "removing the MFA device an earlier run gave the user",
 			slog.String("uid", uid), slog.String("serial", MFASerial))
-		if err := c.admin(ctx, rgw, "mfa", "remove", "--uid", uid, "--totp-serial", MFASerial); err != nil {
+		if err := c.admin(ctx, site, "mfa", "remove", "--uid", uid, "--totp-serial", MFASerial); err != nil {
 			return err
 		}
 	}
-	if err := c.admin(ctx, rgw, "mfa", "create", "--uid", uid, "--totp-serial", MFASerial,
+	if err := c.admin(ctx, site, "mfa", "create", "--uid", uid, "--totp-serial", MFASerial,
 		"--totp-seed", MFASeed, "--totp-seed-type", "hex"); err != nil {
 		return err
 	}
 	var user userMFA
-	if err := c.adminJSON(ctx, rgw, &user, "user", "info", "--uid", uid); err != nil {
+	if err := c.adminJSON(ctx, site, &user, "user", "info", "--uid", uid); err != nil {
 		return err
 	}
+	var after mfaList
+	if err := c.adminJSON(ctx, site, &after, "mfa", "list", "--uid", uid); err != nil {
+		return err
+	}
+	return checkMFA(uid, user, after)
+}
+
+// checkMFA checks what mfa create left: the user uid's record user lists
+// MFASerial, and its devices hold it with MFASeed.
+func checkMFA(uid string, user userMFA, devices mfaList) error {
 	if !slices.Contains(user.MFAIDs, MFASerial) {
 		return fmt.Errorf("the user %s's record lists the MFA devices %v, not %s, after mfa create", uid, user.MFAIDs, MFASerial)
 	}
-	var after mfaList
-	if err := c.adminJSON(ctx, rgw, &after, "mfa", "list", "--uid", uid); err != nil {
-		return err
-	}
-	d, ok := after.device(MFASerial)
+	d, ok := devices.device(MFASerial)
 	if !ok {
 		return fmt.Errorf("the user %s has no MFA device %s after mfa create", uid, MFASerial)
 	}
@@ -105,9 +116,9 @@ func (c *Configurer) EnsureMFA(ctx context.Context, uid string) error {
 	return nil
 }
 
-// admin runs radosgw-admin in the toolbox on the radosgw's site.
-func (c *Configurer) admin(ctx context.Context, rgw radosgw, args ...string) error {
-	if _, err := c.Cluster.Toolbox(ctx, slices.Concat([]string{"radosgw-admin"}, args, rgw.siteArgs())...); err != nil {
+// admin runs radosgw-admin in the toolbox on site.
+func (c *Configurer) admin(ctx context.Context, site adminSite, args ...string) error {
+	if _, err := c.Cluster.Toolbox(ctx, slices.Concat([]string{"radosgw-admin"}, args, site.args)...); err != nil {
 		return fmt.Errorf("radosgw-admin %s: %w", strings.Join(args, " "), err)
 	}
 	return nil

@@ -1,79 +1,87 @@
 package gateway_test
 
 import (
-	"context"
-	"errors"
 	"os"
 	"path/filepath"
-	"time"
+	"slices"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/hack/bench/gateway/internal/gateway"
 	"github.com/jhoblitt/rgw-go/hack/internal/harness"
-	"github.com/jhoblitt/rgw-go/hack/internal/harness/harnessfakes"
 )
 
-// fakeAdmin is radosgw-admin bucket stats as the lookup runs it: the stats on
-// standard output, which the lookup discards, and an exit status by bucket,
-// with radosgw-admin's failure line on standard error, as bucket stats writes
-// one. It exits 3 unless it was given the site the lookup was asked for.
-const fakeAdmin = `#!/bin/sh
-echo '{"bucket": "stats"}'
-[ "$#" -eq 7 ] && [ "$1 $2 $3" = "bucket stats --bucket" ] &&
-	[ "$5 $6 $7" = "--rgw-realm=r --rgw-zonegroup=zg --rgw-zone=z" ] || { echo "unexpected arguments: $*" >&2; exit 3; }
-case "$4" in
-bench-small|*\;*) exit 0 ;;
-bench-gone) echo "failure: (2002) Unknown error 2002: " >&2; exit 2 ;;
-*) echo "failure: (110) Connection timed out: " >&2; exit 1 ;;
-esac
-`
+// answered is a file of testdata, which has what a cluster answered.
+func answered(name string) string {
+	GinkgoHelper()
+	data, err := os.ReadFile(filepath.Join("testdata", name))
+	Expect(err).NotTo(HaveOccurred())
+	return string(data)
+}
 
-var _ = Describe("the bucket lookup", func() {
-	DescribeTable("reads radosgw-admin's exit status off the last line the toolbox's sh prints, the bucket an argument of the script",
-		func(ctx SpecContext, bucket string, exists bool, failure string) {
-			bin := GinkgoT().TempDir()
-			Expect(os.WriteFile(filepath.Join(bin, "radosgw-admin"), []byte(fakeAdmin), 0o700)).To(Succeed()) //nolint:gosec // the fixture is a script the spec runs
-			host := harness.NewExecer(time.Second)
-			ex := &harnessfakes.FakeExecer{OutputStub: func(ctx context.Context, c harness.Cmd) ([]byte, error) {
-				// The toolbox's command, run on this host.
-				Expect(c.Args[:len(toolboxArgs)]).To(Equal(toolboxArgs))
-				local := c.Args[len(toolboxArgs):]
-				return host.Output(ctx, harness.Cmd{Name: local[0], Args: local[1:], Env: []string{"PATH=" + bin + ":" + os.Getenv("PATH")}})
-			}}
-			got, err := gateway.LookUpBucket(ctx, ex, bucket)
-			if failure != "" {
-				Expect(err).To(MatchError(failure))
-				return
-			}
-			Expect(err).NotTo(HaveOccurred())
-			Expect(got).To(Equal(exists))
-		},
-		Entry("a bucket that exists: exit status 0", "bench-small", true, ""),
-		Entry("a bucket that does not: exit status 2", "bench-gone", false, ""),
-		Entry("another status, which says nothing of the bucket", "bench-sick", false,
-			"radosgw-admin bucket stats --bucket bench-sick exited 1: failure: (110) Connection timed out:"),
-		// Spliced into the script, the name would end the shell before its status
-		// line.
-		Entry("a name the shell would read as commands, which reaches radosgw-admin whole",
-			"bench-small; exit 2", true, ""),
+var _ = Describe("what the lookup of a bucket says", func() {
+	for _, release := range []string{"squid", "tentacle"} {
+		Context("on "+release, func() {
+			It("is the exit status on the script's last line", func() {
+				Expect(gateway.ReadLookup("bench-small", []byte(answered(release+"-lookup-there.txt")))).To(BeTrue())
+				Expect(gateway.ReadLookup("bench-small", []byte(answered(release+"-lookup-missing.txt")))).To(BeFalse())
+			})
+
+			It("is an error when radosgw-admin failed otherwise, with its message", func() {
+				_, err := gateway.ReadLookup("bench-small", []byte(answered(release+"-lookup-failed.txt")))
+				Expect(err).To(MatchError(MatchRegexp(`radosgw-admin bucket stats --bucket bench-small exited \d+: .+`)))
+			})
+
+			It("is an error when the output does not end in the status", func() {
+				out := answered(release + "-lookup-missing.txt")
+				status := strings.LastIndex(out, "radosgw-admin-status=")
+				Expect(status).To(BeNumerically(">", 0))
+				for _, torn := range []string{"", out[:status], out[:status+len("radosgw-admin-status=")], out + out[:status]} {
+					exists, err := gateway.ReadLookup("bench-small", []byte(torn))
+					Expect(err).To(MatchError(ContainSubstring("radosgw-admin bucket stats --bucket bench-small ended in no exit status")), "%q", torn)
+					Expect(exists).To(BeFalse())
+				}
+			})
+		})
+	}
+})
+
+var _ = Describe("the radosgw's pod", func() {
+	var (
+		rgw        harness.Radosgw
+		ips, names string // of every pod of the namespace
+		ip, name   string
 	)
 
-	DescribeTable("fails closed when what comes back tells nothing of the bucket",
-		func(ctx SpecContext, out string, callErr error, failure string) {
-			ex := &harnessfakes.FakeExecer{}
-			ex.OutputReturns([]byte(out), callErr)
-			got, err := gateway.LookUpBucket(ctx, ex, "bench-small")
-			Expect(err).To(MatchError(ContainSubstring(failure)))
-			Expect(got).To(BeFalse())
-		},
-		Entry("an output with no status line", "failure: (110) Connection timed out\n", nil,
-			`radosgw-admin bucket stats --bucket bench-small ended in no exit status: "failure: (110) Connection timed out\n"`),
-		Entry("no output at all", "", nil, `radosgw-admin bucket stats --bucket bench-small ended in no exit status: ""`),
-		Entry("a status line with no number", "\nradosgw-admin-status=\n", nil, "ended in no exit status"),
-		Entry("a status line followed by more", "\nradosgw-admin-status=2\nSegmentation fault\n", nil, "ended in no exit status"),
-		Entry("a toolbox that failed, whatever it printed", "\nradosgw-admin-status=2\n",
-			errors.New("exit status 1: error: unable to upgrade connection: container not found"), "unable to upgrade connection"),
-	)
+	BeforeEach(func() {
+		rgw = harness.Radosgw{Metadata: map[string]string{"frontend_config#0": "beast port=80 tcp_nodelay=1"}, Raw: "{raw}"}
+		ips, names = answered("squid-pod-ips.txt"), answered("squid-pod-names.txt")
+		i := slices.IndexFunc(strings.Fields(names), func(n string) bool { return strings.HasPrefix(n, "rook-ceph-rgw-") })
+		Expect(i).To(BeNumerically(">=", 0))
+		ip, name = strings.Fields(ips)[i], strings.Fields(names)[i]
+	})
+
+	It("gives the radosgw's endpoint, with the port its frontends name", func() {
+		Expect(gateway.RadosgwEndpoint(ip, rgw)).To(Equal("http://" + ip + ":80"))
+		Expect(gateway.RadosgwPod(name)).To(Equal(name))
+		Expect(gateway.RadosgwPID(name, "4321\n")).To(Equal("4321"))
+	})
+
+	It("is refused when there are several, or none", func() {
+		_, err := gateway.RadosgwEndpoint(ips, rgw)
+		Expect(err).To(MatchError("want one radosgw pod IP, have '" + ips + "'"))
+		_, err = gateway.RadosgwPod(names)
+		Expect(err).To(MatchError("want one radosgw pod, have '" + names + "'"))
+		_, err = gateway.RadosgwPod("")
+		Expect(err).To(MatchError("want one radosgw pod, have ''"))
+	})
+
+	It("is refused when it names no port, or runs no single radosgw", func() {
+		_, err := gateway.RadosgwEndpoint(ip, harness.Radosgw{Raw: "{raw}"})
+		Expect(err).To(MatchError("no port in the radosgw's frontend config: {raw}"))
+		_, err = gateway.RadosgwPID(name, "12\n34\n")
+		Expect(err).To(MatchError("pod " + name + " runs no single process named radosgw: pids '12 34'"))
+	})
 })

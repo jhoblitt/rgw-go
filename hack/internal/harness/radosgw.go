@@ -112,27 +112,31 @@ func (c Cluster) OneRadosgw(ctx context.Context, p Poll) (Radosgw, error) {
 			entries, err = RadosgwEntries(out)
 		}
 		return err == nil && len(entries) == 1, err
-	}, func(last error) error {
-		if last != nil {
-			return fmt.Errorf("the service map did not settle to one radosgw in %ds: "+
-				"ceph service dump failed, so the service map could not be read: %w", seconds(p.Wait), last)
-		}
-		raws := make([]json.RawMessage, 0, len(entries))
-		for _, e := range entries {
-			raws = append(raws, json.RawMessage(e.Raw))
-		}
-		listed, err := json.Marshal(raws)
-		if err != nil {
-			return fmt.Errorf("encoding the radosgw entries: %w", err)
-		}
-		return fmt.Errorf("the service map did not settle to one radosgw in %ds (radosgw entries: %s); "+
-			"the manager drops a stopped radosgw within about a minute, so none is running or more than one is",
-			seconds(p.Wait), listed)
-	})
+	}, func(last error) error { return unsettled(p.Wait, entries, last) })
 	if err != nil {
 		return Radosgw{}, err
 	}
 	return entries[0], nil
+}
+
+// unsettled is the error of a service map that did not list one radosgw within
+// wait: it last listed entries, or could not be read, for the reason last.
+func unsettled(wait time.Duration, entries []Radosgw, last error) error {
+	if last != nil {
+		return fmt.Errorf("the service map did not settle to one radosgw in %ds: "+
+			"ceph service dump failed, so the service map could not be read: %w", seconds(wait), last)
+	}
+	raws := make([]json.RawMessage, 0, len(entries))
+	for _, e := range entries {
+		raws = append(raws, json.RawMessage(e.Raw))
+	}
+	listed, err := json.Marshal(raws)
+	if err != nil {
+		return fmt.Errorf("encoding the radosgw entries: %w", err)
+	}
+	return fmt.Errorf("the service map did not settle to one radosgw in %ds (radosgw entries: %s); "+
+		"the manager drops a stopped radosgw within about a minute, so none is running or more than one is",
+		seconds(wait), listed)
 }
 
 // Site is the realm, zonegroup and zone the radosgw serves, which

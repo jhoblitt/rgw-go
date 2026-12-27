@@ -1,0 +1,16 @@
+hints = 1
+  sec Cur ops   started  finished  avg MB/s  cur MB/s last lat(s)  avg lat(s)
+    0       0         0         0         0         0           -           0
+    1       4     20485     20481   79.9943   80.0039 0.000234459  0.00019308
+Total time run:       2.00008
+Total reads made:     48297
+Read size:            4096
+Object size:          4096
+Bandwidth (MB/sec):   94.3265
+Average IOPS:         24147
+Stddev IOPS:          0
+Max IOPS:             20481
+Min IOPS:             20481
+Average Latency(s):   0.000163542
+Max latency(s):       0.00280026
+Min latency(s):       4.5575e-05

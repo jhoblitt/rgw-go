@@ -1,0 +1,3 @@
+ERROR: invalid flag --rgw-go-no-such-option
+
+radosgw-admin-status=22
