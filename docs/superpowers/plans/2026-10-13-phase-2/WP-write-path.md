@@ -3247,7 +3247,8 @@ pull requests: the part reads, then the conditions.
      sizes come from it. A failure to read is not taken for an absent head.
   4. Conditions are judged on the object's ETag, as today, and the answer names that ETag.
   5. `*` is read after its quotes are taken off, for GET, HEAD and the source conditions of CopyObject and
-     UploadPartCopy, where a failed condition is 412. An object without an ETag attr exists all the same.
+     UploadPartCopy, where a failed `*` is 412 (F100 has the other failed conditions of a copy). An object without an
+     ETag attr exists all the same.
 - **Seams:** the driver reads a part's head by a placement that its caller gives.
 - **Specs,** on a cluster of each release: an object of three parts, of one part, of an unequal last part,
   and one not uploaded in parts; plain and compressed; in the default and in another storage class, written

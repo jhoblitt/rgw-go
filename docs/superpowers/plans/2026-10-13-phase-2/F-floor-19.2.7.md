@@ -5240,6 +5240,120 @@ run on main on both releases, and numbered here (PP-12).
   Content-Length", goes. The registry gains nothing: the defect is rgw-go's.
 - **PR:** one. **Brief:** about 10 lines.
 
+### Task F100: a failed copy-source condition is 412, and a part read past the last part or with a Range is refused, as on Amazon S3
+
+Found on 2026-12-26 by WP-62 and its review, and decided the same day by the owner, on the review's table of answers:
+these four, which every Ceph gives and Amazon S3 does not, follow Amazon S3. The review of this section added the last
+two of the table by the same rule.
+
+- **Layer:** op, s3. **Cluster:** yes, both releases.
+- **Files:** `readConds.check` (`internal/op/readconds.go`), which CopyObject and UploadPartCopy share;
+  `GetObject.prepare`, `redirectToPart` and `checkConditions` (`internal/op/getobject.go`); the codes in
+  `internal/op/errors.go`; their specs, with `internal/s3/multipart_test.go`, `internal/s3/getobject_test.go`,
+  `internal/driver/partrange_radosgw_test.go` and `test/gate`; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the request path. Adversarial review applies (PP-14).
+- **What each answers.** Amazon S3's answers are the recordings of aws/aws-emulator-evaluation-suite at f50b34c641b;
+  no request went to Amazon. rgw-go answers today as the radosgw column does, and an UploadPartCopy as a CopyObject.
+
+  | Request | radosgw 19.2.7 and 20.2.4 | Amazon S3 |
+  |---|---|---|
+  | CopyObject, `x-amz-copy-source-if-none-match` names the source's ETag | 304, run on both | 412 PreconditionFailed: [copy-source-and-destination-conditions](https://github.com/aws/aws-emulator-evaluation-suite/blob/f50b34c641b6bf6672ece25e44e6ac269475d276/wire/s3/copy-source-and-destination-conditions.json) step 7 |
+  | UploadPartCopy, the same | 200, run on both: it reads no condition | 412: the same file, step 31 |
+  | CopyObject, `x-amz-copy-source-if-modified-since` is the source's own date | 304, run on both | 412: [check_s3_conditional_precedence_and_lifecycle_headers_copy](https://github.com/aws/aws-emulator-evaluation-suite/blob/f50b34c641b6bf6672ece25e44e6ac269475d276/behavioral/s3/check_s3_conditional_precedence_and_lifecycle_headers_copy.py), "not 304 as on GET" |
+  | UploadPartCopy, the same | 200, run on both | not recorded |
+  | either copy, that date in the future | CopyObject 304, UploadPartCopy 200, run on both | 200, the object or part copied: [copy-source-and-destination-conditions](https://github.com/aws/aws-emulator-evaluation-suite/blob/f50b34c641b6bf6672ece25e44e6ac269475d276/wire/s3/copy-source-and-destination-conditions.json) steps 8 and 32 |
+  | GET with `partNumber` past the last part | 400 InvalidPart, run on both | 416 InvalidPartNumber, "The requested partnumber is not satisfiable": [read-overrides-part-numbers-and-checksum-mode](https://github.com/aws/aws-emulator-evaluation-suite/blob/f50b34c641b6bf6672ece25e44e6ac269475d276/wire/s3/read-overrides-part-numbers-and-checksum-mode.json) step 12, and step 21 for an object not uploaded in parts |
+  | HEAD, the same | 400, run on both | 416 without a body: the same file, step 14 |
+  | GET with `Range` and `partNumber` | 206 and that range of the part, run on both | 400 InvalidRequest, "Cannot specify both Range header and partNumber query parameter": the same file, step 10 |
+  | HEAD, the same | as GET, run on both | 400 without a body: [batch-keys-tagging-digests-and-part-reads](https://github.com/aws/aws-emulator-evaluation-suite/blob/f50b34c641b6bf6672ece25e44e6ac269475d276/wire/s3/batch-keys-tagging-digests-and-part-reads.json) step 27 |
+  | GET with a `partNumber` that is not a number from 1 to 10000 | 400 InvalidPart, run on both | 400 InvalidArgument, "Part number must be an integer between 1 and 10000, inclusive": [read-overrides-part-numbers-and-checksum-mode](https://github.com/aws/aws-emulator-evaluation-suite/blob/f50b34c641b6bf6672ece25e44e6ac269475d276/wire/s3/read-overrides-part-numbers-and-checksum-mode.json) steps 11 (0) and 13 (10001), [csvcols-part-number-reads](https://github.com/aws/aws-emulator-evaluation-suite/blob/f50b34c641b6bf6672ece25e44e6ac269475d276/wire/s3/csvcols-part-number-reads.json) step 7 (`one`) |
+  | either copy, `x-amz-copy-source-if-modified-since` that is no date | CopyObject 400 InvalidArgument, UploadPartCopy 200, run on both | 200, the object copied: [copy-source-and-destination-conditions](https://github.com/aws/aws-emulator-evaluation-suite/blob/f50b34c641b6bf6672ece25e44e6ac269475d276/wire/s3/copy-source-and-destination-conditions.json) step 10, a CopyObject |
+
+- **Where radosgw does it.** A copy's conditions are judged by a GET's read, which fails both with 304
+  ([rgw_rados.cc:7143-7145](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7143-L7145) and
+  [rgw_rados.cc:7169-7174](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7169-L7174);
+  [rgw_rados.cc:7805-7807](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7805-L7807) and
+  [rgw_rados.cc:7832-7837](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7832-L7837)).
+  The same read answers a part that is not there with InvalidPart, before it judges a condition
+  ([rgw_rados.cc:7079-7092](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7079-L7092),
+  [rgw_rados.cc:7741-7754](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7741-L7754)).
+  `partNumber` is parsed alone, and nothing compares it with the Range
+  ([rgw_rest_s3.cc:317-328](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L317-L328),
+  [rgw_rest_s3.cc:320-331](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L320-L331)).
+- **What Amazon documents.** Of a copy: "Copies the object if it has been modified since the specified time", and 412 for
+  a failed If-None-Match beside an If-Modified-Since that holds, for CopyObject ([api.go:14643](https://github.com/aws/aws-sdk-go/blob/v1.55.8/service/s3/api.go#L14643)) and UploadPartCopy
+  ([api.go:42838](https://github.com/aws/aws-sdk-go/blob/v1.55.8/service/s3/api.go#L42838)). Nothing says what answers a failed If-Modified-Since alone. Of `partNumber` it says that it
+  "Effectively performs a 'ranged' GET request for the part specified" ([api.go:24156](https://github.com/aws/aws-sdk-go/blob/v1.55.8/service/s3/api.go#L24156)), and nothing of a number out of
+  range or of a `Range` beside it: for those two the recordings are the only source.
+- **Upstream:** [#40808](https://tracker.ceph.com/issues/40808) and [#82230](https://tracker.ceph.com/issues/82230), with
+  [ceph/ceph#73201](https://github.com/ceph/ceph/pull/73201) open, for the copy's 304. That change answers 412 to a date
+  in the future too, which Amazon S3 does not.
+- **Behaviour:**
+  1. A CopyObject or UploadPartCopy whose `x-amz-copy-source-if-none-match` names the source's ETag is 412
+     PreconditionFailed, as `*` is since WP-62, and nothing is written.
+  2. The same for an `x-amz-copy-source-if-modified-since` that the source has not passed, its own second included. A
+     date later than the gateway's clock is no condition, and the source is copied. No recording has the source's own
+     date on UploadPartCopy, or a date between the source's and now on either: a spec settles both by the documented
+     rule, 412.
+  3. A GET or HEAD with a `partNumber` that names no part of the object is 416 InvalidPartNumber, with Amazon's message
+     on a GET, whose body also has PartNumberRequested and ActualPartCount. Part 1 of an object not uploaded in parts
+     stays the whole object. A part whose head is lost stays 400 InvalidPart: it is not past the last part.
+  4. A GET or HEAD with both a `Range` and a `partNumber` is 400 InvalidRequest, with Amazon's message on a GET,
+     whatever the range is.
+  5. A `partNumber` outside 1 to 10000, or that is not a number, is 400 InvalidArgument, with Amazon's message, ArgumentName
+     and ArgumentValue on a GET. No recording has a HEAD: it answers 400 without a body, as it does to a `Range`.
+  6. A copy-source date that does not parse is no condition, and the source is copied. The recording has
+     If-Modified-Since on CopyObject alone. If-Unmodified-Since and UploadPartCopy follow by RFC 9110, sections 13.1.3
+     and 13.1.4, which have such a date ignored.
+  7. Nothing else moves: a GET's or HEAD's own failed conditions stay 304 and 412, and its own dates are read as today.
+- **The order,** when two of them fail:
+  - Two source conditions: 412 whichever is judged first. If-None-Match still turns If-Modified-Since off, and If-Match
+    turns If-Unmodified-Since off (steps 11, 12 and 18 of the first file).
+  - A source condition and a `x-amz-copy-source-range` past the source's end: no recording has both. The condition first,
+    as rgw-go does today. A malformed range is refused as today.
+  - A condition of a GET or HEAD and a part past the last: the condition first, where radosgw answers for the part. Two
+    recordings show it, both on an object not uploaded in parts: a GET with a failed If-Match is 412, a HEAD with
+    `If-None-Match: *` is 304 ([object-reads-combining-ranges-parts-conditions-and-overrides](https://github.com/aws/aws-emulator-evaluation-suite/blob/f50b34c641b6bf6672ece25e44e6ac269475d276/wire/s3/object-reads-combining-ranges-parts-conditions-and-overrides.json) steps 10 and 13). For an
+    object uploaded in parts, and for a failed date, it is inferred from them. A date is then judged on the object's own,
+    since there is no part.
+  - A key that does not exist is 404 with a `partNumber`, a failed condition beside it or not: step 17 of that file has it
+    for part 1. For a higher number it is inferred: without an object there is no last part.
+  - `Range` with `partNumber`, or a `partNumber` that is no part number, and anything else wrong: no recording has either
+    beside a missing key, a refused permission or a failed condition. Both need no more than the request, so they stand
+    where a `partNumber` that is no number is refused today: after the permission and the key, before the conditions and
+    the part. With both, the number is refused first, as today.
+- **Seams:** none new.
+- **Specs,** on a cluster of each release:
+  - Each row of the table, rgw-go beside the release's radosgw, with the destination or the part absent after a refusal.
+  - Both copies with a date a second before the source's, its own, one between it and now, and one in the future.
+  - Each pair of the order above.
+  - 3 and 4 by GET and HEAD, on an object of one part, of three, not uploaded in parts and of a named version; plain and
+    compressed; a `Range` that is malformed, suffixed or past the end; a HEAD's refusal without a body and the next
+    request on the connection answered as itself.
+  - 5 by GET and HEAD: 0, -1, 10001, a number past 64 bits, `one` and an empty value; 10000 is 416.
+  - 6 on both copies, each date alone, and beside an ETag condition that fails.
+
+  Deliberate breaks: 412 for the ETag alone; a GET's 304 changed too; the source's own second taken as passed; a future
+  date refused; the part looked for before the condition; 416 for a part whose head is lost; `Range` refused on GET alone;
+  10001 answered 416; an unparsable date that fails the copy.
+- **s3-tests (PP-19).** `test_copy_object_ifnonematch_good` asks for 412, which rgw-go then answers and neither release's
+  radosgw does: a known difference on both. The tests of a part read ask for 400 InvalidPart past the last part. Of Ceph's,
+  `test_multipart_get_part` and `test_multipart_single_get_part` are known differences already, and
+  `test_non_multipart_get_part`, which both gateways pass today, becomes one. WP-62's three lose that request. Added,
+  `fails_on_rgw`: a failed If-Modified-Since at the source's own date on CopyObject; both conditions on UploadPartCopy; a
+  part past the last, and a `Range` beside `partNumber`, each by GET and HEAD; a `partNumber` of 0
+  and of 10001; a copy with an If-Modified-Since that is no date. The pin moves in the same task.
+- **Exclusions and registry:**
+  - `docs/differences.md`: "A copy's other failed source conditions answer 304, as radosgw and unlike Amazon S3" goes, and
+    "A copy whose If-None-Match is a failed `*` answers 412" takes in both conditions and the date in the future;
+    "UploadPartCopy checks the copy-source conditions" names 412 for 304, and no 400 for a date; "A read by partNumber
+    answers 206 and where its part lies" loses its sentence on a `Range`, and gains the three refusals and their order.
+  - `docs/ceph-upstream-bugs.md`: the rgw-go line of "radosgw's CopyObject answers 304 where a source condition fails"; new
+    entries for the 400 InvalidPart past the last part and of a number outside 1 to 10000, for the `Range` served beside
+    `partNumber`, and for the 400 of a copy-source date that does not parse, each after a search.
+- **PR:** one. **Brief:** about 25 lines.
+
+
 ## When the tasks were numbered, and their reviews
 
 The list is closed, and F92, F95 and F96 are not on it: they and every later task say in their own sections where they were
