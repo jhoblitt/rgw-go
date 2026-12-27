@@ -1,0 +1,1 @@
+{"v":2,"task":"T-17","kind":"tagged","actor":"phase2-controller","reason":"one pull request for 3 tasks; the owner asked on 2026-12-26 for a more aggressive coalescence","tags":[{"key":"prs","value":"one"}],"parent":"64a3472cf55ef0bc31716db6347a9f8319613e4c"}
