@@ -399,6 +399,10 @@ func (s *Store) WorkerNamesForTest() []string {
 // completions at d in place of indexAwaitCap.
 func SetIndexAwaitForTest(s *Store, d time.Duration) { s.indexAwaitTimeout = d }
 
+// SetSettleForTest bounds what a change does past its caller's end at d in
+// place of settleBound.
+func SetSettleForTest(s *Store, d time.Duration) { s.settleTimeout = d }
+
 // IndexAwaitCap is indexAwaitCap for the external specs.
 const IndexAwaitCap = indexAwaitCap
 

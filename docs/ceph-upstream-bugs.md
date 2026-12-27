@@ -45449,7 +45449,7 @@ Every new entry adds its row to this table, in document order.
   The way through a secondary zone's sync was not run.
 - **Releases:** v19.2.7, v20.2.4 and v20.2.6; v21.1.2 has v20.2.4's code.
 - **rgw-go:** not affected: `initIndex` takes back only the shards whose create succeeded
-  (`internal/driver/bucketops.go`). It leaves some of its own behind, which task F72 mends.
+  (`internal/driver/bucketops.go`), and those only at the version it made them at.
 - **Upstream:** none found on 2026-12-24. The tracker was searched for `init_index`, `CLSRGWIssueBucketIndexInit` and
   a metadata put that loses index shards, and ceph/ceph's pull requests for `init_index` and `RevertibleWriter`. The
   nearest is another way for the same put to lose the index, which stores generation 0 for a bucket that was resharded:

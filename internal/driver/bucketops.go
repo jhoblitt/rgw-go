@@ -83,9 +83,17 @@ func (s *Store) hasIndexObjects(info *meta.BucketInfo) bool {
 // https://github.com/ceph/ceph/blob/v19.2.6/src/cls/rgw/cls_rgw_client.h#L305-L314 at v19.2.6;
 // IndexInitWriter,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bi_rados.cc#L411-L492 at v20.2.4).
-// The first failure stops further shards, and every shard this call created is
-// removed again before its error is returned.
-func (s *Store) initIndex(ctx context.Context, info *meta.BucketInfo) error {
+// The first failure, or the caller's end, stops further shards. The answer of
+// each one already sent is waited for, since the OSD carries out what it was
+// sent whoever still waits, and then every shard this call made is removed
+// before the first error is returned; neither ends with ctx, and each ends
+// after settleBound. A shard that was there before stays, whatever the others
+// answered, and so does one written since this call made it.
+//
+// fresh says that no other bucket has had info's id. A shard whose write may
+// have landed is then this call's and removed with the rest; else it may have
+// been there with its entries, and is left and logged.
+func (s *Store) initIndex(ctx context.Context, info *meta.BucketInfo, fresh bool) error {
 	if !s.hasIndexObjects(info) {
 		return nil
 	}
@@ -95,43 +103,84 @@ func (s *Store) initIndex(ctx context.Context, info *meta.BucketInfo) error {
 	}
 	var (
 		mu      sync.Mutex
-		created []string
+		first   error
+		made    = map[string]uint64{}
+		unknown []string
 	)
-	g, gctx := errgroup.WithContext(ctx)
+	launch, stop := context.WithCancel(ctx)
+	defer stop()
+	wctx, release := outlast(launch, s.settleFor())
+	defer release()
+	var g errgroup.Group
 	g.SetLimit(max(s.opts.bucketIndexMaxAIO, 1))
 	for _, oid := range shardOIDs(info, info.Layout.Current) {
 		g.Go(func() error {
-			if cerr := gctx.Err(); cerr != nil {
-				return cerr
+			if launch.Err() != nil {
+				return nil
 			}
 			wop := radosclient.NewWriteOp()
 			wop.Create(true)
 			rgwcls.BucketInitIndex(wop)
-			_, werr := pool.Write(gctx, oid, wop, radosclient.OpFlagNone)
+			ver, werr := pool.Write(wctx, oid, wop, radosclient.OpFlagNone)
+			mu.Lock()
+			defer mu.Unlock()
 			switch {
+			case werr == nil:
+				made[oid] = ver
+				return nil
 			case errors.Is(werr, radosclient.ErrExists):
 				return nil
-			case werr != nil:
-				return fmt.Errorf("initializing index shard %s: %w", oid, op.FromRADOS(werr, op.ScopeBucket))
+			case mayHaveLanded(werr):
+				unknown = append(unknown, oid)
 			}
-			mu.Lock()
-			created = append(created, oid)
-			mu.Unlock()
+			if first == nil {
+				first = fmt.Errorf("initializing index shard %s: %w", oid, op.FromRADOS(werr, op.ScopeBucket))
+			}
+			stop()
 			return nil
 		})
 	}
-	err = g.Wait()
-	if err == nil {
+	_ = g.Wait() //nolint:errcheck // no goroutine of it returns an error
+	if first == nil {
+		first = ctx.Err()
+	}
+	if first == nil {
 		return nil
 	}
-	for _, oid := range created {
-		wop := radosclient.NewWriteOp()
-		wop.Remove()
-		if _, rerr := pool.Write(ctx, oid, wop, radosclient.OpFlagNone); rerr != nil {
-			slog.WarnContext(ctx, "could not remove an index shard after a failed initialization", slog.String("oid", oid), slog.Any("error", rerr))
+	if fresh {
+		for _, oid := range unknown {
+			made[oid] = 0
 		}
+	} else if len(unknown) > 0 {
+		slog.WarnContext(ctx, "leaving index shards whose initialization did not answer, as they may have been there before",
+			slog.String("bucket", info.Bucket.Key()), slog.Any("oids", unknown))
 	}
-	return err
+	s.removeShards(ctx, pool, made)
+	return first
+}
+
+// removeShards removes the index shards a failed initialization made, each at
+// the version it was made at, or whatever its version is for one whose version
+// is 0. It does not end with ctx, and logs what it cannot remove.
+func (s *Store) removeShards(ctx context.Context, pool radosclient.Pool, made map[string]uint64) {
+	sctx, cancel := s.settling(ctx)
+	defer cancel()
+	var g errgroup.Group
+	g.SetLimit(max(s.opts.bucketIndexMaxAIO, 1))
+	for oid, ver := range made {
+		g.Go(func() error {
+			wop := radosclient.NewWriteOp()
+			if ver != 0 {
+				wop.AssertVersion(ver)
+			}
+			wop.Remove()
+			if _, err := pool.Write(sctx, oid, wop, radosclient.OpFlagNone); err != nil && !errors.Is(err, radosclient.ErrNotFound) {
+				slog.WarnContext(ctx, "could not remove an index shard after a failed initialization", slog.String("oid", oid), slog.Any("error", err))
+			}
+			return nil
+		})
+	}
+	_ = g.Wait() //nolint:errcheck // no goroutine of it returns an error
 }
 
 // cleanIndex is clean_index for the current index: every shard removed, at
@@ -197,13 +246,52 @@ func (s *Store) newBucketInfo(p op.CreateBucketParams, indexType meta.IndexType)
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L2434-L2447;
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L2542-L2555).
+// It does not end with ctx (settling).
 func (s *Store) discardInstance(ctx context.Context, info *meta.BucketInfo) {
-	if err := s.cleanIndex(ctx, info); err != nil {
-		slog.WarnContext(ctx, "could not remove bucket index", slog.String("bucket", info.Bucket.Name), slog.Any("error", err))
-	}
+	ctx, cancel := s.settling(ctx)
+	defer cancel()
+	s.discardIndex(ctx, info)
 	if err := s.removeInstance(ctx, info.Bucket, nil); err != nil {
 		slog.WarnContext(ctx, "failed to remove bucket instance info", slog.String("instance", info.Bucket.InstanceOID()), slog.Any("error", err))
 	}
+}
+
+// discardIndex removes the index of a try without an instance, logging what it
+// cannot remove. It does not end with ctx (settling).
+func (s *Store) discardIndex(ctx context.Context, info *meta.BucketInfo) {
+	ctx, cancel := s.settling(ctx)
+	defer cancel()
+	if err := s.cleanIndex(ctx, info); err != nil {
+		slog.WarnContext(ctx, "could not remove bucket index", slog.String("bucket", info.Bucket.Name), slog.String("id", info.Bucket.ID), slog.Any("error", err))
+	}
+}
+
+// createInstance writes the instance of a new bucket whose index is there, and
+// answers with ctx's error once ctx has ended. A failure removes the index when
+// the instance was not stored, and the instance too when ctx ended after it was.
+// One that does not say whether the instance was stored leaves both, as radosgw
+// leaves the index on every failure, and logs the bucket's id.
+func (s *Store) createInstance(ctx context.Context, info *meta.BucketInfo, attrs map[string][]byte, v *objv) error {
+	if err := ctx.Err(); err != nil {
+		s.discardIndex(ctx, info)
+		return err
+	}
+	wctx, release := outlast(ctx, s.settleFor())
+	defer release()
+	err := s.writeInstance(wctx, info, attrs, true, info.CreationTime.Time, v)
+	switch {
+	case err == nil && ctx.Err() == nil:
+		return nil
+	case err == nil:
+		s.discardInstance(ctx, info)
+		return ctx.Err()
+	case mayHaveLanded(err):
+		slog.WarnContext(ctx, "leaving the index of a new bucket whose instance may have been stored",
+			slog.String("bucket", info.Bucket.Name), slog.String("id", info.Bucket.ID), slog.Any("error", err))
+	default:
+		s.discardIndex(ctx, info)
+	}
+	return err
 }
 
 // CreateBucket implements op.BucketStore as RGWRados::create_bucket
@@ -220,7 +308,8 @@ func (s *Store) discardInstance(ctx context.Context, info *meta.BucketInfo) {
 // the entry point exclusively, each under a fresh version. From the entry
 // point's write on, which makes the bucket, a create runs past the end of ctx,
 // so that a client that leaves does not keep the bucket from its owner's list,
-// where a suspension of the owner finds it. When the entry
+// where a suspension of the owner finds it; before it, a try whose caller left
+// is removed (initIndex, createInstance). When the entry
 // point exists, the bucket is read by name: when that finds none, the try is
 // abandoned and another made with a new id, and after twenty tries the create
 // fails with radosgw's -ENOENT, NoSuchKey with no message
@@ -264,12 +353,12 @@ func (s *Store) CreateBucket(ctx context.Context, p op.CreateBucketParams) (*op.
 	indexType := meta.IndexType(s.zone.Params.PlacementPools[pl.Rule.Name].IndexType)
 	for range maxCreateRetries {
 		info := s.newBucketInfo(p, indexType)
-		if err := s.initIndex(ctx, &info); err != nil {
+		if err := s.initIndex(ctx, &info, true); err != nil {
 			return nil, err
 		}
 		mtime := info.CreationTime.Time
 		v := &objv{write: newWriteVersion()}
-		if err := s.writeInstance(ctx, &info, p.Attrs, true, mtime, v); err != nil {
+		if err := s.createInstance(ctx, &info, p.Attrs, v); err != nil {
 			return nil, err
 		}
 		kept := context.WithoutCancel(ctx)
@@ -293,6 +382,12 @@ func (s *Store) CreateBucket(ctx context.Context, p op.CreateBucketParams) (*op.
 			return s.existingBucket(kept, p, existing)
 		}
 		if err != nil {
+			if mayHaveLanded(err) {
+				slog.WarnContext(kept, "leaving a new bucket whose entry point may have been stored",
+					slog.String("bucket", p.Name), slog.String("id", info.Bucket.ID), slog.Any("error", err))
+			} else {
+				s.discardInstance(kept, &info)
+			}
 			return nil, err
 		}
 		rec := &op.BucketRecord{EntryPoint: ep, Info: info, Attrs: p.Attrs, Version: v.read, EPVersion: epv.read, Mtime: mtime}

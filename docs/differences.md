@@ -10849,6 +10849,25 @@ differ, rgw-go does the following.
     shard count](ceph-upstream-bugs.md#v21s-createbucket-tells-another-user-a-buckets-object-lock-state-index-type-and-shard-count)").
   - A bucket whose ACL does not decode is so taken as its owner's alone. v21.0.0
     compares no owner beside the ACL, and answers 200 to anybody.
+- **A CreateBucket that fails takes back what it wrote.** When an index shard, the
+  instance or the entry point of a new bucket is refused, rgw-go waits for the answers
+  of the writes it has sent and removes the index and the instance before it answers.
+  It does so for a client that has left too, for at most 10 s. radosgw returns when the
+  instance or the entry point fails and leaves the index, and the instance, with
+  nothing that names them
+  ([rgw_rados.cc:2424-2465](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L2424-L2465),
+  [rgw_rados.cc:2519-2560](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L2519-L2560)).
+  A write that times out may have been carried out. After such a write of the instance
+  or the entry point rgw-go removes nothing, as radosgw does not, and logs the bucket's
+  id.
+
+  The metadata put of a bucket instance takes back only the index shards it made
+  itself, and only while nothing has been written to them since. A shard whose write
+  timed out may have been there, with its entries, so it stays, and the log names it;
+  sending the put again finishes the index. radosgw removes the shards that were there
+  too (docs/ceph-upstream-bugs.md, "[radosgw removes a bucket's index when a metadata
+  put fails to initialize one
+  shard](ceph-upstream-bugs.md#radosgw-removes-a-buckets-index-when-a-metadata-put-fails-to-initialize-one-shard)").
 - **CreateBucket of a bucket that exists creates nothing.** For a request that
   passes the checks of a bucket that exists, a radosgw of either release makes a
   whole bucket, index shards and instance, before the entry point refuses it, and

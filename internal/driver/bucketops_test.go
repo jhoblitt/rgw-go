@@ -177,12 +177,9 @@ var _ = Describe("CreateBucket and DeleteBucket", cephtest.CheckCluster, func() 
 			Entry("with object lock", true, uint32(meta.BucketVersioned|meta.BucketObjLockEnabled), meta.RawStruct{1, 1, 2, 0, 0, 0, 1, 0}),
 			Entry("without", false, uint32(0), meta.RawStruct(nil)),
 		)
-		// One shard at a time, so that no init is in flight as another fails: one
-		// that is lands after initIndex has given up on it, and stays.
 		It("removes the shards it created when one fails to initialize, and writes nothing else", func(ctx SpecContext) {
-			st := open(ctx, map[string]string{"rgw_bucket_index_max_aio": "1"})
 			c.FailNextWrite(indexPool, "", ".dir."+bucketID(1)+".3", syscall.EIO)
-			_, err := st.CreateBucket(ctx, params("plain"))
+			_, err := s.CreateBucket(ctx, params("plain"))
 			Expect(err).To(HaveOccurred())
 			Expect(shards()).To(BeEmpty(), "CLSRGWIssueBucketIndexInit::cleanup, cls_rgw_client.cc:236-242")
 			Expect(instances("plain")).To(BeEmpty())

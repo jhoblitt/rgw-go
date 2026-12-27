@@ -6,8 +6,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,9 +37,223 @@ func (w *suspendWorld) createN(ctx context.Context) error {
 	return err
 }
 
+// shardsOfN are the index shards that are not of b, which bob had before.
+func (w *suspendWorld) shardsOfN() []string {
+	GinkgoHelper()
+	var oids []string
+	for oid := range maps.Keys(w.c.Objects(rookIndexPool, "")) {
+		if !strings.Contains(oid, w.rec.Info.Bucket.ID) {
+			oids = append(oids, oid)
+		}
+	}
+	return oids
+}
+
+// storedOfN are n's objects in the domain root.
+func (w *suspendWorld) storedOfN() []string {
+	GinkgoHelper()
+	var oids []string
+	for oid := range w.c.Objects(rookMetaPool, rookRoot) {
+		if oid == "n" || strings.HasPrefix(oid, ".bucket.meta.n:") {
+			oids = append(oids, oid)
+		}
+	}
+	return oids
+}
+
+// instanceOfN takes the operations on n's instance.
+func instanceOfN(o cephtap.Op) bool { return strings.HasPrefix(o.OID, ".bucket.meta.n:") }
+
+// landed waits in an After until the caller has gone, or for long enough that
+// a caller who has not is waiting for the answer.
+func landed(ctx context.Context, _ cephtap.Op) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+var (
+	initWrites = cephtap.Calls("bucket_init_index")
+	removals   = func(o cephtap.Op) bool { return strings.HasPrefix(o.OID, ".dir.") && !cephtap.Calls("bucket_init_index")(o) }
+)
+
 var _ = Describe("a bucket's creation that fails or loses its client", cephtest.CheckCluster, func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
 		Context(fmt.Sprintf("on %v", rel), cephtest.On(rel), func() {
+			Describe("in its index", func() {
+				for what, stage := range map[string]func(w *suspendWorld, leave func()){
+					"one shard refused while others wait for their answers": func(w *suspendWorld, _ func()) {
+						w.c.On(cephtap.Writes, initWrites).Times(4).After(landed).LoseReply()
+						w.c.On(cephtap.Writes, initWrites).Skip(3).Refuse(cephtap.EIO)
+					},
+					"one shard refused, with the client gone": func(w *suspendWorld, leave func()) {
+						w.c.On(cephtap.Writes, initWrites).Times(4).After(landed).LoseReply()
+						w.c.On(cephtap.Writes, initWrites).Skip(3).Before(func(context.Context, cephtap.Op) { leave() }).Refuse(cephtap.EIO)
+					},
+					"the client gone while the shards wait for their answers": func(w *suspendWorld, leave func()) {
+						w.c.On(cephtap.Writes, initWrites).Skip(3).Before(func(context.Context, cephtap.Op) { leave() }).After(landed).LoseReply()
+					},
+					"one shard refused, and the client gone during the removals": func(w *suspendWorld, leave func()) {
+						w.c.On(cephtap.Writes, initWrites).Skip(5).Before(landed).Refuse(cephtap.EIO)
+						w.c.On(cephtap.Writes, removals).Before(func(context.Context, cephtap.Op) { leave() }).Send()
+					},
+					"one shard timed out, having landed": func(w *suspendWorld, _ func()) {
+						w.c.On(cephtap.Writes, initWrites).Skip(5).LoseReply()
+					},
+					"one shard timed out, never having landed": func(w *suspendWorld, _ func()) {
+						w.c.On(cephtap.Writes, initWrites).Skip(5).Refuse(cephtap.ETIMEDOUT)
+					},
+					"the instance refused": func(w *suspendWorld, _ func()) {
+						w.c.On(cephtap.Writes, instanceOfN).Refuse(cephtap.EIO)
+					},
+					"the client gone at the instance": func(w *suspendWorld, leave func()) {
+						w.c.On(cephtap.Writes, instanceOfN).Before(func(context.Context, cephtap.Op) { leave() }).After(landed).Send()
+					},
+					"the entry point refused": func(w *suspendWorld, _ func()) {
+						w.c.On(cephtap.Writes, w.c.At(rookMetaPool, rookRoot, "n")).Refuse(cephtap.EIO)
+					},
+				} {
+					It("leaves no shard and no instance after "+what, func(ctx SpecContext) {
+						w := newSuspendWorld(ctx)
+						before := w.c.Objects(rookIndexPool, "")
+						client, leave := context.WithCancel(ctx)
+						defer leave()
+						stage(w, leave)
+						Expect(w.createN(client)).NotTo(Succeed())
+						Expect(w.shardsOfN()).To(BeEmpty())
+						Expect(w.storedOfN()).To(BeEmpty())
+						Expect(w.c.Objects(rookIndexPool, "")).To(HaveLen(len(before)), "b's own")
+						Expect(w.listing("n")).To(BeEmpty())
+						Expect(w.createN(ctx)).To(Succeed(), "sent again")
+					})
+				}
+
+				It("answers only once the shards it sent have answered and are removed", func(ctx SpecContext) {
+					w := newSuspendWorld(ctx)
+					release := make(chan struct{})
+					w.c.On(cephtap.Writes, initWrites).After(func(context.Context, cephtap.Op) { <-release }).Send()
+					w.c.On(cephtap.Writes, initWrites).Refuse(cephtap.EIO)
+					done := make(chan error, 1)
+					go func() { done <- w.createN(ctx) }()
+					Consistently(done).WithTimeout(300 * time.Millisecond).ShouldNot(Receive())
+					close(release)
+					Eventually(done).WithTimeout(soon).Should(Receive(MatchError(op.ErrUnknown)), "the refused shard's error")
+					Expect(w.shardsOfN()).To(BeEmpty())
+				})
+
+				It("stops waiting for a shard that never answers", func(ctx SpecContext) {
+					w := newSuspendWorld(ctx)
+					driver.SetSettleForTest(w.s, 200*time.Millisecond)
+					g := w.c.On(cephtap.Writes, initWrites).MayNotLand().Hold()
+					w.c.On(cephtap.Writes, initWrites).Refuse(cephtap.EIO)
+					Expect(w.createN(ctx)).To(MatchError(op.ErrUnknown))
+					Expect(g.Hits()).To(Equal(1))
+					Expect(w.shardsOfN()).To(BeEmpty())
+				})
+
+				It("keeps the index, and logs the bucket's id, when the instance's write does not answer", func(ctx SpecContext) {
+					w := newSuspendWorld(ctx)
+					w.c.On(cephtap.Writes, instanceOfN).LoseReply()
+					Expect(w.createN(ctx)).To(MatchError(op.ErrRequestTimedOut))
+					stored := w.storedOfN()
+					Expect(stored).To(HaveLen(1), "the instance had landed")
+					id := strings.TrimPrefix(stored[0], ".bucket.meta.n:")
+					Expect(w.shardsOfN()).To(HaveLen(11))
+					Expect(w.logs.String()).To(ContainSubstring(`"id":"` + id + `"`))
+				})
+			})
+
+			Describe("in the index of a put over a stored instance", func() {
+				// put sends b's own document again.
+				put := func(ctx context.Context, w *suspendWorld) error {
+					GinkgoHelper()
+					key := "b:" + w.rec.Info.Bucket.ID
+					e, err := w.s.Get(ctx, "bucket.instance", key)
+					Expect(err).NotTo(HaveOccurred())
+					return w.s.Put(ctx, "bucket.instance", key, op.MetadataEntry{Data: e.Data}, op.PutMetadataOptions{})
+				}
+				shards := func(w *suspendWorld) []string {
+					return slices.Sorted(maps.Keys(w.c.Objects(rookIndexPool, "")))
+				}
+				held := func(w *suspendWorld) map[string]map[string][]byte {
+					all := map[string]map[string][]byte{}
+					for oid, o := range w.c.Objects(rookIndexPool, "") {
+						all[oid] = o.Omap
+					}
+					return all
+				}
+
+				It("keeps every shard that was there, with its entries, and removes the one it made, when a shard is refused", func(ctx SpecContext) {
+					w := newSuspendWorld(ctx)
+					all := shards(w)
+					w.c.Remove(rookIndexPool, "", all[2])
+					w.c.Remove(rookIndexPool, "", all[7])
+					for i, oid := range shards(w) {
+						seedIndexEntry(w.c, rookIndexPool, oid, entry(fmt.Sprintf("k%d", i), 1))
+					}
+					had := held(w)
+					Expect(had).To(HaveLen(len(all) - 2))
+					w.c.On(cephtap.Writes, initWrites, cephtap.Object(all[7])).Before(landed).Refuse(cephtap.EIO)
+					Expect(put(ctx, w)).To(MatchError(op.ErrUnknown))
+					Expect(held(w)).To(Equal(had), "neither the one made nor the refused one")
+				})
+
+				It("waits for a shard it makes while another is refused, and removes it", func(ctx SpecContext) {
+					w := newSuspendWorld(ctx)
+					all := shards(w)
+					w.c.Remove(rookIndexPool, "", all[2])
+					had := held(w)
+					sent, refused := make(chan struct{}), make(chan struct{})
+					w.c.On(cephtap.Writes, initWrites, cephtap.Object(all[2])).Before(func(context.Context, cephtap.Op) {
+						close(sent)
+						<-refused
+						time.Sleep(50 * time.Millisecond)
+					}).Send()
+					w.c.On(cephtap.Writes, initWrites, cephtap.Object(all[7])).Before(func(context.Context, cephtap.Op) {
+						<-sent
+						close(refused)
+					}).Refuse(cephtap.EIO)
+					Expect(put(ctx, w)).To(MatchError(op.ErrUnknown))
+					Expect(held(w)).To(Equal(had))
+					Expect(w.logs.String()).NotTo(ContainSubstring("leaving index shards"))
+				})
+
+				DescribeTable("leaves and names a shard whose write timed out",
+					func(ctx SpecContext, arm func(p cephtap.Pick), was bool) {
+						w := newSuspendWorld(ctx)
+						all := shards(w)
+						if !was {
+							w.c.Remove(rookIndexPool, "", all[2])
+						}
+						arm(w.c.On(cephtap.Writes, initWrites, cephtap.Object(all[2])))
+						Expect(put(ctx, w)).To(MatchError(op.ErrRequestTimedOut))
+						Expect(shards(w)).To(ContainElement(all[3]))
+						Expect(w.logs.String()).To(MatchRegexp(`leaving index shards.*"` + all[2] + `"`))
+						if was {
+							Expect(shards(w)).To(Equal(all))
+						}
+						Expect(put(ctx, w)).To(Succeed(), "sent again")
+						Expect(shards(w)).To(Equal(all))
+					},
+					Entry("that was there", func(p cephtap.Pick) { p.Refuse(cephtap.ETIMEDOUT) }, true),
+					Entry("that landed", func(p cephtap.Pick) { p.LoseReply() }, false),
+					Entry("that did not land", func(p cephtap.Pick) { p.Refuse(cephtap.ETIMEDOUT) }, false),
+				)
+
+				It("leaves a shard it made that an object's entry has reached since", func(ctx SpecContext) {
+					w := newSuspendWorld(ctx)
+					all := shards(w)
+					w.c.Remove(rookIndexPool, "", all[2])
+					w.c.On(cephtap.Writes, initWrites, cephtap.Object(all[2])).After(func(context.Context, cephtap.Op) {
+						seedIndexEntry(w.c, rookIndexPool, all[2], entry("k", 1))
+					}).Send()
+					w.c.On(cephtap.Writes, initWrites, cephtap.Object(all[7])).Before(landed).Refuse(cephtap.EIO)
+					Expect(put(ctx, w)).To(MatchError(op.ErrUnknown))
+					Expect(shards(w)).To(Equal(all))
+				})
+			})
+
 			Describe("from its entry point on", func() {
 				ownerList := func(w *suspendWorld) cephtap.Match {
 					pool, oid := driver.OwnerBucketsObj(w.s, bobOwner)
