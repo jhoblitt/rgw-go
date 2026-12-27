@@ -1,0 +1,1 @@
+{"v":3,"task":"V88","kind":"removed","actor":"phase2-controller","reason":"folded into V35 (the bundle of deletes that are still open); the owner asked on 2026-12-26 for a more aggressive coalescence","parent":"a95dbead9f2fa060827b556cd5916f95c3bdd70b"}
