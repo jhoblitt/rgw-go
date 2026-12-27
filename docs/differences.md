@@ -2270,7 +2270,9 @@ review and verified against the tree.
   retention and legal hold notwithstanding, as radosgw's do. rgw-go
   keeps radosgw's behaviour because Rook deletes a bucket through the
   purge, and a refusal would leave an object-lock bucket that Rook can
-  never delete (the owner, 2026-10-13). Each route needs the
+  never delete (the owner, 2026-10-13). They still do where the store refuses
+  another delete over a lock that the bucket's record says nothing of ("A delete
+  decides object lock on the bucket's current record"). Each route needs the
   `buckets=write` or `users=write` cap.
 - **A purging removal removes a versioned bucket's null version, where
   radosgw writes a delete marker.** `DELETE /admin/bucket` with
@@ -14106,6 +14108,56 @@ does the following.
   delete reads the key again and checks what it finds. A delete on a bucket
   whose flags lack `BUCKET_VERSIONED` does the same for an object written
   after the read found none, where radosgw removes it with no read at all.
+- **A delete decides object lock on the bucket's current record.** Both
+  gateways decide whether a delete checks a lock on the bucket's record as the
+  request loaded it, and that record can predate the enable of object lock: a
+  request holds the one it began with, and a gateway that missed the change's
+  notify the one in its cache, until `rgw_cache_expiry_interval` passes.
+  radosgw then removes a version under a legal hold or a retention
+  (`docs/ceph-upstream-bugs.md`, "[radosgw decides a delete's object-lock check
+  on bucket info loaded before object lock was
+  enabled](ceph-upstream-bugs.md#radosgw-decides-a-deletes-object-lock-check-on-bucket-info-loaded-before-object-lock-was-enabled)").
+  rgw-go's store refuses a delete under a record without object lock when the
+  version that it would remove for good carries either attribute, whatever the
+  attribute says, with nothing written (`errLockUnchecked`,
+  `internal/driver/delete.go`). The delete then reads the bucket's record past
+  the cache and begins again (`deleteUnderLock`, `internal/op/objectlock.go`):
+  - where that record has object lock, the lock is checked as for any delete,
+    the governance bypass included, and one that holds is 403 AccessDenied;
+  - where it writes a delete marker for a delete naming no version, the marker
+    is written and the version kept;
+  - where it has no object lock, no check protects the attributes, and the
+    version is removed, as radosgw removes it.
+
+  A gateway whose cached record that read finds out of date drops it, so its
+  next request has the current one.
+
+  The removal is held to the write tag of the head so read, and runs in the
+  delete's own replay of the key's log, so a lock written after the read
+  refuses it too, a GOVERNANCE retention included, which another request's
+  replay would not keep. The admin removals and lifecycle decide object lock
+  themselves and say so (`DeleteParams.LockDecided`): the first ignore it
+  ("Admin removals ignore object lock"), and lifecycle reads the record past the
+  cache, after the object ("Every permanent removal by lifecycle runs the
+  object-lock check"). On a bucket without object lock, a delete of a version by
+  an id other than `null` reads the version's head for this, 6 reads where it
+  made 5 on a cluster of each release, and no delete reads the bucket's record
+  again unless the version carries a lock or its removal was refused.
+- **A delete under a record older than MFA delete asks for no code (known
+  gap).** A delete that names a version asks for the owner's code when the
+  bucket's record, as the request loaded it, has MFA delete, as radosgw's does
+  ([rgw_op.cc:5158-5163](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5158-L5163),
+  [rgw_op.cc:5548-5553](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5548-L5553)).
+  Under a record from before MFA delete was enabled, either gateway removes the
+  version with no code, and so does a delete naming none that takes a plain
+  object for one of a bucket never versioned. A client meets it with a delete
+  under way while MFA delete is enabled, or at a gateway that missed the
+  change's notify, until its cached record expires
+  (`rgw_cache_expiry_interval`, 900 s by default). A lock is stored with the version,
+  whose head the delete reads anyway; nothing on the version tells of MFA
+  delete, so closing the gap takes a read of the bucket's record past the cache
+  for every such delete. A delete that begins again for another reason does ask
+  ("A delete that begins again is judged again").
 - **DeleteObjects leaves a key's skipped updates to its last delete.** On
   a bucket whose versioning was ever enabled, DeleteObjects groups its keys
   by name, skips the OLH update of every delete of a name but its last, and
@@ -14115,7 +14167,9 @@ does the following.
   [rgw_op.cc:7857-7892](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7857-L7892);
   `groupByName`, `internal/op/deleteobjects.go`). The last delete's update
   replays the others, so the key ends as one update a delete would leave
-  it. A last delete that makes no update, one the permission refuses, one
+  it. A delete held to what it read of its version makes its own update all the
+  same: on a bucket with object lock, or of a version by its id on one without
+  ("A delete decides object lock on the bucket's current record"). A last delete that makes no update, one the permission refuses, one
   whose condition fails or one naming a version that does not exist, is
   followed by the name's own update when an earlier delete of the name
   passed its key's checks, so no version the request reported deleted
@@ -20626,8 +20680,9 @@ does the following.
     would put null data under a GOVERNANCE retention, which the clear cannot
     judge, in reach of a delete that judged nothing; every writer that
     reaches such a record is pinned by a spec
-    (`internal/driver/delete_lock_op_test.go`), and plan task V28 owns the
-    stale bucket record whose delete skips the check. Nothing that lands
+    (`internal/driver/delete_lock_op_test.go`), and a delete under a bucket
+    record without object lock is refused over a lock on that head ("A delete
+    decides object lock on the bucket's current record"). Nothing that lands
     between the check and the unlink lets the clear take locked data after a
     check that read the record as existing: another delete or a null write
     takes the marker's entries, which refuses the removal held to the
@@ -20730,10 +20785,9 @@ does the following.
     and so does null data under a GOVERNANCE retention, which a delete with
     the bypass passes and a replay cannot tell from one without it (entry "A
     replay keeps another writer's version whose object lock holds"). A
-    removal that checks no lock clears such GOVERNANCE data too, and the
-    delete whose bucket record predates object lock is one; plan task V28
-    owns that removal, which makes the delete decide object lock on the
-    bucket's current state. The two reads of whether the head holds null
+    removal that checks no lock, an admin's, clears such GOVERNANCE data too. A
+    delete whose bucket record predates object lock is refused over it instead
+    ("A delete decides object lock on the bucket's current record"). The two reads of whether the head holds null
     data differ by design: a removal held to no version judges it by the
     head's manifest, as the reads of the version do, and the clear by its
     manifest or its ETag, the wider of the two, so that it keeps more. The

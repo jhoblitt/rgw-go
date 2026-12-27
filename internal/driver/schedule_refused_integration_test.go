@@ -172,7 +172,7 @@ func (e *contested) removes(ctx context.Context, g int, d *deletion, key meta.Ob
 	d.err = func() error {
 		s, tries := e.gateways[g], 1
 		if !guarded {
-			_, err := s.DeleteObject(ctx, e.rec, key, op.DeleteParams{SkipOLHUpdate: skip, Again: permitted})
+			_, err := s.DeleteObject(ctx, e.rec, key, op.DeleteParams{SkipOLHUpdate: skip, LockDecided: skip, Again: permitted})
 			return err
 		}
 		if lock {
@@ -191,7 +191,7 @@ func (e *contested) removes(ctx context.Context, g int, d *deletion, key meta.Ob
 			if lock && st.Exists && objectlock.VerifyDelete(st.Attrs, time.Now(), false, false) != nil {
 				return op.ErrAccessDenied
 			}
-			if _, err = s.DeleteObject(ctx, e.rec, key, op.DeleteParams{Expect: st}); !errors.Is(err, op.ErrConcurrentModification) {
+			if _, err = s.DeleteObject(ctx, e.rec, key, op.DeleteParams{Expect: st, LockDecided: lock}); !errors.Is(err, op.ErrConcurrentModification) {
 				return err
 			}
 		}

@@ -1308,38 +1308,38 @@ var _ = Describe("a key whose olh entry a failed clear took", cephtest.CheckClus
 				Entry("two versions, radosgw's PUT after the loss", versioned, func(ctx context.Context) {
 					lostLink(ctx, "v2")
 					writer("v1a").Run(ctx)
-				}, cost{4, 2}, cost{22, 8}, cost{5, 7}),
+				}, cost{4, 2}, cost{22, 8}, cost{6, 7}),
 				Entry("two versions and no entry", versioned, func(ctx context.Context) {
 					lostLink(ctx, "v2")
 					writer("v1a").Run(ctx)
 					radosgwClear(ctx)
-				}, cost{2, 0}, cost{18, 8}, cost{13, 9}),
+				}, cost{2, 0}, cost{18, 8}, cost{14, 9}),
 				Entry("a null PUT begun", suspended, func(ctx context.Context) {
 					lostLink(ctx, "v2")
 					for _, step := range writer("").Steps()[:3] {
 						step(ctx)
 					}
-				}, cost{3, 0}, cost{18, 8}, cost{15, 9}),
+				}, cost{3, 0}, cost{18, 8}, cost{16, 9}),
 				Entry("another op begun on the head", versioned, func(ctx context.Context) {
 					lostLink(ctx, "v2")
 					w := writer("v3")
 					w.ReadHead(ctx)
 					w.InitRetrying(ctx)
-				}, cost{2, 0}, cost{20, 8}, cost{10, 13}),
+				}, cost{2, 0}, cost{20, 8}, cost{11, 13}),
 				Entry("another op begun on a head that names the version", versioned, func(ctx context.Context) {
 					lostAfter(ctx, func() { put(ctx, other, "v2") })
 					w := writer("v3")
 					w.ReadHead(ctx)
 					w.InitRetrying(ctx)
-				}, cost{5, 0}, cost{8, 8}, cost{10, 13}),
+				}, cost{5, 0}, cost{8, 8}, cost{11, 13}),
 				Entry("a version older than a quarter of the pending timeout", versioned, func(ctx context.Context) {
 					lostLink(ctx, "v2")
 					clock.Add(int64(15 * time.Minute))
-				}, cost{5, 0}, cost{20, 8}, cost{10, 13}),
+				}, cost{5, 0}, cost{20, 8}, cost{11, 13}),
 				Entry("a version dated past a quarter of the pending timeout ahead", versioned, func(ctx context.Context) {
 					lostLink(ctx, "v2")
 					clock.Add(-int64(15 * time.Minute))
-				}, cost{5, 0}, cost{20, 8}, cost{10, 13}),
+				}, cost{5, 0}, cost{20, 8}, cost{11, 13}),
 				Entry("a version whose head's pending attr is another op's", versioned, func(ctx context.Context) {
 					lostLink(ctx, "v2")
 					c.Edit(testDataPool, "", olh, func(o *cephstate.Object) {
@@ -1349,11 +1349,11 @@ var _ = Describe("a key whose olh entry a failed clear took", cephtest.CheckClus
 					w := writer("v3")
 					w.ReadHead(ctx)
 					w.InitRetrying(ctx)
-				}, cost{5, 0}, cost{20, 8}, cost{10, 13}),
+				}, cost{5, 0}, cost{20, 8}, cost{11, 13}),
 				Entry("a version with no head", versioned, func(ctx context.Context) {
 					lostLink(ctx, "v2")
 					c.Remove(testDataPool, "", instanceHeadOID(version("v2")))
-				}, cost{6, 0}, cost{21, 8}, cost{9, 11}),
+				}, cost{6, 0}, cost{21, 8}, cost{10, 11}),
 				Entry("a version with no instance entry", versioned, func(ctx context.Context) {
 					lostLink(ctx, "v2")
 					c.RemoveEntry(rookIndexPool, "", shard, rgwcls.InstanceIndexKey(indexKey("v2"), false))
@@ -1361,20 +1361,20 @@ var _ = Describe("a key whose olh entry a failed clear took", cephtest.CheckClus
 				Entry("a version whose removal is prepared", versioned, func(ctx context.Context) {
 					lostLink(ctx, "v2")
 					Expect(s.NewIndexOpForTest(rec, version("v2"), "removal").Prepare(ctx, rgwcls.OpDel)).To(Succeed())
-				}, cost{4, 0}, cost{19, 8}, cost{14, 9}),
+				}, cost{4, 0}, cost{19, 8}, cost{15, 9}),
 				Entry("a version whose data was removed from the index", versioned, func(ctx context.Context) {
 					lostLink(ctx, "v2")
 					omapEntry(rgwcls.InstanceIndexKey(indexKey("v2"), false), func(en *rgwcls.DirEntry) { en.Exists = false })
-				}, cost{4, 0}, cost{19, 8}, cost{14, 9}),
+				}, cost{4, 0}, cost{19, 8}, cost{15, 9}),
 				Entry("a version listed at another epoch", versioned, func(ctx context.Context) {
 					lostLink(ctx, "v2")
 					omapEntry(rgwcls.InstanceIndexKey(indexKey("v2"), false), func(en *rgwcls.DirEntry) { en.VersionedEpoch++ })
-				}, cost{4, 0}, cost{19, 8}, cost{8, 8}),
+				}, cost{4, 0}, cost{19, 8}, cost{9, 8}),
 				Entry("a version not flagged current", versioned, func(ctx context.Context) {
 					lostLink(ctx, "v2")
 					k := rgwcls.ListIndexKey(indexKey("v2"), c.ListEntries(rookIndexPool, "", shard, "k")[0].VersionedEpoch)
 					omapEntry(k, func(en *rgwcls.DirEntry) { en.Flags &^= rgwcls.FlagCurrent })
-				}, cost{3, 0}, cost{18, 8}, cost{13, 9}),
+				}, cost{3, 0}, cost{18, 8}, cost{14, 9}),
 			)
 
 			// goneStates leave k without an OLH entry, its head's olh.ver above
@@ -2697,7 +2697,7 @@ var _ = Describe("a key whose olh entry a failed clear took", cephtest.CheckClus
 					ops(func() { Expect(current(ctx, s)).To(Equal("DM")) }),
 					ops(func() { del(ctx, s, "v2") }),
 					ops(func() { del(ctx, s, "v1") }),
-				}).To(Equal([]int{2, 10, 6, 1, 12, 12}), "the ops each sent before there was a repair")
+				}).To(Equal([]int{2, 10, 6, 1, 13, 13}), "the ops each sent before there was a repair, and the read of a deleted version's lock")
 
 				fresh(ctx, r, versioned)
 				put(ctx, s, "v1")

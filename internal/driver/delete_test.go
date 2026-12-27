@@ -247,7 +247,7 @@ var _ = Describe("DeleteObject", cephtest.CheckCluster, func() {
 		Expect(gcEntries()).To(BeEmpty(), "the tails the delete read are not queued")
 	})
 
-	It("sends no guard for a head whose tag radosgw would fake, and queues its tails under the fake tag", func(ctx SpecContext) {
+	It("compares only the absence of a write tag for a head whose tag radosgw would fake, and queues its tails under the fake tag", func(ctx SpecContext) {
 		setup(ctx)
 		c.Edit(testDataPool, "", headOID, func(head *cephstate.Object) {
 			delete(head.Xattrs, meta.AttrIDTag)
@@ -258,8 +258,9 @@ var _ = Describe("DeleteObject", cephtest.CheckCluster, func() {
 		fake := tail + "_" + hex.EncodeToString(sum[:]) + "\x00"
 		Expect(s.DeleteObject(ctx, rec, key, op.DeleteParams{})).Error().To(Succeed())
 		w := c.LastWrite(testDataPool, "", headOID)
-		Expect(w.Steps()).To(HaveLen(1), "no cmpxattr: need_guard is false for a fake tag, rgw_rados.cc:6493-6495")
-		execIn(w, 0, "obj_remove", rgwcls.DecodeObjRemoveOp)
+		Expect(w.Steps()).To(HaveLen(2), "radosgw sends no cmpxattr: need_guard is false for a fake tag, rgw_rados.cc:6493-6495")
+		Expect(w.Steps()[0]).To(Equal(&radosclient.CmpXattrStep{Name: meta.AttrIDTag, Op: radosclient.CmpEQ}), "a lock written since would have given the head a tag")
+		execIn(w, 1, "obj_remove", rgwcls.DecodeObjRemoveOp)
 		entries := c.GCEntries(gcPoolName, gcNS, fmt.Sprintf("gc.%d", driver.GCShardForTest(s, fake)))
 		Expect(entries).To(HaveLen(1))
 		Expect(entries[0].Tag).To(Equal(fake), "generate_fake_tag, rgw_rados.cc:6052-6083")
@@ -408,7 +409,7 @@ var _ = Describe("DeleteObject", cephtest.CheckCluster, func() {
 				st, err := s.StatObject(ctx, rec, key)
 				Expect(err).NotTo(HaveOccurred())
 				if attrWrite {
-					Expect(s.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrObjectLegalHold: []byte("on")}, nil)).To(Succeed())
+					Expect(s.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrPrefix + "x-amz-meta-a": []byte("on")}, nil)).To(Succeed())
 					settle(s)
 					c.ResetCounters()
 				}

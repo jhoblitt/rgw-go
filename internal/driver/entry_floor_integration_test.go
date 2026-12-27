@@ -1153,7 +1153,7 @@ var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster,
 			Expect(got).To(Equal(want))
 		},
 		Entry("on a bucket never versioned", inTime, 0, map[string]string{"tag": "2 reads, 3 writes", "PUT": "2 reads, 4 writes", "DELETE": "1 reads, 3 writes"}),
-		Entry("on a versioned bucket", inTime, 1, map[string]string{"tag": "2 reads, 3 writes", "PUT": "3 reads, 7 writes", "DELETE": "5 reads, 7 writes"}),
+		Entry("on a versioned bucket", inTime, 1, map[string]string{"tag": "2 reads, 3 writes", "PUT": "3 reads, 7 writes", "DELETE": "6 reads, 7 writes"}),
 		Entry("on a suspended bucket", inTime, 2, map[string]string{"tag": "2 reads, 3 writes", "PUT": "3 reads, 4 writes", "DELETE": "7 reads, 8 writes"}),
 	)
 })

@@ -705,6 +705,15 @@ func (s *Store) linkTransition(ctx context.Context, rec *op.BucketRecord, key me
 		}
 		at := l
 		if at.Epoch, err = idx.transitionLinkEpoch(ctx, key, found, e, l.Epoch); err != nil {
+			if errors.Is(err, errOLHEntryBehind) {
+				// A link that landed after the round read the OLH entry gives the
+				// version an epoch past it.
+				moved, merr := idx.olhMoved(ctx, bi)
+				if merr == nil && moved {
+					continue
+				}
+				err = errors.Join(err, merr)
+			}
 			cancelInited()
 			return fmt.Errorf("linking %s: %w", versionName(rec, key), err)
 		}

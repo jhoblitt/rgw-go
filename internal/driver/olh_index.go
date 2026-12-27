@@ -472,6 +472,16 @@ func (b *bucketOLHIndex) getOLHBI(ctx context.Context, head *op.ObjectState) (rg
 	return e, bi, err
 }
 
+// olhMoved reports whether the name's OLH entry is no longer was, as getOLHBI
+// read it, with no value for one that was not there.
+func (b *bucketOLHIndex) olhMoved(ctx context.Context, was rgw.BIEntry) (bool, error) {
+	_, bi, err := b.getOLHBI(ctx, &op.ObjectState{Bucket: b.x.rec, Key: olhHeadKey(b.x.obj.Key)})
+	if err != nil && !errors.Is(err, radosclient.ErrNotFound) {
+		return false, fmt.Errorf("reading the olh entry again: %w", err)
+	}
+	return !bytes.Equal(bi.Data, was.Data), nil
+}
+
 // olhOn is getOLHBI's read of the shard sh.
 func (b *bucketOLHIndex) olhOn(ctx context.Context, sh indexShard) (rgw.OLHEntry, rgw.BIEntry, error) {
 	res, err := b.x.biGet(ctx, sh, b.olhKey(), rgw.BIIndexOLH)

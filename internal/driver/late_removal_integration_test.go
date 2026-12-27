@@ -455,7 +455,7 @@ var _ = Describe("a null write beside a removal of the null version that is over
 		unlinks := 0
 		Expect(ends(false, func(e lateRemoval) {
 			e.holds()
-			d = e.deletesWith(false, op.DeleteParams{Unjudged: true})
+			d = e.deletesWith(false, op.DeleteParams{Unjudged: true, LockDecided: true})
 			e.past(d, "unlink", cephtap.Calls("bucket_unlink_instance"))
 			g := e.gets(0, "G")
 			e.until(g, "trim", e.tail())

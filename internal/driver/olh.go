@@ -76,6 +76,9 @@ const (
 // setOLH gives up on an answer that proves no link of its own landed or can.
 // Writer, when set, is the write tag of the completion that wrote the version,
 // which the link's op tag tells to a retry of the completion (showLinked).
+// Unchecked, for a null delete marker whose caller checked no lock of the null
+// data it removes, ends an attempt that reads one on the OLH head
+// (errLockUnchecked).
 type olhLink struct {
 	DeleteMarker  bool
 	Meta          rgw.DirEntryMeta
@@ -94,6 +97,7 @@ type olhLink struct {
 	CondInLink    bool
 	Refused       *bool
 	Writer        string
+	Unchecked     bool
 }
 
 // olhRelink is a link that lists again a version a refused removal left
@@ -191,7 +195,11 @@ type olhInited struct {
 // of an unlink that carries OLH is errOLHEntryMoved, never tried again on the
 // same reads. Plain says that the caller read the null version's data from a
 // plain entry no write is pending on (settledPlain), so that a head without
-// that data ends the unlink with errDataless.
+// that data ends the unlink with errDataless. Unchecked says that the caller
+// checked no lock of the null version, data or a marker over it: an attempt that
+// reads one on the OLH head, which holds the data, ends the unlink with
+// errLockUnchecked, and any other of an unlink without ExpectTag that is no
+// marker's holds the data's removal to the write tag it read there.
 type olhUnlink struct {
 	Epoch       uint64
 	NullVersion bool
@@ -203,6 +211,7 @@ type olhUnlink struct {
 	OLH         *rgw.BIEntry
 	Held        []rgw.BIEntry
 	Plain       bool
+	Unchecked   bool
 }
 
 // errOLHEntryMoved ends an unlink whose name's OLH entry is no longer the one
@@ -435,6 +444,13 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 				return beforeInit(err)
 			case a.wait:
 				continue
+			}
+			// On the head as followed, whose write tag is expected from here: the
+			// follow's replay reads it again, a lock written meanwhile included.
+			if p.Unchecked {
+				if err = errLockUnchecked(rec, key, head); err != nil {
+					return beforeInit(err)
+				}
 			}
 			if p.ExpectHead {
 				expect = expectTag(head)
@@ -708,6 +724,14 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 			}
 			initTag = p.ExpectTag
 		}
+		if p.Unchecked {
+			if lerr := errLockUnchecked(rec, key, head); lerr != nil {
+				return unlinkNotSent, nil, lerr
+			}
+			if initTag == nil && !p.Marker {
+				initTag = expectTag(head)
+			}
+		}
 		if p.Plain && !storesNull(head) {
 			return unlinkNotSent, nil, fmt.Errorf("unlinking %s: %w", what, errDataless)
 		}
@@ -747,7 +771,7 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 			var rm *olhRemoval
 			if !p.Marker {
 				if key.Instance == "" {
-					expect = olhReplayTag(p.ExpectTag, head, tagged)
+					expect = olhReplayTag(initTag, head, tagged)
 				}
 				rm = loggedRemoval(key, head, expect)
 			}
@@ -1585,14 +1609,16 @@ func (b *bucketOLHIndex) removeVersion(ctx context.Context, key meta.ObjKey, exp
 		if !st.Exists {
 			return fmt.Errorf("%w: the version has no head", op.ErrNoSuchKey)
 		}
-		if logged && key.Instance == "" && b.nullSeen.recorded(st) {
-			if storesNull(st) {
-				b.nullSeen.note(st)
-				return fmt.Errorf("%s: %w: %w", versionName(rec, key), errRemovalRecorded, errRemovalRelisted)
-			}
-			// The data is gone, by this removal or a later one, and the tag it
-			// was held to with it.
+		switch {
+		case !logged || key.Instance != "":
+		case !storesNull(st):
+			// The data is gone, by this removal or another, and the tag it was
+			// held to with it. A refusal would keep the replay from clearing the
+			// OLH of a key without versions.
 			expectTag = nil
+		case b.nullSeen.recorded(st):
+			b.nullSeen.note(st)
+			return fmt.Errorf("%s: %w: %w", versionName(rec, key), errRemovalRecorded, errRemovalRelisted)
 		}
 		w := radosclient.NewWriteOp()
 		switch {

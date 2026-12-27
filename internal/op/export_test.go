@@ -89,3 +89,6 @@ func (o *PostObject) BoundsForTest() (minLen, maxLen int64) { return o.minLen, o
 
 // FileForTest is the form's file as Execute hands it to the store.
 func (o *PostObject) FileForTest() io.Reader { return o.file() }
+
+// GuardRemovalForTest is guardRemoval.
+var GuardRemovalForTest = guardRemoval

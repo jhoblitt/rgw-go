@@ -99,6 +99,7 @@ func (s *Store) nextVersioned(ctx context.Context, rec *op.BucketRecord, key met
 		return nil, p, nil, err
 	}
 	p.Expect = st
+	p.LockDecided = p.LockDecided || st != nil
 	return rec, p, now, nil
 }
 
@@ -219,6 +220,10 @@ func (s *Store) deleteVersionedOnce(ctx context.Context, rec *op.BucketRecord, k
 // bucket the marker removes nothing, and p.Expect is the version its caller
 // read as current, which the marker's condition requires current when the
 // marker links (deleteMarkerCondition).
+//
+// On a suspended bucket whose record leaves the null data's lock unchecked
+// (lockUnchecked), each attempt refuses a head that carries one, and takes that
+// head's write tag as a conditional marker does.
 func (s *Store) writeDeleteMarker(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams) (*op.DeleteObjectResult, error) {
 	marker := key
 	res := &op.DeleteObjectResult{VersionID: meta.NullInstance, DeleteMarker: true}
@@ -239,6 +244,7 @@ func (s *Store) writeDeleteMarker(ctx context.Context, rec *op.BucketRecord, key
 		UnmodSince:   p.UnmodifiedSince,
 		SkipUpdate:   p.SkipOLHUpdate,
 		Cond:         s.deleteMarkerCondition(p, current),
+		Unchecked:    suspended && lockUnchecked(rec, p),
 	}
 	switch {
 	case suspended && p.Expect != nil:
@@ -247,7 +253,7 @@ func (s *Store) writeDeleteMarker(ctx context.Context, rec *op.BucketRecord, key
 			return nil, err
 		}
 		link.ExpectTag, link.SkipUpdate = tag, false
-	case suspended && link.Cond != nil:
+	case suspended && (link.Cond != nil || link.Unchecked):
 		link.ExpectHead, link.SkipUpdate = true, false
 	}
 	err := s.setOLH(ctx, rec, marker, link)
@@ -260,7 +266,7 @@ func (s *Store) writeDeleteMarker(ctx context.Context, rec *op.BucketRecord, key
 	case err == nil:
 		return res, nil
 	case (link.ExpectTag != nil || link.ExpectHead) && finalRefusal(err):
-		return nil, s.refusedRemoval(ctx, rec, key, err, s.relistNull)
+		return nil, s.refusedRemoval(ctx, rec, key, err, s.relistRefusedNull)
 	}
 	return nil, err
 }
@@ -467,6 +473,14 @@ func headNullData(head *op.ObjectState, p op.DeleteParams) bool {
 // refusedRemoval says, and one given p.Expect that the replay dropped or
 // another replay kept as keptUnderLock says.
 //
+// A version whose lock rec leaves unchecked (lockUnchecked) is refused while its
+// head carries one. The head of a named version is read for that before the
+// unlink, and the null version's by each attempt of the unlink
+// (olhUnlink.Unchecked). Its write tag then guards the removal as Expect's does,
+// in this delete's own replay: another request's replay keeps only a lock that
+// no delete passes, a GOVERNANCE retention being none, once the unlink has taken
+// the version off the listing.
+//
 // An entry that is a delete marker makes the unlink a marker's whatever
 // p.Expect says (olhUnlink.Marker): the class takes a marker's entries itself
 // and logs no removal
@@ -571,18 +585,32 @@ func (s *Store) removeVersionOnce(ctx context.Context, rec *op.BucketRecord, key
 	if u.Marker && v.Instance == "" {
 		u.MarkerCmp = &olhMarkerCmp{bi: bi, en: en}
 	}
-	if p.Expect != nil {
-		tag, eerr := s.expectRemoval(ctx, rec, v, en, p.Expect)
+	unchecked := lockUnchecked(rec, p)
+	u.Unchecked = unchecked && null
+	switch {
+	case p.Expect != nil:
+		tag, eerr := s.expectRemoval(ctx, rec, v, en, p.Expect, unchecked)
 		if eerr != nil {
 			return nil, bi, fmt.Errorf("deleting %s: %w", versionName(rec, key), eerr)
 		}
 		u.ExpectTag, u.SkipUpdate = tag, false
-	} else if null && !u.Marker && comparesData(p) {
+	case null && !u.Marker && comparesData(p):
 		head, jerr := s.nullDataJudged(ctx, rec, v, en, p, u.Plain)
 		if jerr != nil {
 			return nil, bi, fmt.Errorf("deleting %s: %w", versionName(rec, key), jerr)
 		}
 		judged, u.ExpectTag, u.SkipUpdate = head, expectTag(head), false
+	case unchecked && !u.Marker && !null:
+		head, herr := s.readOLHHead(ctx, rec, v)
+		if herr != nil {
+			return nil, bi, fmt.Errorf("reading the head of %s: %w", versionName(rec, key), herr)
+		}
+		if lerr := errLockUnchecked(rec, key, head); lerr != nil {
+			return nil, bi, lerr
+		}
+		u.ExpectTag, u.SkipUpdate = expectTag(head), false
+	case unchecked && !u.Marker:
+		u.SkipUpdate = false
 	}
 	u.NoMarker = null && !u.Marker && u.ExpectTag == nil
 	_, olhTag, err := s.unlinkVersion(ctx, rec, v, u)
@@ -594,12 +622,12 @@ func (s *Store) removeVersionOnce(ctx context.Context, rec *op.BucketRecord, key
 		return &op.DeleteObjectResult{VersionID: key.Instance, DeleteMarker: en.Flags&rgw.FlagDeleteMarker != 0}, bi, nil
 	case err == nil:
 		return &op.DeleteObjectResult{VersionID: key.Instance, DeleteMarker: en.Flags&rgw.FlagDeleteMarker != 0}, bi, nil
-	case u.ExpectTag != nil && finalRefusal(err):
+	case (u.ExpectTag != nil || u.Unchecked) && finalRefusal(err):
 		relist := func(ctx context.Context, clock *relistClock, rec *op.BucketRecord, v meta.ObjKey) error {
 			return s.relistVersion(ctx, clock, rec, v, olhTag)
 		}
 		if null {
-			relist = s.relistNull
+			relist = s.relistRefusedNull
 		}
 		return nil, bi, s.refusedRemoval(ctx, rec, key, err, relist)
 	case judged != nil && errors.Is(err, errHeadTagMoved):
@@ -730,7 +758,9 @@ func (b *bucketOLHIndex) putMarker(w *radosclient.WriteOp) {
 //     version (storesNull), refuses it, as the check e records read no data.
 //     One that holds none is expected as read, by the tag an attribute write
 //     may have given it, so data written after this read refuses the removal.
-func (s *Store) expectRemoval(ctx context.Context, rec *op.BucketRecord, v meta.ObjKey, en rgw.DirEntry, e *op.ObjectState) ([]byte, error) {
+//     With unchecked, a head that carries a lock is refused first
+//     (errLockUnchecked).
+func (s *Store) expectRemoval(ctx context.Context, rec *op.BucketRecord, v meta.ObjKey, en rgw.DirEntry, e *op.ObjectState, unchecked bool) ([]byte, error) {
 	marker := en.Flags&rgw.FlagDeleteMarker != 0
 	switch {
 	case marker && !e.Exists && !e.DeleteMarker:
@@ -745,6 +775,11 @@ func (s *Store) expectRemoval(ctx context.Context, rec *op.BucketRecord, v meta.
 	head, err := s.readOLHHead(ctx, rec, v)
 	if err != nil {
 		return nil, fmt.Errorf("reading its head: %w", err)
+	}
+	if unchecked {
+		if lerr := errLockUnchecked(rec, v, head); lerr != nil {
+			return nil, lerr
+		}
 	}
 	stored := head.Exists
 	if v.Instance == "" {
@@ -1251,6 +1286,19 @@ func (s *Store) relinkOLHEntry(ctx context.Context, rec *op.BucketRecord, key me
 // data needs the OLH head to hold it still. ctx is the relist's context and
 // clock the cap on its retries (refusedRemoval).
 func (s *Store) relistNull(ctx context.Context, clock *relistClock, rec *op.BucketRecord, key meta.ObjKey) error {
+	return s.relistNullData(ctx, clock, rec, key, false)
+}
+
+// relistRefusedNull is relistNull for the delete whose removal was refused. It
+// ends at a head with data and no OLH too: that is a plain object written since
+// the key's OLH was cleared, which its writer lists, and a link would make a
+// version of it with what the index holds of an earlier write.
+func (s *Store) relistRefusedNull(ctx context.Context, clock *relistClock, rec *op.BucketRecord, key meta.ObjKey) error {
+	return s.relistNullData(ctx, clock, rec, key, true)
+}
+
+// relistNullData is relistNull, or with refused relistRefusedNull.
+func (s *Store) relistNullData(ctx context.Context, clock *relistClock, rec *op.BucketRecord, key meta.ObjKey, refused bool) error {
 	idx := s.newOLHIndex(rec, key)
 	var first uint64
 	var w olhCondWait
@@ -1273,7 +1321,7 @@ func (s *Store) relistNull(ctx context.Context, clock *relistClock, rec *op.Buck
 		if err != nil {
 			return err
 		}
-		if _, ok := head.Attrs[meta.AttrETag]; !ok || !head.Exists {
+		if _, ok := head.Attrs[meta.AttrETag]; !ok || !head.Exists || refused && !isOLHHead(head) {
 			return nil
 		}
 		if listed, lerr := s.listed(ctx, rec, key, dn); lerr != nil || listed {

@@ -4,6 +4,7 @@ package op_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -421,13 +422,16 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", ceph
 				editBucket(ctx, f.store, func(rec *op.BucketRecord) { rec.Info.Flags = flags })
 			})
 		}
-		// expectSet checks that the store answered the first of n deletes
-		// ErrVersioningSet.
-		expectSet := func(n int) {
+		expectFirst := func(want error, n int) {
 			GinkgoHelper()
 			Expect(w.removed()).To(HaveLen(n))
-			Expect(w.removed()[0].err).To(MatchError(op.ErrVersioningSet))
+			Expect(w.removed()[0].err).To(MatchError(want))
 		}
+		// expectSet checks that the store answered the first of n deletes
+		// ErrVersioningSet, and expectUnchecked ErrLockUnchecked, which it
+		// answers before it reads the bucket's record.
+		expectSet := func(n int) { GinkgoHelper(); expectFirst(op.ErrVersioningSet, n) }
+		expectUnchecked := func(n int) { GinkgoHelper(); expectFirst(op.ErrLockUnchecked, n) }
 		// expectMarker checks that small's current version is the delete marker
 		// version.
 		expectMarker := func(ctx context.Context, version string) {
@@ -488,7 +492,7 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", ceph
 				}
 				if locked {
 					expectForbidden(err)
-					expectSet(1)
+					expectUnchecked(1)
 					Expect(exists(ctx, small(meta.NullInstance))).To(BeTrue(), "the version is kept")
 					return
 				}
@@ -516,10 +520,10 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", ceph
 				}
 				if header {
 					Expect(err).NotTo(HaveOccurred())
-					expectSet(2)
+					expectUnchecked(2)
 				} else {
 					expectForbidden(err)
-					expectSet(1)
+					expectUnchecked(1)
 				}
 				Expect(exists(ctx, small(meta.NullInstance))).To(Equal(!header))
 			},
@@ -929,20 +933,25 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", ceph
 		})
 	})
 
-	// Every version is under COMPLIANCE, so a check made where none belongs
-	// would read it and refuse the delete.
-	DescribeTable("reads nothing and checks nothing on a bucket without object lock",
-		func(ctx SpecContext, flags uint32) {
+	// Under COMPLIANCE a check made where none belongs would refuse the delete.
+	// The store refuses the first delete of each such version, for the record to
+	// be read again, and the second is held to the version read before it.
+	DescribeTable("checks nothing on a bucket without object lock, and reads only what carries a lock",
+		func(ctx SpecContext, flags uint32, locked int) {
+			attrs := map[string][]byte{}
+			if locked > 0 {
+				attrs = compliance()
+			}
 			// Each key names the version its object has, or the one written last.
 			single := []meta.ObjKey{{Name: "d"}, {Name: "e", Instance: meta.NullInstance}, {Name: "g", Instance: "v1"}}
 			keys := []meta.ObjKey{{Name: "a"}, {Name: "b", Instance: meta.NullInstance}, {Name: "c", Instance: "v1"}}
 			for _, key := range slices.Concat(single, keys) {
-				f.putObject(ctx, meta.ObjKey{Name: key.Name}, []byte("x"), compliance())
+				f.putObject(ctx, meta.ObjKey{Name: key.Name}, []byte("x"), attrs)
 			}
 			f.setBucketFlags(ctx, flags)
 			if flags != 0 {
-				f.putObject(ctx, single[2], []byte("one"), compliance())
-				f.putObject(ctx, keys[2], []byte("one"), compliance())
+				f.putObject(ctx, single[2], []byte("one"), attrs)
+				f.putObject(ctx, keys[2], []byte("one"), attrs)
 			}
 			w := watch()
 			fake := bypassFake(func(*op.Request) bool { return true })
@@ -952,18 +961,34 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", ceph
 				Expect(err).NotTo(HaveOccurred(), "DeleteObject of %q", key.Instance)
 			}
 			Expect(multi(ctx, f.alice, true, keys...)).To(Equal(map[string]error{"a": nil, "b": nil, "c": nil}))
-			Expect(w.asked()).To(BeEmpty())
+			Expect(w.asked()).To(HaveLen(locked))
 			Expect(fake.VerifyBucketOwnerOrPolicyCallCount()).To(BeZero())
-			Expect(w.removed()).To(HaveLen(6))
+			Expect(w.removed()).To(HaveLen(6 + locked))
+			refused := 0
 			for _, r := range w.removed() {
+				if r.p.LockDecided {
+					Expect(r.p.Expect != nil || r.p.AssertEpoch != 0).To(BeTrue(), "held to the version read")
+					continue
+				}
 				Expect(r.p.Expect).To(BeNil())
 				Expect(r.p.AssertEpoch).To(BeZero())
+				switch {
+				case errors.Is(r.err, op.ErrLockUnchecked):
+					refused++
+				case r.key.Instance == "v1" && flags == 0:
+					Expect(r.err).To(MatchError(op.ErrNoSuchKey))
+				default:
+					Expect(r.err).NotTo(HaveOccurred())
+				}
 			}
+			Expect(refused).To(Equal(locked))
 			for _, key := range slices.Concat(single, keys) {
 				Expect(exists(ctx, key)).To(BeFalse(), "%v", key)
 			}
 		},
-		Entry("a versioned bucket", uint32(meta.BucketVersioned)),
-		Entry("a bucket whose versioning was never enabled", uint32(0)),
+		Entry("a versioned bucket", uint32(meta.BucketVersioned), 0),
+		Entry("a bucket whose versioning was never enabled", uint32(0), 0),
+		Entry("a versioned bucket, the four versions its deletes remove under COMPLIANCE", uint32(meta.BucketVersioned), 4),
+		Entry("a bucket whose versioning was never enabled, the four objects its deletes remove under COMPLIANCE", uint32(0), 4),
 	)
 })

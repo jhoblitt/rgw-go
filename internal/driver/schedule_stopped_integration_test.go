@@ -229,9 +229,14 @@ func (e *stopped) listed(u *schedUpload) bool {
 // stops has the removal D stop after its prepare, w's write having given way to
 // it.
 func (e *stopped) stops(write func() *request) *request {
+	return e.stopsAs(write, op.DeleteParams{Again: permitted})
+}
+
+// stopsAs is stops with the delete's own params.
+func (e *stopped) stopsAs(write func() *request, p op.DeleteParams) *request {
 	w := write()
 	schedReached(e.Past(w.Actor, cephsched.Sends(cephtap.Calls("bucket_complete_op"))), w.Name+"'s index completion")
-	d := e.deletes(0, "D", meta.NullInstance)
+	d := e.deletesAs(0, "D", meta.NullInstance, p)
 	schedReached(e.Past(d.Actor, cephsched.Sends(cephtap.Calls("bucket_prepare_op"))), "the removal's prepare")
 	e.Until(w.Actor, never)
 	// A pass tells a later write by the second it was made in.

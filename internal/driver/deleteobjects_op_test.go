@@ -31,7 +31,9 @@ import (
 
 // updateHook is an object store that runs fn as an OLH update starts, before
 // any request of it, and has what came before: the versions deletes returned
-// for, in their order. Its requests run one at a time.
+// for, in their order. Its requests run one at a time. It says that a delete's
+// lock was decided, as a delete judged again is told, without which a named
+// version's delete skips no OLH update.
 type updateHook struct {
 	op.ObjectStore
 	fn      func()
@@ -40,6 +42,7 @@ type updateHook struct {
 }
 
 func (h *updateHook) DeleteObject(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams) (*op.DeleteObjectResult, error) {
+	p.LockDecided = true
 	res, err := h.ObjectStore.DeleteObject(ctx, rec, key, p)
 	h.deleted = append(h.deleted, key.Instance)
 	return res, err
@@ -495,6 +498,8 @@ var _ = Describe("DeleteObjects over the RADOS store on a versioned bucket", cep
 	// unread by that replay and their pending attrs refusing its clear.
 	It("leaves no OLH head when a concurrent DeleteObjects' skipped deletes land in another's replay and its last version is gone", func(ctx SpecContext) {
 		rec := bucket(ctx, "grouped")
+		hook := &updateHook{ObjectStore: env.Objects, fn: func() {}}
+		env.Objects = hook
 		v2Head := rec.Info.Bucket.Marker + "_" + meta.ObjKey{Name: "k", Instance: "v2"}.OID()
 		var (
 			inner    []op.DeleteResult
@@ -525,6 +530,8 @@ var _ = Describe("DeleteObjects over the RADOS store on a versioned bucket", cep
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L9566-L9586 at v20.2.4).
 	It("leaves no OLH head when a skipped delete's pending attr refuses a concurrent DeleteObjects' clear and its unlink then finds its version gone", func(ctx SpecContext) {
 		rec := bucket(ctx, "grouped")
+		hook := &updateHook{ObjectStore: env.Objects, fn: func() {}}
+		env.Objects = hook
 		shard := indexShardOID(rec, "k")
 		var (
 			inner      []op.DeleteResult

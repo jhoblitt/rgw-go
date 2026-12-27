@@ -141,7 +141,7 @@ func (b *lcBucket) expireCurrent(ctx context.Context, rec *op.BucketRecord, prob
 		}
 	}
 	_, err = s.DeleteObject(ctx, cur, key, op.DeleteParams{
-		UnmodifiedSince: e.Mtime, IfMatch: e.ETag, IfMatchLastModified: e.Mtime, AssertEpoch: st.Epoch,
+		UnmodifiedSince: e.Mtime, IfMatch: e.ETag, IfMatchLastModified: e.Mtime, AssertEpoch: st.Epoch, LockDecided: true,
 		MarkerOwner: e.Owner, MarkerOwnerDisplayName: e.OwnerDisplayName,
 	})
 	switch {
@@ -173,7 +173,9 @@ const (
 // the record to act with. A bucket changed since the page's record, or gone,
 // skips the action and ends the pass once the rule's pool drains (noteChange),
 // as does one whose record could not be read, which is logged as that read's
-// failure; recheck then returns nil. An action past it completes whatever
+// failure; recheck then returns nil. The record is read past the cache and after
+// the object, so what it says of object lock decides the action
+// (op.DeleteParams.LockDecided). An action past it completes whatever
 // changes then, at most one a pool slot: RADOS has no condition across the
 // record and the object.
 func (b *lcBucket) recheck(ctx context.Context, key meta.ObjKey, attrs []any, a lcRecheck) *op.BucketRecord {
@@ -326,7 +328,7 @@ func (b *lcBucket) markCurrent(ctx context.Context, rec *op.BucketRecord, rule *
 			return
 		}
 	}
-	p := op.DeleteParams{IfMatch: e.Indexed.ETag, MarkerOwner: e.Owner, MarkerOwnerDisplayName: e.OwnerDisplayName, Expect: st}
+	p := op.DeleteParams{IfMatch: e.Indexed.ETag, MarkerOwner: e.Owner, MarkerOwnerDisplayName: e.OwnerDisplayName, Expect: st, LockDecided: true}
 	if e.Key.Instance != "" {
 		p.IfMatchLastModified = st.Mtime
 	}
@@ -676,7 +678,7 @@ func (b *lcBucket) tryRemoveVersion(ctx context.Context, rec *op.BucketRecord, r
 			return false
 		}
 	}
-	p := op.DeleteParams{IfMatchLastModified: st.Mtime, Expect: st}
+	p := op.DeleteParams{IfMatchLastModified: st.Mtime, Expect: st, LockDecided: true}
 	if !e.DeleteMarker {
 		p.IfMatch = e.Indexed.ETag
 		if e.Key.Instance == "" {

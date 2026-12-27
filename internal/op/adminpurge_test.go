@@ -68,7 +68,7 @@ var _ = Describe("PurgeObjects", cephtest.CheckCluster, func() {
 					{Name: "pre", Instance: meta.NullInstance},
 				}), "a version and a marker by their instances, the null version and a pre-versioning object as null")
 				for i, r := range x.objects.removed() {
-					Expect(r.p).To(Equal(op.DeleteParams{Unjudged: true}), "delete %d checks nothing, as rgw_remove_object passes no condition", i)
+					Expect(r.p).To(Equal(op.DeleteParams{Unjudged: true, LockDecided: true}), "delete %d checks nothing, as rgw_remove_object passes no condition", i)
 				}
 				Expect(x.left(ctx)).To(BeEmpty())
 			},
@@ -118,9 +118,21 @@ var _ = Describe("PurgeObjects", cephtest.CheckCluster, func() {
 			Expect(x.markers()).To(Equal([]string{"@", "k@", "k@"}))
 		})
 
-		It("deletes again a version that a damaged one below it hid", func(ctx SpecContext) {
+		It("removes versions under a legal hold, on a bucket without object lock", func(ctx SpecContext) {
+			x.flags(ctx, 0)
+			x.fillNames(ctx, []meta.ObjKey{{Name: "k"}})
+			x.flags(ctx, meta.BucketVersioned)
+			x.putVersion(ctx, "k", "v2", "x")
+			x.hold(ctx, meta.ObjKey{Name: "k", Instance: meta.NullInstance})
+			x.hold(ctx, meta.ObjKey{Name: "k", Instance: "v2"})
+			Expect(x.purge(ctx, x.held)).To(Succeed())
+			Expect(x.left(ctx)).To(BeEmpty())
+		})
+
+		It("deletes again a version, one under a legal hold, that a damaged one below it hid", func(ctx SpecContext) {
 			keys := versionsOf("k", 2)
 			x.fillVersions(ctx, keys)
+			x.hold(ctx, keys[0])
 			// What a purge on a record from before versioning leaves of the
 			// version below: its list entry, without an instance entry or data.
 			x.stick(keys[1:])

@@ -90,6 +90,15 @@ var _ = Describe("RemoveObjectAdmin over the RADOS store", cephtest.CheckCluster
 		Expect(allGCEntries(c)).To(HaveLen(1), "the tails queued for the GC")
 	})
 
+	It("removes the object under a legal hold of a bucket without object lock", func(ctx SpecContext) {
+		c.Edit(testDataPool, "", headOID(), func(head *cephstate.Object) {
+			head.Xattrs[meta.AttrObjectLegalHold] = encode(meta.ObjectLegalHold{Status: "ON"})
+		})
+		Expect(remove(ctx, "k")).To(Succeed())
+		settle(s)
+		Expect(c.Object(testDataPool, "", headOID())).To(BeNil())
+	})
+
 	// The removal deletes the plain key with no params, so the bucket's
 	// versioning decides, as RadosObject::delete_object passes it, with no
 	// marker owner, which it never sets, and reads no retention or legal hold

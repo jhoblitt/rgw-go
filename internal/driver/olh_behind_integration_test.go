@@ -1001,7 +1001,7 @@ var _ = Describe("a write to a versioned key whose OLH entry is whole", cephtest
 		Expect(b.sent(func() { b.write(ctx, "k", "") })).To(Equal(append([]string{"read read"}, link...)))
 	})
 
-	It("sends no request more to delete a version", func(ctx SpecContext) {
+	It("sends one request more to delete a version, the read of the lock it may carry", func(ctx SpecContext) {
 		b := newBehind(ctx)
 		b.write(ctx, "k", "+0")
 		b.write(ctx, "k", "+1")
@@ -1011,7 +1011,7 @@ var _ = Describe("a write to a versioned key whose OLH entry is whole", cephtest
 			settle(b.s)
 		})
 		Expect(sent).To(Equal([]string{
-			"read bi_get", "read read", "write", "write bucket_unlink_instance", "read bucket_read_olh_log",
+			"read bi_get", "read read", "read read", "write", "write bucket_unlink_instance", "read bucket_read_olh_log",
 			"read read", "read bi_get", "write bucket_prepare_op", "write obj_remove", "write bucket_complete_op", "write", "write bucket_trim_olh_log",
 		}))
 	})

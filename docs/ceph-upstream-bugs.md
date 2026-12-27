@@ -41671,11 +41671,11 @@ Every new entry adds its row to this table, in document order.
     pass acts on the bucket record it loaded at its
     start](#radosgws-lifecycle-pass-acts-on-the-bucket-record-it-loaded-at-its-start)").
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** the same exposure. A delete's lock check, and the `Expect`
-  that holds its removal to the state checked, are decided on the
-  request's bucket record (`lockTarget`, internal/op/objectlock.go:147-157),
-  so a request holding a record read before object lock was enabled checks
-  no lock. Tracked by plan task V28.
+- **rgw-go:** not exposed. Its store refuses a delete under a record without
+  object lock when the version to remove carries a retention or a legal hold,
+  and the delete is decided again on the bucket's record read past the cache
+  (`docs/differences.md`, "A delete decides object lock on the bucket's current
+  record"). Until phase 2 task V28 it had the same exposure.
 - **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task V24's adversarial review, re-run 1, 2026-11-20,
   reading both tags; derived from the source, not reproduced.
@@ -43504,8 +43504,9 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** the same exposure. `op.VersionForWrite` decides on the
   bucket record its op loaded when the request began
   (`internal/op/version.go`), and the store's write is given that record.
-  Plan task V28 tracks the deletes' side of a stale record; a numbered plan
-  task will cover the writes.
+  The deletes' side of a stale record is closed (`docs/differences.md`, "A
+  delete decides object lock on the bucket's current record"); the second part
+  of plan task V28 covers the writes.
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of versioning and lifecycle,
   2026-11-21; seen on rgw-go over that stand-in at both releases, with a write
