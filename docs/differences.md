@@ -702,12 +702,8 @@ review and verified against the tree.
     name that is not UTF-8 without asking the store.
   - **The text itself reaches no name that exists**, but for one that holds
     U+FFFD and those digits. The mark is not percent-encoding, which would
-    reach another name: the admin API's `get_string` arguments, `uid`,
-    `bucket` and `object` among them, are decoded once more than the query is
-    ([rgw_rest.cc:859-876](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L859-L876),
-    [rgw_rest.cc:859-876](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L859-L876)),
-    and the metadata API's `key` is not, so a text `a%FF` would reach the
-    bytes `a`, 0xff on the first and the string `a%FF` on the second.
+    reach another name: `a%FF` is a name of its own, and a client that sends the text
+    without encoding its `%` reaches the bytes `a`, 0xff.
   - **A request that creates, creates under the text sent back.** It leaves
     the name listed alone and answers success:
     - `PUT /admin/user?uid=` creates a second user, and so does a metadata
@@ -719,13 +715,7 @@ review and verified against the tree.
     - on a versioned bucket an object removal writes a delete marker under
       the marked name, as it does for any key with no object.
   - **A listed name that also holds a stray `%`**, one that two hex digits do
-    not follow, is refused when it is sent encoded once ("An admin argument
-    that does not decode, or that names no one user or bucket, is refused").
-  - **A valid name that holds a percent-encoding still meets that second
-    decoding**, as on radosgw: the user `a%FF`, listed so and sent as a
-    client encodes it (`uid=a%25FF`), names the user of the bytes `a`, 0xff
-    there, and a removal removes that one. Encoded twice (`uid=a%2525FF`) it
-    names its own.
+    not follow, is that name when its `%` is encoded, as any argument's is.
   - **One collision is left.** A valid string that holds U+FFFD and two such
     digits is written as the string whose byte they mark is. Two different
     strings are otherwise never written alike.
@@ -738,18 +728,18 @@ review and verified against the tree.
     `bucket.instance` metadata put, stored. A fixed name repeats too: the
     index check's `objects` has one member `object` for each key, as
     radosgw's has, so such a parser keeps only the last.
-  - **The `marker` of a user's bucket listing is percent-encoded whole** when
-    the bucket's name it holds, which no S3 request creates, is not UTF-8:
-    `b%FF` where the listing says `b`, U+FFFD, `FF`. A client that sends the
-    marker back encoded once, as it sends any argument, gets the page after
-    that bucket, since the second decoding gives the name's own bytes; the
-    marked text would start the page before the bucket or past the ones that
-    follow it. The XML and HTML documents write the same form, where radosgw
-    writes the bytes. A marker that is UTF-8 is radosgw's: the name `b%41`
-    is decoded to `bA`, so the next page skips the names between the two and
-    `bA` itself. A marker with a stray `%` sent back encoded once is refused,
-    where radosgw repeats buckets already listed, and at one bucket a page
-    never ends the listing.
+  - **The `marker` of a user's bucket listing is written encoded** when the
+    bucket's name it holds, which no S3 request creates, is not UTF-8: a `/`
+    and then the name percent-encoded whole, `/b%FF` where the listing says `b`,
+    U+FFFD, `FF`. A client that sends the marker back, encoded once as any
+    argument is, gets the page after that bucket; the marked text would start
+    the page before the bucket or past the ones that follow it. No bucket S3
+    creates has a name that starts with `/`, and one that does has its marker
+    written the same way, so a `marker` that starts with `/` is read as this
+    form and one that does not decode is refused. The XML and HTML documents
+    write the same form, where radosgw writes the bytes. Every other marker is
+    radosgw's, and brings the next page whatever `%` or `+` it holds, where
+    radosgw's second decoding skips names or repeats them.
   - **A metadata document put back as it was read stores the marked text**
     for such a value, where radosgw's own document put back to radosgw stores
     the bytes again. A display name changes, and so does a secret key, which
@@ -2963,6 +2953,34 @@ review and verified against the tree.
   [rgw_rest_usage.cc:97-103](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_usage.cc#L97-L103)),
   so a gateway that missed a link deletes the former owner's usage of the
   bucket and keeps the owner's.
+- **An admin argument is decoded once.** radosgw decodes the query, and then
+  decodes again each argument an admin op reads as text (`RESTArgs::get_string`,
+  [rgw_rest.cc:859-876](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L859-L876),
+  [rgw_rest.cc:859-876](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L859-L876)),
+  so a client that encodes once, as every client library does, names the user
+  `a b` when it asks for `a+b`: a read shows another user, and a removal removes
+  that one. Ceph dropped the second decoding at main 9a4296433d23 ([RESTArgs::get_string
+  url-decodes an admin argument a second
+  time](ceph-upstream-bugs.md#restargsget_string-url-decodes-an-admin-argument-a-second-time)),
+  and rgw-go answers so on both releases. A client that encodes such a name
+  twice to reach it on radosgw names another here, and must encode it once.
+- **Three answers of the account admin API are Ceph's later ones.** rgw-go
+  gives them on both releases:
+  - `GET` and `DELETE /admin/account` ask for the cap `accounts`, as v20.2.4
+    does. v19.2.7 asks for `account`, which no command can grant
+    ([rgw_rest_account.cc:173-174](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_account.cc#L173-L174),
+    [rgw_rest_account.cc:195-196](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_account.cc#L195-L196)),
+    so it refuses both, 403 AccessDenied, to a user that holds `accounts=*`.
+  - A modify that gives an account a name or an email that another has answers
+    409 AccountAlreadyExists, as a create does and Ceph's does at main 9f1909077e0.
+    Both releases answer 409 BucketAlreadyExists ([radosgw's account modify answers
+    BucketAlreadyExists for a taken name or
+    email](ceph-upstream-bugs.md#radosgws-account-modify-answers-bucketalreadyexists-for-a-taken-name-or-email)).
+  - A create whose `tenant` holds anything but letters, digits and `_` answers
+    400 InvalidArgument, as at Ceph's main da4ea9090541. Both releases create the account,
+    which can then hold no user ([radosgw creates an account in a tenant that no
+    user can be
+    in](ceph-upstream-bugs.md#radosgw-creates-an-account-in-a-tenant-that-no-user-can-be-in)).
 - **An admin argument that does not decode, or that names no one user or
   bucket, is refused.** The answer is 400 InvalidArgument. It comes after the
   cap check, and the request does nothing. Its message names the argument,
@@ -2975,14 +2993,10 @@ review and verified against the tree.
     loses the argument's name too (`uid=%zz`,
     [rgw_common.cc:865-867](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L865-L867),
     [rgw_common.cc:878-880](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L878-L880)),
-    and in the second decoding `get_string` gives a text argument
-    (`uid=h%25zz`,
-    [rgw_rest.cc:859-876](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L859-L876),
-    [rgw_rest.cc:859-876](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L859-L876)).
-    rgw-go refuses both, on every admin route, and the first even for an
-    argument the route does not read. In an argument `get_string` reads, a
-    name that holds a `%` is sent with the `%` encoded twice (`a%2525b` for
-    `a%b`), as radosgw needs too. A query whose lost argument leaves it no
+    and in the second decoding of a text argument (`uid=h%25zz`), which rgw-go
+    does not make ("An admin argument is decoded once" above), so that this is
+    the user `h%zz`. rgw-go refuses the first on every admin route, even for an
+    argument the route does not read. A query whose lost argument leaves it no
     route, such as `/admin/config?type=%zz`, answers 405 as on radosgw.
   - **A `uid`, a `bucket` or a filter that is there and empty** is refused
     where an absent one means every user, every bucket or no filter. radosgw
@@ -4942,7 +4956,7 @@ following.
   - an admin request, once routed, whose `uid`, `tenant`, `email`,
     `access-key`, `subuser`, `account-id`, `bucket`, `bucket-id`,
     `new-bucket-name`, `object`, `id`, `name`, `realm_id` or `period_id`
-    holds a NUL as `get_string` decodes it, with 400 InvalidArgument, the
+    holds a NUL once the query is decoded, with 400 InvalidArgument, the
     answer an admin op gives a malformed argument (`-EINVAL`, as from
     `RESTArgs::get_bool`, `rgw_rest.cc:1002-1032` at v19.2.6). radosgw
     reads, creates, links or removes the user, key, subuser, bucket,

@@ -43,7 +43,6 @@ func formsStore(ctx context.Context) *siteFixture {
 		info.UserID = meta.UserID{ID: id}
 		if id == "root" {
 			Expect(info.Caps.AddString("users=*;buckets=*;metadata=*;usage=*;zone=read;info=read;ratelimit=*;accounts=*")).To(Succeed())
-			info.Caps["account"] = meta.CapRead | meta.CapWrite
 		}
 		fx.store.AddUser(info)
 		fx.store.AddUsage(op.UsageRecord{
@@ -149,15 +148,12 @@ var _ = Describe("a usage trim whose uid names no user", cephtest.CheckCluster, 
 		Entry("empty", "uid="),
 		Entry("bare", "uid"),
 		Entry("lost by the query's decoding", "uid=%zz"),
-		Entry("lost by the second decoding", "uid=alice%25zz"),
 		Entry("cut by the query's decoding", "uid=alice%"),
-		Entry("cut by the second decoding", "uid=alice%25"),
-		Entry("cut to nothing", "uid=%25"),
 		Entry("its name lost", "uid%zz=alice"),
 		Entry("$", "uid=$"),
 		Entry("$$", "uid=$$"),
 		Entry("$ encoded", "uid=%24"),
-		Entry("$$ encoded twice", "uid=%2524%2524"),
+		Entry("$$ encoded", "uid=%24%24"),
 		Entry("a last one that is empty", "uid=alice&uid="),
 	)
 
@@ -178,6 +174,9 @@ var _ = Describe("a usage trim whose uid names no user", cephtest.CheckCluster, 
 		for q, left := range map[string][]string{
 			"uid=alice&start=2026-09-01":             {"bob", "root", "target"},
 			"uid=alice":                              {"bob", "root", "target"},
+			"uid=alice%25&start=2026-09-01":          {"alice", "bob", "root", "target"},
+			"uid=alice%25zz&start=2026-09-01":        {"alice", "bob", "root", "target"},
+			"uid=%2524&start=2026-09-01":             {"alice", "bob", "root", "target"},
 			"start=2026-09-01&remove-all=true":       nil,
 			"end=2026-10-01&remove-all=1":            nil,
 			"remove-all=true":                        nil,
@@ -378,7 +377,7 @@ var _ = Describe("a uid that names a tenant or a namespace and no user", cephtes
 	It("is refused where, without a bucket, radosgw reads every bucket or user", func(ctx SpecContext) {
 		fx := formsStore(ctx)
 		before := formsState(ctx, fx)
-		for _, uid := range []string{"acme$", "$ns$", "acme$$", "acme$ns$", "acme%24", "acme%2524"} {
+		for _, uid := range []string{"acme$", "$ns$", "acme$$", "acme$ns$", "acme%24"} {
 			for _, r := range [][2]string{
 				{http.MethodGet, "/admin/bucket?uid=" + uid},
 				{http.MethodGet, "/admin/bucket?stats=true&uid=" + uid},
@@ -427,7 +426,7 @@ var _ = Describe("a uid that names a tenant or a namespace and no user", cephtes
 var _ = Describe("a usage show's categories", cephtest.CheckCluster, func() {
 	It("are refused where they parse to none", func(ctx SpecContext) {
 		fx := formsStore(ctx)
-		for _, v := range []string{",", "+", "%2C", ";", "%3D", "%09", ",;+", "%252C"} {
+		for _, v := range []string{",", "+", "%2C", ";", "%3D", "%09", ",;+"} {
 			res := fx.get("/admin/usage?categories="+v, "root")
 			Expect(body(res)).To(ContainSubstring("the argument categories names no category"), v)
 			Expect(res.StatusCode).To(Equal(http.StatusBadRequest), v)
@@ -442,7 +441,7 @@ var _ = Describe("the forms of an admin argument", cephtest.CheckCluster, func()
 	It("are refused where the route reads the argument only beside another", cephtest.On(denc.Tentacle), func(ctx SpecContext) {
 		fx := formsStore(ctx)
 		before := formsState(ctx, fx)
-		res := fx.request(http.MethodPost, "/admin/user?uid=target&display-name=N&default-storage-class=h%25zz", "root")
+		res := fx.request(http.MethodPost, "/admin/user?uid=target&display-name=N&default-storage-class=h%zz", "root")
 		Expect(res.StatusCode).To(Equal(http.StatusBadRequest), body(res))
 		Expect(formsState(ctx, fx)).To(Equal(before))
 	})
@@ -505,7 +504,7 @@ var _ = Describe("the forms of an admin argument", cephtest.CheckCluster, func()
 					res = fx.requestBody(rf.method, path, "nocaps", strings.NewReader(rf.body))
 					Expect(res.StatusCode).To(Equal(http.StatusForbidden), "%s without the cap: %s", path, body(res))
 				}
-				for _, a := range append(slices.Clone(rf.args), argForm{name: "unread", once: true}) {
+				for _, a := range append(slices.Clone(rf.args), argForm{name: "unread"}) {
 					if rel < a.since || a.picksRoute {
 						continue
 					}
@@ -515,12 +514,6 @@ var _ = Describe("the forms of an admin argument", cephtest.CheckCluster, func()
 					}
 					check(a.name+"%=h", "an argument's name does not decode")
 					check(a.name+"%zz=h", "an argument's name does not decode")
-					if a.once {
-						continue
-					}
-					for _, form := range []string{"=h%25zz", "=h%25", "=h%252", "=%25"} {
-						check(a.name+form, undecodable)
-					}
 				}
 				Expect(formsState(ctx, fx)).To(Equal(before))
 			})

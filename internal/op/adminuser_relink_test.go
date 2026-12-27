@@ -37,7 +37,7 @@ var _ = Describe("account membership that stops part way", cephtest.CheckCluster
 	run := func(ctx context.Context, o op.Op) error {
 		u := meta.NewUserInfo()
 		u.UserID = meta.UserID{ID: "admin"}
-		caps := meta.Caps{"users": meta.CapAll, "accounts": meta.CapAll, "account": meta.CapAll}
+		caps := meta.Caps{"users": meta.CapAll, "accounts": meta.CapAll}
 		u.Caps = caps
 		return op.Run(ctx, o, &op.Request{Env: env, Identity: op.Identity{
 			User: &u, Owner: meta.UserOwner(u.UserID), OpMask: op.OpTypeAll, Caps: caps,

@@ -13,6 +13,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/admin"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -193,19 +194,38 @@ var _ = Describe("admin account routes", cephtest.CheckCluster, func() {
 				Expect(errCode(res)).To(Equal("AccessDenied"))
 			}
 		})
-		It("refuses the accounts cap holder the Squid get and delete, which check \"account\"", cephtest.On(denc.Squid), func() {
+		It("lets the accounts cap holder read and delete an account on Squid too", cephtest.On(denc.Squid), func() {
 			Expect(fx.request(http.MethodPost, "/admin/account?id="+id+"&name=test-account", "admin").StatusCode).To(Equal(200))
-			Expect(fx.get("/admin/account?id="+id, "admin").StatusCode).To(Equal(403))
-			Expect(fx.request(http.MethodDelete, "/admin/account?id="+id, "admin").StatusCode).To(Equal(403))
+			Expect(fx.get("/admin/account?id="+id, "admin").StatusCode).To(Equal(200))
+			Expect(fx.get("/admin/account?id="+id, "nocaps").StatusCode).To(Equal(403))
 			Expect(fx.request(http.MethodPut, "/admin/account?id="+id+"&name=x", "admin").StatusCode).To(Equal(200))
+			Expect(fx.request(http.MethodDelete, "/admin/account?id="+id, "nocaps").StatusCode).To(Equal(403))
+			Expect(fx.request(http.MethodDelete, "/admin/account?id="+id, "admin").StatusCode).To(Equal(200))
 		})
 	})
 
-	It("answers a taken name on modify with radosgw's BucketAlreadyExists row", func() {
-		Expect(fx.request(http.MethodPost, "/admin/account?id="+id+"&name=a", "admin").StatusCode).To(Equal(200))
-		Expect(fx.request(http.MethodPost, "/admin/account?id=RGW00000000000000002&name=b", "admin").StatusCode).To(Equal(200))
-		res := fx.request(http.MethodPut, "/admin/account?id="+id+"&name=b", "admin")
-		Expect(res.StatusCode).To(Equal(409))
-		Expect(errCode(res)).To(Equal("BucketAlreadyExists"))
+	It("answers a taken name and a taken email on modify AccountAlreadyExists, and changes nothing", func(ctx SpecContext) {
+		Expect(fx.request(http.MethodPost, "/admin/account?id="+id+"&name=a&email=a@x", "admin").StatusCode).To(Equal(200))
+		Expect(fx.request(http.MethodPost, "/admin/account?id=RGW00000000000000002&name=b&email=b@x", "admin").StatusCode).To(Equal(200))
+		for _, change := range []string{"&name=b", "&email=b@x", "&email=B@X&max-users=7"} {
+			res := fx.request(http.MethodPut, "/admin/account?id="+id+change, "admin")
+			Expect(res.StatusCode).To(Equal(409), change)
+			Expect(errCode(res)).To(Equal("AccountAlreadyExists"), change)
+		}
+		rec, err := fx.store.GetAccount(ctx, id)
+		Expect(err).NotTo(HaveOccurred())
+		Expect([]string{rec.Info.Name, rec.Info.Email}).To(Equal([]string{"a", "a@x"}))
+		Expect(rec.Info.MaxUsers).NotTo(BeEquivalentTo(7))
+	})
+
+	It("creates no account of a tenant that no user can have", func(ctx SpecContext) {
+		writes := fx.store.Site.Record(cephtap.Writes)
+		for _, tenant := range []string{"a-b", "a.b", "a%24b", "%C3%A9"} {
+			res := fx.request(http.MethodPost, "/admin/account?id="+id+"&name=a&tenant="+tenant, "admin")
+			Expect(res.StatusCode).To(Equal(400), tenant)
+			Expect(body(res)).To(HavePrefix(`{"Code":"InvalidArgument","Message":"tenant name may only contain alphanumeric and _ characters"`), tenant)
+		}
+		Expect(writes.Ops()).To(BeEmpty())
+		Expect(fx.request(http.MethodPost, "/admin/account?id="+id+"&name=a&tenant=a_B9", "admin").StatusCode).To(Equal(200))
 	})
 })

@@ -54,12 +54,12 @@ type capPair struct {
 // v20.2.4): the op passes when the identity holds any one pair, which only
 // get_user_info offers two of
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rest_user.cc#L77-L83 at v19.2.6).
-// get_metadata_myself is an RGWOp_Metadata_Get. Squid's account get and
-// delete check a cap named "account", which no caps command can grant
+// get_metadata_myself is an RGWOp_Metadata_Get. The account get and delete ask
+// for "accounts" on Squid too, whose radosgw checks a cap named "account", which
+// no caps command can grant
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_account.cc#L173-L174
 // and
-// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_account.cc#L195-L196 at v19.2.6);
-// accountCaps applies that.
+// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_account.cc#L195-L196 at v19.2.6).
 var routeCaps = map[string][]capPair{
 	"get_info":        {{"info", meta.CapRead}},
 	"get_zone_config": {{"zone", meta.CapRead}},
@@ -109,16 +109,6 @@ var routeCaps = map[string][]capPair{
 	"list_realms": {{"zone", meta.CapRead}},
 	"get_realm":   {{"zone", meta.CapRead}},
 	"get_period":  {{"zone", meta.CapRead}},
-}
-
-// accountCaps is routeCaps for name at rel, with Squid's "account" type for
-// the account get and delete.
-func accountCaps(name string, rel denc.Release) []capPair {
-	caps := routeCaps[name]
-	if rel < denc.Tentacle && (name == "get_account" || name == "delete_account") {
-		return []capPair{{"account", caps[0].perm}}
-	}
-	return caps
 }
 
 // Dispatch is the op_get, op_put, op_post and op_delete of the admin

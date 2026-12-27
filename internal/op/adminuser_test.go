@@ -1093,7 +1093,7 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 		DescribeTable("drops the store's own error from the answer to a request the cluster refuses",
 			func(ctx SpecContext, refused func() cephtap.Pick, request func() op.Op) {
 				drops(ctx, refused, op.ErrUnknown, func() error {
-					return runAs(ctx, request(), meta.Caps{"users": meta.CapAll, "accounts": meta.CapAll, "account": meta.CapAll, "buckets": meta.CapAll})
+					return runAs(ctx, request(), meta.Caps{"users": meta.CapAll, "accounts": meta.CapAll, "buckets": meta.CapAll})
 				})
 			},
 			Entry("a lookup by uid", func() cephtap.Pick { return reads(leseb()) },

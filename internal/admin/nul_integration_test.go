@@ -33,7 +33,6 @@ var _ = Describe("a NUL in an admin argument that names a RADOS object", cephtes
 			Expect(fx.authenticated()).To(BeZero(), "authentication reads the access key's index object")
 		},
 		Entry("uid", http.MethodGet, "/admin/user?uid=a%00b"),
-		Entry("uid escaped twice, which get_string decodes again", http.MethodGet, "/admin/user?uid=a%2500b"),
 		Entry("tenant", http.MethodPut, "/admin/user?uid=u&display-name=d&tenant=t%00x"),
 		Entry("email", http.MethodPut, "/admin/user?uid=u&display-name=d&email=a%00b"),
 		Entry("access-key", http.MethodPut, "/admin/user?key&uid=admin&access-key=a%00b"),

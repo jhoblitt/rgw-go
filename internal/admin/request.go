@@ -122,22 +122,16 @@ func (a Args) Get(name string) (string, bool) {
 	return v, ok
 }
 
-// String is RESTArgs::get_string: def when absent, otherwise the value
-// url-decoded a second time as a query, so a "+" the parse decoded from
-// "%2B" becomes a space
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest.cc#L854-L871 at v19.2.6,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L859-L876 at v20.2.4).
-// A value the second decoding empties or cuts short is refused.
+// String is RESTArgs::get_string as Ceph's main has it: Get, or def when the
+// argument is absent
+// (https://github.com/ceph/ceph/blob/428f1842ccf777a0e2b68b234f9dc4c20cd87eae/src/rgw/rgw_rest.cc#L824-L841).
+// radosgw at v19.2.7 and v20.2.4 decodes the value a second time
+// (docs/differences.md, "An admin argument is decoded once").
 func (a Args) String(name, def string) (v string, present bool) {
-	v, ok := a.vals[name]
-	if !ok {
-		return def, false
+	if v, ok := a.vals[name]; ok {
+		return v, true
 	}
-	text, ok := rgwtext.URLDecodeOK(v, true)
-	if !ok {
-		a.refuse(undecodable(name))
-	}
-	return text, true
+	return def, false
 }
 
 // Selector is String for an argument whose absence widens what the request
@@ -261,8 +255,7 @@ var nameArgs = []string{
 	"realm_id", "period_id",
 }
 
-// RefuseNUL is ErrInvalidArgument when an argument in nameArgs, decoded as
-// String decodes it for the handlers, holds a NUL, where the C string
+// RefuseNUL is ErrInvalidArgument when an argument in nameArgs holds a NUL, where the C string
 // go-ceph hands librados for the name would end. radosgw's
 // RESTArgs::get_string keeps the NUL
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest.cc#L854-L871 at v19.2.6,
@@ -270,7 +263,7 @@ var nameArgs = []string{
 // and librados's C++ API takes the name whole (docs/differences.md).
 func (a Args) RefuseNUL() error {
 	for _, name := range nameArgs {
-		if strings.IndexByte(rgwtext.URLDecode(a.vals[name], true), 0) >= 0 {
+		if strings.IndexByte(a.vals[name], 0) >= 0 {
 			return fmt.Errorf("%w: a NUL in %s", op.ErrInvalidArgument, name)
 		}
 	}

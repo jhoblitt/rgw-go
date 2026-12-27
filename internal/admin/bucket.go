@@ -4,12 +4,14 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/formatter"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
 
 // The bucket routes are driver/rados/rgw_rest_bucket.cc's RGWOp_* execute
@@ -51,7 +53,7 @@ func getBucketInfo(ctx context.Context, w http.ResponseWriter, r *op.Request, q 
 	if n, _, err := a.Uint32("max-entries", 0); err == nil {
 		o.MaxEntries = n
 	}
-	o.Marker, _ = a.String("marker", "")
+	o.Marker = markerArg(a)
 	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
@@ -90,17 +92,35 @@ func dumpBucketInfo(f formatter.Formatter, o *op.BucketInfo, rel denc.Release) {
 	}
 }
 
+// encodedMarker starts a marker that holds a bucket's name url-encoded. No name
+// starts with it: what comes before a "/" is the bucket's tenant.
+const encodedMarker = "/"
+
 // listedMarker is what a listing answers for the marker name, a bucket's: name
-// itself, or, for one that is not UTF-8, name encoded whole as a query argument
-// is. A client encodes the marker once and get_string decodes it twice, so the
-// encoded form comes back as name's own bytes, where the text name is listed as
-// would start the next page elsewhere (docs/differences.md, "An admin JSON
-// document is always UTF-8").
+// itself, or, for one that is not UTF-8, which the document cannot carry, its
+// encoded form (docs/differences.md, "An admin JSON document is always UTF-8").
+// A name that starts as that form does takes it too, so markerArg gives every
+// name back.
 func listedMarker(name string) string {
-	if utf8.ValidString(name) {
+	if utf8.ValidString(name) && !strings.HasPrefix(name, encodedMarker) {
 		return name
 	}
-	return url.QueryEscape(name)
+	return encodedMarker + url.QueryEscape(name)
+}
+
+// markerArg is the name that a listing's marker argument holds, as listedMarker
+// wrote it.
+func markerArg(a Args) string {
+	v, _ := a.String("marker", "")
+	enc, ok := strings.CutPrefix(v, encodedMarker)
+	if !ok {
+		return v
+	}
+	name, ok := rgwtext.URLDecodeOK(enc, true)
+	if !ok {
+		a.refuse(undecodable("marker"))
+	}
+	return name
 }
 
 // bucketCategories is RGWObjCategory's enum order under to_string's names

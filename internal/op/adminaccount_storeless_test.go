@@ -24,7 +24,7 @@ var _ = Describe("admin account ops", func() {
 		}})
 	}
 	run := func(ctx context.Context, o op.Op) error {
-		return runAs(ctx, o, meta.Caps{"accounts": meta.CapAll, "account": meta.CapAll})
+		return runAs(ctx, o, meta.Caps{"accounts": meta.CapAll})
 	}
 
 	Describe("create", func() {

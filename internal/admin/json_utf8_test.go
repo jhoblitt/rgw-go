@@ -121,14 +121,14 @@ var _ = Describe("an admin document over bytes it cannot carry", cephtest.CheckC
 		GinkgoHelper()
 		paths := []string{
 			"/admin/user?list",
-			"/admin/user?uid=" + url.QueryEscape("h%FFx"),
-			"/admin/user?uid=" + url.QueryEscape("h%25FFx") + "&stats=true",
+			"/admin/user?uid=" + url.QueryEscape(raw),
+			"/admin/user?uid=" + url.QueryEscape(spelled) + "&stats=true",
 			"/admin/bucket?stats=false",
 			"/admin/bucket?stats=true",
-			"/admin/bucket?uid=" + url.QueryEscape("h%FFx") + "&stats=true",
-			"/admin/bucket?bucket=" + url.QueryEscape("h%FFx"),
-			"/admin/bucket?bucket=" + url.QueryEscape("h%FFx") + "&policy",
-			"/admin/bucket?index&check-objects=true&fix=true&bucket=" + url.QueryEscape("h%FFx"),
+			"/admin/bucket?uid=" + url.QueryEscape(raw) + "&stats=true",
+			"/admin/bucket?bucket=" + url.QueryEscape(raw),
+			"/admin/bucket?bucket=" + url.QueryEscape(raw) + "&policy",
+			"/admin/bucket?index&check-objects=true&fix=true&bucket=" + url.QueryEscape(raw),
 			"/admin/usage?show-summary=true",
 			"/admin/metadata/user?",
 			"/admin/metadata/bucket?max-entries=10",
@@ -300,41 +300,37 @@ var _ = Describe("an admin document over bytes it cannot carry", cephtest.CheckC
 		Entry("a user quota", http.MethodPut, "/admin/user?quota&quota-type=user&max-objects=1&uid=", 404),
 		Entry("a caps change", http.MethodPut, "/admin/user?caps&user-caps=users=read&uid=", 404),
 		Entry("a key removal by user", http.MethodDelete, "/admin/user?key&access-key=AKx&uid=", 404),
-		Entry("a key removal by key", http.MethodDelete, "/admin/user?key&uid=h%25FFx&access-key=AK", 403),
-		Entry("a subuser removal", http.MethodDelete, "/admin/user?subuser&uid=h%25FFx&subuser=", 404),
+		Entry("a key removal by key", http.MethodDelete, "/admin/user?key&uid=h%FFx&access-key=AK", 403),
+		Entry("a subuser removal", http.MethodDelete, "/admin/user?subuser&uid=h%FFx&subuser=", 404),
 		Entry("a bucket removal", http.MethodDelete, "/admin/bucket?purge-objects=true&bucket=", 404),
-		Entry("a bucket quota", http.MethodPut, "/admin/bucket?quota&max-objects=1&uid=h%25FFx&bucket=", 404),
+		Entry("a bucket quota", http.MethodPut, "/admin/bucket?quota&max-objects=1&uid=h%FFx&bucket=", 404),
 		Entry("a bucket link, by bucket", http.MethodPut, "/admin/bucket?uid=admin&bucket=", 404),
 		Entry("a bucket link, by user", http.MethodPut, "/admin/bucket?bucket=test&uid=", 404),
-		Entry("a bucket unlink", http.MethodPost, "/admin/bucket?uid=h%25FFx&bucket=", 404),
+		Entry("a bucket unlink", http.MethodPost, "/admin/bucket?uid=h%FFx&bucket=", 404),
 		Entry("an object removal, by object", http.MethodDelete, "/admin/bucket?object&bucket=test&object=", 404),
-		Entry("an object removal, by bucket", http.MethodDelete, "/admin/bucket?object=h%25FFx&bucket=", 404),
+		Entry("an object removal, by bucket", http.MethodDelete, "/admin/bucket?object=h%FFx&bucket=", 404),
 		Entry("an index fix", http.MethodGet, "/admin/bucket?index&check-objects=true&fix=true&bucket=", 404),
 		Entry("a user rate limit", http.MethodPost, "/admin/ratelimit?ratelimit-scope=user&enabled=true&uid=", 404),
 		Entry("a bucket rate limit", http.MethodPost, "/admin/ratelimit?ratelimit-scope=bucket&enabled=true&bucket=", 404),
 	)
 
-	DescribeTable("reaches the name by its bytes sent as %FF, on the routes that decode once and those that decode twice",
+	DescribeTable("reaches each of a name and the text that spells it by its own bytes, encoded once, on every route",
 		func(ctx SpecContext, rel denc.Release) {
 			setup(ctx, rel)
-			Expect(get("/admin/metadata/user?key=h%FFx")).To(ContainSubstring(`"display_name":"name of ` + marked + `"`))
-			Expect(get("/admin/user?uid=h%FFx")).To(ContainSubstring(`"display_name":"name of ` + marked + `"`))
-		},
-		Entry("Squid", cephtest.On(denc.Squid), denc.Squid),
-		Entry("Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
-	)
-
-	DescribeTable("takes a listed percent-encoding for the bytes it spells where radosgw decodes an argument twice",
-		func(ctx SpecContext, rel denc.Release) {
-			for path, gone := range map[string]string{
-				"/admin/metadata/user?key=":        spelled,
-				"/admin/user?purge-data=true&uid=": raw,
+			for path, display := range map[string]string{
+				"/admin/metadata/user?key=h%FFx": marked, "/admin/user?uid=h%FFx": marked,
+				"/admin/metadata/user?key=h%25FFx": spelled, "/admin/user?uid=h%25FFx": spelled,
 			} {
+				Expect(get(path)).To(ContainSubstring(`"display_name":"name of `+display+`"`), path)
+			}
+			for _, path := range []string{"/admin/metadata/user?key=", "/admin/user?purge-data=true&uid="} {
 				setup(ctx, rel)
 				res := fx.request(http.MethodDelete, path+url.QueryEscape(spelled), "admin")
 				Expect(res.StatusCode).To(Equal(http.StatusOK), "%s: %s", path, body(res))
-				_, err := fx.store.GetUser(ctx, meta.UserID{ID: gone})
+				_, err := fx.store.GetUser(ctx, meta.UserID{ID: spelled})
 				Expect(err).To(MatchError(op.ErrNoSuchUser), path)
+				_, err = fx.store.GetUser(ctx, meta.UserID{ID: raw})
+				Expect(err).NotTo(HaveOccurred(), path)
 			}
 		},
 		Entry("Squid", cephtest.On(denc.Squid), denc.Squid),
@@ -409,21 +405,24 @@ var _ = Describe("an admin document over bytes it cannot carry", cephtest.CheckC
 			Expect(markers).To(HaveExactElements(wantMarkers), "%s", rel)
 		},
 		Entry("a name whose marked text sorts before it",
-			[]string{"a", "b\xff", "c"}, []string{"a", "b\ufffdFF", "c"}, []string{"a", "b%FF"}),
+			[]string{"a", "b\xff", "c"}, []string{"a", "b\ufffdFF", "c"}, []string{"a", "/b%FF"}),
 		Entry("one whose marked text sorts after the valid names that follow it",
-			[]string{"a", "b\xc3x", "bА", "b中", "c"}, []string{"a", "b\ufffdC3x", "bА", "b中", "c"}, []string{"a", "b%C3x", "bА", "b中"}),
+			[]string{"a", "b\xc3x", "bА", "b中", "c"}, []string{"a", "b\ufffdC3x", "bА", "b中", "c"}, []string{"a", "/b%C3x", "bА", "b中"}),
 		Entry("a lone continuation byte",
-			[]string{"a", "b\x80", "bé", "c"}, []string{"a", "b\ufffd80", "bé", "c"}, []string{"a", "b%80", "bé"}),
-		Entry("such a name that holds the characters the second decoding reads",
-			[]string{"a", "b%41+ \xff", "b5", "c"}, []string{"a", "b%41+ \ufffdFF", "b5", "c"}, []string{"a", "b%2541%2B+%FF", "b5"}),
-		// radosgw's own fault, kept: "b%41" is decoded to "bA", past "b5".
+			[]string{"a", "b\x80", "bé", "c"}, []string{"a", "b\ufffd80", "bé", "c"}, []string{"a", "/b%80", "bé"}),
+		Entry("such a name that holds the characters a decoding reads",
+			[]string{"a", "b%41+ \xff", "b5", "c"}, []string{"a", "b%41+ \ufffdFF", "b5", "c"}, []string{"a", "/b%2541%2B+%FF", "b5"}),
 		Entry("a valid name that spells a percent-encoding",
-			[]string{"a", "b%41", "b5", "c"}, []string{"a", "b%41", "c"}, []string{"a", "b%41"}),
+			[]string{"a", "b%41", "b5", "c"}, []string{"a", "b%41", "b5", "c"}, []string{"a", "b%41", "b5"}),
+		Entry("names that hold a + and a stray %",
+			[]string{"a b", "a%", "a+b", "c"}, []string{"a b", "a%", "a+b", "c"}, []string{"a b", "a%", "a+b"}),
+		Entry("a name that starts as an encoded marker does",
+			[]string{"/%zz", "a"}, []string{"/%zz", "a"}, []string{"/%2F%25zz"}),
 	)
 	It("writes the marker of a name that is not UTF-8 alike in XML and HTML", func(ctx SpecContext) {
 		pages(ctx, cephlink.Release(), []string{"b\xff", "c"})
-		Expect(get("/admin/bucket?uid=o&max-entries=1&format=xml")).To(ContainSubstring("<marker>b%FF</marker>"))
-		Expect(get("/admin/bucket?uid=o&max-entries=1&format=html")).To(ContainSubstring("<li>marker: b%FF</li>"))
+		Expect(get("/admin/bucket?uid=o&max-entries=1&format=xml")).To(ContainSubstring("<marker>/b%FF</marker>"))
+		Expect(get("/admin/bucket?uid=o&max-entries=1&format=html")).To(ContainSubstring("<li>marker: /b%FF</li>"))
 	})
 
 	madeUser := func(ctx context.Context) error {
@@ -469,9 +468,9 @@ var _ = Describe("an admin document over bytes it cannot carry", cephtest.CheckC
 		},
 		Entry("a user create", http.MethodPut, "/admin/user?display-name=x&uid=", nil, madeUser),
 		Entry("a metadata put of the user's own document", http.MethodPut, "/admin/metadata/user?key=", nil, madeUser),
-		Entry("a subuser create", http.MethodPut, "/admin/user?subuser&access=read&uid=h%25FFx&subuser=", []string{"user " + raw, "key AK68ff78"}, madeSubuser),
-		Entry("an access key create", http.MethodPut, "/admin/user?key&secret-key=x&uid=h%25FFx&access-key=", []string{"user " + raw, "key AK68ff78"}, madeKey),
-		Entry("a bucket link that renames", http.MethodPut, "/admin/bucket?bucket=test&uid=h%25FFx&new-bucket-name=", []string{"bucket test", "object test/" + raw, "object test/" + spelled}, madeBucket),
+		Entry("a subuser create", http.MethodPut, "/admin/user?subuser&access=read&uid=h%FFx&subuser=", []string{"user " + raw, "key AK68ff78"}, madeSubuser),
+		Entry("an access key create", http.MethodPut, "/admin/user?key&secret-key=x&uid=h%FFx&access-key=", []string{"user " + raw, "key AK68ff78"}, madeKey),
+		Entry("a bucket link that renames", http.MethodPut, "/admin/bucket?bucket=test&uid=h%FFx&new-bucket-name=", []string{"bucket test", "object test/" + raw, "object test/" + spelled}, madeBucket),
 	)
 
 	DescribeTable("cannot restore a user whose id is not UTF-8 from its own document",
