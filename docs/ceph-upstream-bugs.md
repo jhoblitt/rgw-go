@@ -727,6 +727,7 @@ its checks against the source at a named tag.
 | [radosgw lets CreateBuckets at the same moment past max_buckets](#radosgw-lets-createbuckets-at-the-same-moment-past-max_buckets) | none | none | ✓ |
 | [radosgw leaves a bucket's suspension as it was when its owner changes](#radosgw-leaves-a-buckets-suspension-as-it-was-when-its-owner-changes) | none | none | ✓ |
 | [radosgw carries out a metadata put of a user suspended while its body arrives](#radosgw-carries-out-a-metadata-put-of-a-user-suspended-while-its-body-arrives) | none | none | ✓ |
+| [radosgw's user removal with purge-data destroys a bucket given to another owner meanwhile](#radosgws-user-removal-with-purge-data-destroys-a-bucket-given-to-another-owner-meanwhile) | [#83804](https://tracker.ceph.com/issues/83804) | [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611) | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -45580,12 +45581,11 @@ Every new entry adds its row to this table, in document order.
   have the same removal, and an unlink that does the same. ceph main at
   b2f7fff4efe (2026-12-23) adds a purge of the user's vector buckets, and leaves
   the rest as it is.
-- **rgw-go:** the same, with purge-data and without. Run on an in-memory
-  stand-in for RADOS since removed, at both releases, 2026-12-23: the removal
-  answers 200, and the bucket, its index and its object stay.
-  `docs/differences.md`, "The admin user routes answer store failures, and
-  keep the account users index clean where radosgw leaves entries behind",
-  names it, and plan task F76 is to settle whether the removal refuses.
+- **rgw-go:** does not reproduce it: a removal looks for a bucket that names the
+  user among all the zone's, and refuses, with purge-data and without, naming the
+  bucket (`RefuseUnlistedBuckets`, `internal/driver/removeduser_buckets.go`;
+  `docs/differences.md`, "The admin user routes answer store failures, and keep the
+  account users index clean where radosgw leaves entries behind").
 - **Upstream:** none. On 2026-12-23 searches of the tracker's full text for
   `unlink_bucket`, `execute_remove`, `purge-data`, `purge-data unlinked bucket`,
   `user rm purge-data bucket` and `bucket unlink user rm`, and of ceph/ceph's pull
@@ -47124,4 +47124,43 @@ Every new entry adds its row to this table, in document order.
   (`metadataPut.Execute`, `internal/admin/metadata.go`; `docs/differences.md`, "A user
   is suspended whatever the user's bucket list names").
 - **Upstream:** no report and no fix known.
+- **Found:** the review of plan task F72, 2026-12-27.
+
+## radosgw's user removal with purge-data destroys a bucket given to another owner meanwhile
+
+- **Kind:** defect: data loss of a user who is not being removed. Reproduced on radosgw
+  v19.2.7 and v20.2.4.
+- **Evidence:**
+  - `RGWUser::execute_remove` lists the user's buckets, a page at a time, and then
+    loads and removes each, objects included, with no look at its owner
+    ([rgw_user.cc:1954-1983](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L1954-L1983),
+    [rgw_user.cc:1960-1989](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1960-L1989)).
+    It loads an entry that has an instance id by that id. `bucket link` keeps the id,
+    so the bucket that is loaded is the one that has changed hands.
+  - Run on v19.2.7 and v20.2.4: while `radosgw-admin user rm --purge-data` of the old
+    owner deleted a first bucket's objects, `radosgw-admin bucket link` gave a second
+    bucket to another user and answered 0. The removal answered 0 too, and the second
+    bucket and its object were gone.
+  - `account rm --purge-data` has the same shape
+    ([rgw_account.cc:332-362](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_account.cc#L332-L362),
+    [rgw_account.cc:332-362](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_account.cc#L332-L362)); not run.
+- **Impact:** the new owner loses the bucket and every object in it, after both commands
+  answered success.
+- **Releases:** v19.2.7 and v20.2.4; by source v20.2.6 and main at 5bbea4fe4ff.
+- **rgw-go:** does not reproduce it, nor the narrower race that ceph/ceph#74611 leaves: a
+  removal judges the owner in both of the bucket's records and claims the instance
+  before it deletes anything, and a link, a rename or a chown of rgw-go's is refused with
+  409 ConcurrentModification while the claim stands (`purge.claim`,
+  `internal/op/adminpurge.go`; `docs/differences.md`, "An admin purge claims its
+  bucket first"). Run on both releases with the change of owner at every step of the
+  removal, the emptying of the bucket included. radosgw's link knows no claim, so one
+  that lands while rgw-go empties the bucket loses at most the page in hand, 1000
+  objects.
+- **Upstream:** [#83804](https://tracker.ceph.com/issues/83804), and its fix in review,
+  [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611), which looks at the
+  owner and the instance just before each bucket's removal. By source that stops the
+  race as run and leaves a narrower one: a link that lands while the removal is
+  emptying that same bucket still loses the objects.
+  [ceph/ceph#75297](https://github.com/ceph/ceph/pull/75297), open, for
+  [#82442](https://tracker.ceph.com/issues/82442), changes the same lines.
 - **Found:** the review of plan task F72, 2026-12-27.

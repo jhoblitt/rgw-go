@@ -1114,7 +1114,9 @@ func (o *RemoveUser) VerifyPermission(_ context.Context, r *Request) error {
 // its objects first. A bucket the list names that another owner now holds
 // is left alone, and refuses the removal as well while its instance or its
 // entry point names the user, as a change of owner that is under way or
-// stopped leaves it. Then the user goes, and after it the user's entry in the
+// stopped leaves it. So does a bucket that names the user and is not in the list,
+// PurgeData or not, before anything is removed: an unlink took it off, which is
+// no leave to delete it (RefuseUnlistedBuckets). Then the user goes, and after it the user's entry in the
 // account users index, an entry already gone taken as removed. radosgw
 // unlinks the entry first
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L601-L610
@@ -1140,8 +1142,19 @@ func (o *RemoveUser) Execute(ctx context.Context, r *Request) error {
 		return ErrNoSuchUser
 	}
 	rec := l.rec
+	if o.PurgeData {
+		// Before the purge takes anything.
+		if err := env.Users.RefuseUnlistedBuckets(ctx, rec.Info.UserID); err != nil {
+			return storeErr(err)
+		}
+	}
 	if err := eachUserBucket(ctx, env, rec.Info.UserID, o.removeBuckets(ctx, env, rec.Info.UserID)); err != nil {
 		return err
+	}
+	if !o.PurgeData {
+		if err := env.Users.RefuseUnlistedBuckets(ctx, rec.Info.UserID); err != nil {
+			return storeErr(err)
+		}
 	}
 	if err := env.Users.RemoveUser(ctx, rec); err != nil {
 		return storeErr(err)

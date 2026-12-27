@@ -213,7 +213,11 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", cephte
 				It("leaves it to "+how+" while the zone's buckets cannot be listed, and removes one of one name once they can", func(ctx SpecContext) {
 					f.fill(ctx, 3)
 					failed := f.failListings()
-					Expect(purge(ctx, f)).To(MatchError(op.ErrConcurrentModification))
+					if how == "the old owner's removal" {
+						Expect(purge(ctx, f)).To(MatchError(op.ErrUnknown), "what no list of theirs names cannot be told")
+					} else {
+						Expect(purge(ctx, f)).To(MatchError(op.ErrConcurrentModification))
+					}
 					f.whole(ctx, rec.Info.Bucket, aliceOwner, 3)
 					Expect(f.claim(rec)).To(BeEmpty())
 					failed.Disarm()
@@ -694,7 +698,8 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", cephte
 						for _, name := range []string{"a", "m", "z"} {
 							f.loader(ctx, rec, name, name == loads)
 						}
-						Expect(purge(ctx, f)).To(MatchError(op.ErrNamedElsewhere), loads)
+						// A user's removal stops at the first instance no list of the user's names.
+						Expect(purge(ctx, f)).To(Or(MatchError(op.ErrNamedElsewhere), MatchError(op.ErrBucketAlreadyExists)), loads)
 						f.whole(ctx, rec.Info.Bucket, aliceOwner, 3)
 					}
 				})
@@ -776,6 +781,7 @@ var _ = Describe("a removal of a bucket radosgw's rename left two names", cephte
 				a.ID, a.Name = acct.Account, "acme"
 				Expect(f.s.PutAccount(ctx, &op.AccountRecord{Info: a}, nil, op.PutAccountOptions{Exclusive: true})).To(Succeed())
 				tenanted := meta.UserOwner(meta.UserID{Tenant: "t", ID: "dan"})
+				seedOwners(f.c, tenanted)
 				for _, own := range []struct {
 					tenant string
 					owner  meta.Owner

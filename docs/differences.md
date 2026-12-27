@@ -1080,17 +1080,24 @@ review and verified against the tree.
     left is cleared by the user's next bucket or removal. radosgw neither writes
     nor reads the mark.
 
-    The removal knows of the buckets the user's own list names. When one of a
-    bucket's records names the user and that list lacks it, the removal answers
-    200 and leaves the bucket with an owner that is gone. A user made later with
-    that uid owns it:
+    An unlink, `POST /admin/bucket`, takes a bucket off the list and leaves the
+    user in both records, as radosgw's does. radosgw then removes the user, with
+    purge-data or without, and leaves the bucket and its objects to an owner that
+    is gone, whom a user made later with that uid is taken for ([radosgw's user
+    removal with purge-data leaves a bucket an unlink took off the user's
+    list](ceph-upstream-bugs.md#radosgws-user-removal-with-purge-data-leaves-a-bucket-an-unlink-took-off-the-users-list)).
+    rgw-go looks for such a bucket among all the zone's before it takes anything,
+    and refuses the removal, purge-data or not, with 409 BucketAlreadyExists and
+    the bucket's name in the message. A bucket it cannot read refuses it too, with
+    the read's error. The way out is to link the bucket to a user, this one or
+    another, and purge or keep it as such. The look reads every bucket's records,
+    so a removal takes longer the more buckets the zone has. A metadata removal of
+    the user, `DELETE /admin/metadata/user`, looks the same way.
 
-    - An unlink, `POST /admin/bucket`, which takes the bucket off the list and
-      leaves the user in both records, as radosgw's does. A removal with
-      purge-data then leaves the bucket's objects as well ([radosgw's user removal
-      with purge-data leaves a bucket an unlink took off the user's
-      list](ceph-upstream-bugs.md#radosgws-user-removal-with-purge-data-leaves-a-bucket-an-unlink-took-off-the-users-list);
-      plan task F76).
+    A bucket still ends with an owner that is gone when it comes off the list, or
+    is written without one, after that look:
+
+    - An unlink that lands while the removal runs.
     - A radosgw's link, chown or CreateBucket beside the removal, which loads the
       user once and writes the list without a condition, so it makes a list the
       removal has deleted again

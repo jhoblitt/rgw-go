@@ -103,6 +103,11 @@ type UserStore interface {
 	// working. On any other error the user is still there, without the keys
 	// already removed, and a second removal finishes.
 	RemoveUser(ctx context.Context, rec *UserRecord) error
+	// RefuseUnlistedBuckets is ErrBucketAlreadyExists, with the bucket's name,
+	// when a record of a bucket names the user as its owner and the user's list
+	// does not hold the bucket, as after an unlink. It reads every bucket. One
+	// that cannot be read is the store's error.
+	RefuseUnlistedBuckets(ctx context.Context, id meta.UserID) error
 	// FindKeyHolder returns the user holding the access key id among its
 	// keys, active or not: the user PutUser claimed it for, else, since
 	// those claims do not cover every user, the user radosgw's active-key
