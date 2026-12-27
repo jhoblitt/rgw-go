@@ -2659,8 +2659,9 @@ review and verified against the tree.
   marker is a librados object cursor, and radosgw parses any marker it is
   given as one (`rgw_list_pool`, [rgw_tools.cc:354-358](https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_tools.cc#L354-L358);
   v20.2.4 [:370-374](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_tools.cc#L370-L374)).
-  rgw-go's marker names the last key it returned and resumes after that
-  key's placement hash, because the cursor go-ceph exposes marks the next
+  rgw-go's marker holds the name of the page's last object, and its locator
+  when it is stored under one, and resumes after that object's place in the
+  order RADOS lists by, because the cursor go-ceph exposes marks the next
   batch rather than the last key, and rgw-go answers 400 InvalidArgument
   for a radosgw marker. go-ceph's rgw/admin package, Rook's client, sends
   no marker: its `GetUsers` asks for the unpaged list. A client that pages
