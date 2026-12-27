@@ -302,34 +302,31 @@ var _ = Describe("ListObjects", cephtest.CheckCluster, func() {
 		Expect(keys(res.Entries)).To(Equal([]string{"up.2~x.meta"}))
 		Expect(heads.Ops()).To(BeEmpty(), "radosgw stats it in the data-extra pool, rgw_rados.cc:10341-10344 (docs/differences.md)")
 	})
-	DescribeTable("sends suggestions unguarded on Squid and guarded on Tentacle",
-		func(ctx SpecContext, methods []string) {
-			seedEntry(pending(entry("gone", 1), "tx1"))
-			c.ResetCounters()
-			_, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10})
-			Expect(err).NotTo(HaveOccurred())
-			oid := shardOID("gone")
-			Eventually(func() int { return c.Writes(rookIndexPool, "", oid) }).WithTimeout(soon).WithPolling(time.Millisecond).Should(Equal(1))
-			var got []string
-			for _, step := range c.LastWrite(rookIndexPool, "", oid).Steps() {
-				switch v := step.(type) {
-				case *radosclient.AssertExistsStep:
-					got = append(got, "assert_exists")
-				case *radosclient.ExecStep:
-					got = append(got, v.Method)
-				case *radosclient.OmapCmpStep:
-					Expect(v.Key).To(Equal(rgwcls.OLHDataKey("gone")))
-					Expect(v.Value).To(BeNil())
-					got = append(got, "no OLH entry")
-				default:
-					got = append(got, fmt.Sprintf("%T", v))
-				}
+	It("guards its suggestions as a Tentacle radosgw does, on both releases", func(ctx SpecContext) {
+		seedEntry(pending(entry("gone", 1), "tx1"))
+		c.ResetCounters()
+		_, err := s.ListObjects(ctx, rec, op.ListObjectsParams{MaxKeys: 10})
+		Expect(err).NotTo(HaveOccurred())
+		oid := shardOID("gone")
+		Eventually(func() int { return c.Writes(rookIndexPool, "", oid) }).WithTimeout(soon).WithPolling(time.Millisecond).Should(Equal(1))
+		var got []string
+		for _, step := range c.LastWrite(rookIndexPool, "", oid).Steps() {
+			switch v := step.(type) {
+			case *radosclient.AssertExistsStep:
+				got = append(got, "assert_exists")
+			case *radosclient.ExecStep:
+				got = append(got, v.Method)
+			case *radosclient.OmapCmpStep:
+				Expect(v.Key).To(Equal(rgwcls.OLHDataKey("gone")))
+				Expect(v.Value).To(BeNil())
+				got = append(got, "no OLH entry")
+			default:
+				got = append(got, fmt.Sprintf("%T", v))
 			}
-			Expect(got).To(Equal(methods))
-		},
-		Entry("Squid, v19.2.6 rgw_rados.cc:9899-9912", cephtest.On(denc.Squid), []string{"no OLH entry", "dir_suggest_changes"}),
-		Entry("Tentacle, v20.2.4 rgw_rados.cc:10819-10832", cephtest.On(denc.Tentacle), []string{"assert_exists", "guard_bucket_resharding", "no OLH entry", "dir_suggest_changes"}),
-	)
+		}
+		Expect(got).To(Equal([]string{"assert_exists", "guard_bucket_resharding", "no OLH entry", "dir_suggest_changes"}),
+			"v20.2.4 rgw_rados.cc:10819-10832")
+	})
 	It("lists unordered by shard without common prefixes", func(ctx SpecContext) {
 		for _, n := range []string{"a", "b", "c", "d"} {
 			seedEntry(entry(n, 1))

@@ -733,11 +733,10 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** Squid, every release through v19.2.8; v19.2.7 still sends both
   suggestions unguarded ([rgw_rados.cc:10095-10098](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10095-L10098)
   and [rgw_rados.cc:10331-10334](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10331-L10334)).
-- **rgw-go:** follows the cluster's release. Its Tentacle-level listing guards
-  its suggestions; its Squid-level listing matches radosgw and does not.
-  `docs/exclusions.md` states the guard per release. Realized in
-  `internal/driver` (`list.go`'s `sendSuggestions`). Plan task F85 guards them
-  on both releases.
+- **rgw-go:** not affected since plan task F85: its listing guards its suggestions
+  on both releases, as the fix does, and drops one that a reshard refuses. The
+  next listing suggests it again. Realized in `internal/driver` (`list.go`'s
+  `sendSuggestions`). rgw-go cannot mend a radosgw 19 beside it.
 - **Upstream:** [#81000](https://tracker.ceph.com/issues/81000), which we
   filed, requests the squid backport of 461be1cd3d5, which came with
   [ceph/ceph#59609](https://github.com/ceph/ceph/pull/59609). The backport,

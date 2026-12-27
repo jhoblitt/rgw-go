@@ -22519,6 +22519,17 @@ following.
   paged across a reshard skips and repeats entries as radosgw's does
   (`docs/ceph-upstream-bugs.md`, "radosgw's unordered listing skips and
   repeats entries across a reshard").
+- **A listing's repair of the index stops at a reshard on Squid too.** A
+  Tentacle radosgw sends the changes a listing suggests to an index shard
+  behind a check that the shard exists and that its bucket is not being
+  resharded
+  ([rgw_rados.cc:10819-10832](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L10819-L10832)).
+  A Squid radosgw sends them without it
+  ([rgw_rados.cc:10095-10098](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10095-L10098)),
+  so a change can miss the shard's copy (`docs/ceph-upstream-bugs.md`, "Squid
+  does not guard listing-time index suggestions against resharding"). rgw-go
+  checks on both releases. The listing's answer is the same, and a refused
+  change is suggested again by a later listing.
 - **A system user's listing carries no sync fields.** For a system user's
   request radosgw adds `RgwxTag` to each entry, `VersionedEpoch` and
   `RgwxMtime` to each version, reads `objs-container` and the

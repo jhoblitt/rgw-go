@@ -436,15 +436,17 @@ prepends a guard call to bucket_prepare_op and bucket_complete_op,
 including the index completion manager's retry of a failed completion,
 and to the OLH ops link_olh, unlink_instance, trim_olh_log and clear_olh,
 on every release. A Tentacle radosgw also guards the dir_suggest_changes
-it sends while listing; a Squid radosgw sends that op unguarded. No
-release guards bucket_set_tag_timeout, index init, or index check and
-rebuild. On Squid the guard fails with the busy-resharding error whenever
-the shard header's reshard status is anything other than not-resharding.
-rgw-go prepends the guard exactly where radosgw of the same release does,
-and on the busy-resharding error re-reads the bucket instance's index
-layout and retries. From v20.2.0 the object class additionally enforces
-the guard on its own index writes and can answer busy-resharding even
-when the client sends no guard op; rgw-go still sends the guard and
+it sends while listing; a Squid radosgw sends that op unguarded, and
+rgw-go guards it on both releases. No release guards
+bucket_set_tag_timeout, index init, or index check and rebuild. On Squid
+the guard fails with the busy-resharding error whenever the shard header's
+reshard status is anything other than not-resharding.
+rgw-go prepends the guard where a Tentacle radosgw does, on both releases.
+A listing's suggestion that it refuses is dropped, for a later listing to
+send again; on the busy-resharding error any other index write re-reads
+the bucket instance's index layout and retries. From v20.2.0 the object
+class additionally enforces the guard on its own index writes and can
+answer busy-resharding even when the client sends no guard op; rgw-go still sends the guard and
 decodes the added log-record status value and the header's log-entry
 count. Squid's
 class lacks the newer index methods that main's radosgw (8aa24c51928)
