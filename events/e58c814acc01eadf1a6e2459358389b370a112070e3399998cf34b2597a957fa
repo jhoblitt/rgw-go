@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"undepended","actor":"phase2-controller","reason":"S24 is folded into S19","dependencies":["S24"],"parent":"abaea45e2feba1c68e45a0a43e15bf019b9cd24f"}
