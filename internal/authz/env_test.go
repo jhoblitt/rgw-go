@@ -1,6 +1,7 @@
 package authz_test
 
 import (
+	"crypto/tls"
 	"net/http"
 	"net/url"
 	"slices"
@@ -758,6 +759,38 @@ var _ = Describe("BuildEnv", func() {
 			Entry("a SigV2 presigned URL, whatever time it holds", op.RouteSigV2Query, false, -11*time.Minute, "0"),
 			Entry("a SigV2 form, whatever time it holds", op.RouteBrowserUpload, false, -11*time.Minute, "0"),
 		)
+
+		DescribeTable("take the TLS version the connection negotiated",
+			func(version uint16, want string, others []authz.AmazonOther) {
+				r := envRequest(http.MethodGet, "b", "o", "", "X-Forwarded-Proto", "https", "Forwarded", "proto=https")
+				r.AuthRoute, r.TLS, r.TLSVersion = op.RouteAnonymous, version != 0, version
+				Expect(amazonValue(r, policy.S3GetObject, "s3:TlsVersion")).To(Equal(want))
+				Expect(authz.AmazonOthers(cfg, r, policy.S3GetObject)).To(Equal(others))
+				Expect(amazonValue(r, policy.IAMGetUser, "s3:TlsVersion")).To(Equal(absent), "an action of no S3 key")
+				Expect(authz.AmazonOthers(cfg, r, policy.IAMGetUser)).To(BeEmpty(), "an action of no S3 key")
+				cfg.TrustForwardedHTTPS = true
+				Expect(amazonValue(r, policy.S3GetObject, "s3:TlsVersion")).To(Equal(absent), "from a trusted proxy")
+				Expect(authz.AmazonOthers(cfg, r, policy.S3GetObject)).To(Equal([]authz.AmazonOther{{Key: "s3:TlsVersion", Unknown: true}}), "from a trusted proxy")
+				r.Header = http.Header{"X-Forwarded-Proto": {"https, http"}}
+				Expect(authz.AmazonOthers(cfg, r, policy.S3GetObject)).To(Equal([]authz.AmazonOther{{Key: "s3:TlsVersion", Unknown: true}}), "from one of two proxies")
+				r.Header = http.Header{"X-Forwarded-Proto": {"http"}}
+				Expect(amazonValue(r, policy.S3GetObject, "s3:TlsVersion")).To(Equal(want), "from a trusted proxy that says http")
+				Expect(authz.AmazonOthers(cfg, r, policy.S3GetObject)).To(Equal(others), "from a trusted proxy that says http")
+			},
+			Entry("none, whatever headers an untrusted client sends", uint16(0), absent, []authz.AmazonOther{}),
+			Entry("TLS 1.2", uint16(tls.VersionTLS12), "1.2", []authz.AmazonOther{}),
+			Entry("TLS 1.3", uint16(tls.VersionTLS13), "1.3", []authz.AmazonOther{}),
+			Entry("a version the frontend does not negotiate, which is not told", uint16(tls.VersionTLS11), absent,
+				[]authz.AmazonOther{{Key: "s3:TlsVersion", Unknown: true}}),
+			Entry("a version later than the gateway knows, which is not told", uint16(tls.VersionTLS13+1), absent,
+				[]authz.AmazonOther{{Key: "s3:TlsVersion", Unknown: true}}),
+		)
+
+		It("cannot tell the version of a TLS connection that states none", func() {
+			r := envRequest(http.MethodGet, "b", "o", "")
+			r.AuthRoute, r.TLS = op.RouteAnonymous, true
+			Expect(authz.AmazonOthers(cfg, r, policy.S3GetObject)).To(Equal([]authz.AmazonOther{{Key: "s3:TlsVersion", Unknown: true}}))
+		})
 
 		It("bound the age of a signature whose date is further off than a Duration holds", func() {
 			r := envRequest(http.MethodGet, "b", "o", "")

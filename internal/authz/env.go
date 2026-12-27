@@ -2,6 +2,7 @@ package authz
 
 import (
 	"cmp"
+	"crypto/tls"
 	"maps"
 	"net"
 	"net/http"
@@ -336,6 +337,12 @@ func amazonKeys(cfg Config, r *op.Request, a policy.Action, v objectVersion, now
 	case keyUnknown:
 		others = append(others, otherReading{key: "s3:signatureAge", unknown: true})
 	}
+	switch v, state := tlsVersion(cfg, r); state {
+	case keyKnown:
+		ps = append(ps, envPair{"s3:TlsVersion", v})
+	case keyUnknown:
+		others = append(others, otherReading{key: "s3:TlsVersion", unknown: true})
+	}
 	if v, ok := payloadHash(r); ok && !unsignedContentUnlisted[a] {
 		ps = append(ps, envPair{"s3:x-amz-content-sha256", v})
 		others = append(others, payloadHashOthers(r)...)
@@ -435,6 +442,29 @@ func signatureAge(r *op.Request, now time.Time) (string, keyState) {
 		return strconv.FormatInt(now.Sub(*r.SignedAt).Abs().Milliseconds(), 10), keyKnown
 	case r.AuthRoute == op.RouteAnonymous, r.AuthRoute == op.RouteSigV2Header, r.AuthRoute == op.RouteSigV4Header:
 		return "", keyAbsent
+	}
+	return "", keyUnknown
+}
+
+// tlsVersion is s3:TlsVersion, "the TLS version used by the client" as a number
+// such as 1.2
+// (https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L288-L316),
+// the version the connection negotiated. A request that a proxy the gateway
+// trusts says, or may say, came over https has a version that cannot be told:
+// the proxy passes none on, and its own connection's is not the client's. Nor
+// can one the frontend does not negotiate. A request without TLS that no such
+// proxy speaks for has none (docs/differences.md, "A Deny reads the condition
+// keys Amazon S3 sets").
+func tlsVersion(cfg Config, r *op.Request) (string, keyState) {
+	switch {
+	case cfg.TrustForwardedHTTPS && op.ForwardedMayBeHTTPS(r.Header):
+		return "", keyUnknown
+	case !r.TLS:
+		return "", keyAbsent
+	case r.TLSVersion == tls.VersionTLS12:
+		return "1.2", keyKnown
+	case r.TLSVersion == tls.VersionTLS13:
+		return "1.3", keyKnown
 	}
 	return "", keyUnknown
 }

@@ -82,10 +82,11 @@ func amazonPairs(cfg Config, r *op.Request, a policy.Action, v objectVersion) []
 }
 
 // AmazonOther is a second reading BuildEnv records for a Deny: Key holding
-// Value alone, or absent when Absent is set.
+// Value alone, or absent when Absent is set, or untold when Unknown is.
 type AmazonOther struct {
 	Key, Value string
 	Absent     bool
+	Unknown    bool
 }
 
 // AmazonOthers returns the second readings BuildEnv records for a Deny, in
@@ -94,7 +95,7 @@ func AmazonOthers(cfg Config, r *op.Request, a policy.Action) []AmazonOther {
 	others := []AmazonOther{}
 	_, rs := amazonKeys(cfg, r, a, requestVersion(r), cfg.now().UTC())
 	for _, o := range rs {
-		others = append(others, AmazonOther{Key: o.key, Value: o.value, Absent: o.absent})
+		others = append(others, AmazonOther{Key: o.key, Value: o.value, Absent: o.absent, Unknown: o.unknown})
 	}
 	return others
 }

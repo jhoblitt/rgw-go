@@ -74,6 +74,7 @@ var _ = Describe("a Deny of old signatures behind the verifier", cephtest.CheckC
 				env := testEnv(store)
 				az := authz.DefaultConfig(rel)
 				az.Now = at(unverifiedNow)
+				az.TrustForwardedHTTPS = true
 				env.Authz = authz.New(az)
 				env.Now = at(unverifiedNow)
 				cfg := auth.DefaultConfig()
@@ -208,6 +209,24 @@ var _ = Describe("a Deny of old signatures behind the verifier", cephtest.CheckC
 				Expect(serve(form(ctx, unverifiedNow.Add(-11*time.Minute).Format(basic)))).To(Equal(403), "a SigV4 form 11 minutes old")
 				Expect(serve(form(ctx, unverifiedNow.Format(basic)))).To(Equal(204), "a SigV4 form of now")
 				Expect(serve(form(ctx, ""))).To(Equal(204), "a SigV2 form")
+			})
+
+			// docs/differences.md, "A Deny reads the condition keys Amazon S3
+			// sets".
+			It("refuses under a Deny of old TLS a request whose trusted proxy says more than http", func(ctx SpecContext) {
+				setDeny(ctx, `{"NumericLessThan": {"s3:TlsVersion": "1.2"}}`)
+				for forwarded, want := range map[string]int{
+					"": 200, "for=1.2.3.4;proto=http": 200, "for=1.2.3.4;proto=https": 403, "for=1.2.3.4": 403,
+					"for=1.2.3.4 proto=https": 403, "for=1.2.3.4\tproto=https": 403, "for=1.2.3.4&proto=https": 403,
+					"for=1.2.3.4|proto=https": 403, "for=1.2.3.4:proto=https": 403, "for=1.2.3.4/proto=https": 403,
+					"pr%6fto=https": 403, "proto\u00a0=https": 403,
+				} {
+					req := v4Header(ctx, 0)
+					if forwarded != "" {
+						req.Header.Set("Forwarded", forwarded)
+					}
+					Expect(serve(req)).To(Equal(want), "Forwarded: %q", forwarded)
+				}
 			})
 
 			// Its holder could otherwise shed the age (docs/differences.md, "A

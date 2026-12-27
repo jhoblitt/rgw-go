@@ -887,13 +887,17 @@ Found by S14's task review (Important 2), and numbered here before S14 merged (P
      - **Seam:** `op.Request` carries the negotiated version, which `ParseRequest` sets from
        `http.Request.TLS.Version` beside the bool.
      - **Value:** the version as `major.minor`, `1.2` or `1.3`, the two the frontend negotiates.
-     - **None without TLS.** A plain-HTTP request carries no version, and nor does one a
-       TLS-terminating proxy forwards, even under `rgw_trust_forwarded_https`, which makes
-       `aws:SecureTransport` true from `Forwarded` or `X-Forwarded-Proto`
-       (`internal/authz/env.go:232-244`) but passes no version. No Amazon text read gives a value
-       for a request without TLS. So the Deny of TLS below 1.2 refuses neither, the TLS-only
-       Deny on `aws:SecureTransport` being the one that refuses plain HTTP (S14), and a negated
-       form, such as `NumericNotEquals` `1.3`, refuses both by S9's absent-key rule.
+     - **None without TLS.** A plain-HTTP request carries no version, and no Amazon text read
+       gives a value for one. So the Deny of TLS below 1.2 does not refuse it, the TLS-only Deny
+       on `aws:SecureTransport` being the one that refuses plain HTTP (S14), and a negated form,
+       such as `NumericNotEquals` `1.3`, refuses it by S9's absent-key rule.
+     - **Untold behind a trusted proxy, and the Deny holds** (the owner, 2026-12-26; the plan
+       had such requests served, the key absent). A request that a TLS-terminating proxy marks
+       https under `rgw_trust_forwarded_https`, by `Forwarded` or `X-Forwarded-Proto`, has a
+       version neither header passes on, so every condition of a Deny on the key holds for it,
+       Amazon's Deny of TLS below 1.2 included. A header that is there counts as marked
+       unless it names http, names no other scheme and reads whole by RFC 7239, so that no spelling
+       is a way round.
      - **Today the Deny of TLS below 1.2 never fires,** on rgw-go or radosgw: the key is absent
        and `NumericLessThan` is not negated. What keeps TLS 1.0 and 1.1 out is the frontend's
        floor, TLS 1.2, which rgw-go sets itself whatever `ssl_options` says
@@ -947,9 +951,10 @@ Found by S14's task review (Important 2), and numbered here before S14 merged (P
     grant refuses every route, as now.
   - (b) through `ParseRequest` and the evaluator, over TLS 1.2 and TLS 1.3 (the client's
     `MaxVersion`), over plain HTTP, and over plain HTTP from a trusted proxy that says https:
-    under `NumericLessThan` `1.2` all served; under `NumericLessThan` `1.3` TLS 1.2 alone
-    refused; under `NumericNotEquals` `1.3` TLS 1.2, plain and proxied refused. An Allow on
-    `NumericGreaterThan` `1.1` as the only grant refuses all, as now.
+    under `NumericLessThan` `1.2` the proxied request alone refused; under `NumericLessThan`
+    `1.3` TLS 1.2 and the proxied one refused; under `NumericNotEquals` `1.3` TLS 1.2, plain
+    and proxied refused. An Allow on `NumericGreaterThan` `1.1` as the only grant refuses all,
+    as now.
   - (c) under an identity Deny of s3:CreateBucket on `StringNotLike` `s3:LocationConstraint`
     the zonegroup's api name (CreateBucket reads the identity's policies alone,
     `internal/op/bucketops.go:148`): that name served, and with a placement after it; another

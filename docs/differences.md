@@ -9786,8 +9786,8 @@ rgw-go does the following.
   the VPC, organization, MFA, service-chain and EC2-instance keys, which
   Amazon S3 leaves absent too for a request that does not come through
   those services, so there the Deny holds on Amazon S3 as well. Keys Amazon
-  S3 sets on S3 requests that rgw-go does not, `s3:TlsVersion` and
-  `s3:LocationConstraint` among them, where Amazon S3
+  S3 sets on S3 requests that rgw-go does not, `s3:LocationConstraint`
+  among them, where Amazon S3
   refuses only the requests whose value fails the condition
   (docs/ceph-upstream-bugs.md, "[radosgw sets few of the condition keys
   Amazon S3 sets on S3
@@ -10424,6 +10424,25 @@ rgw-go does the following.
     read it on 2026-11-15; mirrored at
     [iam_definition.json](https://github.com/iann0036/iam-dataset/blob/78b22a950d5e7ec10d7174e22e9e1f4412a8e8f3/aws/iam_definition.json))
     lists without it.
+  - `s3:TlsVersion`: "the TLS version used by the client", compared as a
+    number, as Amazon's examples deny "lower than 1.2, for example, 1.1 or 1.0"
+    ([amazon-s3-policy-keys.md:288](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L288),
+    [:306-307](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L306-L307)):
+    `1.2` or `1.3`, the two versions the frontend negotiates, as the
+    connection settled on it, whatever headers the client sends. A request
+    over plain HTTP has none. One that a proxy trusted by
+    `rgw_trust_forwarded_https` says came over https has a version that cannot
+    be told, and every condition of a Deny on the key holds: neither `Forwarded`
+    nor `X-Forwarded-Proto` carries a version, and the version of the proxy's
+    own connection is not the client's (`tlsVersion`, `internal/authz/env.go`).
+    So has every other request with either header, unless the two between them
+    name the scheme `http`, name no other, and read whole in every line
+    (`op.ForwardedMayBeHTTPS`). `X-Forwarded-Proto: https, http`, a `Forwarded`
+    that names no scheme and one that RFC 7239 does not derive, such as
+    `for=1.2.3.4 proto=https`, are all held to the Deny, so that no form of the
+    header passes it as plain HTTP. A request with neither header is judged by
+    its own connection. A connection whose version is neither of the two has one
+    that cannot be told too.
   - `s3:x-amz-storage-class`: `x-amz-storage-class` as the request sends it,
     the storage class an upload asks for
     ([amazon-s3-policy-keys.md:244](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L244),
@@ -10474,10 +10493,6 @@ rgw-go does the following.
   rgw-go leaves these keys as radosgw does, absent, and a Deny's negated
   operator on one still holds for every request its statement covers:
 
-  - `s3:TlsVersion`
-    ([amazon-s3-policy-keys.md:288](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L288)):
-    rgw-go authorizes without the connection's TLS version, which a proxy that
-    terminates TLS does not pass on either.
   - `s3:LocationConstraint`
     ([amazon-s3-policy-keys.md:369](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L369)):
     CreateBucket reads its document only once it is authorized, as radosgw's
@@ -10500,7 +10515,8 @@ rgw-go does the following.
   do not use TLS, refuses every request that reaches rgw-go over plain HTTP.
   That includes one from a proxy that terminates TLS, unless
   `rgw_trust_forwarded_https` is set and the proxy sends `Forwarded` with
-  `proto=https` or `X-Forwarded-Proto: https`; radosgw serves all of them. One
+  `proto=https` or `X-Forwarded-Proto: https` ("A trusted proxy's scheme is read
+  as RFC 7239 writes it", below); radosgw serves all of them. One
   of `NumericGreaterThan` `aws:EpochTime` a past count of seconds refuses every
   request, where radosgw's `aws:EpochTime` is no number. One of `StringEquals`
   `s3:signatureversion` `AWS` refuses every request signed by Signature
@@ -10512,7 +10528,22 @@ rgw-go does the following.
   refuses the SigV4 presigned URLs and forms signed more than ten minutes ago;
   one signed by Signature Version 2, however old, it serves, as Amazon's zero
   has it, so an operator who wants those refused too also denies
-  `s3:signatureversion` `AWS`. One of
+  `s3:signatureversion` `AWS`. One of `NumericLessThan` `s3:TlsVersion` `1.2`,
+  also Amazon's own example, never holds for a request sent to rgw-go itself,
+  whose TLS listener takes nothing below TLS 1.2 whatever `ssl_options` says
+  (`internal/frontend/tls.go`) and whose plain HTTP has no version; only a
+  stricter one, such as `1.3`, refuses anything there. It refuses every request
+  that a proxy trusted by `rgw_trust_forwarded_https` forwards as https,
+  whatever TLS the client used, where radosgw, which sets no `s3:TlsVersion` and
+  no `aws:SecureTransport` of `false`, serves them all: rgw-go cannot tell a
+  client of TLS 1.0 from one of 1.3 there, and refuses rather than let the first
+  past the Deny. A bucket reached through such a proxy cannot carry that Deny,
+  and its owner bounds the version at the proxy instead. Without
+  `rgw_trust_forwarded_https` the proxy's requests are plain HTTP, which this
+  Deny serves and Amazon's usual one on `aws:SecureTransport` `false` refuses,
+  so no setting serves them under both. Where the Deny covers every action, the
+  bucket's owner cannot remove the policy through the proxy either; the owner
+  connecting to rgw-go directly can, and so can an administrator. One of
   `StringEquals` `s3:x-amz-content-sha256` `UNSIGNED-PAYLOAD` refuses every
   request signed by Signature Version 4 whose payload no signature covers,
   presigned uploads and unsigned aws-chunked uploads among them, which radosgw
@@ -10537,12 +10568,12 @@ rgw-go does the following.
   Amazon S3's request context alone and whose other holds on radosgw's alone
   refuses, where neither would.
 
-  An Allow does not read `s3:signatureAge`, as on radosgw, which has no such
-  key. One whose condition is met by an absent key therefore
-  grants at any age: every operator
+  An Allow reads neither `s3:signatureAge` nor `s3:TlsVersion`, as on radosgw,
+  which has no such key. One whose condition is met by an absent key therefore
+  grants at any age and over any version, plain HTTP included: every operator
   with `IfExists`, every `ForAllValues` one, and `Null` `true`. An Allow on
   `NumericLessThanIfExists` `s3:signatureAge` `600000` grants a presigned URL
-  signed an hour ago. An operator who means to bound it writes a Deny.
+  signed an hour ago. An operator who means to bound either writes a Deny.
 
   The s3-tests `test_bucket_policy_deny_secure_transport_false`,
   `test_bucket_policy_deny_request_time_amazon_forms`,

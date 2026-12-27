@@ -1,6 +1,7 @@
 package authz_test
 
 import (
+	"crypto/tls"
 	"net/http"
 	"net/url"
 	"time"
@@ -24,10 +25,15 @@ type contextRequest struct {
 	a      policy.Action
 	route  op.AuthRoute
 	secure bool
-	query  string
-	hdr    []string
-	method string
-	in     *meta.ObjKey
+	// version is the TLS version a secure request's connection negotiated, 0
+	// for one not told, and proxied has a trusted proxy, whose connection the
+	// two are then, forward the request as one that came over https.
+	version uint16
+	proxied bool
+	query   string
+	hdr     []string
+	method  string
+	in      *meta.ObjKey
 	// onState, when set, has the check on priv/o's state read at
 	// stateInstance, as a copy's or UploadPartCopy's source object check is.
 	onState       bool
@@ -68,8 +74,16 @@ var _ = Describe("a policy on the keys Amazon S3's request context sets", func()
 			// send checks q for id, as the op for its action does.
 			send := func(id op.Identity, q contextRequest) error {
 				GinkgoHelper()
+				eval := f.eval
 				r := f.req(id, "priv", "o", q.hdr...)
-				r.AuthRoute, r.TLS, r.FormSigV4 = q.route, q.secure, q.formSigV4
+				r.AuthRoute, r.TLS, r.TLSVersion, r.FormSigV4 = q.route, q.secure, q.version, q.formSigV4
+				if q.proxied {
+					cfg := evalConfig(rel)
+					cfg.Now = func() time.Time { return contextClock }
+					cfg.TrustForwardedHTTPS = true
+					eval = authz.New(cfg)
+					r.Header.Set("X-Forwarded-Proto", "https")
+				}
 				if q.signed != nil {
 					r.SignedAt = new(contextClock.Add(*q.signed))
 				}
@@ -81,16 +95,16 @@ var _ = Describe("a policy on the keys Amazon S3's request context sets", func()
 				}
 				switch {
 				case q.in != nil:
-					return f.eval.VerifyBucketIn(f.ctx, r, q.a, acl.PermFor(q.a), r.BucketRec, *q.in)
+					return eval.VerifyBucketIn(f.ctx, r, q.a, acl.PermFor(q.a), r.BucketRec, *q.in)
 				case q.onState:
 					st := f.state(r.BucketRec, "o")
 					st.Key.Instance = q.stateInstance
-					return f.eval.VerifyObjectIn(f.ctx, r, q.a, acl.PermFor(q.a), r.BucketRec, st)
+					return eval.VerifyObjectIn(f.ctx, r, q.a, acl.PermFor(q.a), r.BucketRec, st)
 				case q.a == policy.S3PutObject:
 					r.Method = http.MethodPut
-					return f.eval.VerifyBucket(f.ctx, r, q.a, acl.PermWrite)
+					return eval.VerifyBucket(f.ctx, r, q.a, acl.PermWrite)
 				}
-				return f.eval.VerifyObject(f.ctx, r, q.a, acl.PermRead)
+				return eval.VerifyObject(f.ctx, r, q.a, acl.PermRead)
 			}
 
 			// Alice owns priv, and its ACL lets her in unless the Deny
@@ -127,6 +141,64 @@ var _ = Describe("a policy on the keys Amazon S3's request context sets", func()
 				Entry("aws:SecureTransport true, on a secure request",
 					`{"Bool": {"aws:SecureTransport": "true"}}`,
 					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header, secure: true}, true, true),
+
+				Entry("s3:TlsVersion below 1.2, over TLS 1.2",
+					`{"NumericLessThan": {"s3:TlsVersion": "1.2"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header, secure: true, version: tls.VersionTLS12}, false, false),
+				Entry("s3:TlsVersion below 1.2, over TLS 1.3",
+					`{"NumericLessThan": {"s3:TlsVersion": "1.2"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header, secure: true, version: tls.VersionTLS13}, false, false),
+				Entry("s3:TlsVersion below 1.2, on a plain request",
+					`{"NumericLessThan": {"s3:TlsVersion": "1.2"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, false, false),
+				Entry("s3:TlsVersion below 1.2, on a trusted proxy's request",
+					`{"NumericLessThan": {"s3:TlsVersion": "1.2"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header, proxied: true}, true, false),
+				Entry("s3:TlsVersion below 1.2, on a trusted proxy's request over TLS 1.2 of its own",
+					`{"NumericLessThan": {"s3:TlsVersion": "1.2"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header, proxied: true, secure: true, version: tls.VersionTLS12}, true, false),
+				Entry("s3:TlsVersion below 1.2, over TLS of a version not told",
+					`{"NumericLessThan": {"s3:TlsVersion": "1.2"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header, secure: true}, true, false),
+				Entry("s3:TlsVersion below 1.3, over TLS 1.2",
+					`{"NumericLessThan": {"s3:TlsVersion": "1.3"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header, secure: true, version: tls.VersionTLS12}, true, false),
+				Entry("s3:TlsVersion below 1.3, over TLS 1.3",
+					`{"NumericLessThan": {"s3:TlsVersion": "1.3"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header, secure: true, version: tls.VersionTLS13}, false, false),
+				Entry("s3:TlsVersion below 1.3, on a plain request",
+					`{"NumericLessThan": {"s3:TlsVersion": "1.3"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, false, false),
+				Entry("s3:TlsVersion other than 1.3, over TLS 1.2",
+					`{"NumericNotEquals": {"s3:TlsVersion": "1.3"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header, secure: true, version: tls.VersionTLS12}, true, false),
+				Entry("s3:TlsVersion other than 1.3, over TLS 1.3",
+					`{"NumericNotEquals": {"s3:TlsVersion": "1.3"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header, secure: true, version: tls.VersionTLS13}, false, false),
+				Entry("s3:TlsVersion other than 1.3, on a plain request",
+					`{"NumericNotEquals": {"s3:TlsVersion": "1.3"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, true, false),
+				Entry("s3:TlsVersion other than 1.3, on a trusted proxy's request",
+					`{"NumericNotEquals": {"s3:TlsVersion": "1.3"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header, proxied: true}, true, false),
+				Entry("s3:TlsVersion above 1.1, over TLS 1.2",
+					`{"NumericGreaterThan": {"s3:TlsVersion": "1.1"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header, secure: true, version: tls.VersionTLS12}, true, false),
+				Entry("s3:TlsVersion above 1.1, over TLS 1.3",
+					`{"NumericGreaterThan": {"s3:TlsVersion": "1.1"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header, secure: true, version: tls.VersionTLS13}, true, false),
+				Entry("s3:TlsVersion above 1.1, on a plain request",
+					`{"NumericGreaterThan": {"s3:TlsVersion": "1.1"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header}, false, false),
+				Entry("s3:TlsVersion below 1.2 in the IfExists form, which radosgw holds on the absent key",
+					`{"NumericLessThanIfExists": {"s3:TlsVersion": "1.2"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header, secure: true, version: tls.VersionTLS13}, true, true),
+				Entry("s3:TlsVersion of 1.2 in the ForAllValues form, which radosgw holds on the absent key",
+					`{"ForAllValues:StringEquals": {"s3:TlsVersion": "1.2"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header, secure: true, version: tls.VersionTLS13}, true, true),
+				Entry("s3:TlsVersion of 1.2 in the ForAnyValue form, over TLS 1.3",
+					`{"ForAnyValue:StringEquals": {"s3:TlsVersion": "1.2"}}`,
+					contextRequest{a: policy.S3GetObject, route: op.RouteSigV4Header, secure: true, version: tls.VersionTLS13}, false, false),
 
 				Entry("a Numeric operator on aws:EpochTime that the request's seconds meet",
 					`{"NumericGreaterThan": {"aws:EpochTime": "1700000000"}}`,

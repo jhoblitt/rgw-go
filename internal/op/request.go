@@ -85,6 +85,9 @@ type Request struct {
 	RemoteAddr string
 	Referer    string
 	TLS        bool
+	// TLSVersion is the version the connection negotiated, crypto/tls's
+	// constant for it, 0 without TLS.
+	TLSVersion uint16
 
 	// Tenant is the bucket's tenant: explicit from "tenant:bucket" in the URL,
 	// otherwise the identity's tenant once auth has run. "" is the default tenant.
