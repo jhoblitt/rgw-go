@@ -455,3 +455,9 @@
 # If-Match and If-None-Match with * on GET and HEAD, which any object that exists matches; radosgw compares * with the ETag (differences: "`*` in If-Match and If-None-Match matches any object that exists")
 ^s3tests\.functional\.test_s3::test_get_object_ifmatch_star$
 ^s3tests\.functional\.test_s3::test_get_object_ifnonematch_star$
+
+# A SigV4 presigned URL's signature sent in an Authorization header, refused 400 before any policy is read; radosgw serves it as header-signed (differences: "A request that carries a presigned URL's parameters is not authenticated by its Authorization header")
+^s3tests\.functional\.test_s3::test_object_presigned_get_signature_moved_to_header$
+
+# A Deny on s3:signatureAge, which a presigned URL's age meets; radosgw sets no such key (differences: "A Deny reads the condition keys Amazon S3 sets")
+^s3tests\.functional\.test_s3::test_bucket_policy_deny_signature_age$
