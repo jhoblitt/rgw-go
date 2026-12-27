@@ -74,7 +74,10 @@ func (r *runner) ginkgo(ctx context.Context, conf string, b binaries) error {
 	if r.focus != "" {
 		args = append(args, "--focus="+r.focus)
 	}
-	env := []string{checkrun.ConfEnv + "=" + conf, checkrun.RunEnv + "=" + r.name, checkrun.PartEnv + "=" + r.part.String()}
+	env := []string{
+		checkrun.ConfEnv + "=" + conf, checkrun.RunEnv + "=" + r.name, checkrun.PartEnv + "=" + r.part.String(),
+		checkrun.ClusterEnv + "=" + r.site.Name,
+	}
 	args = slices.Concat(b.ginkgo[1:], args, b.specs)
 	cmd := r.command(ctx, env, b.ginkgo[0], args...)
 	// The specs' processes inherit the locks, and hold them on if the run is
