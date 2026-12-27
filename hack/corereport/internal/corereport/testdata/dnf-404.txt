@@ -1,0 +1,1 @@
+Error: Failed to download metadata for repo 'ceph': Cannot download repomd.xml: Cannot download repodata/repomd.xml: All mirrors were tried

@@ -902,6 +902,9 @@ Added on 2026-12-26, from the third crash of radosgw-admin in the integration ga
   must still withhold a report that holds a key; matching a key's form and the cluster's own keys, as the scrub of the
   admin reports does, is one way.
 - **Must not:** put a keyring, a cephx key, an S3 secret, a frame's arguments or a core into an artifact or the log.
+  Nothing that gdb printed reaches the report but the lines known to be safe, also when gdb fails, and the value of
+  every command-line flag is cut from the report.
+- **A mirror that is down** fails no job that had no crash: the self-test then says that it checked nothing.
 - **Specs:** a self-test in the job, on each release: a process crashed on purpose in the toolbox, with Ceph's
   libraries loaded, yields a report that names a known function of `librados.so.2`, and its core is then removed. A
   report into which a made-up key is put is withheld, and one that only names a cephx function is not. Without gdb the

@@ -34,7 +34,7 @@ permissions:
 jobs:
   cluster:
     runs-on: ubuntu-latest
-    timeout-minutes: 95
+    timeout-minutes: 105
     outputs:
       passed: ${{ steps.passed.outputs.passed }}
     env:
@@ -85,6 +85,18 @@ jobs:
         uses: ./.github/actions/rooket-cluster
         with:
           release: ${{ inputs.release }}
+
+      # A report that fails says so only once a client has crashed, so a crash
+      # made for it proves it here: hack/corereport crashes a process that has
+      # no connection, and so no key, in the toolbox, and removes its core. When
+      # gdb or the debuginfo cannot be fetched, as when a package mirror is down,
+      # it says that nothing was checked, and the job goes on.
+      - name: Check that a crash yields a backtrace
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        timeout-minutes: 15
+        env:
+          TMPDIR: ${{ runner.temp }} # for the copied core
+        run: hack/rooket/core.sh --self-test "${RELEASE}"
 
       # Each check runs once the step it needs has succeeded, whatever the
       # checks before it did, so one failure does not hide the others; the
@@ -145,9 +157,10 @@ jobs:
         run: make admin-parity "RELEASE=${RELEASE}"
 
       # Its go test runs under a 33-minute timeout, which fires first. The
-      # steps before it take 13 to 18 of the job's 95 minutes, and this step
-      # and the next at most 65, which leaves the diagnostics and the teardown
-      # at least 12 when both gates hang.
+      # steps before it take 14 to 19 of the job's 105 minutes, up to 9 more
+      # when the crash check's package mirror stalls, and this step and the
+      # next at most 65, which leaves the diagnostics and the teardown at least
+      # 12 when all of these happen.
       - name: Admin gate
         if: ${{ !cancelled() && steps.rgw-go.outcome == 'success' }}
         timeout-minutes: 38
@@ -164,10 +177,14 @@ jobs:
       # admin keyring and the populated users' S3 secrets.
       - name: Report any Ceph client core
         if: failure() || cancelled()
-        # Text only. A client core holds the admin keyring in memory and
-        # this repository is public, so the core never leaves the cluster;
-        # unlike the admin reports it cannot be scrubbed.
-        run: hack/rooket/core.sh "${{ env.RELEASE }}" "${{ runner.temp }}/diagnostics"
+        # Text only. A client core holds the admin keyring in memory and this
+        # repository is public, so the core is read in this job, in a container
+        # of the cluster's image, and never uploaded; unlike the admin reports
+        # it cannot be scrubbed.
+        timeout-minutes: 20
+        env:
+          TMPDIR: ${{ runner.temp }} # for the copied core
+        run: hack/rooket/core.sh "${RELEASE}" "${RUNNER_TEMP}/diagnostics"
 
       - name: Collect cluster diagnostics
         if: failure() || cancelled()

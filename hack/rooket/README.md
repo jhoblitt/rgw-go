@@ -134,6 +134,7 @@ writes the same data and manifest again.
 | `attach.sh`, `pins.sh`, `nodes.sh` | `attach.sh <release>` writes the client config of a running cluster to `out/`, for `make cluster-shared`, and a `manifest.json` without the data set; `pins.sh <release>` prints what the checkout pins for a cluster, and `nodes.sh <release>` the containers there are of it, for `hack/checkcluster` |
 | `down.sh` | stops the release's rgw-go, then `rooket down --delete-disks`, and removes `out/<release>/`, even when rooket fails |
 | `diag.sh` | collects pod logs, Rook status and Ceph's view for CI, with no admin keyring or S3 secret key, each call bounded by a timeout |
+| `core.sh` | reports the cores of crashed Ceph clients in the toolbox as backtraces with no argument, command line or key, read in a container of the toolbox's image that takes gdb and the image's own debuginfo; it needs `TMPDIR`, outside `/tmp`, for the copied cores; `--self-test` crashes a process to prove it (`hack/corereport`) |
 | `aligned-pools.sh` | makes the pools with a write alignment that a cluster lacks, for `make check-cluster`; their CRUSH rule takes the cluster's one OSD three times |
 | `admin.sh`, `endpoint.sh` | `admin.sh <release> <args...>` runs `radosgw-admin` in the toolbox on the site `manifest.json` records and `endpoint.sh <release>` prints the radosgw's URL, for the integration specs (`internal/testutil/cephtest`) |
 | `rgw-go-up.sh`, `rgw-go-down.sh` | set the parity options for both gateways and run rgw-go against the cluster, built on the host or from a derived image; stop it |
