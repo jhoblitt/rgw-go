@@ -1,0 +1,1 @@
+{"v":4,"task":"F104","kind":"conflicted","actor":"phase2-controller","reason":"the same code: the conditions and ranges of a read and of a copy","parent":"509a0d7d5498fd911bcf1eaa56707b0c10e610ea","conflicts":["F100"]}
