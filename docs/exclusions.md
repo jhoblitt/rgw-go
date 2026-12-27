@@ -458,11 +458,15 @@ radosgw's write path takes the bucket's reshard lock and, finding no
 reshard running, clears the flag itself. rgw-go does not take that lock:
 its writes wait and retry, and answer 500 once their retries run out,
 until an operator runs `radosgw-admin reshard cancel`. While it waits,
-radosgw also reads the bucket again after each failed attempt on that lock
-and polls the shard the bucket then names; rgw-go polls the shard that
-refused the write until that shard is gone or no longer reads as
-resharding. A Tentacle radosgw also runs that recovery from a guarded
-index write while a reshard is in its log-record phase, once the bucket
+rgw-go reads the bucket instance again after each status that reads as
+resharding, before the pause, as radosgw does whether it gets the lock or
+not. When the instance puts the object on another shard, the write goes
+there at once: a reshard in a zone that logs data leaves the old shards
+behind, refusing writes until the bucket's log is trimmed. Those reads go
+past the metadata cache and leave its record of the bucket to the requests
+that wait for no shard. A Tentacle
+radosgw also runs that recovery from a guarded index write while a
+reshard is in its log-record phase, once the bucket
 layout's `judge_reshard_lock_time` is older than
 `rgw_reshard_progress_judge_interval`, an interval it stretches at random
 by up to `rgw_reshard_progress_judge_ratio`

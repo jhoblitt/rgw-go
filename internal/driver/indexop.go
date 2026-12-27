@@ -543,17 +543,20 @@ func (s *Store) reshardBusy(e rgw.InstanceEntry) bool {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L7773-L7935;
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8715-L8873)
-// without its reshard-lock recovery and the bucket re-read each failed
-// lock attempt makes
+// without its reshard-lock recovery
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L7854-L7919;
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8796-L8861;
 // docs/exclusions.md, "Dynamic resharding worker"): up to ten reads of the
-// shard's reshard status, reshardWait apart. A status that is no longer
-// busy, or a shard that is gone, re-reads the bucket instance into x and
-// drops its shard, and returns nil; the tenth busy read returns
-// ErrBusyResharding. A status that does not decode is radosgw's EIO, which
-// answers UnknownError.
+// shard's reshard status, reshardWait apart. Whatever it answers, the bucket
+// instance is read again into x, whose shard is dropped. A read after a busy
+// status leaves the metadata cache's record of the bucket in place, for the
+// requests that wait for no shard, until it finds another shard. A status that
+// is no longer busy, a shard that is gone, and an instance that puts the object
+// on another shard return nil, the last because a reshard in a zone that logs
+// data leaves the old shards behind it, refusing writes. The tenth busy read
+// returns ErrBusyResharding. A status that does not decode is radosgw's EIO,
+// which answers UnknownError.
 func (s *Store) blockWhileResharding(ctx context.Context, x *indexOp, sh indexShard) error {
 	for i := 1; i <= reshardRetries; i++ {
 		rop := radosclient.NewReadOp()
@@ -571,6 +574,16 @@ func (s *Store) blockWhileResharding(ctx context.Context, x *indexOp, sh indexSh
 		}
 		if !s.reshardBusy(entry) {
 			return s.refreshIndexOp(ctx, x)
+		}
+		if err := x.reread(ctx, s.GetBucketInstanceUncached); err != nil {
+			return err
+		}
+		switch next, err := x.currentShard(ctx); {
+		case err != nil:
+			return err
+		case next.oid != sh.oid:
+			s.dropInstance(x)
+			return nil
 		}
 		if i == reshardRetries {
 			break
@@ -613,9 +626,19 @@ func (s *Store) blockWhileResharding(ctx context.Context, x *indexOp, sh indexSh
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L98) names
 // NoSuchKey.
 func (s *Store) refreshIndexOp(ctx context.Context, x *indexOp) error {
+	s.dropInstance(x)
+	return x.reread(ctx, s.GetBucketInstance)
+}
+
+// dropInstance drops the metadata cache's record of x's bucket instance.
+func (s *Store) dropInstance(x *indexOp) {
 	o := s.instanceObj(x.rec.Info.Bucket)
 	s.sysobj.cache.invalidateRemove(normalName(o.pool, o.oid))
-	rec, err := s.GetBucketInstance(ctx, x.rec.Info.Bucket)
+}
+
+// reread reads the bucket instance into x with read, and drops x's shard.
+func (x *indexOp) reread(ctx context.Context, read func(context.Context, meta.BucketID) (*op.BucketRecord, error)) error {
+	rec, err := read(ctx, x.rec.Info.Bucket)
 	switch {
 	case errors.Is(err, op.ErrNoSuchBucket):
 		return fmt.Errorf("%w: bucket %s is gone", op.ErrNoSuchKey, x.obj.Bucket.Name)

@@ -94,6 +94,10 @@ func CacheEnabledForTest(s *Store) bool { return cacheEnabled(s.sysobj.cache) }
 // Run does, and with them its metadata cache on, but runs no worker.
 func WatchControlForTest(ctx context.Context, s *Store) error { return s.sysobj.notify.run(ctx) }
 
+// RunCompletionsForTest runs the index completion worker of s until ctx ends, and
+// no control watch beside it.
+func RunCompletionsForTest(ctx context.Context, s *Store) error { return s.w.completions.run(ctx) }
+
 // LCStatesForTest is lcStates of a rule's first page for the external specs:
 // the states of kept, page's entries at at, over a new Lister.
 func LCStatesForTest(page, kept []op.ObjectEntry, at []int, truncated bool) []lifecycle.State {
