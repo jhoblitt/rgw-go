@@ -1,0 +1,1 @@
+{"v":4,"task":"F103","kind":"conflicted","actor":"phase2-controller","reason":"the same code: the conditions and ranges of a read","parent":"6dfacd54318c09d39bf94a32620b1945ad832cb8","conflicts":["F100"]}
