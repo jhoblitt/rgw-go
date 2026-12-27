@@ -2248,16 +2248,42 @@ Found on 2026-12-22 by WP-44's review.
     that stands, as an attribute write that stopped leaves, and a write's beside a removal's on one
     entry. At 30 days old, with a listing between, the abort answered 204 and all the upload's
     objects stayed, on the emulator at both releases.
+  - A client alone can bring this about, at will and without limit. WP-59's third review ran it on
+    real gateways on 2026-12-26: a small last part is sent again in 64 loops while the completion
+    runs. Each part sent changes the parts the completion read, so its removal of the upload is
+    refused each time, 15 times, and it answers 200 and leaves the upload. An abort beside PUTs of
+    the key then removes the upload, and the parts sent since stay, about 1,100 objects each time: 3
+    of 6 on Tentacle and 1 of 6 on Squid. No quota counts them. Main does the same.
+  - The same abort leaks beside ordinary PUTs of the key too, with no part sent again, on a versioned
+    key. WP-59's fourth review met it on both releases on 2026-12-26: it answered 204 and left up to
+    1,764 objects that nothing counts, for 4 of 12 uploads there and 6 of 12 on main. The cause is an
+    order in `abortRound` (`internal/driver/mp_abort.go`). It works out what to free
+    (`standingCleanup`, with `settled` false) before it looks for a write under way (`besideStored`). A
+    PUT that is pending at the first look, and done by the second, makes the first spare every part and
+    the second find nothing in the way. So the abort ends the upload with a cleanup that is out of
+    date. For the same reason the 503 hardly ever comes.
+  - A completion's retry that finishes a null version leaks the same way: it goes through the same
+    `standingCleanup`, keeps what a pending op may name, and then removes the meta object. For a
+    named version WP-59 closed it.
 - **Behaviour:**
   1. Where a pending op is the only reason to keep the parts, the abort answers 503, and the meta
      object, the parts' entries and the record stay. The unlinked version may already be gone.
+     The abort works out what to free after its last look for a write under way, not before. Tried by
+     WP-59's review: `standingCleanup` run again after `besideStored`, with `settled` true, and its
+     objects taken for the removal, left 0 objects in 3 runs of each form on each release.
   2. A later abort, a client's or lifecycle's, frees them once the op ended or is past the tag
      timeout, or, for the ops of behaviour 3, once what the task states there holds.
   3. Some dead ops no abort can end: any on the null version, whose head needs no link; one on a
      version that has a head or an entry that exists; and a write's beside a removal's on one entry.
      For each the task says what drops it, or why an op past the tag timeout there can name no part,
      or keeps today's leak past a stated age. The 503 is never for ever.
-  4. An indexless bucket keeps today's behaviour. A completion's retry still answers its 200.
+  4. An indexless bucket keeps today's behaviour. A completion's retry still answers its 200, but it
+     leaves the upload too where a pending op is the only reason to keep a part. The same later
+     completion or abort then ends it.
+     WP-59 did part of this for a linked named version: while a write of a version that is yet to
+     store its head is under way, its abort answers 503 and its retry 500, and the upload stands. No
+     other op keeps a part from its retry. The abort's other ops, and the null version, are this
+     task's.
   5. A bucket delete aborts the bucket's uploads (`abortMultiparts`) and fails with the first error
      but a missing or standing upload's. So it answers the abort's 503, the bucket stays, and the
      uploads listed after that one are not aborted. It succeeds once the abort does, so the same
@@ -2265,8 +2291,10 @@ Found on 2026-12-22 by WP-44's review.
      the task says what each does.
 - **Specs:** on a cluster of each release, a write held by `internal/testutil/cephtap` between its prepare and its head: a young op, then the abort repeated after it ended and after the
   timeout; a null op, live and dead, on a key with a version and without; each other op of behaviour
-  3, live and dead; the bucket deleted while the op is young, which answers 503, and afterwards.
-  Deliberate breaks: the meta object removed; the 503 for a dead op.
+  3, live and dead; a PUT of the key held at the abort's first look and done before its second, on a versioned
+  key, after which no part stays; parts sent again after the completion, then an abort and a retry beside a held PUT of
+  the key, after which nothing stays stored once the PUT ended, the next abort ran and every version is deleted; the bucket deleted while the op is young, which answers 503, and afterwards.
+  Deliberate breaks: the meta object removed; the 503 for a dead op; what to free worked out before the last look alone.
 - **s3-tests (PP-19):** none: no S3 request holds a write between its prepare and its head.
 - **Exclusions and registry:** `docs/differences.md`, "AbortMultipartUpload leaves a completed
   upload's parts alone".
@@ -2938,6 +2966,17 @@ Found by WP-57's review on 2026-12-24, and numbered here before WP-57 merges (PP
   and it stays whole. Half 2 is not tried.
 - **Rejected:** a reference for each version on every part's objects. It costs an operation for each
   object, and rgw-go would need the tag of a head that has not landed.
+- **As built,** after four reviews, with the behaviour in `docs/differences.md`:
+  - Every completion takes those references after all, but a first one that removed the upload under a
+    lock that never lapsed. Nothing else keeps a version whole whoever ends the upload.
+  - Half 3 is dropped. A client could leave uploads of a part stored that way, at will, and no quota
+    counts them. Where a write underway may name one, the completion is refused, as in 1.
+  - A completion sent again takes the references once. They are the answer to a question that a client
+    can ask as often as it likes, and for a large object they are millions of writes. So the first
+    object's reference is taken last, and says that the others were. Where a part was gone it says
+    that too, or the next completion would answer 200 for it. Those sent again meanwhile wait for
+    the one that runs, which goes on when its client leaves.
+  - The null version is left as main has it: WP-65.
 - **Costs and limits,** for `docs/differences.md`:
   - A first completion sends nothing more. Another one reads the key's index entries and heads once
     more, or not at all if the two reads are made one.
@@ -3549,6 +3588,128 @@ Found on 2026-12-26 during WP-62, in rgw-go and in radosgw alike.
   "radosgw refuses to complete a compressed upload whose last part is empty" and "radosgw forgets an empty last
   part of a completed upload" take rgw-go's new answers.
 - **PR:** one. **Brief:** about 25 lines.
+
+### Task WP-65: a completion's 200 for an object without versions holds after the GC
+
+Found on 2026-12-26 by WP-59, and shown by its fourth review to need no gateway that stopped.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `completeLocked`, `Complete` (`internal/driver/mp_complete.go`), `lostUpload`, `vouch`, `ownParts`
+  (`internal/driver/mp_twice.go`); their specs; `docs/differences.md`, "Beside a completion that stalled past its
+  lock, CompleteMultipartUpload leaves one version of an upload"; `docs/ceph-upstream-bugs.md`, "A multipart
+  completion whose meta object outlives its head write lets a retry or an abort delete the object's data".
+- **Security boundary:** yes: the request path, and what keeps stored data. Adversarial review applies (PP-14).
+- **What a client meets,** on a bucket never versioned or a suspended one: CompleteMultipartUpload answers 200, and
+  the object reads 404 NoSuchKey once the GC has run, two hours later by default. Its head stands and is listed.
+  Named versions do not lose data so since WP-59.
+- **Cause:** the parts' objects have the one reference that the first removal takes, whoever's it is. A named
+  version gets references of its own before its 200 (`ownParts`). The null version gets none, so a 200 for it rests
+  on nobody having queued the parts, which rgw-go cannot see.
+- **Four chains,** on both releases, on main before WP-59 as after it. A and B are the same with two radosgws
+  alone:
+  - **A. An upload that stands after its 200, with nothing stopped.** Parts sent again while a completion runs
+    refuse its removal of the upload: 48 of 80 completions through a radosgw left the upload. The object is deleted,
+    which queues the parts. The completion is sent again, through either gateway: 200, then 404, 48 of 48. Where
+    rgw-go completed first, its record has rgw-go refuse the last step with 404 or 500 (0 of 40 lost); a radosgw
+    reads no record, and answers 200.
+  - **B. A gateway that stopped.** A radosgw stops after its head's write, or in its abort, before it removes the
+    upload. After the first the object is deleted. A completion through either gateway: 200, then 404, 8 of 8 on
+    each release.
+  - **C. Two completions that cross, with nothing deleted.** One stalls after its head's write, or before it, until
+    its lock lapsed. The other completes: its head replaces the first one's over the same parts, and queues them.
+    Both answer 200, and the object reads 404.
+  - **D. An abort that ran to its end, beside a completion.** An rgw-go stalls after its head's write until its lock
+    lapsed. A radosgw aborts the upload, 204, which queues the parts and removes it. The rgw-go goes on, finds no
+    upload, and answers 200, and the object reads 404.
+- **To run chain A,** on a cluster of one's own, as the user that `make populate` made. Run so on 2026-12-26 on
+  both releases, it gave 200, 200 and 404:
+
+  ```sh
+  make cluster-up RELEASE=squid && make populate RELEASE=squid && make rgw-go-up RELEASE=squid
+  out=hack/rooket/out/squid; export ROOKET_NAME=rgw-go-squid AWS_DEFAULT_REGION=default
+  export AWS_ACCESS_KEY_ID=$(jq -r '.users[0].access_key' $out/manifest.json)
+  export AWS_SECRET_ACCESS_KEY=$(jq -r '.users[0].secret_key' $out/manifest.json)
+  rgwgo=$(cat $out/rgw-go.endpoint)
+  radosgw=http://$(rooket k -n rook-ceph get pods -l app=rook-ceph-rgw -o 'jsonpath={.items[0].status.podIP}')
+  s3() { aws --endpoint-url "$1" --output text s3api "$2" --bucket wp65 "${@:3}"; }
+  signed() { curl -s --aws-sigv4 aws:amz:default:s3 --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" "$@"; }
+  head -c 5242880 /dev/zero >part1; echo x >part2; key=k$RANDOM
+  s3 $rgwgo create-bucket
+  id=$(s3 $rgwgo create-multipart-upload --key $key --query UploadId)
+  one=$(s3 $rgwgo upload-part --key $key --upload-id $id --part-number 1 --body part1 --query ETag)
+  two=$(s3 $rgwgo upload-part --key $key --upload-id $id --part-number 2 --body part2 --query ETag)
+  parts="{\"Parts\":[{\"PartNumber\":1,\"ETag\":$one},{\"PartNumber\":2,\"ETag\":$two}]}"
+  # Part 2 is sent again, the same bytes, 48 at a time, until the completion has answered.
+  signed --parallel --parallel-max 48 -X PUT --data-binary @part2 -o /dev/null \
+    "$rgwgo/wp65/$key?n=[1-1000000]&partNumber=2&uploadId=$id" &
+  sleep 1
+  s3 $radosgw complete-multipart-upload --key $key --upload-id $id --multipart-upload "$parts" --query ETag
+  kill $!
+  s3 $rgwgo list-parts --key $key --upload-id $id --query 'Parts[].Size' # the upload stands
+  s3 $rgwgo delete-object --key $key
+  s3 $rgwgo complete-multipart-upload --key $key --upload-id $id --multipart-upload "$parts" --query ETag # 200
+  rooket k -n rook-ceph exec deploy/rook-ceph-tools -- radosgw-admin gc process --include-all \
+    $(jq -r '"--rgw-realm=\(.realm) --rgw-zonegroup=\(.zonegroup) --rgw-zone=\(.zone)"' $out/manifest.json)
+  signed -o /dev/null -w '%{http_code}\n' $rgwgo/wp65/$key # 404
+  ```
+
+  An upload that did not stand answers the second completion 500, and its `list-parts` 404: take the next key. Chain
+  B is WP-59's specs "a completion that finds the null version of a radosgw that stopped before its removal of the
+  upload", with the radosgw killed and the lapse left out. For chains C and D, `internal/testutil/cephtap` holds an
+  rgw-go before the write of that number, and `internal/testutil/rgwpause` a radosgw:
+
+  | Seed, part, history | Chain, on both releases |
+  |---|---|
+  | 206, 1, 14 | rgw-go holds before write 4; its lock lapses; a radosgw completes and is held before its head; its lock lapses; rgw-go goes on, 200; the radosgw goes on, 200 |
+  | 202, 0, 13 | rgw-go holds before write 5; its lock lapses; a radosgw completes and is held before its removal of the upload; rgw-go goes on, 200; the radosgw goes on, 200 |
+  | 206, 1, 29 | rgw-go holds before write 7; its lock lapses; a radosgw completes, 200; the GC runs; rgw-go goes on, 200; a retry, 200 |
+  | 206, 0, 4 | rgw-go holds before write 2; its lock lapses; a radosgw is held before its head; rgw-go aborts the upload, 204; rgw-go goes on, 500; the radosgw goes on, 200; a retry through rgw-go, 200 |
+  | 303, 1, 27 | rgw-go holds before write 6; its lock lapses; a radosgw aborts the upload, 204; rgw-go goes on, 200 |
+
+  These are from the review's random histories: 1,260 on each release, seeds 201 to 209, parts 0 and 1, 35 of each
+  on a bucket never versioned and a suspended one. 33 on each release lost an object that an rgw-go had answered 200
+  for, and 8 more on Squid and 9 on Tentacle one that a radosgw alone had. At main of that day the same seeds lost
+  32 and 34 that an rgw-go had answered for. Seed 303 is from a later run of 980 on each release. The program is the
+  review's own, `zz81_integration_test.go` in its scratch directory on the owner's host, with `zz59`, `zz62` and
+  `zz80` for its helpers. With these in `internal/driver` this runs a part of a seed, and an `H2LOST` line names each
+  loss and its chain:
+
+  ```sh
+  ZZ_SEED=206 make check-cluster RELEASE=squid PKGS=./internal/driver FOCUS='ZZH2 histories "" 1'
+  ```
+- **Behaviour:**
+  1. An object that rgw-go answered a completion 200 for reads whole after the GC, whoever deleted, completed or
+     aborted what before it, on every kind of bucket. Where rgw-go cannot see to that it answers an error, and the
+     upload stands where it stood.
+  2. Nothing of it stays stored once the object is deleted, or written over, and the GC has run.
+  3. A radosgw may delete, replace or read the object at any time, and does so as it does today.
+  4. The first completion of an upload whose lock stands sends no request more, as WP-59 left it. A completion sent
+     again costs a request to each object of the parts once at most, not each time.
+  5. The null version of a suspended bucket is one of several: what WP-59 keeps for the named versions beside it
+     stays kept.
+- **To settle by the task:**
+  - Whether the null version can have references of its own as a named one has. Its head is replaced where a named
+    version's never is, so two completions of one upload share the key's head, and each queues the other's parts
+    under the other's tag. The one that a radosgw wrote has the tag of that radosgw's request.
+  - What a radosgw's 200 is worth beside rgw-go. rgw-go cannot stop a radosgw from answering 200 for parts that are
+    queued. The task says which of these it can prevent, and records the rest.
+  - An indexless bucket, which shows no writes.
+- **Seams:** none new.
+- **Specs,** on real gateways of both releases, on a bucket never versioned and a suspended one: chain A with each
+  gateway first and each second; chain B for the completion and the abort; the rows of chains C and D; each then
+  with the GC, a read through both gateways, a delete and the GC again, after which nothing stays. A PUT and a copy
+  over the object between the two completions. The number of writes of a completion sent again. The review's
+  histories come into the repository with them, for `make check-cluster`, since its verdict rests on them (PP-70): no
+  loss that rgw-go answered for in seeds 201 to 209 and 303.
+
+  Deliberate breaks: the 200 for parts that are queued; references taken for the named versions alone; the reference
+  the parts had before dropped, or kept, where the other completion still needs it, or none does; the references
+  taken again for each completion that is sent.
+- **s3-tests (PP-19):** chain A through one gateway, as far as a client can bring it about in a fixed time; if it
+  cannot, none, and the task says so.
+- **Exclusions and registry:** `docs/differences.md` drops the limit "The null version gets no references" for what
+  is left of it; the registry entry's rgw-go line follows.
+- **PR:** one. **Brief:** about 20 lines.
 
 ## Defects
 

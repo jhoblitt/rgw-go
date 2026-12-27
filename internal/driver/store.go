@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"golang.org/x/sync/semaphore"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/denc"
@@ -103,6 +104,9 @@ type Store struct {
 	// sweepLimit bounds the stripes sweepParts walks; 0 is
 	// meta.MaxWalkStripes.
 	sweepLimit int
+	// vouching has the completions sent again for one version wait for one another
+	// (vouchOnce).
+	vouching singleflight.Group
 	// nextBucketID is next_bucket_id's counter, the last number a bucket id
 	// was given.
 	nextBucketID atomic.Uint64

@@ -11,6 +11,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -121,7 +122,7 @@ func newLockCookie() string {
 //
 // first reports that no completion or abort ever held the lock before this
 // one, so that no head can name the upload's parts and none has to be read
-// (uploadVersion): every completion at both floors locks the meta object
+// (earlierCompletion): every completion at both floors locks the meta object
 // before it writes a head
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6437-L6449 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7248-L7260 at v20.2.4),
@@ -625,6 +626,10 @@ type keyVersions struct {
 	heads []*op.ObjectState
 	// all reports that no version of the key can come to name anything else.
 	all bool
+	// headless are the entries of the versions without a head that a write is
+	// prepared on, and null is the null version's entry.
+	headless []instanceEntry
+	null     rgw.DirEntry
 }
 
 // prefixes is every prefix the versions name objects under.
@@ -659,6 +664,21 @@ func (v keyVersions) naming(prefixes map[string]bool) *op.ObjectState {
 // another version, whose op nothing ends. An indexless bucket shows neither
 // its versions nor its writes.
 func (s *Store) readKeyVersions(ctx context.Context, up *op.Upload, tag string) (keyVersions, error) {
+	v, err := s.scanKeyVersions(ctx, up, tag)
+	// Every write is judged before one is ended, as one that stays keeps the
+	// parts whatever the others do.
+	if err != nil || !v.all || len(v.headless) == 0 {
+		return v, err
+	}
+	v.all, err = s.endDeadWrites(ctx, up.Bucket, olhHeadKey(up.Key), v.headless)
+	return v, err
+}
+
+// scanKeyVersions is readKeyVersions but for the writes of versions without a
+// head, which it gives in headless and all does not count. It does not replay the
+// key's OLH log, since a replay trims the link by which a completion's retry
+// knows that its version is yet to be shown (showLinked).
+func (s *Store) scanKeyVersions(ctx context.Context, up *op.Upload, tag string) (keyVersions, error) {
 	rec, key := up.Bucket, olhHeadKey(up.Key)
 	blind := s.newOLHIndex(rec, key).x.blind()
 	instances, writes, err := s.versionInstances(ctx, rec, key, tag)
@@ -671,13 +691,13 @@ func (s *Store) readKeyVersions(ctx context.Context, up *op.Upload, tag string) 
 			return keyVersions{}, op.FromRADOS(fmt.Errorf("reading the index entry of %s: %w", versionName(rec, key), err), op.ScopeObject)
 		}
 	}
-	cur, err := s.currentVia(ctx, rec, key, s.uploadHead)
-	if err != nil {
-		return keyVersions{}, err
-	}
 	keys := versionKeys(key, instances)
 	heads := make([]*op.ObjectState, len(keys))
 	err = s.eachUploadHead(ctx, rec, keys, func(i int, st *op.ObjectState) { heads[i] = st })
+	if err != nil {
+		return keyVersions{}, err
+	}
+	cur, err := s.shownHead(ctx, rec, keys, heads)
 	if err != nil {
 		return keyVersions{}, err
 	}
@@ -687,17 +707,32 @@ func (s *Store) readKeyVersions(ctx context.Context, up *op.Upload, tag string) 
 			missing[keys[i].Instance] = !st.Exists
 		}
 	}
-	v := keyVersions{heads: append([]*op.ObjectState{cur}, heads...), all: !blind && !beingWritten(&own, tag)}
-	// Every write is judged before one is ended, as one that stays keeps the
-	// parts whatever the others do.
-	v.all = v.all && !slices.ContainsFunc(writes, func(w instanceEntry) bool {
-		return !missing[w.en.Key.Instance]
-	})
-	if !v.all || len(writes) == 0 {
-		return v, nil
+	v := keyVersions{heads: append([]*op.ObjectState{cur}, heads...), null: own}
+	for i := range writes {
+		if missing[writes[i].en.Key.Instance] {
+			v.headless = append(v.headless, writes[i])
+		}
 	}
-	v.all, err = s.endDeadWrites(ctx, rec, key, writes)
-	return v, err
+	v.all = !blind && !beingWritten(&own, tag) && len(v.headless) == len(writes)
+	return v, nil
+}
+
+// shownHead is the head of the version that heads[0], the key's own head, names
+// as the current one, or heads[0] itself where it names none. A version
+// whose index entries were lost is not among keys, the versions heads are of.
+func (s *Store) shownHead(ctx context.Context, rec *op.BucketRecord, keys []meta.ObjKey, heads []*op.ObjectState) (*op.ObjectState, error) {
+	instance, ok, err := shownVersion(heads[0])
+	if err != nil {
+		return nil, err
+	}
+	shown := meta.ObjKey{Name: keys[0].Name, NS: keys[0].NS, Instance: instance}
+	if !ok || isNullVersion(shown) {
+		return heads[0], nil
+	}
+	if i := slices.Index(keys, shown); i >= 0 {
+		return heads[i], nil
+	}
+	return s.uploadHead(ctx, rec, shown)
 }
 
 // endDeadWrites reports whether no op pending on writes, the entries of
@@ -1020,7 +1055,8 @@ func (s *Store) retainedCleanup(ctx context.Context, uploadID string, parts []me
 // outlived rgw-go's completion. The versions are read only when a part has an
 // upload head does not name, and where they do not tell all a version may name
 // (readKeyVersions), every part keeps its objects: a leak is recoverable
-// and an object's data is not. The parts' entries go either way, since no
+// and an object's data is not. settled says that no write underway may name one,
+// as besideStored found. The parts' entries go either way, since no
 // later request can retire them once the meta object is gone, and an entry no
 // listing shows keeps the bucket from being deleted (checkIndexCount).
 //
@@ -1031,7 +1067,7 @@ func (s *Store) retainedCleanup(ctx context.Context, uploadID string, parts []me
 // whose pending op a listing has since dropped, is not seen
 // (docs/differences.md, "AbortMultipartUpload leaves a completed upload's
 // parts alone").
-func (s *Store) standingCleanup(ctx context.Context, up *op.Upload, ref mpRef, head *op.ObjectState, tag []byte, search *earlierSearch) (partCleanup, error) {
+func (s *Store) standingCleanup(ctx context.Context, up *op.Upload, ref mpRef, head *op.ObjectState, tag []byte, settled bool, search *earlierSearch) (partCleanup, error) {
 	reg, err := s.listAllParts(ctx, ref, up.ID)
 	if err != nil {
 		return partCleanup{}, err
@@ -1047,12 +1083,23 @@ func (s *Store) standingCleanup(ctx context.Context, up *op.Upload, ref mpRef, h
 		for _, st := range versions.heads {
 			named.add(st.Manifest)
 		}
-		if !versions.all {
+		if !versions.all && !settled {
 			slog.WarnContext(ctx, "keeping the parts of a completed upload that a write underway may name", slog.String("upload", up.ID))
 			named.addPrefixes(uploadPrefixes(up.Key.Name, up.ID, parts))
 		}
 	}
 	return s.retainedCleanup(ctx, up.ID, parts, named, search)
+}
+
+// landed reports whether the removal of hold's meta object that failed with err
+// was carried out all the same: the meta object is gone, while nobody else could
+// have taken its lock.
+func (s *Store) landed(ctx context.Context, rec *op.BucketRecord, hold *completionHold, err error) bool {
+	if errors.Is(err, radosclient.ErrNotFound) || errors.Is(err, radosclient.ErrCanceled) || errno(err) == syscall.EBUSY {
+		return false
+	}
+	_, err = s.readMeta(ctx, rec, hold.ref)
+	return errors.Is(err, radosclient.ErrNotFound) && hold.left() > 0
 }
 
 // hasUnnamed reports whether a part a version can name, one numbered from 1,
@@ -1070,16 +1117,19 @@ func hasUnnamed(parts []meta.UploadPartInfo, named namedParts) bool {
 // parts' entries, and then the objects standingCleanup frees to the GC. Unlike
 // retireUpload it frees them last, and the removal asserts the hold, so that a
 // completion that takes the lock over finds either no upload or every part in
-// place. An ECANCELED, a part registered meanwhile, starts again. A removal that fails is logged, as retireUpload
-// logs it, and leaves the upload to a later request. released reports that
-// the lock went with the meta object.
-func (s *Store) retireStanding(ctx context.Context, up *op.Upload, hold *completionHold, ms *metaState, head *op.ObjectState, tag []byte) (released bool, err error) {
+// place. An ECANCELED, a part registered meanwhile, starts again. A removal that
+// fails, or is refused as the hold lapsed, is logged, as retireUpload logs it, and
+// leaves the upload to a later request: a named version has references of its own
+// (besideStored), so its data stays whoever completes the upload again. sole is
+// besideStored's, for the removal to drop the parts' first one. released reports
+// that the lock went with the meta object.
+func (s *Store) retireStanding(ctx context.Context, up *op.Upload, hold *completionHold, ms *metaState, head *op.ObjectState, tag []byte, sole bool) (released bool, err error) {
 	if up, err = s.freshUpload(ctx, up); err != nil {
 		return false, err
 	}
 	ref, search := hold.ref, earlierSearch{until: hold.searchUntil()}
 	for attempt := 1; ; attempt++ {
-		cleanup, err := s.standingCleanup(ctx, up, ref, head, tag, &search)
+		cleanup, err := s.standingCleanup(ctx, up, ref, head, tag, !isNullVersion(head.Key), &search)
 		if err != nil {
 			return false, err
 		}
@@ -1089,6 +1139,9 @@ func (s *Store) retireStanding(ctx context.Context, up *op.Upload, hold *complet
 		})
 		if err == nil {
 			s.queueRetired(ctx, up, &cleanup, uploadGone)
+		}
+		if sole && (err == nil || s.landed(ctx, up.Bucket, hold, err)) {
+			s.dropFirstRef(ctx, up, head.Manifest)
 		}
 		logUnanswered(ctx, up, &cleanup, err)
 		if errors.Is(err, radosclient.ErrCanceled) && attempt < maxMetaDeleteRetries {
@@ -1120,8 +1173,8 @@ type metaDelete struct {
 	// object's own size for a completion, the parts' total for an abort.
 	accounted uint64
 	// abort makes the removal an abort's, that of a completion that found the
-	// upload completed (retireStanding), or that of one that frees parts sent
-	// since it listed them (retireUpload), which must leave the upload whole
+	// upload completed (retireStanding), or that of one that stored a version or
+	// frees parts sent since it listed them (retireUpload), which must leave the upload whole
 	// whenever it does not remove it: the op first asserts the
 	// RGWCompleteMultipart lock this client holds under cookie, so the OSD
 	// fails it with EBUSY, however late it runs, once that hold lapsed or

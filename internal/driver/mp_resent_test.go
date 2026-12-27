@@ -968,27 +968,27 @@ var _ = Describe("a part sent again", cephtest.CheckCluster, func() {
 				first.Key.Instance = "v1"
 				s, _ := w.own(ctx, map[string]string{"rgw_mp_lock_max_time": "8"})
 				s.SetHoldWaitForTest(time.Microsecond)
-				var second, prefix string
+				var second string
 				w.c.BeforeWrite(testDataPool, "", w.rec.Info.Bucket.Marker+"__:v1_k", func(*cephstate.Object) {
 					if second != "" {
 						return
 					}
 					again := w.resend(ctx, up, 2, 9000)
-					prefix = record(up, 2).Manifest.Prefix
 					w.passes(9 * time.Second)
 					second = w.radosgw(ctx).completesAndDies(ctx, up, one, again)
 					w.dropAttrs(metaOID(w.rec, "k", up.ID), uploadLock)
 				})
-				Expect(s.Complete(ctx, &first, []op.CompletePart{one, two})).Error().NotTo(HaveOccurred())
+				Expect(s.Complete(ctx, &first, []op.CompletePart{one, two})).Error().To(MatchError(op.ErrCompletionInProgress))
 				settle(s)
 				Expect(second).NotTo(BeEmpty())
-				Expect(w.c.Object(extraPoolName, "", metaOID(w.rec, "k", up.ID))).To(BeNil())
+				Expect(w.c.Object(extraPoolName, "", metaOID(w.rec, "k", up.ID))).NotTo(BeNil(), "the upload stands")
+				Expect(w.c.Object(testDataPool, "", w.rec.Info.Bucket.Marker+"__:v1_k")).To(BeNil(), "its own version")
 				w.collect(ctx)
 				get := w.send(ctx, http.MethodGet, "/plain/k?versionId="+second, "")
 				Expect(get.Code).To(Equal(http.StatusOK))
 				Expect(get.Body.Len()).To(Equal(5*mib+9000), "what a radosgw completed and answered 200 for")
 				uploads, _ := named(logs, "the parts sent since are leaked")
-				Expect(uploads).To(Equal([]string{"2 " + prefix}))
+				Expect(uploads).To(BeEmpty(), "it removes no upload")
 			})
 			// The first completion's lock lapses before its first removal. A radosgw takes
 			// it, reads part 2's second upload and writes its head. Part 2 is then sent a
@@ -1011,7 +1011,7 @@ var _ = Describe("a part sent again", cephtest.CheckCluster, func() {
 				}).Send()
 				_, err := s.Complete(ctx, &first, []op.CompletePart{one, two})
 				Expect(second.ends(ctx)).To(Succeed())
-				Expect(err).NotTo(HaveOccurred())
+				Expect(err).To(MatchError(op.ErrCompletionInProgress), "the radosgw's version is linked by then")
 				settle(s)
 				w.collect(ctx)
 				get := w.send(ctx, http.MethodGet, "/plain/k?versionId="+second.instance, "")

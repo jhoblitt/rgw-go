@@ -793,7 +793,8 @@ var _ = Describe("Complete", cephtest.CheckCluster, func() {
 				for n := 1; n <= 3; n++ {
 					Expect(c.Object(testDataPool, "", partHeadOID("k."+up.ID, n))).NotTo(BeNil(), "part %d's data", n)
 					_, ok := c.Entry(rookIndexPool, "", shard, partEntry(up, n))
-					Expect(ok).To(Equal(n == 3), "part %d's entry: the refused removal took the object's own", n)
+					// A version may be removed again, and the upload completed anew.
+					Expect(ok).To(Equal(n == 3 || instance != ""), "part %d's entry: the refused removal took the object's own", n)
 				}
 
 				if again {

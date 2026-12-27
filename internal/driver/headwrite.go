@@ -139,8 +139,9 @@ type headResult struct {
 	// written reports a head write that landed: the head names the write's
 	// tails whatever its completion or its link then answered.
 	written bool
-	// removed reports that the head of a completion whose link was refused is
-	// gone again, with its index entry (removeRefused).
+	// removed reports that the head of a completion is gone again, with its index
+	// entry: its link was refused (removeRefused), or a radosgw holds its upload
+	// (loseHold).
 	removed bool
 }
 

@@ -1025,6 +1025,7 @@ var _ = Describe("a completion that stalled past its lock", cephtest.CheckCluste
 				w := stalledWorld(ctx, rel, kind)
 				// The first completion's removal of the meta object fails, so that
 				// the second replays it.
+				var atRemoval atomic.Int64
 				count := func(tap *cephtap.Tap, fail bool) *atomic.Int64 {
 					var n atomic.Int64
 					beforeOp(tap, func(_ int64, steps []radosclient.Step) {
@@ -1033,7 +1034,9 @@ var _ = Describe("a completion that stalled past its lock", cephtest.CheckCluste
 						}
 					})
 					if fail {
-						tap.On(cephtap.Writes, cephtap.Calls("check_conds")).Every().Refuse(cephtap.EIO)
+						tap.On(cephtap.Writes, cephtap.Calls("check_conds")).Every().Before(func(context.Context, cephtap.Op) {
+							atRemoval.CompareAndSwap(0, n.Load())
+						}).Refuse(cephtap.EIO)
 					}
 					return &n
 				}
@@ -1042,7 +1045,12 @@ var _ = Describe("a completion that stalled past its lock", cephtest.CheckCluste
 				Expect(s.Complete(ctx, w.completion(kind, "v1"), w.parts)).Error().NotTo(HaveOccurred())
 				settle(s)
 				driver.WaitQuotaRefreshesForTest(s)
-				Expect(n.Load()).To(Equal(map[bool]int64{false: 1, true: 2}[kind.over]), kind.name)
+				want := map[bool]int64{false: 1, true: 2}[kind.over]
+				Expect(atRemoval.Load()).To(Equal(want), kind.name)
+				if kind.instance != "" {
+					want++ // the failed removal leaves the upload to another completion
+				}
+				Expect(n.Load()).To(Equal(want), kind.name)
 
 				before := w.head(kind.instance).Mtime
 				w.later(lapsed)
