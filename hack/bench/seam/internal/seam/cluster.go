@@ -1,7 +1,5 @@
 package seam
 
-//go:generate go tool counterfeiter -generate
-
 import (
 	"context"
 	"fmt"
@@ -16,11 +14,12 @@ import (
 // the pool the benchmark writes to there.
 type cluster struct {
 	harness.Cluster
+	pool string
 }
 
 // poolAvail returns the bytes ceph df says the pool can still take.
 func (c cluster) poolAvail(ctx context.Context) (int64, error) {
-	return c.PoolAvail(ctx, pool)
+	return c.PoolAvail(ctx, c.pool)
 }
 
 // objecter returns the client's value of the named objecter option, or
@@ -39,7 +38,7 @@ func (c cluster) objecter(ctx context.Context, name string) string {
 // call's deadline ends the call here, but the rados it started in the
 // toolbox's pod can outlive the exec session; these timeouts end it there.
 func (c cluster) rados(ctx context.Context, args ...string) ([]byte, error) {
-	return c.Toolbox(ctx, append([]string{"rados", "--rados-osd-op-timeout=120", "--rados-mon-op-timeout=120", "-p", pool}, args...)...)
+	return c.Toolbox(ctx, append([]string{"rados", "--rados-osd-op-timeout=120", "--rados-mon-op-timeout=120", "-p", c.pool}, args...)...)
 }
 
 // objects lists the pool's objects in namespace ns, or in every namespace
@@ -52,9 +51,9 @@ func (c cluster) objects(ctx context.Context, ns string) ([]string, error) {
 	out, err := c.rados(ctx, args...)
 	if err != nil {
 		if ns != "" {
-			return nil, fmt.Errorf("listing the objects in %s of %s: %w", ns, pool, err)
+			return nil, fmt.Errorf("listing the objects in %s of %s: %w", ns, c.pool, err)
 		}
-		return nil, fmt.Errorf("listing the objects in %s: %w", pool, err)
+		return nil, fmt.Errorf("listing the objects in %s: %w", c.pool, err)
 	}
 	var names []string
 	for line := range strings.Lines(string(out)) {
@@ -102,7 +101,7 @@ func (c cluster) purge(ctx context.Context, log *slog.Logger, ns string) error {
 	log.InfoContext(ctx, "removing the objects left", slog.String("namespace", ns), slog.Int("objects", len(names)))
 	if _, err := c.ToolboxIn(ctx, []byte(strings.Join(names, "\n")+"\n"),
 		"xargs", "-r", "-d", `\n`, "-n", strconv.Itoa(purgeBatch), "-P", strconv.Itoa(purgeAtOnce),
-		"rados", "-p", pool, "-N", ns, "rm"); err != nil {
+		"rados", "-p", c.pool, "-N", ns, "rm"); err != nil {
 		return fmt.Errorf("removing the objects left in %s: %w", ns, err)
 	}
 	log.InfoContext(ctx, "removed the objects left", slog.String("namespace", ns))

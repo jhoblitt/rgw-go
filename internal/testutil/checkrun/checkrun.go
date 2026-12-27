@@ -35,6 +35,9 @@ const (
 	ConfEnv = "RGW_GO_TEST_CEPH_CONF"
 	// RunEnv names the run, whose client and pools carry its name.
 	RunEnv = "RGW_GO_TEST_RUN"
+	// ClusterEnv has the cluster's rooket name, for a spec of a tool that
+	// reaches it through rooket.
+	ClusterEnv = "RGW_GO_TEST_CLUSTER"
 )
 
 const prefix = "rgw-go-check-"

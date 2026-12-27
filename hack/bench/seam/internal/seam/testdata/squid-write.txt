@@ -1,0 +1,23 @@
+hints = 0
+Maintaining 4 concurrent writes of 4096 bytes to objects of size 4096 for up to 2 seconds or 0 objects
+Object prefix: benchmark_data_rgw-go-squid-shared-worker_292682
+  sec Cur ops   started  finished  avg MB/s  cur MB/s last lat(s)  avg lat(s)
+    0       4         4         0         0         0           -           0
+    1       4       917       913   3.56579   3.56641  0.00312271   0.0043718
+    2       4      2062      2058   4.01901   4.47266  0.00142806  0.00388038
+Total time run:         2.00533
+Total writes made:      2062
+Write size:             4096
+Object size:            4096
+Bandwidth (MB/sec):     4.01664
+Stddev Bandwidth:       0.640816
+Max bandwidth (MB/sec): 4.47266
+Min bandwidth (MB/sec): 3.56641
+Average IOPS:           1028
+Stddev IOPS:            164.049
+Max IOPS:               1145
+Min IOPS:               913
+Average Latency(s):     0.00388223
+Stddev Latency(s):      0.00301389
+Max latency(s):         0.0191947
+Min latency(s):         0.000509453

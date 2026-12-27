@@ -39,30 +39,22 @@ type Container struct {
 	Grace  time.Duration
 }
 
-// Launcher runs the sweep's processes to their end under the watchdog: Bench
-// a benchmark process, returning its pid, zero when it never started; Floor a
-// floor run's container.
-//
-//counterfeiter:generate . Launcher
-type Launcher interface {
-	Bench(ctx context.Context, p Process) (int, error)
-	Floor(ctx context.Context, c Container) error
-}
-
-// watchdog runs benchmark processes and floor runs under a limit. Nothing
+// Watchdog runs the sweep's processes to their end under a limit: Bench a
+// benchmark process, and Floor a floor run's container. Nothing
 // else bounds a call stuck in librados: go test's -timeout does not apply to
 // benchmarks (testing.(*M).Run stops its alarm before it runs them), and a
 // sync-mode call returns only when librados does.
-type watchdog struct {
+type Watchdog struct {
 	// withTimeout starts a run's limit, and the grace of a floor run's client.
 	withTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 }
 
-func newWatchdog() watchdog { return watchdog{withTimeout: context.WithTimeout} }
+func newWatchdog() Watchdog { return Watchdog{withTimeout: context.WithTimeout} }
 
-// Bench runs a benchmark process. Past the limit it gets SIGTERM, and SIGKILL
+// Bench runs a benchmark process and returns its pid, zero when it never
+// started. Past the limit it gets SIGTERM, and SIGKILL
 // once the grace has passed too.
-func (w watchdog) Bench(ctx context.Context, p Process) (int, error) {
+func (w Watchdog) Bench(ctx context.Context, p Process) (int, error) {
 	bounded, cancel := w.withTimeout(ctx, p.Limit)
 	defer cancel()
 	cmd := exec.CommandContext(bounded, p.Path, p.Args...) //nolint:gosec // the binary is the benchmark this command built
@@ -90,7 +82,7 @@ func (w watchdog) Bench(ctx context.Context, p Process) (int, error) {
 // that stalls before the container runs leaves the kill nothing to kill. A
 // run that fails has its container killed too, should the client have left
 // it running.
-func (w watchdog) Floor(ctx context.Context, c Container) error {
+func (w Watchdog) Floor(ctx context.Context, c Container) error {
 	cmd := exec.Command(c.Engine, append([]string{"run", "--rm", "--name", c.Name}, c.Args...)...) //nolint:gosec,noctx // the configured engine, bounded by the watchdog below rather than a context
 	cmd.Stdout, cmd.Stderr = c.Out, c.Out
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

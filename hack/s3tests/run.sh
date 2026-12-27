@@ -362,6 +362,11 @@ purge_buckets() {
 unset "${!AWS_@}"
 export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null
 
+# test_lifecycle_expiration_header_tags_head compares the expiry a gateway
+# answers, in UTC, with the local time, and so fails against either gateway
+# while the two differ in their date: from 17:00 to 24:00 at UTC-7.
+export TZ=UTC
+
 # test_s3.py parses the conf at import to parametrize its encryption tests,
 # so collecting needs the conf too. The include lists name tests the markers
 # remove, which only the collection without them holds.

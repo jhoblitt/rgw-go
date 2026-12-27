@@ -84,7 +84,7 @@ var _ = Describe("Watchdog", func() {
 		out      *bytes.Buffer
 		ready    string
 		started  timeouts
-		watchdog seam.Launcher
+		watchdog seam.Watchdog
 	)
 
 	BeforeEach(func() {
@@ -120,14 +120,14 @@ var _ = Describe("Watchdog", func() {
 	}
 
 	It("runs a process to its end with its environment, and returns its pid", func(ctx SpecContext) {
-		pid, err := seam.Watchdog.Bench(ctx, sh(`echo "$SEAM_SPEC"; echo err >&2`))
+		pid, err := seam.HostWatchdog.Bench(ctx, sh(`echo "$SEAM_SPEC"; echo err >&2`))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pid).To(BeNumerically(">", 0))
 		Expect(out.String()).To(Equal("seen\nerr\n"))
 	})
 
 	It("returns a failed process's exit, which is no stop", func(ctx SpecContext) {
-		pid, err := seam.Watchdog.Bench(ctx, sh("exit 3"))
+		pid, err := seam.HostWatchdog.Bench(ctx, sh("exit 3"))
 		Expect(pid).To(BeNumerically(">", 0))
 		Expect(err).To(And(BeAssignableToTypeOf(&exec.ExitError{}), HaveField("ExitCode()", 3)))
 		Expect(err).NotTo(MatchError(seam.ErrStopped))
@@ -162,7 +162,7 @@ var _ = Describe("Watchdog", func() {
 	})
 
 	It("reports a binary that cannot start with no pid", func(ctx SpecContext) {
-		pid, err := seam.Watchdog.Bench(ctx, seam.Process{Path: "/nonexistent/seam.test", Out: out, Limit: limit})
+		pid, err := seam.HostWatchdog.Bench(ctx, seam.Process{Path: "/nonexistent/seam.test", Out: out, Limit: limit})
 		Expect(pid).To(BeZero())
 		Expect(err).To(MatchError(ContainSubstring("starting /nonexistent/seam.test")))
 	})
@@ -211,7 +211,7 @@ esac
 
 		It("runs the container to its end, named, and kills nothing", func(ctx SpecContext) {
 			GinkgoT().Setenv("SEAM_RUN", "")
-			Expect(seam.Watchdog.Floor(ctx, container())).To(Succeed())
+			Expect(seam.HostWatchdog.Floor(ctx, container())).To(Succeed())
 			Expect(out.String()).To(Equal("args: image rados bench\n"))
 			Expect(filepath.Join(dir, "rgw-go-bench-floor-1-1.pid")).To(BeARegularFile())
 			Expect(killed()).To(BeEmpty())
@@ -219,7 +219,7 @@ esac
 
 		It("kills a failed run's container by name, should its client have left it running", func(ctx SpecContext) {
 			GinkgoT().Setenv("SEAM_RUN", "fail")
-			err := seam.Watchdog.Floor(ctx, container())
+			err := seam.HostWatchdog.Floor(ctx, container())
 			Expect(err).To(And(BeAssignableToTypeOf(&exec.ExitError{}), HaveField("ExitCode()", 3)))
 			Expect(killed()).To(Equal("rgw-go-bench-floor-1-1\n"))
 		})
@@ -250,7 +250,7 @@ esac
 		It("reports an engine that cannot start", func(ctx SpecContext) {
 			c := container()
 			c.Engine = "/nonexistent/podman"
-			Expect(seam.Watchdog.Floor(ctx, c)).To(MatchError(ContainSubstring("starting /nonexistent/podman")))
+			Expect(seam.HostWatchdog.Floor(ctx, c)).To(MatchError(ContainSubstring("starting /nonexistent/podman")))
 		})
 	})
 })

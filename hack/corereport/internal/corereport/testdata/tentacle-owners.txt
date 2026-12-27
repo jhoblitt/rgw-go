@@ -1,0 +1,5 @@
+python3 0 3.9.25 9.el9 x86_64 python3.9-3.9.25-9.el9.src.rpm
+librados2 2 20.2.4 0.el9 x86_64 ceph-20.2.4-0.el9.src.rpm
+librados2 2 20.2.4 0.el9 x86_64 ceph-20.2.4-0.el9.src.rpm
+ceph-common 2 20.2.4 0.el9 x86_64 ceph-20.2.4-0.el9.src.rpm
+glibc 0 2.34 276.el9 x86_64 glibc-2.34-276.el9.src.rpm

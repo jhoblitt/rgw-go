@@ -33,22 +33,22 @@ const largeConcEnv = "BENCH_LARGE_CONC"
 // Run executes the command against args on this host and returns the first
 // error.
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
-	return run(ctx, args, stdin, stdout, stderr, func(*Runner) {})
+	return run(ctx, args, stdin, stdout, stderr, (*Runner).Run)
 }
 
-// run is Run with adjust applied to the Runner before it runs, so that a spec
-// can replace its seams.
-func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, adjust func(*Runner)) error {
+// run is Run with start in place of Runner.Run, so that a spec can take the
+// settings a command line comes to.
+func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, start func(*Runner, context.Context, Config) error) error {
 	// cobra reads os.Args[1:] in place of nil args.
 	if args == nil {
 		args = []string{}
 	}
-	cmd := newRootCmd(stdin, stdout, stderr, adjust)
+	cmd := newRootCmd(stdin, stdout, stderr, start)
 	cmd.SetArgs(args)
 	return cmd.ExecuteContext(ctx)
 }
 
-func newRootCmd(stdin io.Reader, stdout, stderr io.Writer, adjust func(*Runner)) *cobra.Command {
+func newRootCmd(stdin io.Reader, stdout, stderr io.Writer, start func(*Runner, context.Context, Config) error) *cobra.Command {
 	v := viper.New()
 	cmd := &cobra.Command{
 		Use:           "seam squid|tentacle",
@@ -73,9 +73,7 @@ func newRootCmd(stdin io.Reader, stdout, stderr io.Writer, adjust func(*Runner))
 			if err != nil {
 				return err
 			}
-			r := NewRunner(cmd.OutOrStdout(), stderr, handler)
-			adjust(r)
-			return r.Run(cmd.Context(), cfg)
+			return start(NewRunner(cmd.OutOrStdout(), stderr, handler), cmd.Context(), cfg)
 		},
 	}
 	cmd.SetIn(stdin)

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/jhoblitt/rgw-go/hack/internal/harness"
 )
@@ -140,18 +141,40 @@ type Environment struct {
 
 // writeEnvironment writes env.json.
 func (r *Runner) writeEnvironment(ctx context.Context, st *state) error {
+	env, err := st.environment(r.Proc, r.Now(), r.Getenv)
+	if err != nil {
+		return err
+	}
+	if out, err := harness.Output(ctx, r.Exec, r.LocalTimeout, harness.Cmd{Name: st.elbencho, Args: []string{"--version"}}); err == nil {
+		env.Elbencho = elbenchoVersion(string(out))
+	}
+	if env.RooketVersion == "" {
+		env.RooketVersion = harness.FirstLine(ctx, r.Exec, r.LocalTimeout,
+			harness.Cmd{Name: st.cfg.Rooket, Args: []string{"version"}, Env: st.cl.Env()})
+	}
+	env.GoVersion = harness.FirstLine(ctx, r.Exec, r.LocalTimeout, harness.Cmd{Name: "go", Args: []string{"version"}})
+	env.GitDescribe = harness.FirstLine(ctx, r.Exec, r.LocalTimeout,
+		harness.Cmd{Name: "git", Args: []string{"-C", st.cfg.Repo, "describe", "--always", "--dirty"}})
+	return harness.WriteJSON(filepath.Join(st.dir, "env.json"), env)
+}
+
+// environment is st's Environment at now, from what the run has learned, the
+// host's proc and getenv, without what only a command on this host tells: the
+// versions of elbencho, of Go and, unless ROOKET_VERSION gives it, of rooket,
+// and the repository's commit.
+func (st *state) environment(proc fs.FS, now time.Time, getenv func(string) string) (Environment, error) {
 	cfg := st.cfg
-	memTotal, err := harness.MemTotalKiB(r.Proc)
+	memTotal, err := harness.MemTotalKiB(proc)
 	if err != nil {
-		return err
+		return Environment{}, err
 	}
-	load, err := harness.Loadavg(r.Proc)
+	load, err := harness.Loadavg(proc)
 	if err != nil {
-		return err
+		return Environment{}, err
 	}
-	kernel, err := fs.ReadFile(r.Proc, "sys/kernel/osrelease")
+	kernel, err := fs.ReadFile(proc, "sys/kernel/osrelease")
 	if err != nil {
-		return fmt.Errorf("reading the kernel release: %w", err)
+		return Environment{}, fmt.Errorf("reading the kernel release: %w", err)
 	}
 	var datasets ordered
 	for _, p := range cfg.Profiles {
@@ -171,8 +194,8 @@ func (r *Runner) writeEnvironment(ctx context.Context, st *state) error {
 		Sampled:       st.target,
 		RadosgwEntity: st.radosgwEntity,
 		RgwGoFlags:    cfg.RgwGoFlags,
-		GOMAXPROCS:    cmp.Or(r.Getenv("GOMAXPROCS"), "unset"),
-		Date:          r.Now().UTC().Format("2006-01-02T15:04:05Z"),
+		GOMAXPROCS:    cmp.Or(getenv("GOMAXPROCS"), "unset"),
+		Date:          now.UTC().Format("2006-01-02T15:04:05Z"),
 		Smoke:         "0",
 		Seconds:       cfg.Seconds,
 		Conc:          cfg.concWords(),
@@ -186,7 +209,7 @@ func (r *Runner) writeEnvironment(ctx context.Context, st *state) error {
 		VerObjects:    cfg.VerObjects(),
 		NProc:         runtime.NumCPU(),
 		MemTotalKiB:   memTotal,
-		CPU:           harness.CPUModel(r.Proc),
+		CPU:           harness.CPUModel(proc),
 		Kernel:        strings.TrimSpace(string(kernel)),
 		ClkTck:        harness.UserHZ,
 		Load:          load,
@@ -201,29 +224,16 @@ func (r *Runner) writeEnvironment(ctx context.Context, st *state) error {
 	if cfg.Smoke {
 		env.Smoke = "1"
 	}
-	// These run in the order the command goldens pin.
-	env.Elbencho = r.elbenchoVersion(ctx, st)
 	env.ElbenchoCommit, env.ElbenchoImage, env.ElbenchoPackages = elbenchoStamp(cfg)
-	env.RooketVersion = r.Getenv("ROOKET_VERSION")
-	if env.RooketVersion == "" {
-		env.RooketVersion = harness.FirstLine(ctx, r.Exec, r.LocalTimeout,
-			harness.Cmd{Name: cfg.Rooket, Args: []string{"version"}, Env: st.cl.Env()})
-	}
-	env.GoVersion = harness.FirstLine(ctx, r.Exec, r.LocalTimeout, harness.Cmd{Name: "go", Args: []string{"version"}})
-	env.GitDescribe = harness.FirstLine(ctx, r.Exec, r.LocalTimeout,
-		harness.Cmd{Name: "git", Args: []string{"-C", cfg.Repo, "describe", "--always", "--dirty"}})
-	return harness.WriteJSON(filepath.Join(st.dir, "env.json"), env)
+	env.RooketVersion = getenv("ROOKET_VERSION")
+	return env, nil
 }
 
-// elbenchoVersion is the version elbencho --version prints, on its line
-// whose second word is Version:, or empty.
-func (r *Runner) elbenchoVersion(ctx context.Context, st *state) string {
-	out, err := harness.Output(ctx, r.Exec, r.LocalTimeout, harness.Cmd{Name: st.elbencho, Args: []string{"--version"}})
-	if err != nil {
-		return ""
-	}
+// elbenchoVersion is the version that out, what elbencho --version prints, has
+// on its line whose second word is Version:, or empty.
+func elbenchoVersion(out string) string {
 	var versions []string
-	for line := range strings.Lines(string(out)) {
+	for line := range strings.Lines(out) {
 		if f := strings.Fields(line); len(f) >= 3 && f[1] == "Version:" {
 			versions = append(versions, f[2])
 		}

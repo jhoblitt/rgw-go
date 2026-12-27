@@ -4,8 +4,6 @@
 // that interrupt a run, and what a run reads of the host and the repository.
 package harness
 
-//go:generate go tool counterfeiter -generate
-
 import (
 	"bytes"
 	"context"
@@ -36,31 +34,29 @@ func (c Cmd) String() string {
 	return strings.Join(append([]string{c.Name}, c.Args...), " ")
 }
 
-// Execer runs a command to completion and returns its standard output.
-//
-//counterfeiter:generate . Execer
-type Execer interface {
-	Output(ctx context.Context, c Cmd) ([]byte, error)
-}
-
 // ExecWaitDelay bounds how long Output waits for a command's output once the
 // command has exited or been killed: a process that left its group could
 // otherwise hold the pipe open past any deadline.
 const ExecWaitDelay = 10 * time.Second
 
-// NewExecer returns the Execer that runs commands on this host, waiting
-// waitDelay for their output once they have ended.
-func NewExecer(waitDelay time.Duration) Execer { return execer{waitDelay: waitDelay} }
-
-// execer runs commands as child processes, each in a process group of its
-// own that the context's end kills whole. rooket runs kubectl as a child that
-// shares its output (rooket cmd/kubectl.go), so killing rooket alone would
-// leave kubectl holding the pipe Output reads, and Output waiting on it.
-type execer struct {
+// Execer runs commands to completion as child processes, each in a process
+// group of its own that the context's end kills whole. rooket runs kubectl as
+// a child that shares its output (rooket cmd/kubectl.go), so killing rooket
+// alone would leave kubectl holding the pipe Output reads, and Output waiting
+// on it.
+//
+// It is a type and no interface: nothing answers a command in the command's
+// place (hack/standins).
+type Execer struct {
 	waitDelay time.Duration
 }
 
-func (e execer) Output(ctx context.Context, c Cmd) ([]byte, error) {
+// NewExecer returns the Execer that waits waitDelay for its commands' output
+// once they have ended.
+func NewExecer(waitDelay time.Duration) Execer { return Execer{waitDelay: waitDelay} }
+
+// Output runs c and returns its standard output.
+func (e Execer) Output(ctx context.Context, c Cmd) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, c.Name, c.Args...) //nolint:gosec // running the configured tools is the command's purpose
 	cmd.Env = append(os.Environ(), c.Env...)
 	if c.Stdin != nil {

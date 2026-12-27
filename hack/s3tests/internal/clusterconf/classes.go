@@ -77,96 +77,132 @@ type periodDoc struct {
 	} `json:"period_map"`
 }
 
-// ensureClasses adds Classes to the default placement of the radosgw's
-// zonegroup and zone, each on the STANDARD class's data pool, uncompressed,
-// as populate.sh adds its compressing classes: with the Rook operator's
-// radosgw-admin, so that the zonegroup and zone stay in the encoding Rook
-// writes them in, and the zonegroup's placement target first, since
-// radosgw-admin adds a class to the zone only once the target lists it. It
-// commits the realm's period when it added one, or when the period lacks
-// one, as a run that stopped before its commit leaves it, and waits for the
-// radosgw to reload it. It returns the placement, the data pool, and whether
-// it changed the period.
-func (c *Configurer) ensureClasses(ctx context.Context, rgw *radosgw) (placement, pool string, added bool, _ error) {
-	var zg zonegroupDoc
-	if err := c.adminJSON(ctx, *rgw, &zg, "zonegroup", "get"); err != nil {
-		return "", "", false, err
+// adminSite is the site radosgw-admin works on: the options that name it, and
+// the names of its zonegroup and zone. Without the options radosgw-admin works
+// in a zone named default, which it creates on first use and no radosgw
+// serves.
+type adminSite struct {
+	args            []string
+	zonegroup, zone string
+}
+
+// site is the site the radosgw serves.
+func (rgw radosgw) site() adminSite {
+	return adminSite{
+		args:      []string{"--rgw-realm=" + rgw.realm, "--rgw-zonegroup=" + rgw.zonegroup, "--rgw-zone=" + rgw.zone},
+		zonegroup: rgw.zonegroup, zone: rgw.zone,
 	}
-	if placement = zg.DefaultPlacement; placement == "" {
-		return "", "", false, fmt.Errorf("zonegroup %s has no default placement", rgw.zonegroup)
+}
+
+// classPlace is where Classes go on a site: its zonegroup's default placement,
+// and the data pool the zone keeps the STANDARD class of it in.
+type classPlace struct{ placement, pool string }
+
+// ensureClasses adds Classes to the site the radosgw serves, waits for the
+// radosgw to reload a period it committed for them, and checks that the site
+// has them. It returns where they are, and whether it changed the period.
+func (c *Configurer) ensureClasses(ctx context.Context, rgw *radosgw) (at classPlace, added bool, _ error) {
+	site := rgw.site()
+	at, added, err := c.addClasses(ctx, site)
+	if err != nil {
+		return classPlace{}, false, err
+	}
+	if added {
+		if err := c.waitReload(ctx, rgw); err != nil {
+			return classPlace{}, false, err
+		}
+	}
+	return at, added, c.checkClasses(ctx, site, at)
+}
+
+// addClasses adds Classes to the default placement of the site's zonegroup and
+// zone, each on the STANDARD class's data pool, uncompressed, as populate.sh
+// adds its compressing classes: with the Rook operator's radosgw-admin, so
+// that the zonegroup and zone stay in the encoding Rook writes them in, and
+// the zonegroup's placement target first, since radosgw-admin adds a class to
+// the zone only once the target lists it. It commits the realm's period when
+// it added one, or when the period lacks one, as a run that stopped before its
+// commit leaves it.
+func (c *Configurer) addClasses(ctx context.Context, site adminSite) (at classPlace, committed bool, _ error) {
+	var zg zonegroupDoc
+	if err := c.adminJSON(ctx, site, &zg, "zonegroup", "get"); err != nil {
+		return classPlace{}, false, err
+	}
+	if at.placement = zg.DefaultPlacement; at.placement == "" {
+		return classPlace{}, false, fmt.Errorf("zonegroup %s has no default placement", site.zonegroup)
 	}
 	var zone zoneDoc
-	if err := c.adminJSON(ctx, *rgw, &zone, "zone", "get"); err != nil {
-		return "", "", false, err
+	if err := c.adminJSON(ctx, site, &zone, "zone", "get"); err != nil {
+		return classPlace{}, false, err
 	}
-	have := zone.classes(placement)
-	if pool = have["STANDARD"].DataPool; pool == "" {
-		return "", "", false, fmt.Errorf("zone %s has no STANDARD data pool in placement %s", rgw.zone, placement)
+	have := zone.classes(at.placement)
+	if at.pool = have["STANDARD"].DataPool; at.pool == "" {
+		return classPlace{}, false, fmt.Errorf("zone %s has no STANDARD data pool in placement %s", site.zone, at.placement)
 	}
 	var changed bool
 	for _, class := range Classes {
-		if !zg.lists(placement, class) {
-			if err := c.operatorAdmin(ctx, *rgw, "zonegroup", "placement", "add", "--placement-id", placement,
+		if !zg.lists(at.placement, class) {
+			if err := c.operatorAdmin(ctx, site, "zonegroup", "placement", "add", "--placement-id", at.placement,
 				"--storage-class", class); err != nil {
-				return "", "", false, err
+				return classPlace{}, false, err
 			}
 			changed = true
 		}
 		if _, ok := have[class]; !ok {
-			if err := c.operatorAdmin(ctx, *rgw, "zone", "placement", "add", "--placement-id", placement,
-				"--storage-class", class, "--data-pool", pool); err != nil {
-				return "", "", false, err
+			if err := c.operatorAdmin(ctx, site, "zone", "placement", "add", "--placement-id", at.placement,
+				"--storage-class", class, "--data-pool", at.pool); err != nil {
+				return classPlace{}, false, err
 			}
 			changed = true
 		}
 	}
-	listed, err := c.periodLists(ctx, *rgw, placement)
-	if err != nil {
-		return "", "", false, err
-	}
-	if changed || !listed {
-		slog.InfoContext(ctx, "committing the period with the storage classes", slog.String("classes", ConfValue()),
-			slog.String("placement", placement), slog.String("data_pool", pool))
-		err = c.operatorAdmin(ctx, *rgw, "period", "update", "--commit")
-		if err != nil {
-			return "", "", false, err
-		}
-		err = c.waitReload(ctx, rgw)
-		if err != nil {
-			return "", "", false, err
-		}
-		added = true
-		if listed, err = c.periodLists(ctx, *rgw, placement); err != nil {
-			return "", "", false, err
-		}
-		if !listed {
-			return "", "", false, fmt.Errorf("the current period's zonegroup %s does not list the storage classes %s",
-				rgw.zonegroup, ConfValue())
+	if !changed {
+		listed, err := c.periodLists(ctx, site, at.placement)
+		if err != nil || listed {
+			return at, false, err
 		}
 	}
-	if err := c.adminJSON(ctx, *rgw, &zone, "zone", "get"); err != nil {
-		return "", "", false, err
+	slog.InfoContext(ctx, "committing the period with the storage classes", slog.String("classes", ConfValue()),
+		slog.String("placement", at.placement), slog.String("data_pool", at.pool))
+	if err := c.operatorAdmin(ctx, site, "period", "update", "--commit"); err != nil {
+		return classPlace{}, false, err
 	}
-	have = zone.classes(placement)
-	for _, class := range Classes {
-		got, ok := have[class]
-		if !ok || got.DataPool != pool || (got.CompressionType != nil && *got.CompressionType != "") {
-			return "", "", false, fmt.Errorf("zone %s does not keep the storage class %s uncompressed on %s: %+v",
-				rgw.zone, class, pool, have[class])
-		}
-	}
-	return placement, pool, added, nil
+	return at, true, nil
 }
 
-// periodLists reports whether the current period's map gives the radosgw's
+// checkClasses checks that the site's current period lists Classes, and that
+// its zone keeps each uncompressed on at's pool.
+func (c *Configurer) checkClasses(ctx context.Context, site adminSite, at classPlace) error {
+	listed, err := c.periodLists(ctx, site, at.placement)
+	if err != nil {
+		return err
+	}
+	if !listed {
+		return fmt.Errorf("the current period's zonegroup %s does not list the storage classes %s", site.zonegroup, ConfValue())
+	}
+	var zone zoneDoc
+	if err := c.adminJSON(ctx, site, &zone, "zone", "get"); err != nil {
+		return err
+	}
+	have := zone.classes(at.placement)
+	for _, class := range Classes {
+		got, ok := have[class]
+		if !ok || got.DataPool != at.pool || (got.CompressionType != nil && *got.CompressionType != "") {
+			return fmt.Errorf("zone %s does not keep the storage class %s uncompressed on %s: %+v", site.zone, class, at.pool, got)
+		}
+	}
+	return nil
+}
+
+// periodLists reports whether the current period's map gives the site's
 // zonegroup's placement every class of Classes.
-func (c *Configurer) periodLists(ctx context.Context, rgw radosgw, placement string) (bool, error) {
+func (c *Configurer) periodLists(ctx context.Context, site adminSite, placement string) (bool, error) {
 	var p periodDoc
-	if err := c.adminJSON(ctx, rgw, &p, "period", "get"); err != nil {
+	if err := c.adminJSON(ctx, site, &p, "period", "get"); err != nil {
 		return false, err
 	}
 	for _, zg := range p.PeriodMap.ZoneGroups {
-		if zg.Name == rgw.zonegroup {
+		if zg.Name == site.zonegroup {
 			return !slices.ContainsFunc(Classes, func(class string) bool { return !zg.lists(placement, class) }), nil
 		}
 	}
@@ -209,17 +245,10 @@ func (c *Configurer) waitReload(ctx context.Context, rgw *radosgw) error {
 	return nil
 }
 
-// siteArgs name the radosgw's site: without them radosgw-admin works in a
-// zone named default, which it creates on first use and the radosgw never
-// serves.
-func (rgw radosgw) siteArgs() []string {
-	return []string{"--rgw-realm=" + rgw.realm, "--rgw-zonegroup=" + rgw.zonegroup, "--rgw-zone=" + rgw.zone}
-}
-
-// adminJSON runs radosgw-admin in the toolbox on the radosgw's site and
+// adminJSON runs radosgw-admin in the toolbox on site and
 // decodes its output into v.
-func (c *Configurer) adminJSON(ctx context.Context, rgw radosgw, v any, args ...string) error {
-	out, err := c.Cluster.Toolbox(ctx, slices.Concat([]string{"radosgw-admin"}, args, rgw.siteArgs())...)
+func (c *Configurer) adminJSON(ctx context.Context, site adminSite, v any, args ...string) error {
+	out, err := c.Cluster.Toolbox(ctx, slices.Concat([]string{"radosgw-admin"}, args, site.args)...)
 	if err != nil {
 		return fmt.Errorf("radosgw-admin %s: %w", strings.Join(args, " "), err)
 	}
@@ -234,9 +263,9 @@ func (c *Configurer) adminJSON(ctx context.Context, rgw radosgw, v any, args ...
 // Rook's operator writes the realm, zonegroup, zone and periods with the
 // radosgw-admin of its own image, so changing them with it leaves them in
 // the encoding Rook would.
-func (c *Configurer) operatorAdmin(ctx context.Context, rgw radosgw, args ...string) error {
+func (c *Configurer) operatorAdmin(ctx context.Context, site adminSite, args ...string) error {
 	_, err := c.Cluster.Kubectl(ctx, slices.Concat(
-		[]string{"-n", namespace, "exec", "deploy/rook-ceph-operator", "--", "radosgw-admin"}, args, rgw.siteArgs(),
+		[]string{"-n", namespace, "exec", "deploy/rook-ceph-operator", "--", "radosgw-admin"}, args, site.args,
 		[]string{
 			"--cluster=rook-ceph", "--conf=/var/lib/rook/rook-ceph/rook-ceph.config",
 			"--name=client.admin", "--keyring=/var/lib/rook/rook-ceph/client.admin.keyring",

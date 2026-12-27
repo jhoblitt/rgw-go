@@ -114,10 +114,11 @@ func (c *Configurer) EnsureClasses(ctx context.Context) (ClassState, error) {
 	if err != nil {
 		return ClassState{}, err
 	}
-	var st ClassState
-	if st.Placement, st.DataPool, st.Added, err = c.ensureClasses(ctx, &rgw); err != nil {
+	at, added, err := c.ensureClasses(ctx, &rgw)
+	if err != nil {
 		return ClassState{}, fmt.Errorf("adding the storage classes %s: %w", ConfValue(), err)
 	}
+	st := ClassState{Placement: at.placement, DataPool: at.pool, Added: added}
 	if pid := c.rgwGoPID(); st.Added && pid != "" {
 		slog.WarnContext(ctx, "the running rgw-go reads the zone only when it starts; restart it with make rgw-go-up",
 			slog.String("pid", pid), slog.String("release", c.Cluster.Release))

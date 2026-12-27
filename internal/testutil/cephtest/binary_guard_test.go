@@ -31,10 +31,9 @@ var binaryAllowed = map[string]string{
 		"against a fake engine, starting nothing",
 	"hack/bench/gateway/internal/gateway/gateways.go": "builds bin/rgw-go under the bench's tags only for " +
 		"rgw-go-up.sh to start",
-	"hack/bench/gateway/internal/gateway/cli_test.go":                   "runs against a fake execer and starts nothing",
-	"hack/bench/gateway/internal/gateway/world_test.go":                 "runs against a fake execer and starts nothing",
-	"hack/bench/gateway/internal/gateway/testdata/run-rgw-go.txt":       "a command trace the fake execer's specs compare",
-	"hack/bench/gateway/internal/gateway/testdata/run-rgw-go-smoke.txt": "a command trace the fake execer's specs compare",
+	"hack/bench/gateway/internal/gateway/cli_test.go":      "compares the command lines of a run it does not start",
+	"hack/bench/gateway/internal/gateway/profiles_test.go": "compares the command lines of a run it does not start",
+	"hack/bench/gateway/internal/gateway/host_test.go":     "a /proc command line held as data",
 	"hack/image/build.sh": "builds the derived image's binary in the release's builder and runs it only inside " +
 		"that image",
 	"hack/image/Containerfile":      "copies the binary into the derived image as /usr/bin/rgw-go",

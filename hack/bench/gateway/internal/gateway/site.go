@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"go.yaml.in/yaml/v3"
 
@@ -35,9 +34,11 @@ func (r *Runner) useSite(ctx context.Context, st *state) error {
 	if err != nil {
 		return err
 	}
-	if st.site.realm, st.site.zonegroup, st.site.zone, err = rgw.Site(); err != nil {
+	realm, zonegroup, zone, err := rgw.Site()
+	if err != nil {
 		return err
 	}
+	st.site = siteOptions(realm, zonegroup, zone)
 	st.radosgwFrontends = rgw.Frontends()
 
 	// The radosgw is host-networked, so its pod's IP is its node's.
@@ -46,15 +47,9 @@ func (r *Runner) useSite(ctx context.Context, st *state) error {
 	if err != nil {
 		return fmt.Errorf("reading the radosgw pod's IP: %w", err)
 	}
-	ip := strings.TrimRight(string(out), "\n")
-	if !podIPPattern.MatchString(ip) {
-		return fmt.Errorf("want one radosgw pod IP, have '%s'", ip)
+	if st.radosgwEndpoint, err = radosgwEndpoint(string(out), rgw); err != nil {
+		return err
 	}
-	port := portPattern.FindStringSubmatch(st.radosgwFrontends)
-	if port == nil {
-		return fmt.Errorf("no port in the radosgw's frontend config: %s", rgw.Raw)
-	}
-	st.radosgwEndpoint = "http://" + ip + ":" + port[1]
 
 	if st.radosgwEntity, err = st.cl.RadosgwEntity(ctx, rgw); err != nil {
 		return err
@@ -65,12 +60,31 @@ func (r *Runner) useSite(ctx context.Context, st *state) error {
 	if err != nil {
 		return fmt.Errorf("reading the radosgw pod's name: %w", err)
 	}
-	pod := strings.TrimRight(string(out), "\n")
-	if !podNamePattern.MatchString(pod) {
-		return fmt.Errorf("want one radosgw pod, have '%s'", pod)
+	st.radosgwPod, err = radosgwPod(string(out))
+	return err
+}
+
+// radosgwEndpoint is where rgw serves, whose pod is the one that ips, the IPs
+// of the radosgw pods, has.
+func radosgwEndpoint(ips string, rgw harness.Radosgw) (string, error) {
+	ip := strings.TrimRight(ips, "\n")
+	if !podIPPattern.MatchString(ip) {
+		return "", fmt.Errorf("want one radosgw pod IP, have '%s'", ip)
 	}
-	st.radosgwPod = pod
-	return nil
+	port := portPattern.FindStringSubmatch(rgw.Frontends())
+	if port == nil {
+		return "", fmt.Errorf("no port in the radosgw's frontend config: %s", rgw.Raw)
+	}
+	return "http://" + ip + ":" + port[1], nil
+}
+
+// radosgwPod is the one name that names, those of the radosgw pods, has.
+func radosgwPod(names string) (string, error) {
+	pod := strings.TrimRight(names, "\n")
+	if !podNamePattern.MatchString(pod) {
+		return "", fmt.Errorf("want one radosgw pod, have '%s'", pod)
+	}
+	return pod, nil
 }
 
 // drainGC runs every entry of the garbage collection queue, expired or not,
@@ -120,12 +134,12 @@ func (r *Runner) gcProcess(ctx context.Context, st *state, w io.Writer) error {
 // needSpace waits up to SpaceWait, since the space a removal frees reaches
 // ceph df a few seconds after it, for the data pool to take twice the
 // dataset of profile, the run's plan, and fails otherwise. Each read of ceph
-// df gets no more than the wait has left, but at least a second.
+// df gets no more than the wait has left, but at least harness.LastRead.
 func (r *Runner) needSpace(ctx context.Context, st *state, profile string) error {
 	dataset := st.cfg.Dataset(profile)
 	deadline := r.Now().Add(r.SpaceWait)
 	for {
-		poll, cancel := context.WithTimeout(ctx, max(deadline.Sub(r.Now()), time.Second))
+		poll, cancel := context.WithTimeout(ctx, max(deadline.Sub(r.Now()), harness.LastRead))
 		avail, err := st.cl.PoolAvail(poll, st.dataPool)
 		cancel()
 		if err == nil && avail >= 2*dataset {
@@ -143,40 +157,47 @@ func (r *Runner) needSpace(ctx context.Context, st *state, profile string) error
 	}
 }
 
-// emptyBuckets removes every bench bucket's objects through the radosgw: those
-// of the plain buckets with elbencho's multi-object delete, a thousand keys a
-// request, and the versioned bucket with its objects, versions and delete
-// markers, which a delete naming no version leaves behind. Both run whatever
-// the other gives. A bucket is first looked up, and one that is not there is
-// skipped; one whose lookup tells nothing, a timeout or a toolbox that could
-// not be reached among them, is skipped too, since nothing is known of it,
-// and the failure is returned, so that its objects are not left for the next
+// presentBuckets are the bench buckets the site has: those of the plain ones,
+// and whether it has the versioned one. One that is not there is left out; one
+// whose lookup tells nothing, a timeout or a toolbox that could not be reached
+// among them, is left out too, since nothing is known of it, and the failure
+// is returned beside the others, so that its objects are not left for the next
 // profile unnoticed.
-func (r *Runner) emptyBuckets(ctx context.Context, st *state) error {
-	var plain []string
-	var versioned bool
+func (st *state) presentBuckets(ctx context.Context) (plain []string, versioned bool, err error) {
 	var errs []error
 	for _, b := range buckets {
 		exists, err := st.bucketExists(ctx, b)
-		if err != nil {
+		switch {
+		case err != nil:
 			st.log.ErrorContext(ctx, "could not tell whether a bench bucket is there, so its objects stay",
 				slog.String("bucket", b), slog.Any("error", err))
 			errs = append(errs, fmt.Errorf("looking up %s before removing its objects: %w", b, err))
-			continue
-		}
-		if !exists {
-			continue
-		}
-		if b == verBucket {
+		case !exists:
+		case b == verBucket:
 			versioned = true
-		} else {
+		default:
 			plain = append(plain, b)
 		}
 	}
+	return plain, versioned, errors.Join(errs...)
+}
+
+// deleteObjects is elbencho's multi-object delete, a thousand keys a request,
+// of every object of the plain buckets, through the radosgw.
+func (st *state) deleteObjects(plain []string) harness.Cmd {
+	return st.el(st.radosgwEndpoint, append([]string{"--s3multidel", "1000", "-t", strconv.Itoa(len(plain))}, plain...)...)
+}
+
+// emptyBuckets removes every bench bucket's objects: those of the plain
+// buckets with deleteObjects, and the versioned bucket with its objects,
+// versions and delete markers, which a delete naming no version leaves behind.
+// Both run whatever the other gives, and whatever the lookup of a bucket gave.
+func (r *Runner) emptyBuckets(ctx context.Context, st *state) error {
+	plain, versioned, err := st.presentBuckets(ctx)
+	errs := []error{err}
 	if len(plain) > 0 {
 		st.log.InfoContext(ctx, "removing the objects of the bench buckets", slog.String("buckets", strings.Join(plain, " ")))
-		errs = append(errs, r.logged(ctx, st, r.PrepTimeout,
-			st.el(st.radosgwEndpoint, append([]string{"--s3multidel", "1000", "-t", strconv.Itoa(len(plain))}, plain...)...)))
+		errs = append(errs, r.logged(ctx, st, r.PrepTimeout, st.deleteObjects(plain)))
 	}
 	switch {
 	case versioned && st.purgeFailed:
@@ -257,11 +278,16 @@ const lookupScript = `bucket=$1; shift; radosgw-admin bucket stats --bucket "$bu
 // run the script are errors, since none of them tells whether the bucket is
 // there.
 func (st *state) bucketExists(ctx context.Context, bucket string) (bool, error) {
-	out, err := st.cl.Toolbox(ctx, append([]string{"sh", "-c", lookupScript, "sh", bucket}, st.siteOptions()...)...)
+	out, err := st.cl.Toolbox(ctx, append([]string{"sh", "-c", lookupScript, "sh", bucket}, st.site...)...)
 	st.ran(ctx, "radosgw-admin bucket stats --bucket "+bucket, out, err)
 	if err != nil {
 		return false, err
 	}
+	return readLookup(bucket, out)
+}
+
+// readLookup reads lookupScript's output for bucket.
+func readLookup(bucket string, out []byte) (exists bool, err error) {
 	text := strings.TrimRight(string(out), "\n")
 	before, last, found := strings.CutLast(text, "\n")
 	if !found {
@@ -382,15 +408,23 @@ func (r *Runner) parityCheck(ctx context.Context, st *state, entity, mode string
 		if err != nil {
 			return fmt.Errorf("ceph config %s %s %s failed: %w", mode, entity, o.name, err)
 		}
-		if have := strings.TrimRight(string(out), "\n"); have != o.value {
-			fix := "make rgw-go-up RELEASE=" + st.cfg.Release
-			if entity == st.radosgwEntity && o.name == "rgw_enable_lc_threads" {
-				fix = "make lc-mode LC=off RELEASE=" + st.cfg.Release
-			}
-			return fmt.Errorf("%s holds %s=%s, not the parity setting %s: run %s first", entity, o.name, have, o.value, fix)
+		if err := st.checkOption(entity, o, strings.TrimRight(string(out), "\n")); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// checkOption fails unless have, what entity holds of o, is o's value.
+func (st *state) checkOption(entity string, o option, have string) error {
+	if have == o.value {
+		return nil
+	}
+	fix := "make rgw-go-up RELEASE=" + st.cfg.Release
+	if entity == st.radosgwEntity && o.name == "rgw_enable_lc_threads" {
+		fix = "make lc-mode LC=off RELEASE=" + st.cfg.Release
+	}
+	return fmt.Errorf("%s holds %s=%s, not the parity setting %s: run %s first", entity, o.name, have, o.value, fix)
 }
 
 // parityOptions are the options both gateways run with when they are
@@ -433,6 +467,21 @@ func parityOptions(repo, release string) ([]option, error) {
 		return options, nil
 	}
 	return nil, fmt.Errorf("%s has no rgwConfig at cephObjectStores[name=ceph-objectstore].spec.gateway", path)
+}
+
+// checkFrontends fails unless the frontends the compared gateway serves with
+// leave TCP_NODELAY on.
+func (st *state) checkFrontends() error {
+	cfg := st.cfg
+	if st.frontends == "" {
+		return fmt.Errorf("cannot tell which frontends %s serves with", cfg.Gateway)
+	}
+	if st.tcpNoDelay = noDelay(cfg.Gateway, st.frontends); st.tcpNoDelay != "on" {
+		return fmt.Errorf("%s serves with the frontends '%s', which leave TCP_NODELAY off, and both gateways run with it on: "+
+			"give the radosgw the chart values' rgwCommandFlags with make cluster-up RELEASE=%s, then make populate RELEASE=%s",
+			cfg.Gateway, st.frontends, cfg.Release, cfg.Release)
+	}
+	return nil
 }
 
 // noDelay is on or off, the TCP_NODELAY gateway's frontends give its

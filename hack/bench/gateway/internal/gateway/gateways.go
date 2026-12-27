@@ -23,9 +23,8 @@ var pidPattern = regexp.MustCompile(`^\d+$`)
 // checks the radosgw's entity holds the parity options, and names the
 // radosgw's pod as what the sampler reads.
 func (r *Runner) useRadosgw(ctx context.Context, st *state) error {
-	if harness.RgwGoPID(r.Proc, filepath.Join(st.cfg.clusterOut(), "rgw-go.pid")) != "" {
-		return fmt.Errorf("an rgw-go runs against rgw-go-%s: stop it with make rgw-go-down RELEASE=%s, so that the radosgw run has the host to itself",
-			st.cfg.Release, st.cfg.Release)
+	if err := refuseRgwGo(r.Proc, st.cfg); err != nil {
+		return err
 	}
 	if err := r.parityCheck(ctx, st, st.radosgwEntity, "show"); err != nil {
 		return err
@@ -36,6 +35,27 @@ func (r *Runner) useRadosgw(ctx context.Context, st *state) error {
 	return nil
 }
 
+// refuseRgwGo fails while proc has an rgw-go that runs against cfg's cluster.
+func refuseRgwGo(proc fs.FS, cfg Config) error {
+	if harness.RgwGoPID(proc, filepath.Join(cfg.clusterOut(), "rgw-go.pid")) == "" {
+		return nil
+	}
+	return fmt.Errorf("an rgw-go runs against rgw-go-%s: stop it with make rgw-go-down RELEASE=%s, so that the radosgw run has the host to itself",
+		cfg.Release, cfg.Release)
+}
+
+// rgwGoCmds are the build of rgw-go and rgw-go-up.sh's restart of it.
+// rgw-go-up.sh builds bin/rgw-go before it starts it, and under
+// GODEBUG=gctrace=1 the compiler, a Go program too, prints its own GC lines
+// into the build's output. Built first, without it, the binary is current
+// there and nothing compiles.
+func (st *state) rgwGoCmds() (build, up harness.Cmd) {
+	build = harness.Cmd{Name: "go", Args: []string{"-C", st.cfg.Repo, "build", "-tags=" + st.cfg.GoTags, "-o", "bin/rgw-go", "./cmd/rgw-go"}}
+	up = st.script("rooket/rgw-go-up.sh", st.cfg.RgwGoArgs...)
+	up.Env = append([]string{"GODEBUG=gctrace=1", "GO_TAGS=" + st.cfg.GoTags}, up.Env...)
+	return build, up
+}
+
 // startRgwGo restarts rgw-go through rgw-go-up.sh with GODEBUG=gctrace=1 and
 // RGW_GO_FLAGS, checks both gateways' entities hold the parity options,
 // which rgw-go-up.sh sets but for radosgw's rgw_enable_lc_threads, which the
@@ -44,23 +64,14 @@ func (r *Runner) useRadosgw(ctx context.Context, st *state) error {
 // stops rgw-go, a failed restart's included.
 func (r *Runner) startRgwGo(ctx context.Context, st *state) error {
 	cfg := st.cfg
-	// rgw-go-up.sh builds bin/rgw-go before it starts it, and under
-	// GODEBUG=gctrace=1 the compiler, a Go program too, prints its own GC
-	// lines into the build's output. Built here first, without it, the binary
-	// is current there and nothing compiles.
+	build, up := st.rgwGoCmds()
 	st.log.InfoContext(ctx, "building rgw-go")
-	if err := r.logged(ctx, st, r.BuildTimeout, harness.Cmd{Name: "go", Args: []string{
-		"-C", cfg.Repo, "build", "-tags=" + cfg.GoTags, "-o", "bin/rgw-go", "./cmd/rgw-go",
-	}}); err != nil {
+	if err := r.logged(ctx, st, r.BuildTimeout, build); err != nil {
 		return fmt.Errorf("building rgw-go failed; see %s: %w", st.runLog, err)
 	}
 	st.log.InfoContext(ctx, "restarting rgw-go with GODEBUG=gctrace=1", slog.String("rgw_go_flags", cfg.RgwGoFlags))
 	st.rgwGoStarted = true
-	if err := r.logged(ctx, st, r.UpTimeout, harness.Cmd{
-		Name: filepath.Join(cfg.Repo, "hack", "rooket", "rgw-go-up.sh"),
-		Args: append([]string{cfg.Release}, cfg.RgwGoArgs...),
-		Env:  []string{"GODEBUG=gctrace=1", "GO_TAGS=" + cfg.GoTags, "ROOKET=" + cfg.Rooket},
-	}); err != nil {
+	if err := r.logged(ctx, st, r.UpTimeout, up); err != nil {
 		return fmt.Errorf("rgw-go-up.sh failed; see %s: %w", st.runLog, err)
 	}
 	if err := r.parityCheck(ctx, st, st.radosgwEntity, "show"); err != nil {
@@ -69,7 +80,13 @@ func (r *Runner) startRgwGo(ctx context.Context, st *state) error {
 	if err := r.parityCheck(ctx, st, rgwGoEntity, "get"); err != nil {
 		return err
 	}
-	out := cfg.clusterOut()
+	return st.readRgwGo(r.Proc)
+}
+
+// readRgwGo reads where the rgw-go that rgw-go-up.sh started serves, its
+// metrics address, its pid and, from proc, its frontends.
+func (st *state) readRgwGo(proc fs.FS) error {
+	out := st.cfg.clusterOut()
 	endpoint, err := os.ReadFile(filepath.Join(out, "rgw-go.endpoint")) //nolint:gosec // the release's rooket output
 	if err != nil {
 		return fmt.Errorf("reading rgw-go's endpoint: %w", err)
@@ -87,7 +104,7 @@ func (r *Runner) startRgwGo(ctx context.Context, st *state) error {
 	if !pidPattern.MatchString(pid) {
 		return fmt.Errorf("%s holds '%s', not a pid", filepath.Join(out, "rgw-go.pid"), pid)
 	}
-	st.frontends = frontendsOf(r.Proc, pid)
+	st.frontends = frontendsOf(proc, pid)
 	st.target = "pid:" + pid
 	return nil
 }

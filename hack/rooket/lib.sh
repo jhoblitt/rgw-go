@@ -75,6 +75,15 @@ refuse_other_cluster() {
 		die "${out} belongs to the cluster ${held}, not ${ROOKET_NAME}: set RGW_GO_CLUSTER to match, or remove ${out} if that cluster is gone"
 }
 
+# require_listed ends the script with status 3 when there is no cluster of the
+# name in $1, which is what rooket list prints.
+require_listed() {
+	if ! awk -v name="${ROOKET_NAME}" '$1 == name { found = 1 } END { exit !found }' <<<"$1"; then
+		echo "${script}: there is no cluster ${ROOKET_NAME}" >&2
+		exit 3
+	fi
+}
+
 # write_client_config writes out/ for the running cluster, whose Ceph image is
 # $1: the host's client config, and the cluster's id, which make check-cluster
 # holds the cluster at the config's address to.
@@ -238,19 +247,39 @@ toolbox() {
 	k -n rook-ceph exec deploy/rook-ceph-tools -- "$@"
 }
 
+# lc_workers prints the command-line files of the lifecycle workers the
+# integration specs started for the cluster named $1, and of their keepers, on
+# the machine where the rest of "$@" runs a shell: by their cephx entity,
+# client.rgw.lc-worker.<cluster>.<gateway>. The brackets keep the scan's own
+# command line, which holds the pattern, from matching it. grep exits 1 for no
+# match, and 2 when a process exits under it.
+lc_workers() {
+	local cluster=$1
+	shift
+	# shellcheck disable=SC2016 # the scanning shell expands them
+	"$@" -c 'grep -laEs -e "$0" /proc/[0-9]*/cmdline || [ "$?" -le 2 ]' \
+		"--name=[c]lient[.]rgw[.]lc-worker[.]${cluster}[.]"
+}
+
 # ceph_cmd bounds both the connect and each mon operation, so a wedged mon
 # fails the command rather than hanging it.
 ceph_cmd() {
 	toolbox ceph --connect-timeout=20 --rados-mon-op-timeout=20 "$@"
 }
 
+# radosgw_entries prints the array of the radosgw entries of the service map on
+# its standard input. They are the rgw entries whose metadata carries pod_name,
+# as hack/internal/harness's RadosgwEntries keeps them: Rook sets POD_NAME on
+# every daemon it runs and librados reports it, while every rgw-go the harness
+# starts runs on the host, so no rgw-go's entry is one, whatever its id.
+radosgw_entries() {
+	jq -c '[.services.rgw.daemons // {} | to_entries[] | select(.key != "summary") | .value
+		| select(.metadata | has("pod_name"))]'
+}
+
 # wait_rgw polls Ceph's service map until the jq filter $3, given the
 # arguments after it, holds for the array of its radosgw entries, and prints
-# that array. They are the rgw entries whose metadata carries pod_name, as
-# hack/internal/harness's RadosgwEntries keeps them: Rook sets POD_NAME on
-# every daemon it runs and librados reports it, while every rgw-go the
-# harness starts runs on the host, so no rgw-go's entry is one, whatever its
-# id. A radosgw registers under a new gid, its librados instance id,
+# that array. A radosgw registers under a new gid, its librados instance id,
 # each time it starts or reloads its realm. The manager drops the old gid as
 # soon as that instance closes its session, but one that ends without closing
 # it stays until it has sent no beacon for mgr_service_beacon_grace (60 s), so
@@ -260,9 +289,7 @@ ceph_cmd() {
 wait_rgw() {
 	local what=$1 diagnosis=$2 filter=$3 deadline=$((SECONDS + 180)) daemons
 	shift 3
-	until daemons=$(ceph_cmd service dump -f json |
-		jq -c '[.services.rgw.daemons // {} | to_entries[] | select(.key != "summary") | .value
-			| select(.metadata | has("pod_name"))]') &&
+	until daemons=$(ceph_cmd service dump -f json | radosgw_entries) &&
 		jq -e "$@" "${filter}" <<<"${daemons}" >/dev/null; do
 		if ((SECONDS >= deadline)); then
 			[[ -n "${daemons}" ]] || die "${what} in 180s: ceph service dump failed, so the service map could not be read"

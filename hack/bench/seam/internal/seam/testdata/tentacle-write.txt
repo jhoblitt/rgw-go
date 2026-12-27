@@ -1,0 +1,23 @@
+hints = 0
+Maintaining 4 concurrent writes of 4096 bytes to objects of size 4096 for up to 2 seconds or 0 objects
+Object prefix: benchmark_data_rgw-go-tentacle-shared-worker_284591
+  sec Cur ops   started  finished  avg MB/s  cur MB/s last lat(s)  avg lat(s)
+    0       0         0         0         0         0           -           0
+    1       4      8557      8553   33.4072   33.4102 0.000296194 0.000466264
+    2       4     11790     11786   23.0179   12.6289   0.0206866 0.000650054
+Total time run:         2.00252
+Total writes made:      11790
+Write size:             4096
+Object size:            4096
+Bandwidth (MB/sec):     22.9984
+Stddev Bandwidth:       14.6946
+Max bandwidth (MB/sec): 33.4102
+Min bandwidth (MB/sec): 12.6289
+Average IOPS:           5887
+Stddev IOPS:            3761.81
+Max IOPS:               8553
+Min IOPS:               3233
+Average Latency(s):     0.000678162
+Stddev Latency(s):      0.00254739
+Max latency(s):         0.0836879
+Min latency(s):         0.000172923

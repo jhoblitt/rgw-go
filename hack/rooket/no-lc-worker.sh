@@ -7,7 +7,10 @@
 # (test/integration/lc_worker_helpers_test.go), in its command line, or its
 # keeper's.
 #
-# Usage: no-lc-worker.sh squid|tentacle
+# NAME is looked for in place of the cluster's, for the script's own spec, whose
+# worker no other check on the cluster may take for one left behind.
+#
+# Usage: no-lc-worker.sh squid|tentacle [NAME]
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -17,15 +20,9 @@ readonly script=no-lc-worker.sh
 source "${here}/lib.sh"
 use_release "${1:-}"
 
-# The brackets keep the scan's own command line, which holds the pattern,
-# from matching it. grep exits 1 for no match, and 2 when a process exits
-# under it.
-# shellcheck disable=SC2016 # the scanning shell expands them
-readonly scan='grep -laEs -e "$0" /proc/[0-9]*/cmdline || [ "$?" -le 2 ]'
-readonly pattern="--name=[c]lient[.]rgw[.]lc-worker[.]${ROOKET_NAME}[.]"
-
-on_host=$(sh -c "${scan}" "${pattern}")
-in_toolbox=$(toolbox sh -c "${scan}" "${pattern}")
+name=${2:-${ROOKET_NAME}}
+on_host=$(lc_workers "${name}" sh)
+in_toolbox=$(lc_workers "${name}" toolbox sh)
 if [[ -n "${on_host}${in_toolbox}" ]]; then
 	die "a lifecycle worker is left behind; kill it first: on the host ${on_host:-none}, in the toolbox ${in_toolbox:-none}"
 fi

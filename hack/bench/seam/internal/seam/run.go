@@ -19,12 +19,12 @@ import (
 )
 
 // Runner runs the sweep or the limiter re-run against a release's cluster.
-// Its fields are the seams a spec replaces: the commands, the benchmark
+// Its fields are what it takes from its host: the commands, the benchmark
 // processes and floor runs, /proc, the clock, the environment and the
 // intervals it waits.
 type Runner struct {
 	Exec     harness.Execer
-	Launcher Launcher
+	Launcher Watchdog
 	// Proc is /proc.
 	Proc    fs.FS
 	Now     func() time.Time
@@ -189,7 +189,7 @@ func (r *Runner) Run(ctx context.Context, cfg Config) (err error) {
 	defer wg.Wait()
 	defer stopSampling()
 
-	st.cl = cluster{harness.Cluster{Exec: r.Exec, Rooket: cfg.Rooket, Release: cfg.Release, CallTimeout: r.CallTimeout}}
+	st.cl = cluster{harness.Cluster{Exec: r.Exec, Rooket: cfg.Rooket, Release: cfg.Release, CallTimeout: r.CallTimeout}, pool}
 	defer func() {
 		if err != nil {
 			err = r.cleanUp(ctx, st, err)
@@ -223,10 +223,7 @@ func (r *Runner) Run(ctx context.Context, cfg Config) (err error) {
 	}
 	bin := cfg.Bin()
 	st.log.InfoContext(ctx, "building the benchmark", slog.String("bin", bin))
-	if _, err = r.local(ctx, r.BuildTimeout, harness.Cmd{Name: "go", Args: []string{
-		"-C", cfg.Repo, "test", "-c",
-		"-tags=" + cfg.GoTags + ",integration", "-o", bin, "./test/bench/seam",
-	}}); err != nil {
+	if _, err = r.local(ctx, r.BuildTimeout, cfg.build()); err != nil {
 		return fmt.Errorf("building %s: %w", bin, err)
 	}
 	lib, err := r.linkedLibrados(ctx, bin)
@@ -272,11 +269,23 @@ func (r *Runner) Run(ctx context.Context, cfg Config) (err error) {
 	return r.render(ctx, st)
 }
 
+// build is the benchmark's build.
+func (c Config) build() harness.Cmd {
+	return harness.Cmd{Name: "go", Args: []string{
+		"-C", c.Repo, "test", "-c", "-tags=" + c.GoTags + ",integration", "-o", c.Bin(), "./test/bench/seam",
+	}}
+}
+
+// report is the command that renders the run's REPORT.md.
+func (st *state) report() harness.Cmd {
+	return harness.Cmd{Name: "go", Args: []string{
+		"-C", st.cfg.Repo, "run", "-tags=" + st.cfg.GoTags, "./hack/bench/report", "seam", "--dir", st.dir,
+	}}
+}
+
 // render renders the sweep's REPORT.md with hack/bench/report.
 func (r *Runner) render(ctx context.Context, st *state) error {
-	out, err := r.local(ctx, r.BuildTimeout, harness.Cmd{Name: "go", Args: []string{
-		"-C", st.cfg.Repo, "run", "-tags=" + st.cfg.GoTags, "./hack/bench/report", "seam", "--dir", st.dir,
-	}})
+	out, err := r.local(ctx, r.BuildTimeout, st.report())
 	if err != nil {
 		return fmt.Errorf("rendering the report: %w", err)
 	}
@@ -316,12 +325,12 @@ func (r *Runner) cleanUp(ctx context.Context, st *state, failure error) error {
 
 // waitAvail waits until the pool reports MinAvailGiB available before what
 // it names, or fails once AvailWait has passed. A poll gets no more than the
-// wait has left, but at least a second, so that the last one still asks.
+// wait has left, but at least harness.LastRead, so that the last one still asks.
 func (r *Runner) waitAvail(ctx context.Context, st *state, what string) error {
 	need := st.cfg.MinAvailGiB << 30
 	deadline := r.Now().Add(r.AvailWait)
 	for {
-		poll, cancel := context.WithTimeout(ctx, max(deadline.Sub(r.Now()), time.Second))
+		poll, cancel := context.WithTimeout(ctx, max(deadline.Sub(r.Now()), harness.LastRead))
 		avail, err := st.cl.poolAvail(poll)
 		cancel()
 		if err == nil && avail >= need {
@@ -358,28 +367,17 @@ func (r *Runner) bench(ctx context.Context, st *state, b benchStep) (err error) 
 		return err
 	}
 	defer func() { err = errors.Join(err, out.Close()) }()
-	cell := b.args(st.dir)
-	limit := st.cfg.Limit(cell)
-	var results string
-	if b.results != "" {
-		results = filepath.Join(st.dir, b.results)
-	}
-	st.log.InfoContext(ctx, "bench", slog.String("mode", b.mode), slog.String("args", strings.Join(cell, " ")),
-		slog.Int64("limit_s", int64(limit/time.Second)), slog.String("load", r.load()))
-	pid, err := r.Launcher.Bench(ctx, Process{
-		Path:  st.cfg.Bin(),
-		Args:  st.cfg.BenchArgs(b.mode, results, cell),
-		Env:   []string{"RGW_GO_TEST_CEPH_CONF=" + st.cfg.CephConf()},
-		Out:   io.MultiWriter(out, r.Stdout),
-		Limit: limit,
-		Grace: r.Grace,
-	})
+	p := st.process(b)
+	p.Out, p.Grace = io.MultiWriter(out, r.Stdout), r.Grace
+	st.log.InfoContext(ctx, "bench", slog.String("mode", b.mode), slog.String("args", strings.Join(b.args(st.dir), " ")),
+		slog.Int64("limit_s", int64(p.Limit/time.Second)), slog.String("load", r.load()))
+	pid, err := r.Launcher.Bench(ctx, p)
 	if err == nil {
 		st.log.InfoContext(ctx, "bench done", slog.String("mode", b.mode), slog.String("load", r.load()))
 		return nil
 	}
 	if errors.Is(err, ErrStopped) {
-		st.log.ErrorContext(ctx, "bench stopped past its limit", slog.String("mode", b.mode), slog.Int64("limit_s", int64(limit/time.Second)))
+		st.log.ErrorContext(ctx, "bench stopped past its limit", slog.String("mode", b.mode), slog.Int64("limit_s", int64(p.Limit/time.Second)))
 	} else {
 		st.log.ErrorContext(ctx, "bench failed", slog.String("mode", b.mode), slog.Any("error", err))
 	}
@@ -387,6 +385,22 @@ func (r *Runner) bench(ctx context.Context, st *state, b benchStep) (err error) 
 		st.left.bench = "bench-" + strconv.Itoa(pid)
 	}
 	return &processError{mode: b.mode, err: err}
+}
+
+// process is the benchmark process that runs b, without where its output goes
+// and its grace.
+func (st *state) process(b benchStep) Process {
+	cell := b.args(st.dir)
+	var results string
+	if b.results != "" {
+		results = filepath.Join(st.dir, b.results)
+	}
+	return Process{
+		Path:  st.cfg.Bin(),
+		Args:  st.cfg.BenchArgs(b.mode, results, cell),
+		Env:   []string{"RGW_GO_TEST_CEPH_CONF=" + st.cfg.CephConf()},
+		Limit: st.cfg.Limit(cell),
+	}
 }
 
 // load is the host's three load averages, or unknown.

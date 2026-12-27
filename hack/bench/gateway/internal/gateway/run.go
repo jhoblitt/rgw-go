@@ -125,9 +125,11 @@ func NewRunner(stdout, stderr io.Writer, handler func(io.Writer) slog.Handler) *
 	}
 }
 
-// site is the realm, zonegroup and zone radosgw-admin works in.
-type site struct {
-	realm, zonegroup, zone string
+// siteOptions put radosgw-admin in the site named: without them it works in a
+// zone named default, which it creates on first use and the radosgw never
+// serves.
+func siteOptions(realm, zonegroup, zone string) []string {
+	return []string{"--rgw-realm=" + realm, "--rgw-zonegroup=" + zonegroup, "--rgw-zone=" + zone}
 }
 
 // option is one parity option and its value.
@@ -165,7 +167,9 @@ type state struct {
 	log, out *slog.Logger
 	runLog   string
 	cl       harness.Cluster
-	site     site
+	// site are the options that put radosgw-admin in the site the radosgw
+	// serves.
+	site     []string
 	dataPool string
 	// clusterImage is the image the cluster runs, and cephVersion the version
 	// its chart values pin.
@@ -207,14 +211,7 @@ func (st *state) admin(ctx context.Context, args ...string) ([]byte, error) {
 func (st *state) adminWithin(ctx context.Context, timeout time.Duration, args ...string) ([]byte, error) {
 	cl := st.cl
 	cl.CallTimeout = timeout
-	return cl.Toolbox(ctx, append(append([]string{"radosgw-admin"}, args...), st.siteOptions()...)...)
-}
-
-// siteOptions put radosgw-admin in the site the radosgw serves: without them
-// it works in a zone named default, which it creates on first use and the
-// radosgw never serves.
-func (st *state) siteOptions() []string {
-	return []string{"--rgw-realm=" + st.site.realm, "--rgw-zonegroup=" + st.site.zonegroup, "--rgw-zone=" + st.site.zone}
+	return cl.Toolbox(ctx, append(append([]string{"radosgw-admin"}, args...), st.site...)...)
 }
 
 // ran records a command's output in run.log.
@@ -270,6 +267,45 @@ func readManifest(cfg Config) (manifest, error) {
 	return m, nil
 }
 
+// newState is the state of a run of cfg that starts at now, before it has
+// learned anything of its cluster.
+func newState(cfg Config, now time.Time) *state {
+	tool := func(name string) string { return filepath.Join(cfg.Repo, "hack", "bench", "out", name) }
+	return &state{cfg: cfg, dir: cfg.Dir(now), elbencho: tool("elbencho"), httpload: tool("httpload"), s3send: tool("s3send")}
+}
+
+// builds are the go builds of the load generators st's profiles need, beside
+// elbencho, which each run brings up to date.
+func (st *state) builds() []harness.Cmd {
+	var cmds []harness.Cmd
+	build := func(path, pkg string) {
+		cmds = append(cmds, harness.Cmd{Name: "go", Args: []string{"-C", st.cfg.Repo, "build", "-o", path, pkg}})
+	}
+	if slices.Contains(st.cfg.Profiles, "noop") {
+		build(st.httpload, "./hack/bench/httpload")
+	}
+	if st.cfg.uses(sendProfiles) {
+		build(st.s3send, "./hack/bench/s3send")
+	}
+	return cmds
+}
+
+// report is the command that renders the run's REPORT.md.
+func (st *state) report() harness.Cmd {
+	return harness.Cmd{Name: "go", Args: []string{
+		"-C", st.cfg.Repo, "run", "-tags=" + st.cfg.GoTags, "./hack/bench/report", "gateway", "--dir", st.dir,
+	}}
+}
+
+// script is a script of the repository's hack/ that reaches the cluster
+// through rooket, run for the release.
+func (st *state) script(path string, args ...string) harness.Cmd {
+	return harness.Cmd{
+		Name: filepath.Join(st.cfg.Repo, "hack", path), Args: append([]string{st.cfg.Release}, args...),
+		Env: []string{"ROOKET=" + st.cfg.Rooket},
+	}
+}
+
 // Run runs cfg's profiles against its gateway into the run directory and
 // renders the run's REPORT.md. Whenever the run ends, its exit removes the
 // bench user with its buckets, stops the rgw-go it started, collects the
@@ -297,19 +333,12 @@ func (r *Runner) Run(ctx context.Context, cfg Config) (err error) {
 	if err != nil {
 		return err
 	}
-	st := &state{
-		cfg:          cfg,
-		dir:          cfg.Dir(r.Now()),
-		cl:           harness.Cluster{Exec: r.Exec, Rooket: cfg.Rooket, Release: cfg.Release, CallTimeout: r.CallTimeout},
-		site:         site{realm: m.Realm, zonegroup: m.Zonegroup, zone: m.Zone},
-		dataPool:     m.Pools.Data,
-		clusterImage: strings.TrimRight(string(data), "\n"),
-		cephVersion:  cephVersion,
-		parity:       parity,
-		elbencho:     filepath.Join(cfg.Repo, "hack", "bench", "out", "elbencho"),
-		httpload:     filepath.Join(cfg.Repo, "hack", "bench", "out", "httpload"),
-		s3send:       filepath.Join(cfg.Repo, "hack", "bench", "out", "s3send"),
-	}
+	st := newState(cfg, r.Now())
+	st.cl = harness.Cluster{Exec: r.Exec, Rooket: cfg.Rooket, Release: cfg.Release, CallTimeout: r.CallTimeout}
+	st.site = siteOptions(m.Realm, m.Zonegroup, m.Zone)
+	st.dataPool = m.Pools.Data
+	st.clusterImage = strings.TrimRight(string(data), "\n")
+	st.cephVersion, st.parity = cephVersion, parity
 	if err = os.MkdirAll(st.dir, 0o750); err != nil {
 		return fmt.Errorf("creating the run directory: %w", err)
 	}
@@ -338,20 +367,9 @@ func (r *Runner) run(ctx context.Context, st *state) error {
 		harness.Cmd{Name: filepath.Join(cfg.Repo, "hack", "bench", "elbencho-build.sh")}); err != nil {
 		return fmt.Errorf("building elbencho failed; see %s: %w", st.runLog, err)
 	}
-	for _, tool := range []struct {
-		name, path, pkg string
-		needed          bool
-	}{
-		{"httpload", st.httpload, "./hack/bench/httpload", slices.Contains(cfg.Profiles, "noop")},
-		{"s3send", st.s3send, "./hack/bench/s3send", cfg.uses(sendProfiles)},
-	} {
-		if !tool.needed {
-			continue
-		}
-		if _, err := harness.Output(ctx, r.Exec, r.BuildTimeout, harness.Cmd{Name: "go", Args: []string{
-			"-C", cfg.Repo, "build", "-o", tool.path, tool.pkg,
-		}}); err != nil {
-			return fmt.Errorf("building %s: %w", tool.name, err)
+	for _, c := range st.builds() {
+		if _, err := harness.Output(ctx, r.Exec, r.BuildTimeout, c); err != nil {
+			return fmt.Errorf("building a load generator: %w", err)
 		}
 	}
 	if err := r.useSite(ctx, st); err != nil {
@@ -385,13 +403,9 @@ func (r *Runner) run(ctx context.Context, st *state) error {
 	if err != nil {
 		return err
 	}
-	if st.frontends == "" {
-		return fmt.Errorf("cannot tell which frontends %s serves with", cfg.Gateway)
-	}
-	if st.tcpNoDelay = noDelay(cfg.Gateway, st.frontends); st.tcpNoDelay != "on" {
-		return fmt.Errorf("%s serves with the frontends '%s', which leave TCP_NODELAY off, and both gateways run with it on: "+
-			"give the radosgw the chart values' rgwCommandFlags with make cluster-up RELEASE=%s, then make populate RELEASE=%s",
-			cfg.Gateway, st.frontends, cfg.Release, cfg.Release)
+	err = st.checkFrontends()
+	if err != nil {
+		return err
 	}
 	if st.apiName, st.defaultPlacement, err = r.zonegroup(ctx, st); err != nil {
 		return err
@@ -468,9 +482,7 @@ func (r *Runner) profile(ctx context.Context, st *state, p string) error {
 
 // render renders the run's REPORT.md with hack/bench/report.
 func (r *Runner) render(ctx context.Context, st *state) error {
-	c := harness.Cmd{Name: "go", Args: []string{
-		"-C", st.cfg.Repo, "run", "-tags=" + st.cfg.GoTags, "./hack/bench/report", "gateway", "--dir", st.dir,
-	}}
+	c := st.report()
 	out, err := harness.Output(ctx, r.Exec, r.BuildTimeout, c)
 	if err != nil {
 		return fmt.Errorf("rendering the report: %w", err)
@@ -520,12 +532,7 @@ func (r *Runner) exit(ctx context.Context, st *state, failure error) error {
 		}
 	}
 	if st.rgwGoStarted {
-		down := harness.Cmd{
-			Name: filepath.Join(st.cfg.Repo, "hack", "rooket", "rgw-go-down.sh"),
-			Args: []string{st.cfg.Release},
-			Env:  []string{"ROOKET=" + st.cfg.Rooket},
-		}
-		if err := r.logged(ctx, st, r.DownTimeout, down); err != nil {
+		if err := r.logged(ctx, st, r.DownTimeout, st.script("rooket/rgw-go-down.sh")); err != nil {
 			st.log.ErrorContext(ctx, "stopping rgw-go failed", slog.String("log", st.runLog), slog.Any("error", err))
 		}
 	}
@@ -549,11 +556,7 @@ func (r *Runner) exit(ctx context.Context, st *state, failure error) error {
 // whatever the first gives.
 func (r *Runner) removeBench(ctx context.Context, st *state) error {
 	emptied := r.emptyBuckets(ctx, st)
-	removed := r.logged(ctx, st, r.PrepTimeout, harness.Cmd{
-		Name: filepath.Join(st.cfg.Repo, "hack", "admin", "remove-user.sh"),
-		Args: []string{st.cfg.Release, benchUID},
-		Env:  []string{"ROOKET=" + st.cfg.Rooket},
-	})
+	removed := r.logged(ctx, st, r.PrepTimeout, st.script("admin/remove-user.sh", benchUID))
 	return errors.Join(emptied, removed)
 }
 

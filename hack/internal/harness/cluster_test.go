@@ -1,71 +1,71 @@
 package harness_test
 
 import (
-	"time"
+	"bytes"
+	"os"
+	"path/filepath"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/hack/internal/harness"
-	"github.com/jhoblitt/rgw-go/hack/internal/harness/harnessfakes"
 )
 
-// cephDF is ceph df -f json's shape, trimmed to what the run reads and a
-// neighbor it must skip.
-const cephDF = `{
-  "stats": {"total_bytes": 10737418240, "total_avail_bytes": 9663676416},
-  "pools": [
-    {"name": ".mgr", "id": 1, "stats": {"stored": 459280, "max_avail": 9286684000}},
-    {"name": "rgw-go-test", "id": 7, "stats": {"stored": 0, "objects": 0, "max_avail": 9286684672}}
-  ]
-}`
+// recorded is what a cluster of release answered, which testdata/README.md
+// says how to record again.
+func recorded(release, name string) []byte {
+	GinkgoHelper()
+	b, err := os.ReadFile(filepath.Join("testdata", release+"-"+name))
+	Expect(err).NotTo(HaveOccurred())
+	return b
+}
 
 var _ = Describe("DecodePoolAvail", func() {
-	It("reads the pool's max_avail", func() {
-		Expect(harness.DecodePoolAvail([]byte(cephDF), "rgw-go-test")).To(BeEquivalentTo(9286684672))
-	})
+	DescribeTable("reads the pool's max_avail",
+		func(release string, want int) {
+			Expect(harness.DecodePoolAvail(recorded(release, "df.json"), "rgw-go-test")).To(BeEquivalentTo(want))
+		},
+		Entry("of Squid", "squid", 4718853120),
+		Entry("of Tentacle", "tentacle", 3998424064),
+	)
 
 	It("refuses output that lists no such pool", func() {
-		_, err := harness.DecodePoolAvail([]byte(cephDF), "rgw-go-missing")
+		_, err := harness.DecodePoolAvail(recorded("squid", "df.json"), "rgw-go-missing")
 		Expect(err).To(MatchError("ceph df lists no pool rgw-go-missing"))
 	})
 
 	It("refuses a pool with no max_avail rather than reading it as zero", func() {
-		_, err := harness.DecodePoolAvail([]byte(`{"pools":[{"name":"rgw-go-test","stats":{}}]}`), "rgw-go-test")
+		without := bytes.ReplaceAll(recorded("squid", "df.json"), []byte(`"max_avail"`), []byte(`"max_unavail"`))
+		_, err := harness.DecodePoolAvail(without, "rgw-go-test")
 		Expect(err).To(MatchError("ceph df gives pool rgw-go-test no max_avail"))
 	})
 
-	It("refuses output that is not JSON", func() {
-		_, err := harness.DecodePoolAvail([]byte("Error EACCES: access denied"), "rgw-go-test")
+	It("refuses output that is cut short", func() {
+		df := recorded("squid", "df.json")
+		_, err := harness.DecodePoolAvail(df[:len(df)/2], "rgw-go-test")
 		Expect(err).To(MatchError(ContainSubstring("decoding ceph df")))
 	})
 })
 
 var _ = Describe("Cluster", func() {
-	var (
-		fake *harnessfakes.FakeExecer
-		cl   harness.Cluster
-	)
+	var cl harness.Cluster
 
-	BeforeEach(func() {
-		fake = &harnessfakes.FakeExecer{}
-		fake.OutputReturns([]byte("10.89.0.34"), nil)
-		cl = harness.Cluster{Exec: fake, Rooket: "/opt/bin/rooket", Release: "squid", CallTimeout: time.Minute}
-	})
+	BeforeEach(func() { cl = harness.Cluster{Rooket: "/opt/bin/rooket", Release: "squid"} })
 
-	It("runs rooket's kubectl naming the cluster, within its call timeout", func(ctx SpecContext) {
-		out, err := cl.Kubectl(ctx, "-n", "rook-ceph", "get", "pods", "-l", "app=rook-ceph-rgw")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(string(out)).To(Equal("10.89.0.34"))
-		callCtx, c := fake.OutputArgsForCall(0)
-		Expect(c).To(Equal(harness.Cmd{
+	It("runs rooket's kubectl naming the cluster", func() {
+		Expect(cl.KubectlCmd("-n", "rook-ceph", "get", "pods", "-l", "app=rook-ceph-rgw")).To(Equal(harness.Cmd{
 			Name: "/opt/bin/rooket",
 			Args: []string{"kubectl", "-n", "rook-ceph", "get", "pods", "-l", "app=rook-ceph-rgw"},
 			Env:  []string{"ROOKET_NAME=rgw-go-squid"},
 		}))
-		deadline, ok := callCtx.Deadline()
-		Expect(ok).To(BeTrue(), "the call has a deadline")
-		Expect(time.Until(deadline)).To(BeNumerically("<=", time.Minute))
+	})
+
+	It("forwards a toolbox command's stdin when it has one", func() {
+		Expect(cl.ToolboxCmd(nil, "rados", "ls").String()).
+			To(Equal("/opt/bin/rooket kubectl -n rook-ceph exec deploy/rook-ceph-tools -- rados ls"))
+		withInput := cl.ToolboxCmd([]byte("in"), "cat")
+		Expect(withInput.String()).To(Equal("/opt/bin/rooket kubectl -n rook-ceph exec -i deploy/rook-ceph-tools -- cat"))
+		Expect(withInput.Stdin).To(BeEquivalentTo("in"))
 	})
 
 	It("names the cluster of every rooket call through ROOKET_NAME", func() {

@@ -1,0 +1,2 @@
+
+radosgw-admin-status=0

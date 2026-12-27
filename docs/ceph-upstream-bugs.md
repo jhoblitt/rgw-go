@@ -43588,9 +43588,13 @@ Every new entry adds its row to this table, in document order.
   day as the issue; on 2026-12-26 it was approved and not merged. We have not
   tested whether it stops this crash. A report of our own does not meet this
   project's filing bar, which needs a reproducer.
-  `hack/rooket/core.sh` reports a symbolised backtrace of a crashed client's
-  core in CI, but needs gdb, whose installation failed at the third
-  occurrence. The next step is to make gdb available there.
+  gdb could not be installed at the third occurrence. Since then a core that a
+  crash leaves in CI is read in that job, in a container of the cluster's own
+  image that takes gdb and the debuginfo of the image's builds
+  (`hack/rooket/core.sh`). The next occurrence leaves in the job's
+  `cluster-tentacle` artifact, as `cores.txt`, a backtrace of every thread with
+  the frames in `librados.so.2` and `libceph-common.so.2` named, without their
+  arguments, or the reason there is none.
 - **rgw-go impact:** none on the request path. The crash is in the
   `radosgw-admin` tool used by the integration gate's helpers, so its effect
   is a flaky gate, not a behaviour difference. No `docs/differences.md` entry

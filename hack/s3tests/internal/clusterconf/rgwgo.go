@@ -72,11 +72,17 @@ type rgwGoPlan struct {
 // otherwise, with the serve flags it was started with, and starts, with
 // none, when none runs and the mode runs its worker.
 func (c *Configurer) planRgwGo(ctx context.Context, on bool) (rgwGoPlan, error) {
-	p := rgwGoPlan{want: strconv.FormatBool(on), pid: c.rgwGoPID()}
-	var err error
-	if p.lc, err = c.cephValue(ctx, "config", "get", rgwGoEntity, lcOption); err != nil {
+	lc, err := c.cephValue(ctx, "config", "get", rgwGoEntity, lcOption)
+	if err != nil {
 		return rgwGoPlan{}, fmt.Errorf("reading %s's %s: %w", rgwGoEntity, lcOption, err)
 	}
+	return c.planFrom(on, lc)
+}
+
+// planFrom is planRgwGo's plan with the entity holding lc.
+func (c *Configurer) planFrom(on bool, lc string) (rgwGoPlan, error) {
+	p := rgwGoPlan{want: strconv.FormatBool(on), pid: c.rgwGoPID(), lc: lc}
+	var err error
 	switch {
 	case p.pid == "" && on:
 		p.why = "no rgw-go runs"
@@ -89,6 +95,19 @@ func (c *Configurer) planRgwGo(ctx context.Context, on bool) (rgwGoPlan, error) 
 	return p, nil
 }
 
+// rgwGoUp is the make rgw-go-up that carries out p.
+func (c *Configurer) rgwGoUp(p rgwGoPlan) harness.Cmd {
+	return harness.Cmd{
+		Name: c.Make,
+		Args: []string{
+			"-C", c.Root, "rgw-go-up", "RELEASE=" + c.Cluster.Release, "ROOKET=" + c.Cluster.Rooket,
+			"RGW_GO_FLAGS=" + strings.Join(p.flags, " "),
+		},
+		Env: []string{"RGW_GO_LC_THREADS=" + p.want},
+		Out: c.Out,
+	}
+}
+
 // setRgwGo carries out p, and returns the running rgw-go's pid, empty when
 // none runs, and its entity's option.
 func (c *Configurer) setRgwGo(ctx context.Context, p rgwGoPlan) (pid, lc string, err error) {
@@ -98,15 +117,7 @@ func (c *Configurer) setRgwGo(ctx context.Context, p rgwGoPlan) (pid, lc string,
 	want := p.want
 	slog.InfoContext(ctx, "restarting rgw-go through make rgw-go-up", slog.String(lcOption, want),
 		slog.String("rgw_go_flags", strings.Join(p.flags, " ")), slog.String("reason", p.why))
-	if _, err = harness.Output(ctx, c.Cluster.Exec, c.RestartTimeout, harness.Cmd{
-		Name: c.Make,
-		Args: []string{
-			"-C", c.Root, "rgw-go-up", "RELEASE=" + c.Cluster.Release, "ROOKET=" + c.Cluster.Rooket,
-			"RGW_GO_FLAGS=" + strings.Join(p.flags, " "),
-		},
-		Env: []string{"RGW_GO_LC_THREADS=" + want},
-		Out: c.Out,
-	}); err != nil {
+	if _, err = harness.Output(ctx, c.Cluster.Exec, c.RestartTimeout, c.rgwGoUp(p)); err != nil {
 		return "", "", fmt.Errorf("make rgw-go-up: %w", err)
 	}
 	if pid = c.rgwGoPID(); pid == "" {
