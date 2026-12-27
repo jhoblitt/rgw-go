@@ -1,0 +1,1 @@
+{"v":3,"task":"V85","kind":"removed","actor":"phase2-controller","reason":"folded into V64 (the order in which completions of an entry reach the index); the owner asked on 2026-12-26 for a more aggressive coalescence","parent":"ac4788138f556fc37f329f6476e67f89437f9567"}
