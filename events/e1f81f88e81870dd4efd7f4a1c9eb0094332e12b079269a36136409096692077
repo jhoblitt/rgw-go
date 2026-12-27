@@ -1,0 +1,1 @@
+{"v":4,"task":"C27","kind":"conflicted","actor":"phase2-controller","reason":"V80 is folded into C27, and V76 into C28; V80 and V76 change the same code","parent":"27d01295a718f6c6254e22c036cbf6f3dfadc6e7","conflicts":["C28"]}
