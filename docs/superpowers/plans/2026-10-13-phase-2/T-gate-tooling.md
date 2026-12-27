@@ -910,6 +910,40 @@ Added on 2026-12-26, from the third crash of radosgw-admin in the integration ga
 - **Exclusions and registry:** the crash's entry says what a core now yields.
 - **PR:** one. **Brief:** about 15 lines.
 
+### Task T-17: the fakes of Ceph's commands under hack/ are removed
+
+Added on 2026-12-26 by the owner, whose ruling it is: remove them.
+
+- **Layer:** test tooling. **Cluster:** yes, both releases, the shared ones.
+- **Files:** `hack/internal/harness`, `hack/bench/gateway`, `hack/bench/seam`, `hack/s3tests/internal/clusterconf` and
+  `hack/s3tests/internal/selection`; `hack/standins`; the design spec's section 10; `docs/porting-process.md`.
+- **What is there:** two generated fakes, `FakeExecer` of the command runner and `FakeLauncher` of the benchmark's
+  process launcher, and three clusters written by hand behind them, a `world_test.go` each in the gateway comparison,
+  the seam sweep and the s3-tests cluster configuration. They answer `ceph`, `radosgw-admin`, `rados`, `kubectl` and
+  `rooket` commands.
+- **Why:** a spec that passes on an imitation shows what the imitation does. T-12 removed the ones the gateway's specs
+  used. These are the last.
+- **Behaviour:**
+  1. No spec under `hack/` has an answer of Ceph's that Ceph did not give. Both fakes, their directives and the three
+     clusters are gone, and `unruled` in `hack/standins/internal/standins/list.go` is empty.
+  2. `make standins-check` fails when a generated fake comes back.
+  3. A spec whose subject is the conversation with Ceph runs on a real cluster, in `make check-cluster`, on both
+     releases.
+  4. A spec whose subject is logic that needs no Ceph, such as a command line, a profile's order or arithmetic, is a
+     spec of a pure function. What it parses of a tool's output was recorded from a cluster of a named release, and
+     the file says which release and which command.
+  5. A spec that can be neither is dropped. The pull request names each, with the real run that still covers what it
+     checked, or says that none does.
+- **Decision:** the command runner and the launcher are plain types and no interfaces, since nothing but a stand-in
+  needs a second one. Where a tool's work takes a spec onto a cluster, the site it works on is a parameter, so that a
+  spec gives it one of its own (`internal/testutil/cephsite`).
+- **Must not:** run `radosgw-admin` on a shared cluster's default site or without a site; restart its radosgw, change
+  its options or compact its OSD; add a stand-in of any kind to save a spec.
+- **Specs:** those of behaviours 3 and 4, and a break of each tool that one of them catches.
+- **s3-tests (PP-19):** none: this is test tooling.
+- **Exclusions and registry:** the design spec's section 10 and `docs/porting-process.md` (PP-73) say that they are gone.
+- **PR:** one, with T-16 and T-18. **Brief:** about 25 lines.
+
 ### Task T-18: a spec run does not end with a librados client left open
 
 Added on 2026-12-26, from the review of T-12's last piece.
