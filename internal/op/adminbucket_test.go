@@ -421,7 +421,7 @@ var _ = Describe("admin bucket ops", cephtest.CheckCluster, func() {
 				alone(byID(ctx), want)
 				Expect(owner(ctx)).To(Equal(meta.UserOwner(uid("admin"))))
 			},
-			Entry("a listing that fails", op.ErrInternalError),
+			Entry("a listing that fails", op.ErrUnknown),
 		)
 		It("refuses when a listed name loads nothing", func(ctx SpecContext) {
 			lead("", "ghost", meta.BucketID{Name: "ghost", ID: "gone.1", Marker: "gone.1"}, nil)

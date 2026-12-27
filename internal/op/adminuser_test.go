@@ -1168,7 +1168,7 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 			Entry("a put's lookup of an account by the email", func() cephtap.Pick { return reads(emailIndex()) }, put(meta.UserInfo{Email: email}), op.ErrUnknown),
 			Entry("a put's lookup of a user by the email", func() cephtap.Pick { return reads(emailIndex()).Skip(1) }, put(meta.UserInfo{Email: email}), op.ErrUnknown),
 			Entry("a removal's read of the user", func() cephtap.Pick { return reads(leseb()) }, remove("leseb"), op.ErrUnknown),
-			Entry("a removal's list of the user's buckets", func() cephtap.Pick { return reads(store.OwnerBuckets(user("leseb"))) }, remove("leseb"), op.ErrInternalError),
+			Entry("a removal's list of the user's buckets", func() cephtap.Pick { return reads(store.OwnerBuckets(user("leseb"))) }, remove("leseb"), op.ErrUnknown),
 			Entry("a removal's removal of the user", func() cephtap.Pick { return writes(leseb()) }, remove("leseb"), op.ErrUnknown),
 			Entry("a removal's removal from the account", leavesAccount, remove("member"), op.ErrUnknown),
 		)

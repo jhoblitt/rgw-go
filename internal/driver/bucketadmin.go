@@ -77,7 +77,7 @@ func (s *Store) IndexStats(ctx context.Context, rec *op.BucketRecord) (op.Bucket
 	}
 	headers, err := s.readShardHeaders(ctx, &rec.Info)
 	if err != nil {
-		return op.BucketIndexStats{}, err
+		return op.BucketIndexStats{}, readErr(err)
 	}
 	vers, masters, markers := make([]string, len(headers)), make([]string, len(headers)), make([]string, len(headers))
 	for i, h := range headers {
@@ -1934,5 +1934,5 @@ func (s *Store) chownACL(attrs map[string][]byte, owner meta.Owner, displayName 
 
 // SyncOwnerStats implements op.BucketAdminStore as rgw_sync_all_stats.
 func (s *Store) SyncOwnerStats(ctx context.Context, owner meta.Owner) error {
-	return s.syncAllStats(ctx, owner)
+	return readErr(s.syncAllStats(ctx, owner))
 }
