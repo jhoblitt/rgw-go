@@ -317,6 +317,11 @@ var _ = Describe("a real radosgw on a spec's own site", cephtest.CheckCluster, f
 			Expect(ends()).To(MatchError(rgwpause.ErrUnmatched))
 		})
 
+		It("fails no spec whose hold may take none", func() {
+			gw.Hold(rgwpause.At{Pool: index, Step: "exec rgw.no_such_method", MayTakeNone: true})
+			Expect(ends()).To(Succeed())
+		})
+
 		When("the limit passes", func() {
 			BeforeEach(func() { limit = 2 * time.Second })
 
