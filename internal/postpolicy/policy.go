@@ -3,6 +3,7 @@ package postpolicy
 import (
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -218,6 +219,18 @@ func (p *Policy) Check(env *Env, now time.Time) error {
 		return denied(msgUnchecked + name)
 	}
 	return nil
+}
+
+// Fixes is whether the policy admits one value alone of the field name: an
+// object condition names it, or an eq whose first operand is the field and
+// whose second is a literal. A starts-with, or an eq with another field, leaves
+// the value to whoever sends the form.
+func (p *Policy) Fixes(name string) bool {
+	return slices.ContainsFunc(p.checks, func(c simpleCheck) bool { return rgwtext.EqualFold(c.name, name) }) ||
+		slices.ContainsFunc(p.conds, func(c condition) bool {
+			field, ok := strings.CutPrefix(c.first, "$")
+			return ok && !c.startsWith && rgwtext.EqualFold(field, name) && !strings.HasPrefix(c.second, "$")
+		})
 }
 
 // cStringEqualFold is strcasecmp(s.c_str(), lit) == 0 in the C locale for a

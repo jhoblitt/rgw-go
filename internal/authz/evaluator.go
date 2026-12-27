@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 
@@ -90,6 +91,11 @@ var createBucketActions = map[policy.Action]bool{
 // Where no policy decides, a subuser's access level does, which radosgw reads
 // only where it evaluates an ACL (docs/differences.md, "A subuser's access
 // level limits creating and listing its user's buckets").
+//
+// The document of a CreateBucket is read here, where radosgw reads it once the
+// request is authorized, and only for a Deny that asks for its location
+// constraint, so that no other refusal waits for a body (docs/differences.md,
+// "A Deny reads the condition keys Amazon S3 sets").
 func (e *Evaluator) VerifyUser(ctx context.Context, r *op.Request, a policy.Action) error {
 	ids, err := e.identityPolicies(r)
 	if err != nil {
@@ -108,6 +114,10 @@ func (e *Evaluator) VerifyUser(ctx context.Context, r *op.Request, a policy.Acti
 	}
 	if createBucketActions[a] {
 		arn = policy.BucketARN(r.Tenant, r.Bucket)
+	}
+	if a == policy.S3CreateBucket && r.ReadCreate != nil &&
+		slices.ContainsFunc(ids, func(p *policy.Policy) bool { return p.DenyReads("s3:LocationConstraint", a) }) {
+		r.Create = r.ReadCreate()
 	}
 	env := buildEnv(e.cfg, r, a, envTags{}, requestVersion(r))
 	effect, rule := e.evaluate(ctx, r, env, id, id.IdentityType() == meta.IdentityRoot, a, arn, nil, ids)

@@ -3,6 +3,7 @@ package s3_test
 import (
 	"net/http"
 	"net/url"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -62,6 +63,15 @@ var _ = Describe("ApplyAuth", func() {
 		Expect(r.FormSigV4).To(BeTrue(), "a SigV4 form")
 		s3.ApplyAuth(r, &op.AuthResult{Route: op.RouteBrowserUpload})
 		Expect(r.FormSigV4).To(BeFalse(), "a SigV2 form")
+	})
+
+	It("gives the request its signing time, and takes away an earlier signature's", func() {
+		r := &op.Request{}
+		at := time.Date(2015, 8, 30, 12, 36, 0, 0, time.UTC)
+		s3.ApplyAuth(r, &op.AuthResult{Route: op.RouteSigV4Query, SignedAt: &at})
+		Expect(r.SignedAt).To(HaveValue(Equal(at)))
+		s3.ApplyAuth(r, &op.AuthResult{Route: op.RouteBrowserUpload})
+		Expect(r.SignedAt).To(BeNil(), "a presigned URL's date is not its SigV2 form's")
 	})
 
 	It("gives the request its route, and leaves a header-signed SigV2 request's query as it is", func() {

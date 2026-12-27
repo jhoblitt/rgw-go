@@ -19,6 +19,8 @@ type BrowserUploadCredentials struct {
 	AccessKey string
 	// Credential is x-amz-credential, which SigV4 alone reads.
 	Credential string
+	// Date is x-amz-date, which SigV4 alone reads.
+	Date string
 	// Signature is SigV2's signature field or SigV4's x-amz-signature.
 	Signature string
 	// SecurityToken is x-amz-security-token.

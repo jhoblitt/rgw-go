@@ -1,6 +1,7 @@
 package authz_test
 
 import (
+	"crypto/tls"
 	"net/http"
 	"net/url"
 	"slices"
@@ -246,7 +247,9 @@ var _ = Describe("BuildEnv", func() {
 			},
 			Entry("X-Forwarded-Proto trusted", true, []string{"X-Forwarded-Proto", "https"}, []string{"true"}),
 			Entry("X-Forwarded-Proto untrusted", false, []string{"X-Forwarded-Proto", "https"}, nil),
-			Entry("X-Forwarded-Proto in capitals", true, []string{"X-Forwarded-Proto", "HTTPS"}, nil),
+			Entry("X-Forwarded-Proto in capitals", true, []string{"X-Forwarded-Proto", "HTTPS"}, []string{"true"}),
+			Entry("Forwarded quoted", true, []string{"Forwarded", `for=1.2.3.4;proto="https"`}, []string{"true"}),
+			Entry("Forwarded quoted, untrusted", false, []string{"Forwarded", `for=1.2.3.4;proto="https"`}, nil),
 			Entry("Forwarded trusted", true, []string{"Forwarded", "for=1.2.3.4;proto=https"}, []string{"true"}),
 			Entry("Forwarded with http", true, []string{"Forwarded", "proto=http"}, nil),
 		)
@@ -729,14 +732,93 @@ var _ = Describe("BuildEnv", func() {
 			Entry("SigV2 in the Authorization header", op.RouteSigV2Header, false,
 				[][2]string{{"s3:signatureversion", "AWS"}, {"s3:authType", "REST-HEADER"}}),
 			Entry("a SigV2 presigned URL", op.RouteSigV2Query, false,
-				[][2]string{{"s3:signatureversion", "AWS"}, {"s3:authType", "REST-QUERY-STRING"}}),
+				[][2]string{{"s3:signatureversion", "AWS"}, {"s3:authType", "REST-QUERY-STRING"}, {"s3:signatureAge", "0"}}),
 			Entry("a browser upload whose form SigV2 signs", op.RouteBrowserUpload, false,
-				[][2]string{{"s3:signatureversion", "AWS"}, {"s3:authType", "POST"}}),
+				[][2]string{{"s3:signatureversion", "AWS"}, {"s3:authType", "POST"}, {"s3:signatureAge", "0"}}),
 			Entry("a browser upload whose form SigV4 signs", op.RouteBrowserUpload, true,
 				[][2]string{{"s3:signatureversion", "AWS4-HMAC-SHA256"}, {"s3:authType", "POST"}}),
 			Entry("an anonymous request", op.RouteAnonymous, false, [][2]string{}),
 			Entry("no route", op.RouteUnknown, false, [][2]string{}),
 		)
+
+		DescribeTable("count a signature's age in whole milliseconds of distance from the clock",
+			func(route op.AuthRoute, formSigV4 bool, signed time.Duration, want string) {
+				r := envRequest(http.MethodGet, "b", "o", "")
+				r.AuthRoute, r.FormSigV4, r.SignedAt = route, formSigV4, new(envClock.Add(signed))
+				for _, a := range []policy.Action{policy.S3GetObject, policy.S3PutObject, policy.S3ListBucket} {
+					Expect(amazonValue(r, a, "s3:signatureAge")).To(Equal(want), a.String())
+				}
+				Expect(amazonValue(r, policy.IAMGetUser, "s3:signatureAge")).To(Equal(absent), "an action of no S3 key")
+			},
+			Entry("a presigned URL of this instant", op.RouteSigV4Query, false, time.Duration(0), "0"),
+			Entry("a presigned URL of 1.5 s ago", op.RouteSigV4Query, false, -1500*time.Millisecond, "1500"),
+			Entry("a presigned URL of under a millisecond ago", op.RouteSigV4Query, false, -999*time.Microsecond, "0"),
+			Entry("a presigned URL at the edge of its seven days", op.RouteSigV4Query, false, -7*24*time.Hour, "604800000"),
+			Entry("a presigned URL dated ahead", op.RouteSigV4Query, false, 11*time.Minute, "660000"),
+			Entry("a SigV4 form", op.RouteBrowserUpload, true, -11*time.Minute, "660000"),
+			Entry("a SigV2 presigned URL, whatever time it holds", op.RouteSigV2Query, false, -11*time.Minute, "0"),
+			Entry("a SigV2 form, whatever time it holds", op.RouteBrowserUpload, false, -11*time.Minute, "0"),
+		)
+
+		DescribeTable("take the TLS version the connection negotiated",
+			func(version uint16, want string, others []authz.AmazonOther) {
+				r := envRequest(http.MethodGet, "b", "o", "", "X-Forwarded-Proto", "https", "Forwarded", "proto=https")
+				r.AuthRoute, r.TLS, r.TLSVersion = op.RouteAnonymous, version != 0, version
+				Expect(amazonValue(r, policy.S3GetObject, "s3:TlsVersion")).To(Equal(want))
+				Expect(authz.AmazonOthers(cfg, r, policy.S3GetObject)).To(Equal(others))
+				Expect(amazonValue(r, policy.IAMGetUser, "s3:TlsVersion")).To(Equal(absent), "an action of no S3 key")
+				Expect(authz.AmazonOthers(cfg, r, policy.IAMGetUser)).To(BeEmpty(), "an action of no S3 key")
+				cfg.TrustForwardedHTTPS = true
+				Expect(amazonValue(r, policy.S3GetObject, "s3:TlsVersion")).To(Equal(absent), "from a trusted proxy")
+				Expect(authz.AmazonOthers(cfg, r, policy.S3GetObject)).To(Equal([]authz.AmazonOther{{Key: "s3:TlsVersion", Unknown: true}}), "from a trusted proxy")
+				r.Header = http.Header{"X-Forwarded-Proto": {"https, http"}}
+				Expect(authz.AmazonOthers(cfg, r, policy.S3GetObject)).To(Equal([]authz.AmazonOther{{Key: "s3:TlsVersion", Unknown: true}}), "from one of two proxies")
+				r.Header = http.Header{"X-Forwarded-Proto": {"http"}}
+				Expect(amazonValue(r, policy.S3GetObject, "s3:TlsVersion")).To(Equal(want), "from a trusted proxy that says http")
+				Expect(authz.AmazonOthers(cfg, r, policy.S3GetObject)).To(Equal(others), "from a trusted proxy that says http")
+			},
+			Entry("none, whatever headers an untrusted client sends", uint16(0), absent, []authz.AmazonOther{}),
+			Entry("TLS 1.2", uint16(tls.VersionTLS12), "1.2", []authz.AmazonOther{}),
+			Entry("TLS 1.3", uint16(tls.VersionTLS13), "1.3", []authz.AmazonOther{}),
+			Entry("a version the frontend does not negotiate, which is not told", uint16(tls.VersionTLS11), absent,
+				[]authz.AmazonOther{{Key: "s3:TlsVersion", Unknown: true}}),
+			Entry("a version later than the gateway knows, which is not told", uint16(tls.VersionTLS13+1), absent,
+				[]authz.AmazonOther{{Key: "s3:TlsVersion", Unknown: true}}),
+		)
+
+		It("cannot tell the version of a TLS connection that states none", func() {
+			r := envRequest(http.MethodGet, "b", "o", "")
+			r.AuthRoute, r.TLS = op.RouteAnonymous, true
+			Expect(authz.AmazonOthers(cfg, r, policy.S3GetObject)).To(Equal([]authz.AmazonOther{{Key: "s3:TlsVersion", Unknown: true}}))
+		})
+
+		DescribeTable("take a CreateBucket's location constraint, for s3:CreateBucket alone",
+			func(create *op.CreateConditions, want string, others []authz.AmazonOther) {
+				r := envRequest(http.MethodPut, "b", "", "")
+				r.AuthRoute, r.Create = op.RouteSigV4Header, create
+				Expect(amazonValue(r, policy.S3CreateBucket, "s3:LocationConstraint")).To(Equal(want))
+				Expect(authz.AmazonOthers(cfg, r, policy.S3CreateBucket)).To(Equal(others))
+				for _, a := range []policy.Action{policy.S3PutBucketAcl, policy.S3PutBucketVersioning, policy.S3ListBucket} {
+					Expect(amazonValue(r, a, "s3:LocationConstraint")).To(Equal(absent), a.String())
+					Expect(authz.AmazonOthers(cfg, r, a)).To(BeEmpty(), a.String())
+				}
+			},
+			Entry("one named", &op.CreateConditions{LocationConstraint: "eu"}, "eu", []authz.AmazonOther{}),
+			Entry("none named", &op.CreateConditions{}, absent, []authz.AmazonOther{}),
+			Entry("a document that did not parse, which is not told", nil, absent,
+				[]authz.AmazonOther{{Key: "s3:LocationConstraint", Unknown: true}}),
+		)
+
+		It("bound the age of a signature whose date is further off than a Duration holds", func() {
+			r := envRequest(http.MethodGet, "b", "o", "")
+			r.AuthRoute = op.RouteSigV4Query
+			for _, year := range []int{1, 9999} {
+				r.SignedAt = new(time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC))
+				age, err := strconv.ParseInt(amazonValue(r, policy.S3GetObject, "s3:signatureAge"), 10, 64)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(age).To(BeNumerically(">", int64(290*365*24*time.Hour/time.Millisecond)), "year %d", year)
+			}
+		})
 
 		DescribeTable("take UNSIGNED-PAYLOAD for every payload the SigV4 verifier reads with no signature",
 			func(route op.AuthRoute, hdr []string, want string) {
@@ -776,7 +858,7 @@ var _ = Describe("BuildEnv", func() {
 		DescribeTable("read the payload hash a second way where Amazon's texts leave it open",
 			func(route op.AuthRoute, hdr []string, want []authz.AmazonOther) {
 				r := envRequest(http.MethodPut, "b", "o", "", hdr...)
-				r.AuthRoute = route
+				r.AuthRoute, r.SignedAt = route, &envClock
 				Expect(authz.AmazonOthers(cfg, r, policy.S3PutObject)).To(Equal(want))
 			},
 			Entry("a presigned request with no payload hash, also without the key", op.RouteSigV4Query, nil,
@@ -808,7 +890,7 @@ var _ = Describe("BuildEnv", func() {
 
 		It("read the payload hash one way, or not at all, on the two checks whose keys AWS lists without it", func() {
 			r := envRequest(http.MethodPut, "b", "", "object-lock")
-			r.AuthRoute = op.RouteSigV4Query
+			r.AuthRoute, r.SignedAt = op.RouteSigV4Query, &envClock
 			for _, a := range []policy.Action{policy.S3GetBucketObjectLockConfiguration, policy.S3PutBucketObjectLockConfiguration} {
 				Expect(authz.AmazonOthers(cfg, r, a)).To(BeEmpty(), a.String())
 			}

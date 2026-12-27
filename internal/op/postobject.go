@@ -321,7 +321,6 @@ func (o *PostObject) authenticate(ctx context.Context, r *Request) error {
 func (o *PostObject) credentials(signed string) (BrowserUploadCredentials, error) {
 	c := BrowserUploadCredentials{Policy: signed}
 	c.Algorithm, _ = o.Field("x-amz-algorithm")
-	var date string
 	type field struct {
 		name, missing string
 		to            *string
@@ -334,7 +333,7 @@ func (o *PostObject) credentials(signed string) (BrowserUploadCredentials, error
 		need = []field{
 			{"x-amz-credential", "Missing aws4 credential", &c.Credential},
 			{"x-amz-signature", "Missing aws4 signature", &c.Signature},
-			{"x-amz-date", "Missing aws4 date", &date},
+			{"x-amz-date", "Missing aws4 date", &c.Date},
 		}
 	}
 	for _, f := range need {
@@ -375,6 +374,11 @@ func (o *PostObject) checkPolicy(r *Request, signed string, sigV4 bool) error {
 	o.fields.MarkChecked("policy")
 	if err := p.Check(&o.fields, r.Env.Clock()); err != nil {
 		return postPolicyRefusal(err)
+	}
+	if !p.Fixes("x-amz-date") {
+		// The form's signature covers the policy, not the field: a policy that
+		// admits other dates leaves the uploader to choose the signing time.
+		r.SignedAt = nil
 	}
 	o.minLen, o.maxLen = p.MinLength, p.MaxLength
 	return nil

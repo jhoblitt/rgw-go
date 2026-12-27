@@ -84,10 +84,18 @@ func (v *Verifier) browserUpload(ctx context.Context, creds op.BrowserUploadCred
 	if err != nil {
 		return nil, err
 	}
-	return &op.AuthResult{
+	res := &op.AuthResult{
 		Identity: id, ContentLength: -1, PayloadSHA256: unsignedPayload, Route: op.RouteBrowserUpload,
 		FormSigV4: creds.Algorithm == aws4Algorithm,
-	}, nil
+	}
+	if res.FormSigV4 {
+		// A date that does not parse is no refusal, as radosgw reads none
+		// here: it leaves the signing time unknown.
+		if t, ok := parseISO8601Basic(creds.Date); ok {
+			res.SignedAt = &t
+		}
+	}
+	return res, nil
 }
 
 // browserUploadAuthData is AWSBrowserUploadAbstractor::get_auth_data: the

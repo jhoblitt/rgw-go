@@ -123,6 +123,35 @@ var _ = Describe("the keys Amazon S3's request context sets for a Deny", func() 
 				Expect(judge("Deny", cond, c)).To(Equal(policy.Deny), "a clone")
 			})
 
+			DescribeTable("holds every condition of a Deny that reads a key whose value is not known, and no other",
+				func(cond string, want policy.Effect) {
+					e := amazon("REST-HEADER")
+					e.SetForDenyUnknown("s3:signatureAge")
+					allow := judge("Allow", cond, radosgw())
+					Expect(judge("Deny", cond, e)).To(Equal(want))
+					Expect(judge("Deny", cond, e.Clone())).To(Equal(want), "a clone")
+					Expect(judge("Allow", cond, e)).To(Equal(allow), "an Allow reads radosgw's context")
+					e.Add("s3:x-amz-acl", "")
+					e.MarkUnsent("s3:x-amz-acl")
+					Expect(judge("Deny", cond, e)).To(Equal(want), "beside a key radosgw adds unsent")
+				},
+				Entry("a bound above", `{"NumericGreaterThan": {"s3:signatureAge": "600000"}}`, policy.Deny),
+				Entry("a bound below", `{"NumericLessThan": {"s3:signatureAge": "-1"}}`, policy.Deny),
+				Entry("a value", `{"NumericEquals": {"s3:signatureAge": "5"}}`, policy.Deny),
+				Entry("another value", `{"NumericNotEquals": {"s3:signatureAge": "5"}}`, policy.Deny),
+				Entry("a pattern", `{"StringLike": {"s3:signatureAge": "x*"}}`, policy.Deny),
+				Entry("one of several", `{"ForAnyValue:StringEquals": {"s3:signatureAge": ["1", "2"]}}`, policy.Deny),
+				Entry("all of several", `{"ForAllValues:StringEquals": {"s3:signatureAge": ["1", "2"]}}`, policy.Deny),
+				Entry("an IfExists form", `{"NumericGreaterThanIfExists": {"s3:signatureAge": "600000"}}`, policy.Deny),
+				Entry("presence", `{"Null": {"s3:signatureAge": "false"}}`, policy.Deny),
+				Entry("absence", `{"Null": {"s3:signatureAge": "true"}}`, policy.Deny),
+				Entry("the key in another case", `{"NumericGreaterThan": {"S3:SignatureAge": "600000"}}`, policy.Deny),
+				Entry("the key as a variable", `{"StringEquals": {"aws:username": "${s3:signatureAge}"}}`, policy.Deny),
+				Entry("beside a condition that fails",
+					`{"NumericGreaterThan": {"s3:signatureAge": "600000"}, "StringEquals": {"s3:authType": "POST"}}`, policy.Pass),
+				Entry("another key", `{"StringEquals": {"s3:authType": "POST"}}`, policy.Pass),
+			)
+
 			// open is Amazon S3's values with s3:x-amz-content-sha256 read as
 			// UNSIGNED-PAYLOAD and a second way: as other, or without the key
 			// when other is empty.

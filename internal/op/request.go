@@ -85,6 +85,9 @@ type Request struct {
 	RemoteAddr string
 	Referer    string
 	TLS        bool
+	// TLSVersion is the version the connection negotiated, crypto/tls's
+	// constant for it, 0 without TLS.
+	TLSVersion uint16
 
 	// Tenant is the bucket's tenant: explicit from "tenant:bucket" in the URL,
 	// otherwise the identity's tenant once auth has run. "" is the default tenant.
@@ -121,7 +124,11 @@ type Request struct {
 	// FormSigV4 is AuthResult.FormSigV4: a browser upload's form signed by
 	// Signature Version 4.
 	FormSigV4 bool
-	Env       *Env
+	// SignedAt is AuthResult.SignedAt, which s3:signatureAge counts from. A
+	// POST object clears it for a form whose signed policy does not fix the
+	// time, so that a form without one has an age that cannot be told.
+	SignedAt *time.Time
+	Env      *Env
 
 	// BucketRec and ObjState are loaded by the op's Init.
 	BucketRec *BucketRecord
@@ -133,6 +140,13 @@ type Request struct {
 	// whose result it stores, before it authorizes; nil for every other
 	// request and for one whose lock did not parse.
 	Lock *LockConditions
+	// ReadCreate reads a CreateBucket's document for the s3:CreateBucket check,
+	// nil for one that does not read or parse, whose location constraint cannot
+	// be told. The authorizer calls it only where a policy asks for the
+	// constraint, so that any other refusal is answered with the body unread, as
+	// radosgw answers it, and keeps the answer in Create.
+	ReadCreate func() *CreateConditions
+	Create     *CreateConditions
 	// CryptAttrs is radosgw's crypt_attribute_map as it stands when
 	// verify_permission reads it, each x-amz-server-side-encryption name with
 	// its value: the settings the write takes from its request and, for a
@@ -226,6 +240,15 @@ type ListConditions struct {
 	Prefix    string
 	Delimiter string
 	MaxKeys   int
+}
+
+// CreateConditions are what a CreateBucket's document asks for that the IAM
+// environment holds for a Deny (docs/differences.md, "A Deny reads the
+// condition keys Amazon S3 sets").
+type CreateConditions struct {
+	// LocationConstraint is CreateBucket.LocationConstraint, the zonegroup the
+	// document names, "" for none.
+	LocationConstraint string
 }
 
 // LockConditions are the object lock a request sets, which the IAM

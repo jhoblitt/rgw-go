@@ -102,6 +102,9 @@ func ParseRequest(req *http.Request, cfg Config, now time.Time) (Parsed, error) 
 		Referer:       req.Referer(),
 		TLS:           req.TLS != nil,
 	}
+	if req.TLS != nil {
+		r.TLSVersion = req.TLS.Version
+	}
 	p := Parsed{Req: r}
 
 	token, object := splitURI(uri)

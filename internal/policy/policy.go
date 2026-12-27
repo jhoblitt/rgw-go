@@ -277,6 +277,18 @@ func (p *Policy) HasConditionValuePrefix(prefix string) bool {
 	})
 }
 
+// DenyReads is whether some Deny of p that covers action a, whatever its
+// Resource, has a condition that reads key, as its own key or as a variable, in
+// any case of ASCII's letters. A caller whose value for key costs something to
+// find asks before it looks: where the answer is false, no Deny that Eval judges
+// for a reads the key.
+func (p *Policy) DenyReads(key string, a Action) bool {
+	return slices.ContainsFunc(p.Statements, func(s *Statement) bool {
+		return s.Effect == Deny && s.coversAction(a) &&
+			slices.ContainsFunc(s.Conditions, func(c Condition) bool { return c.readsAny([]string{key}) })
+	})
+}
+
 func (p *Policy) anyCondition(f func(c *Condition) bool) bool {
 	for i := range p.Statements {
 		for j := range p.Statements[i].Conditions {

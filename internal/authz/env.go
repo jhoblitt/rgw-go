@@ -2,6 +2,7 @@ package authz
 
 import (
 	"cmp"
+	"crypto/tls"
 	"maps"
 	"net"
 	"net/http"
@@ -232,9 +233,12 @@ func baseEnvFor(cfg Config, r *op.Request, a policy.Action, v objectVersion) pol
 		env.SetForDeny(p.key, p.value)
 	}
 	for _, o := range others {
-		if o.absent {
+		switch {
+		case o.unknown:
+			env.SetForDenyUnknown(o.key)
+		case o.absent:
 			env.SetForDenyOrAbsent(o.key)
-		} else {
+		default:
 			env.SetForDenyOr(o.key, o.value)
 		}
 	}
@@ -297,25 +301,27 @@ func stateVersion(st *op.ObjectState) objectVersion {
 // Keys whose value no Amazon text cited there gives, and those whose value
 // rgw-go does not hold when it authorizes, are left as radosgw leaves them:
 // absent. others are the second readings of the keys whose value Amazon's
-// texts leave open, which a Deny also reads.
+// texts leave open, which a Deny also reads, and the keys whose value the
+// request leaves untold, which meet every condition of a Deny.
 func amazonKeys(cfg Config, r *op.Request, a policy.Action, v objectVersion, now time.Time) (ps []envPair, others []otherReading) {
-	ps = []envPair{
+	// The capacity is room for every key below, so appending allocates once.
+	ps = append(make([]envPair, 0, 11),
 		// "Use this key to compare the date and time of the request" with
 		// "date operators"
 		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L128-L134),
 		// which take "one of the W3C implementations of the ISO 8601 date
 		// formats"
 		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L131).
-		{"aws:CurrentTime", now.Format(time.RFC3339)},
+		envPair{"aws:CurrentTime", now.Format(time.RFC3339)},
 		// "the date and time of the request in epoch or Unix time", "the
 		// number of seconds since January 1, 1970"
 		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L232-L238).
-		{"aws:EpochTime", strconv.FormatInt(now.Unix(), 10)},
+		envPair{"aws:EpochTime", strconv.FormatInt(now.Unix(), 10)},
 		// "The request context returns true or false", and "This key is
 		// always included in the request context"
 		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L984-L990).
-		{"aws:SecureTransport", strconv.FormatBool(secureTransport(cfg, r))},
-	}
+		envPair{"aws:SecureTransport", strconv.FormatBool(secureTransport(cfg, r))},
+	)
 	if !strings.HasPrefix(a.String(), "s3:") {
 		return ps, nil
 	}
@@ -324,6 +330,26 @@ func amazonKeys(cfg Config, r *op.Request, a policy.Action, v objectVersion, now
 	}
 	if v, ok := authType(r.AuthRoute); ok {
 		ps = append(ps, envPair{"s3:authType", v})
+	}
+	switch v, state := signatureAge(r, now); state {
+	case keyKnown:
+		ps = append(ps, envPair{"s3:signatureAge", v})
+	case keyUnknown:
+		others = append(others, otherReading{key: "s3:signatureAge", unknown: true})
+	}
+	switch v, state := tlsVersion(cfg, r); state {
+	case keyKnown:
+		ps = append(ps, envPair{"s3:TlsVersion", v})
+	case keyUnknown:
+		others = append(others, otherReading{key: "s3:TlsVersion", unknown: true})
+	}
+	if a == policy.S3CreateBucket {
+		switch v, state := locationConstraint(r); state {
+		case keyKnown:
+			ps = append(ps, envPair{"s3:LocationConstraint", v})
+		case keyUnknown:
+			others = append(others, otherReading{key: "s3:LocationConstraint", unknown: true})
+		}
 	}
 	if v, ok := payloadHash(r); ok && !unsignedContentUnlisted[a] {
 		ps = append(ps, envPair{"s3:x-amz-content-sha256", v})
@@ -339,11 +365,27 @@ func amazonKeys(cfg Config, r *op.Request, a policy.Action, v objectVersion, now
 }
 
 // otherReading is a second reading of a key amazonKeys sets, where Amazon's
-// texts leave its value open: value alone, or no value when absent is set.
+// texts leave its value open: value alone, or no value when absent is set. With
+// unknown set the key is one amazonKeys cannot tell the value of, which a Deny
+// takes to meet every condition on it.
 type otherReading struct {
 	key, value string
 	absent     bool
+	unknown    bool
 }
+
+// keyState is what is known of a key for a request.
+type keyState uint8
+
+const (
+	// keyAbsent is a key the request does not have.
+	keyAbsent keyState = iota
+	// keyKnown is a key whose value is known.
+	keyKnown
+	// keyUnknown is a key the request has with a value that cannot be told. It
+	// is never read as absent, which would let the request past a Deny.
+	keyUnknown
+)
 
 // signatureVersion is s3:signatureversion for r: "AWS" for Signature
 // Version 2 and "AWS4-HMAC-SHA256" for Signature Version 4, in the header,
@@ -384,6 +426,72 @@ func authType(rt op.AuthRoute) (string, bool) {
 		return "POST", true
 	}
 	return "", false
+}
+
+// signatureAge is s3:signatureAge for r at now, "the length of time, in
+// milliseconds, that a signature is valid", which the same page gives for
+// "Presigned URLs" and "Presigned POST" and, "In Signature Version 2," as
+// "always set to 0"
+// (http://web.archive.org/web/20260520053457/https://docs.aws.amazon.com/AmazonS3/latest/API/bucket-policy-s3-sigv4-conditions.html).
+// A signature made ahead of now, which authentication lets a presigned URL and
+// a form carry, counts by its distance from now, so that a bound on the age
+// also bounds how far ahead a URL can be dated. A header-signed request has
+// none, and nor has an anonymous one. A presigned URL's holder cannot shed the
+// age by sending its signature in the header, which authentication refuses. A
+// SigV4 presigned URL or form with no signing
+// time, as a form whose x-amz-date does not parse or whose policy leaves it to
+// the uploader, and a request on no known route have an age that cannot be told
+// (docs/differences.md, "A Deny reads the condition keys Amazon S3 sets").
+func signatureAge(r *op.Request, now time.Time) (string, keyState) {
+	switch {
+	case r.AuthRoute == op.RouteSigV2Query, r.AuthRoute == op.RouteBrowserUpload && !r.FormSigV4:
+		return "0", keyKnown
+	case r.SignedAt != nil:
+		return strconv.FormatInt(now.Sub(*r.SignedAt).Abs().Milliseconds(), 10), keyKnown
+	case r.AuthRoute == op.RouteAnonymous, r.AuthRoute == op.RouteSigV2Header, r.AuthRoute == op.RouteSigV4Header:
+		return "", keyAbsent
+	}
+	return "", keyUnknown
+}
+
+// tlsVersion is s3:TlsVersion, "the TLS version used by the client" as a number
+// such as 1.2
+// (https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L288-L316),
+// the version the connection negotiated. A request that a proxy the gateway
+// trusts says, or may say, came over https has a version that cannot be told:
+// the proxy passes none on, and its own connection's is not the client's. Nor
+// can one the frontend does not negotiate. A request without TLS that no such
+// proxy speaks for has none (docs/differences.md, "A Deny reads the condition
+// keys Amazon S3 sets").
+func tlsVersion(cfg Config, r *op.Request) (string, keyState) {
+	switch {
+	case cfg.TrustForwardedHTTPS && op.ForwardedMayBeHTTPS(r.Header):
+		return "", keyUnknown
+	case !r.TLS:
+		return "", keyAbsent
+	case r.TLSVersion == tls.VersionTLS12:
+		return "1.2", keyKnown
+	case r.TLSVersion == tls.VersionTLS13:
+		return "1.3", keyKnown
+	}
+	return "", keyUnknown
+}
+
+// locationConstraint is s3:LocationConstraint for a CreateBucket, "a specific
+// Region"
+// (https://github.com/awsdocs/amazon-s3-developer-guide/blob/e5e6bbd2771d39e8ce3736849548a94b98d5094b/doc_source/list_amazons3.md?plain=1#L61):
+// the zonegroup its document names, without the placement after a colon. A
+// create that names none, which makes the bucket in the gateway's own
+// zonegroup, has no key, and one whose document does not read or parse has one
+// that cannot be told.
+func locationConstraint(r *op.Request) (string, keyState) {
+	switch {
+	case r.Create == nil:
+		return "", keyUnknown
+	case r.Create.LocationConstraint == "":
+		return "", keyAbsent
+	}
+	return r.Create.LocationConstraint, keyKnown
 }
 
 // payloadHash is s3:x-amz-content-sha256 for a request signed by Signature
@@ -525,17 +633,7 @@ func baseKeys(cfg Config, r *op.Request, now time.Time) []envPair {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_common.cc#L1071-L1094 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1084-L1107 at v20.2.4).
 func secureTransport(cfg Config, r *op.Request) bool {
-	if r.TLS {
-		return true
-	}
-	if !cfg.TrustForwardedHTTPS {
-		return false
-	}
-	if v, ok := op.HeaderValue(r.Header, "Forwarded"); ok && strings.Contains(v, "proto=https") {
-		return true
-	}
-	v, ok := op.HeaderValue(r.Header, "X-Forwarded-Proto")
-	return ok && v == "https"
+	return r.TLS || cfg.TrustForwardedHTTPS && op.ForwardedHTTPS(r.Header)
 }
 
 // sourceIP is aws:SourceIp: the CGI variable rgw_remote_addr_param names,

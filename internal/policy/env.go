@@ -46,6 +46,8 @@ type Env struct {
 	// denyOr are the second readings SetForDenyOr and SetForDenyOrAbsent
 	// record, by key.
 	denyOr map[string][]reading
+	// denyUnknown are the keys SetForDenyUnknown names.
+	denyUnknown []string
 	// other is what SetOtherForDeny sets, nil when it set nothing.
 	other *otherEnv
 	// budget is what SetBudget sets.
@@ -192,6 +194,8 @@ func (e *Env) Clone() Env {
 		deny:   maps.Clone(e.deny),
 		denyOr: make(map[string][]reading, len(e.denyOr)),
 		budget: e.budget,
+
+		denyUnknown: slices.Clone(e.denyUnknown),
 	}
 	for key, v := range e.keys {
 		c.keys[key] = &envValues{added: slices.Clone(v.added), linked: slices.Clone(v.linked)}
@@ -367,6 +371,15 @@ func (e *Env) SetForDenyOr(key, other string) {
 // never reads it.
 func (e *Env) SetForDenyOrAbsent(key string) {
 	e.addDenyOr(key, reading{absent: true})
+}
+
+// SetForDenyUnknown records that Amazon S3's request context holds key with a
+// value the gateway cannot tell. A Deny's condition that reads the key, as its
+// own or as a variable, holds whatever its operator, since a value that is not
+// known cannot show that the Deny does not apply. A statement that allows
+// never reads it.
+func (e *Env) SetForDenyUnknown(key string) {
+	e.denyUnknown = append(e.denyUnknown, key)
 }
 
 func (e *Env) addDenyOr(key string, r reading) {

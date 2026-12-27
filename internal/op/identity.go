@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/meta"
@@ -153,6 +154,11 @@ type AuthResult struct {
 	// Signature Version 4, its x-amz-algorithm AWS4-HMAC-SHA256, and clear for
 	// one signed by Signature Version 2. Every other route names its version.
 	FormSigV4 bool
+	// SignedAt is the signing time of a Signature Version 4 signature made to
+	// be handed on: a presigned URL's X-Amz-Date, or a browser upload form's
+	// x-amz-date. It is nil for every other signature, and for a form whose x-amz-date does not
+	// parse, whose signing time is not known.
+	SignedAt *time.Time
 	// Trailers holds the trailers of an aws-chunked payload whose
 	// x-amz-content-sha256 ends in TRAILER, which Body reads; nil for every
 	// other payload. radosgw puts each trailer x-amz-trailer lists into the

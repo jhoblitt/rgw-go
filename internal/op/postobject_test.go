@@ -460,9 +460,35 @@ var _ = Describe("PostObject", storeless.Spec, func() {
 			Expect(u.read(ctx)).To(Succeed())
 			u.creds.Policy = ""
 			Expect(*u.creds).To(Equal(op.BrowserUploadCredentials{
-				Algorithm: "AWS4-HMAC-SHA256", Credential: "AK/20291231/us/s3/aws4_request", Signature: "s4",
+				Algorithm: "AWS4-HMAC-SHA256", Credential: "AK/20291231/us/s3/aws4_request", Date: "20291231T000000Z", Signature: "s4",
 			}))
 		})
+		DescribeTable("keep a signing time only where the policy they sign fixes it",
+			func(ctx SpecContext, date string, kept bool) {
+				at := time.Date(2029, 12, 31, 0, 0, 0, 0, time.UTC)
+				u := signedPostUpload(date, anyValue("x-amz-algorithm"), anyValue("x-amz-credential"))
+				u.add("x-amz-algorithm", "AWS4-HMAC-SHA256", "x-amz-credential", "c", "x-amz-signature", "s",
+					"x-amz-date", "20291231T000000Z", "x-ignore-date", "20291231T000000Z", "AWSAccessKeyId", "", "signature", "")
+				u.conditions = append(u.conditions, anyValue("AWSAccessKeyId"), anyValue("signature"))
+				authenticate := u.op.Authenticate
+				u.op.Authenticate = func(ctx context.Context, c op.BrowserUploadCredentials) error {
+					u.r.SignedAt = &at
+					return authenticate(ctx, c)
+				}
+				Expect(u.read(ctx)).To(Succeed())
+				if kept {
+					Expect(u.r.SignedAt).To(HaveValue(Equal(at)))
+				} else {
+					Expect(u.r.SignedAt).To(BeNil())
+				}
+			},
+			Entry("an object condition", `{"x-amz-date": "20291231T000000Z"}`, true),
+			Entry("an object condition in another case", `{"X-Amz-Date": "20291231T000000Z"}`, true),
+			Entry("an eq", `["eq", "$X-Amz-Date", "20291231T000000Z"]`, true),
+			Entry("an eq with another field", `["eq", "$x-amz-date", "$x-ignore-date"]`, false),
+			Entry("a prefix", `["starts-with", "$x-amz-date", "20291231T"]`, false),
+			Entry("a prefix that is the whole date", `["starts-with", "$x-amz-date", "20291231T000000Z"]`, false),
+		)
 		DescribeTable("are refused without a field their algorithm needs, before they are verified",
 			func(ctx SpecContext, creds map[string]string, without, message string) {
 				u := sign(creds, without)

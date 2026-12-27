@@ -331,6 +331,7 @@ var _ = Describe("ParseRequest", func() {
 		Expect(p.Req.RawPath).To(Equal("/plain/k"))
 		Expect(p.Req.Time).To(Equal(time.Unix(1, 0)))
 		Expect(p.Req.TLS).To(BeFalse())
+		Expect(p.Req.TLSVersion).To(BeZero())
 		Expect(p.Req.Header.Get("Referer")).To(Equal("http://ref/"), "header")
 		body, err := io.ReadAll(p.Req.Body)
 		Expect(err).NotTo(HaveOccurred())
@@ -338,10 +339,11 @@ var _ = Describe("ParseRequest", func() {
 	})
 	It("marks a request that arrived over TLS", func(ctx SpecContext) {
 		req := httptest.NewRequestWithContext(ctx, "GET", "/plain/k", nil)
-		req.TLS = &tls.ConnectionState{}
+		req.TLS = &tls.ConnectionState{Version: tls.VersionTLS13}
 		p, err := s3.ParseRequest(req, s3.Config{}, time.Unix(1, 0))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(p.Req.TLS).To(BeTrue())
+		Expect(p.Req.TLSVersion).To(BeEquivalentTo(tls.VersionTLS13))
 	})
 })
 

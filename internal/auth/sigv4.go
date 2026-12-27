@@ -45,8 +45,9 @@ type v4Credentials struct {
 	scope     string // after it: "YYYYMMDD/region/service/aws4_request", as sent
 	// signedHeaders goes into the canonical request as sent.
 	signedHeaders string
-	signature     string // hex, as sent
-	date          string // the x-amz-date or Date value, as sent
+	signature     string    // hex, as sent
+	date          string    // the x-amz-date or Date value, as sent
+	signedAt      time.Time // date's instant
 	// sessionToken is x-amz-security-token, which the local engine ignores.
 	sessionToken string
 }
@@ -145,7 +146,7 @@ func parseV4Header(rv *requestView, now time.Time) (*v4Credentials, error) {
 	if !ok || !parsed {
 		return nil, fmt.Errorf("%w: missing or malformed request date", op.ErrAccessDenied)
 	}
-	c.date = d
+	c.date, c.signedAt = d, t
 	if !timeSkewOK(now, t) {
 		return nil, op.ErrRequestTimeTooSkewed
 	}
@@ -194,6 +195,7 @@ func parseV4Query(rv *requestView, now time.Time) (*v4Credentials, error) {
 	if !ok {
 		return nil, denied("without a valid date")
 	}
+	c.signedAt = t
 	expires, _ := rv.param("x-amz-expires")
 	if expires == "" {
 		return nil, denied("without an expiry")

@@ -159,7 +159,7 @@ var _ = Describe("parseV4Query", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(*c).To(Equal(v4Credentials{
 			accessKey: testAccessKey, scope: testScope, signedHeaders: "host", signature: "abc",
-			date: testDate, sessionToken: "tok",
+			date: testDate, signedAt: signingTime, sessionToken: "tok",
 		}))
 	})
 

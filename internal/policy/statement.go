@@ -221,7 +221,7 @@ func (s *Statement) EvalPrincipal(id Identity) Effect {
 // Amazon's texts leave open (env.SetForDenyOr, env.SetForDenyOrAbsent) and on
 // Amazon S3's reading of the keys env.MarkAbsent and env.SetAlso name, in every
 // combination; and as radosgw does on env as built; and the condition holds
-// where any holds.
+// where any holds, and wherever it reads a key env.SetForDenyUnknown names.
 // So a Deny reads the keys Amazon S3 sets beside radosgw's, and a key radosgw
 // leaves out is not absent to it where Amazon S3's request context holds it.
 // A Deny statement is also judged on env without the keys env.MarkUnsent
@@ -274,6 +274,9 @@ func (s *Statement) conditionsHold(env *readings, sem Semantics) bool {
 // denies is whether c, a condition of a Deny, holds on one of the readings a
 // Deny has of env's own environment.
 func (c Condition) denies(env *readings, sem Semantics) bool {
+	if c.readsAny(env.env.denyUnknown) {
+		return true
+	}
 	onAmazon := c.onAmazon(sem)
 	holds := func(ctx Env) bool { return c.EvalFor(ctx, onAmazon, Deny) }
 	return holds(env.forDeny()) || c.Eval(env.env, sem) ||

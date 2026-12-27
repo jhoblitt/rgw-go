@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/authz"
@@ -60,8 +61,10 @@ const defaultMaxDynamicShards = 1999
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2705-L2716).
 func createBucket(ctx context.Context, w http.ResponseWriter, r *op.Request) error {
+	doc := sync.OnceValue(func() createBucketDocument { return readCreateBucketDocument(r) })
+	r.ReadCreate = func() *op.CreateConditions { return doc().conditions() }
 	o := &op.CreateBucket{
-		Params: func(ctx context.Context, o *op.CreateBucket) error { return createBucketParams(ctx, r, o) },
+		Params: func(ctx context.Context, o *op.CreateBucket) error { return createBucketParams(ctx, r, doc, o) },
 	}
 	if err := op.Run(ctx, o, r); err != nil {
 		return err
@@ -87,14 +90,14 @@ func writeEmpty(w http.ResponseWriter, r *op.Request, status int) {
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2593-L2703):
 // the name checked unless the request is a system user's, the ACL built from
-// the headers and whether they name one other than private, the body read
-// and parsed, a "zonegroup:placement" constraint
-// split, x-amz-storage-class taken as the placement's class, the object-lock
-// header carried for the op to check, and x-amz-object-ownership, which
-// v21.1.2 alone reads, parsed (ownershipHeader). Each header is read by its
-// last value, as RGWEnv::set keeps the last of a repeated header
+// the headers and whether they name one other than private, the document doc
+// reads taken or its error answered, x-amz-storage-class taken as the
+// placement's class, the object-lock header carried for the op to check, and
+// x-amz-object-ownership, which v21.1.2 alone reads, parsed (ownershipHeader).
+// Each header is read by its last value, as RGWEnv::set keeps the last of a
+// repeated header
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_env.cc#L22-L25 at both tags).
-func createBucketParams(ctx context.Context, r *op.Request, o *op.CreateBucket) error {
+func createBucketParams(ctx context.Context, r *op.Request, doc func() createBucketDocument, o *op.CreateBucket) error {
 	if !r.Identity.System {
 		if err := ValidBucketName(r.Bucket, confBool(r, "rgw_relaxed_s3_bucket_names")); err != nil {
 			return err
@@ -108,30 +111,52 @@ func createBucketParams(ctx context.Context, r *op.Request, o *op.CreateBucket) 
 	canned, _ := op.HeaderValue(r.Header, "X-Amz-Acl")
 	o.CannedACL = canned
 	o.NonPrivateACL = op.NamesNonPrivateACL(r.Header)
+	d := doc()
+	if d.err != nil {
+		return d.err
+	}
+	class, _ := op.HeaderValue(r.Header, "x-amz-storage-class")
+	o.LocationConstraint, o.BucketIndex = d.zonegroup, d.index
+	o.Placement = meta.PlacementRule{Name: d.placement, StorageClass: class}
+	o.ObjectLock, o.HasObjectLock = op.HeaderValue(r.Header, "x-amz-bucket-object-lock-enabled")
+	o.ObjectOwnership, err = ownershipHeader(r)
+	return err
+}
+
+// createBucketDocument is a CreateBucket's CreateBucketConfiguration, the zero
+// value for a request without one: the two halves of a "zonegroup:placement"
+// constraint and the index it asks for, or the error of one that does not read
+// or parse.
+type createBucketDocument struct {
+	zonegroup, placement string
+	index                *op.RequestedIndex
+	err                  error
+}
+
+// conditions is what the document gives the s3:CreateBucket check, nil when it
+// cannot be told.
+func (d createBucketDocument) conditions() *op.CreateConditions {
+	if d.err != nil {
+		return nil
+	}
+	return &op.CreateConditions{LocationConstraint: d.zonegroup}
+}
+
+// readCreateBucketDocument reads r's body, to its end, and parses it.
+func readCreateBucketDocument(r *op.Request) createBucketDocument {
 	body, err := readParamBody(r, invalidRange)
 	if errors.Is(err, op.ErrMissingContentLength) {
 		err = op.CheckContentMD5(r, nil)
 	}
+	if err != nil || len(body) == 0 {
+		return createBucketDocument{err: err}
+	}
+	lc, index, err := parseCreateBucketConfiguration(r, body)
 	if err != nil {
-		return err
+		return createBucketDocument{err: err}
 	}
-	lc := ""
-	if len(body) > 0 {
-		if lc, o.BucketIndex, err = parseCreateBucketConfiguration(r, body); err != nil {
-			return err
-		}
-	}
-	class, _ := op.HeaderValue(r.Header, "x-amz-storage-class")
-	if name, placement, ok := strings.Cut(lc, ":"); ok {
-		o.Placement = meta.PlacementRule{Name: placement, StorageClass: class}
-		lc = name
-	} else {
-		o.Placement.StorageClass = class
-	}
-	o.LocationConstraint = lc
-	o.ObjectLock, o.HasObjectLock = op.HeaderValue(r.Header, "x-amz-bucket-object-lock-enabled")
-	o.ObjectOwnership, err = ownershipHeader(r)
-	return err
+	zonegroup, placement, _ := strings.Cut(lc, ":")
+	return createBucketDocument{zonegroup: zonegroup, placement: placement, index: index}
 }
 
 // readParamBody is RGWOp::read_all_input

@@ -545,13 +545,13 @@ var _ = Describe("get_obj", cephtest.CheckCluster, func() {
 		Expect(insecure.Code).To(Equal(400))
 		Expect(insecure.Body.String()).To(ContainSubstring("<Code>InvalidRequest</Code>"), "rgw_crypt_require_ssl refuses an insecure request")
 		env.Conf = cephconf.NewOptions(cephconf.MapGetter{"rgw_trust_forwarded_https": "true"})
-		for _, hdr := range []map[string]string{{"X-Forwarded-Proto": "https"}, {"Forwarded": "for=1.2.3.4; proto=https"}} {
+		for _, hdr := range []map[string]string{{"X-Forwarded-Proto": "https"}, {"Forwarded": "for=1.2.3.4; proto=https"}, {"Forwarded": `proto="https"`}, {"X-Forwarded-Proto": "HTTPS"}} {
 			rec := do("GET", "/plain/small", hdr)
 			Expect(rec.Code).To(Equal(400), "%v", hdr)
 			Expect(rec.Body.String()).To(ContainSubstring("<Code>InvalidArgument</Code>"), "secure, so the SSE-C checks run and find no algorithm: %v", hdr)
 		}
-		Expect(do("GET", "/plain/small", map[string]string{"X-Forwarded-Proto": "HTTPS"}).Body.String()).
-			To(ContainSubstring("<Code>InvalidRequest</Code>"), "X-Forwarded-Proto is compared exactly, rgw_common.cc:1090")
+		Expect(do("GET", "/plain/small", map[string]string{"X-Forwarded-Proto": "http"}).Body.String()).
+			To(ContainSubstring("<Code>InvalidRequest</Code>"), "a proxy that says http")
 	})
 	It("an error after the first byte aborts the connection, never ending a 200 as if whole", func(ctx SpecContext) {
 		const head = 4 << 20

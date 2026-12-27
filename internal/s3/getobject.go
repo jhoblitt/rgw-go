@@ -187,20 +187,10 @@ func header(r *op.Request, name string) string {
 // secure is rgw_transport_is_secure
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_common.cc#L1071-L1093 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1084-L1106 at v20.2.4):
-// a TLS connection or, under rgw_trust_forwarded_https, a Forwarded
-// header naming proto=https or an X-Forwarded-Proto of exactly https.
+// a TLS connection or, under rgw_trust_forwarded_https, a proxy's word for
+// one (op.ForwardedHTTPS).
 func secure(r *op.Request) bool {
-	if r.TLS {
-		return true
-	}
-	if !confBool(r, "rgw_trust_forwarded_https") {
-		return false
-	}
-	if v, ok := op.HeaderValue(r.Header, "Forwarded"); ok && strings.Contains(v, "proto=https") {
-		return true
-	}
-	v, ok := op.HeaderValue(r.Header, "X-Forwarded-Proto")
-	return ok && v == "https"
+	return r.TLS || confBool(r, "rgw_trust_forwarded_https") && op.ForwardedHTTPS(r.Header)
 }
 
 // deferredParams runs an op whose own parameters failed to parse. radosgw
