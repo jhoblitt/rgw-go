@@ -2,6 +2,7 @@ package op
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/meta"
@@ -20,6 +21,12 @@ type UserRecord struct {
 type PutUserOptions struct {
 	// Exclusive fails with ErrUserAlreadyExists when the user exists.
 	Exclusive bool
+	// Create stores the user only when no user of the id is there, compared in
+	// the op that writes it: ErrUserAlreadyExists. Unlike Exclusive it is a
+	// condition of the user's object alone, so an index a gone user of the id
+	// left is written over. A refusal, joined with ErrUserNotStored, gives up
+	// what the write claimed, but for what the user who is there holds.
+	Create bool
 	// IfVersion, when non-nil with a non-zero Ver, fails with
 	// ErrConcurrentModification unless the stored version matches.
 	IfVersion *meta.ObjVersion
@@ -41,6 +48,10 @@ type PutUserOptions struct {
 	// and v20.2.4).
 	SharedEmail bool
 }
+
+// ErrUserNotStored marks an error of a PutUser under PutUserOptions.Create that
+// stored nothing. Without it the user may be there.
+var ErrUserNotStored = errors.New("the user was not stored")
 
 // UserStore reads and writes users and their index objects.
 type UserStore interface {

@@ -72,6 +72,12 @@ type AccountStore interface {
 	// else "".
 	AddAccountUser(ctx context.Context, accountID string, info meta.UserInfo) error
 	RemoveAccountUser(ctx context.Context, accountID, displayName string) error
+	// KeepAccountUser adds the entry AddAccountUser wrote again when a refused
+	// create of the user, which rested on the same entry, has removed it since.
+	// ReleaseAccountUser is such a create's: it removes info's entry, unless the
+	// user who is there is in the account under that display name.
+	KeepAccountUser(ctx context.Context, accountID string, info meta.UserInfo) error
+	ReleaseAccountUser(ctx context.Context, accountID string, info meta.UserInfo) error
 	ListAccountUsers(ctx context.Context, accountID, marker string, maxIDs uint32) (ids []string, next string, err error)
 	// AccountName is GetAccount(ctx, id).Info.Name: what an ACL owner or
 	// grantee naming an account resolves to.

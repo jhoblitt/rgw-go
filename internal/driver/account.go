@@ -14,6 +14,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
 
 // The account store is rgwrados::account (driver/rados/account.cc) and
@@ -670,6 +671,81 @@ func (s *Store) RemoveAccountUser(ctx context.Context, accountID, displayName st
 		return op.FromRADOS(err, op.ScopeService)
 	}
 	return nil
+}
+
+// accountUserEntry is the user the entry under displayName names in the account's
+// users index o, and the version RADOS has for the index. No entry is
+// ErrNotFound.
+func (s *Store) accountUserEntry(ctx context.Context, pool radosclient.Pool, oid, displayName string) (id string, at uint64, err error) {
+	rop := radosclient.NewReadOp()
+	res := user.AccountResourceGet(rop, displayName, s.release)
+	at, err = pool.Read(ctx, oid, rop, radosclient.OpFlagNone)
+	if err != nil {
+		return "", at, err
+	}
+	e, err := res.Entry()
+	if err != nil {
+		return "", at, err
+	}
+	d := denc.NewDecoder(e.Metadata)
+	m := user.DecodeResourceMetadata(d)
+	if err := d.Err(); err != nil {
+		return "", at, fmt.Errorf("%w: decoding an entry of %s: %w", op.ErrInternalError, oid, err)
+	}
+	return m.UserID, at, nil
+}
+
+// KeepAccountUser implements op.AccountStore.
+func (s *Store) KeepAccountUser(ctx context.Context, accountID string, info meta.UserInfo) error {
+	pool, oid, err := s.accountUsersPool(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	switch _, _, err := s.accountUserEntry(ctx, pool, oid, info.DisplayName); {
+	case errors.Is(err, radosclient.ErrNotFound):
+		return s.AddAccountUser(ctx, accountID, info)
+	case err != nil:
+		return op.FromRADOS(err, op.ScopeService)
+	}
+	return nil
+}
+
+// ReleaseAccountUser implements op.AccountStore. The user is read past the cache
+// after the entry, which goes only as it was read, so the entry of another create
+// of the user, which writes it before the user and looks for it after
+// (KeepAccountUser), is there once that create has ended.
+func (s *Store) ReleaseAccountUser(ctx context.Context, accountID string, info meta.UserInfo) error {
+	pool, oid, err := s.accountUsersPool(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	for range claimTries {
+		id, at, err := s.accountUserEntry(ctx, pool, oid, info.DisplayName)
+		switch {
+		case errors.Is(err, radosclient.ErrNotFound), err == nil && id != info.UserID.ID:
+			return nil
+		case err != nil:
+			return op.FromRADOS(err, op.ScopeService)
+		}
+		cur, err := s.getUserUncached(ctx, info.UserID)
+		switch {
+		case err == nil && cur.Info.AccountID == accountID && rgwtext.EqualFold(cur.Info.DisplayName, info.DisplayName):
+			return nil
+		case err != nil && !errors.Is(err, op.ErrNoSuchUser):
+			return err
+		}
+		wop := radosclient.NewWriteOp()
+		wop.AssertVersion(at)
+		user.AccountResourceRm(wop, info.DisplayName, s.release)
+		_, err = pool.Write(ctx, oid, wop, radosclient.OpFlagNone)
+		switch {
+		case err == nil, errors.Is(err, radosclient.ErrNotFound):
+			return nil
+		case !radosclient.ReplyVersion(err):
+			return op.FromRADOS(err, op.ScopeService)
+		}
+	}
+	return fmt.Errorf("the entry of user %s in account %s keeps changing: %w", info.UserID, accountID, op.ErrConcurrentModification)
 }
 
 // ListAccountUsers implements op.AccountStore as users::list

@@ -1152,6 +1152,22 @@ review and verified against the tree.
     every other user until a write of that user takes the email and a later
     one drops it. A refused email claim leaves the write's key claims in
     place, as any failed write does.
+- **A user create never writes over a user.** `PUT /admin/user` looks for the user
+  and stores a new record when it finds none. radosgw looks through its metadata
+  cache and stores without a condition
+  ([rgw_user.cc:1500](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L1500),
+  [rgw_user.cc:1505](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1505)),
+  so of two creates of one uid at once both answer 200 and the second takes the
+  first one's keys, email, caps and quotas ([radosgw's admin user create writes over a
+  user made since it
+  looked](ceph-upstream-bugs.md#radosgws-admin-user-create-writes-over-a-user-made-since-it-looked)).
+  rgw-go stores the user only where RADOS holds none, and the second create answers 409
+  UserAlreadyExists with the user as it was. A create that is refused, for the user or
+  for an email or a key id that another has, gives up the key ids, the email and the
+  place in the account's list it had taken, each only while the user as stored does not
+  hold it, so another user can have them. One whose write of the user times out keeps
+  them, since the user may be there. A metadata put of a user writes over one, as
+  radosgw's does.
 - **The admin key, subuser, caps and quota routes differ from radosgw in
   eight ways.** On `/admin/user?key`, `?subuser`, `?caps` and `?quota`
   (`driver/rados/rgw_rest_user.cc` and `driver/rados/rgw_user.cc` at

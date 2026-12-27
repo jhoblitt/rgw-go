@@ -45583,10 +45583,9 @@ Every new entry adds its row to this table, in document order.
   email stay, naming the user, whose record no longer lists them.
 - **Releases:** v19.2.7 and v20.2.4, and ceph main at b2f7fff4efe (2026-12-23);
   older releases not checked.
-- **rgw-go:** reproduces it on an in-memory stand-in for RADOS since removed,
-  at both releases (`writeUser`, `internal/op/adminuser.go`), and the first
-  record's access key ids then stay claimed for the user. Plan task F69 makes
-  the create exclusive.
+- **rgw-go:** does not reproduce it: a create stores the user only where RADOS holds
+  none (`PutUserOptions.Create`, `internal/op/user.go`; `docs/differences.md`, "A user
+  create never writes over a user").
 - **Upstream:** none. On 2026-12-23 searches of the tracker's full text for
   `store_user exclusive`, `execute_add`, `RGWUser::update` and `concurrent user
   create`, and of ceph/ceph's pull requests for `store_user exclusive` and

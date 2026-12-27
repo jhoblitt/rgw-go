@@ -942,17 +942,17 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 	})
 
 	Describe("partial failures", func() {
-		It("stores a new user non-exclusively, as RGWUser::update does", func(ctx SpecContext) {
+		It("refuses a create of a user another create made since it looked", func(ctx SpecContext) {
 			// Another create of the uid lands just before this one's write.
 			store.Site.On(cephtap.Writes, store.Site.At(store.User(meta.UserID{ID: "leseb"}))).Before(func(ctx context.Context, _ cephtap.Op) {
 				other := meta.NewUserInfo()
 				other.UserID, other.DisplayName = meta.UserID{ID: "leseb"}, "Another"
 				Expect(store.PutUser(ctx, &op.UserRecord{Info: other}, op.PutUserOptions{Exclusive: true})).To(Succeed())
 			}).Send()
-			create(ctx, "leseb", "", "", "")
+			Expect(run(ctx, newCreate("leseb", "", "", ""))).To(MatchError(op.ErrUserAlreadyExists))
 			rec, err := store.GetUser(ctx, meta.UserID{ID: "leseb"})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(rec.Info.DisplayName).To(Equal("This is leseb"), "the last create stands")
+			Expect(rec.Info.DisplayName).To(Equal("Another"))
 		})
 		It("refuses a create over an account's email index, which radosgw writes over", func(ctx SpecContext) {
 			store.AddAccount(meta.AccountInfo{ID: "RGW00000000000000007", Name: "holder", Email: "taken@example.com"})
