@@ -5240,6 +5240,71 @@ run on main on both releases, and numbered here (PP-12).
   Content-Length", goes. The registry gains nothing: the defect is rgw-go's.
 - **PR:** one. **Brief:** about 10 lines.
 
+### Task F99: an op error matches its own sentinel and no other of the same code and status
+
+Found on 2026-12-26 by WP-59's work, whose fourth review named the places.
+
+- **Layer:** op. **Cluster:** no.
+- **Files:** `Error.Is`, `WithMessage` (`internal/op/errors.go`), the callers below, their specs.
+- **Security boundary:** yes: it decides what a refusal is taken for. Adversarial review applies (PP-14).
+- **Why.** `Error.Is` compares the code and the status alone, so `errors.Is(err, S)` is true for every other error
+  of S's code and status. Two sentinels of one code are two answers of radosgw's that differ in the errno, which the
+  ops log and an admin's override read. These share both, from the source on 2026-12-26:
+
+  | Code, status | Sentinels |
+  |---|---|
+  | AccessDenied, 403 | `ErrAccessDenied`, `ErrMFARequired` |
+  | InvalidRequest, 400 | `ErrInvalidRequest`, `ErrInvalidCORSRules`, `ErrInvalidWebsiteRoutingRules` |
+  | NoSuchEntity, 404 | `ErrNoRoleFound`, `ErrNoSuchEntity` |
+  | NoSuchCORSConfiguration, 404 | `ErrNoCORSFound`, `ErrNoSuchCORSConfiguration` |
+  | UnknownError, 500 | `ErrUnknown`, `ErrMetadataNameTooLong`; `errTopLevel` (`internal/op/adminmetadata.go`), `errAccountUsage` (`internal/op/adminusage.go`) |
+  | InternalError, 500 | `ErrInternalError`, `ErrCompletionInProgress` |
+  | InvalidArgument, 400 | `ErrInvalidArgument`; `errForm...` (`internal/s3/postform.go`), `errHeaderNotValidHere` (`internal/s3/multipart.go`) |
+
+- **Where it matters.** Each of the first two was run once on 2026-12-26, with an authorizer that refuses with
+  `ErrMFARequired`. No client meets either today: that error comes from DeleteObject, DeleteObjects and
+  PutBucketVersioning alone, and these two judge reads. They are one new caller away from it.
+  - `internal/op/getobject.go:213`, `GetObject.VerifyPermission`. On Tentacle it takes the refusal for a permission
+    that is missing: 403 AccessDenied, "missing s3:GetObject permission", where the MFA is. The error has
+    `ErrAccessDenied`'s errno, 13 and no longer 2044, and `isAccessDenial` (`internal/op/op.go:198`) lets an admin
+    pass on that errno: the object is served to an admin whom radosgw refuses. On Squid the refusal stays as it is.
+  - `internal/op/deletemarker.go:67`, `deleteMarkerVersion`. A read of a delete marker's version, refused so before
+    its permission is judged, is answered 405 MethodNotAllowed to a requester who may read the version, with the
+    marker's Last-Modified on a GET, where the refusal is the answer.
+  - `internal/admin/render.go:184`, `internal/s3/errors.go:44`, `internal/s3/website_serve.go:290` and
+    `internal/op/deleteobjects.go:607` ask for `ErrInternalError` or `ErrUnknown` to choose what to log as an error,
+    and `internal/s3/website_serve.go:194` asks for `ErrUnknown` to find an error that radosgw's table has no row
+    for. They mean the code, take the others of it too, and are right to. A stricter `Is` alone would break them: a
+    metadata name that is too long would no longer be logged.
+  - `ErrNoSuchEntity` is asked for in `internal/op/adminuser.go:521`, `internal/op/adminbucket.go:526`,
+    `internal/op/metadata.go:243` and `:262`, `internal/op/adminaccount.go:122` and `:361`,
+    `internal/driver/account.go:94` and `internal/authz/write.go:57` and `:80`. Nothing returns `ErrNoRoleFound`
+    yet. Once something does, a missing role reads there as a missing account.
+  - The specs. `MatchError(op.ErrCompletionInProgress)`, 5 times, passes for any InternalError, so a completion that
+    fails in another way passes for one refused. `MatchError(op.ErrMFARequired)`, 12 times, passes for any
+    AccessDenied; four of them compare the errno beside it.
+- **Behaviour:**
+  1. `errors.Is(err, S)` is true where err's error is S, or was made from S with another message (`WithMessage`), at
+     any depth. It is false for any other sentinel, whatever its code and status.
+  2. `ErrCompletionInProgress` goes on matching `ErrInternalError`, from which it is made, and `ErrInternalError`
+     does not match it.
+  3. Those that mean the code ask for the code.
+  4. No answer, errno or log line that a client or an operator meets today changes.
+- **Seams:** `op.Error`'s fields stay as they are for those that build one or read one.
+- **Specs,** without a store: every pair of `Errors()` and of the unexported ones above, both ways; a sentinel with
+  another message, wrapped, and with a message put on twice. `GetObject.VerifyPermission` on both releases and
+  `deleteMarkerVersion`, each under `ErrMFARequired`: the refusal comes back as it was, with its errno, and an admin
+  is refused. A metadata name that is too long is logged, and `errorStatus` gives -1 for it. Then the specs that ask
+  for one of a pair: one that fails had passed for another error, and the task settles what is right for each, in
+  the spec or the code.
+
+  Deliberate breaks: the errno compared in place of the origin, under which `ErrCompletionInProgress` and
+  `ErrInternalError` still match both ways; the origin lost by a second `WithMessage`; a log site left on
+  `ErrUnknown`.
+- **s3-tests (PP-19):** none: no answer changes.
+- **Exclusions and registry:** none.
+- **PR:** one. **Brief:** about 8 lines.
+
 ### Task F100: a failed copy-source condition is 412, and a part read past the last part or with a Range is refused, as on Amazon S3
 
 Found on 2026-12-26 by WP-62 and its review, and decided the same day by the owner, on the review's table of answers:
