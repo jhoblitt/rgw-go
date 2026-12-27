@@ -1,0 +1,1 @@
+{"v":4,"task":"WP-35","kind":"conflicted","actor":"phase2-controller","reason":"the same file: internal/driver/mp_complete.go, how a completion judges its parts","parent":"9f1e6860a5cb1943007b9c1dabf8d2feff086e2a","conflicts":["WP-65"]}
