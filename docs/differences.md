@@ -1899,13 +1899,14 @@ review and verified against the tree.
     suspension](ceph-upstream-bugs.md#radosgw-lets-a-createbucket-under-way-outlive-its-users-suspension)").
     Plan task F68 has rgw-go suspend it.
 
-  In rgw-go, no suspension reaches a bucket whose CreateBucket lost its client
-  between the write of the entry point and that of the owner's list, whenever it was
-  made. The bucket is there and in no list: ListBuckets does not show it, and others
-  use it as its ACL allows, with every suspension answered 200. `radosgw-admin
-  metadata list bucket` names it. Link it to its owner, `PUT /admin/bucket` with
-  `bucket` and `uid`, and send the suspension again. Plan task F72 has the create
-  finish without its client.
+  No suspension, in either gateway, reaches a bucket that is in no list: one whose
+  gateway died between the write of the entry point and that of the owner's list, or
+  whose write of the list failed. ListBuckets does not show it, and others use it as
+  its ACL allows, with every suspension answered 200. `radosgw-admin metadata list
+  bucket` names it. The owner's CreateBucket of the name lists it again; or link it
+  to its owner, `PUT /admin/bucket` with `bucket` and `uid`. Then send the suspension
+  again. A client that leaves during a CreateBucket leaves no such bucket: from the
+  entry point's write on, the create runs to its end without it.
 - **Suspending a user leaves another user's bucket alone.** `POST /admin/user`
   with `suspended` sets or clears the suspension of the buckets in the user's
   list. rgw-go skips, with a warning, one whose instance and entry point both name

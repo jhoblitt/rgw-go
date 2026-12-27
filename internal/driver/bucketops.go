@@ -217,7 +217,10 @@ func (s *Store) discardInstance(ctx context.Context, info *meta.BucketInfo) {
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L168-L248).
 // Each try initializes the index, writes the instance exclusively and then
-// the entry point exclusively, each under a fresh version. When the entry
+// the entry point exclusively, each under a fresh version. From the entry
+// point's write on, which makes the bucket, a create runs past the end of ctx,
+// so that a client that leaves does not keep the bucket from its owner's list,
+// where a suspension of the owner finds it. When the entry
 // point exists, the bucket is read by name: when that finds none, the try is
 // abandoned and another made with a new id, and after twenty tries the create
 // fails with radosgw's -ENOENT, NoSuchKey with no message
@@ -269,36 +272,37 @@ func (s *Store) CreateBucket(ctx context.Context, p op.CreateBucketParams) (*op.
 		if err := s.writeInstance(ctx, &info, p.Attrs, true, mtime, v); err != nil {
 			return nil, err
 		}
+		kept := context.WithoutCancel(ctx)
 		ep := meta.NewBucketEntryPoint()
 		ep.Bucket, ep.Owner, ep.CreationTime, ep.Linked = info.Bucket, p.Owner, info.CreationTime, true
 		epv := &objv{write: newWriteVersion()}
-		err := s.writeEntryPoint(ctx, ep, nil, true, mtime, epv)
+		err := s.writeEntryPoint(kept, ep, nil, true, mtime, epv)
 		if errors.Is(err, op.ErrBucketAlreadyExists) || errors.Is(err, op.ErrConcurrentModification) {
-			existing, rerr := s.existingRecord(ctx, p.Tenant, p.Name)
+			existing, rerr := s.existingRecord(kept, p.Tenant, p.Name)
 			if errors.Is(rerr, op.ErrNoSuchBucket) {
-				s.discardInstance(ctx, &info)
+				s.discardInstance(kept, &info)
 				continue
 			}
 			if rerr != nil {
-				s.discardInstance(ctx, &info)
+				s.discardInstance(kept, &info)
 				return nil, rerr
 			}
 			if existing.Info.Bucket.ID != info.Bucket.ID {
-				s.discardInstance(ctx, &info)
+				s.discardInstance(kept, &info)
 			}
-			return s.existingBucket(ctx, p, existing)
+			return s.existingBucket(kept, p, existing)
 		}
 		if err != nil {
 			return nil, err
 		}
 		rec := &op.BucketRecord{EntryPoint: ep, Info: info, Attrs: p.Attrs, Version: v.read, EPVersion: epv.read, Mtime: mtime}
-		if err := s.linkBucket(ctx, p.Owner, info.Bucket, info.CreationTime.Time); err != nil {
-			if uerr := s.unlinkInstance(ctx, p.Owner, info.Bucket); uerr != nil {
-				slog.WarnContext(ctx, "failed to unlink bucket", slog.String("bucket", p.Name), slog.Any("error", uerr))
+		if err := s.linkBucket(kept, p.Owner, info.Bucket, info.CreationTime.Time); err != nil {
+			if uerr := s.unlinkInstance(kept, p.Owner, info.Bucket); uerr != nil {
+				slog.WarnContext(kept, "failed to unlink bucket", slog.String("bucket", p.Name), slog.Any("error", uerr))
 			}
 			return nil, fmt.Errorf("linking bucket %s to %s: %w", p.Name, p.Owner, op.FromRADOS(err, op.ScopeBucket))
 		}
-		s.unlinkIfRemoved(ctx, p.Owner, info.Bucket)
+		s.unlinkIfRemoved(kept, p.Owner, info.Bucket)
 		return rec, nil
 	}
 	slog.ErrorContext(ctx, "could not create bucket, continuously raced with bucket creation and removal", slog.String("bucket", p.Name))
@@ -342,7 +346,7 @@ func (s *Store) existingBucket(ctx context.Context, p op.CreateBucketParams, exi
 		return nil, fmt.Errorf("linking bucket %s to %s: %w", p.Name, p.Owner, op.FromRADOS(err, op.ScopeBucket))
 	}
 	if linked {
-		s.unlinkIfRemoved(ctx, p.Owner, b)
+		s.unlinkIfRemoved(context.WithoutCancel(ctx), p.Owner, b)
 	}
 	return existing, exists
 }
