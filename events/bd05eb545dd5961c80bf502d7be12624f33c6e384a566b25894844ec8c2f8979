@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"undepended","actor":"phase2-controller","reason":"V80 is folded into C27","dependencies":["V80"],"parent":"3016c2082f03648ecf6f6b8a389ea211ab037ba1"}
