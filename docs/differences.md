@@ -10247,8 +10247,10 @@ rgw-go does the following.
   Tentacle's radosgw holds a negated operator over a variable whose key it does
   not find, so an Allow on `StringNotEquals` `aws:Referer` `${AWS:username}`
   grants there whatever the two hold. rgw-go's needs Amazon S3's answer as well.
-  `${S3:ExistingObjectTag/env}`, in any case, is the exception. rgw-go loads an
-  object's tags, as radosgw does, only where a condition's key names them
+  `${S3:ExistingObjectTag/env}`, in any case, is the exception. For an Allow
+  rgw-go loads an object's tags, as radosgw does, only where a condition's key
+  names them, and those a Deny's variable names reach the Deny alone ("A Deny
+  reads the tags its policy variables name", below)
   (docs/ceph-upstream-bugs.md, "[radosgw does not load an object's tags for a
   policy variable that names
   one](ceph-upstream-bugs.md#radosgw-does-not-load-an-objects-tags-for-a-policy-variable-that-names-one)").
@@ -16760,6 +16762,36 @@ does the following.
   Where a policy reads the key and the request names no version, the destination
   is authorized once before the source is read and again once its version is known.
   No Amazon text found says which form Amazon S3 compares.
+- **A Deny reads the tags its policy variables name.** radosgw reads an object's
+  tags for a policy only where some condition's key starts with
+  `s3:ExistingObjectTag` or `s3:ResourceTag`, or a value starts with
+  `${s3:ResourceTag`
+  ([rgw_op.cc:776-821](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L776-L821),
+  [rgw_op.cc:812-857](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L812-L857);
+  `docs/ceph-upstream-bugs.md`, "[radosgw does not load an object's tags for a
+  policy variable that names
+  one](ceph-upstream-bugs.md#radosgw-does-not-load-an-objects-tags-for-a-policy-variable-that-names-one)").
+  Elsewhere the variable `${s3:ExistingObjectTag/owner}` has no value, and a Deny
+  on `StringEquals` `aws:username` of it refuses nobody. In rgw-go a Deny of a
+  bucket or an identity policy that covers the action and names either variable
+  anywhere in a value, in any case, is judged with the tags (`denyNamesTags`,
+  `internal/authz/load.go`). They are those the operation adds for a condition's
+  key: the object's for a read or a delete, each key's own in a DeleteObjects, the
+  bucket's `s3:ResourceTag` for a PutObject, and both for an upload's creation and
+  completion. An operation that adds no such tag still adds none. Tags that do not
+  read or decode refuse the request, 500, as they do for a condition's key. An
+  object stored with an empty `x-amz-tagging`, whose tag attribute is one NUL byte
+  on both gateways, has no tags: radosgw fails to decode the attribute and goes on
+  without them
+  ([rgw_op.cc:708-725](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L708-L725),
+  [rgw_op.cc:738-755](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L738-L755)).
+
+  A Deny's negated operator is judged by the tag's value too, and still refuses
+  where radosgw's own evaluation holds: Tentacle's holds with the variable absent,
+  so there `StringNotEquals` refuses the user the tag names as well, as radosgw
+  does. An Allow reads no tag radosgw would not, so that rgw-go never grants what a
+  radosgw serving the same zone refuses. A policy without such a Deny costs no read
+  more; with one, a delete reads its object first.
 - **PutObjectTagging is judged with the tags its body sets.** radosgw's checks
   s3:PutObjectTagging, or s3:PutObjectVersionTagging of a version, before it
   reads its body and adds no `s3:RequestObjectTag/<key>` key

@@ -41,8 +41,9 @@ type Env struct {
 	absent []string
 	// also are the keys and values SetAlso sets.
 	also map[string]string
-	// deny are the keys and values SetForDeny sets.
-	deny map[string]string
+	// deny are the keys SetForDeny and AddForDeny name, with the values they
+	// give them.
+	deny map[string]*envValues
 	// denyOr are the second readings SetForDenyOr and SetForDenyOrAbsent
 	// record, by key.
 	denyOr map[string][]reading
@@ -127,9 +128,15 @@ func (e *Env) Add(key, value string) {
 	if e.keys == nil {
 		e.keys = make(map[string]*envValues)
 	}
-	v := e.keys[key]
+	addValue(e.keys, key, value, held)
+}
+
+// addValue links value to key's in keys as emplace does in a table that holds
+// held pairs.
+func addValue(keys map[string]*envValues, key, value string, held int) {
+	v := keys[key]
 	if v == nil {
-		e.keys[key] = &envValues{added: []string{value}, linked: []string{value}}
+		keys[key] = &envValues{added: []string{value}, linked: []string{value}}
 		return
 	}
 	v.added = append(v.added, value)
@@ -225,7 +232,7 @@ func (e *Env) Clone() Env {
 		unsent: slices.Clone(e.unsent),
 		absent: slices.Clone(e.absent),
 		also:   maps.Clone(e.also),
-		deny:   maps.Clone(e.deny),
+		deny:   make(map[string]*envValues, len(e.deny)),
 		denyOr: make(map[string][]reading, len(e.denyOr)),
 		budget: e.budget,
 
@@ -237,6 +244,9 @@ func (e *Env) Clone() Env {
 	}
 	for key, v := range e.keys {
 		c.keys[key] = &envValues{added: slices.Clone(v.added), linked: slices.Clone(v.linked)}
+	}
+	for key, v := range e.deny {
+		c.deny[key] = &envValues{added: slices.Clone(v.added), linked: slices.Clone(v.linked)}
 	}
 	for key, rs := range e.denyOr {
 		c.denyOr[key] = slices.Clone(rs)
@@ -375,13 +385,22 @@ func (e *Env) sent() Env {
 // (Statement.EvalConditions).
 func (e *Env) SetForDeny(key, value string) {
 	if e.deny == nil {
-		e.deny = make(map[string]string)
+		e.deny = make(map[string]*envValues)
 	}
-	e.deny[key] = value
+	e.deny[key] = &envValues{added: []string{value}, linked: []string{value}}
 }
 
-// forDeny is e with each key SetForDeny names holding the value it was set
-// to, alone: the request context a Deny's conditions read. It shares the
+// AddForDeny is SetForDeny for a key that may hold several values: it adds value
+// to those the calls before it gave key.
+func (e *Env) AddForDeny(key, value string) {
+	if e.deny == nil {
+		e.deny = make(map[string]*envValues)
+	}
+	addValue(e.deny, key, value, 0)
+}
+
+// forDeny is e with each key SetForDeny and AddForDeny name holding the values
+// they gave it, alone: the request context a Deny's conditions read. It shares the
 // other keys' values with e, which no evaluation changes.
 func (e *Env) forDeny() Env {
 	if len(e.deny) == 0 {
@@ -389,9 +408,7 @@ func (e *Env) forDeny() Env {
 	}
 	keys := make(map[string]*envValues, len(e.keys)+len(e.deny))
 	maps.Copy(keys, e.keys)
-	for key, value := range e.deny {
-		keys[key] = &envValues{added: []string{value}, linked: []string{value}}
-	}
+	maps.Copy(keys, e.deny)
 	return Env{keys: keys}
 }
 

@@ -8,6 +8,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/tags"
 )
 
 // View is the applier view of an identity the evaluator decides with.
@@ -20,7 +21,6 @@ func ViewOf(id *op.Identity) View { return identity{id: id} }
 var (
 	IdentityPolicies = identityPolicies
 	PublicAccess     = publicAccess
-	AddTags          = addTags
 	TagSet           = tagSet
 	NeedsTags        = needsTags
 	BaseEnv          = baseEnv
@@ -125,4 +125,9 @@ func CheckKeysOf(cfg Config, r *op.Request, a policy.Action) CheckKeys {
 	k.OfBucket, k.BucketsOf = tagRule(formBucket, r, a)
 	k.OfObject, k.BucketsObj = tagRule(formObject, r, a)
 	return k
+}
+
+// AddTags is addTags with the keys radosgw adds.
+func AddTags(env *policy.Env, set *tags.Set, existing, resource bool) {
+	addTags(env, set, reach(existing, false), reach(resource, false))
 }

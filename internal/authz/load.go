@@ -105,6 +105,23 @@ func needsTags(policies ...*policy.Policy) (existing, resource bool) {
 	return existing, resource
 }
 
+// denyNamesTags is whether a Deny of one of policies, nil ones skipped, that
+// covers a names a tag of the object's, existing, or an s3:ResourceTag,
+// resource, as a variable or as a condition's key, whatever its case and wherever
+// a value holds it. needsTags, as radosgw, finds no variable but an
+// s3:ResourceTag that a value starts with (docs/differences.md, "A Deny reads the
+// tags its policy variables name").
+func denyNamesTags(a policy.Action, policies ...*policy.Policy) (existing, resource bool) {
+	for _, p := range policies {
+		if p == nil {
+			continue
+		}
+		existing = existing || p.DenyReadsUnder(existingObjectTagPrefix+"/", a)
+		resource = resource || p.DenyReadsUnder(resourceTagPrefix+"/", a)
+	}
+	return existing, resource
+}
+
 // tagSet is the tag set attrs carries, as rgw_iam_add_tags_from_bl decodes
 // it
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L708-L725 at v19.2.6,
@@ -116,27 +133,55 @@ func tagSet(attrs map[string][]byte) (*tags.Set, error) {
 	if !ok {
 		return nil, nil
 	}
-	d := denc.NewDecoder(b)
-	set := tags.Decode(d)
-	if err := d.Err(); err != nil {
+	set, err := tags.DecodeAttr(b)
+	if err != nil {
 		return nil, fmt.Errorf("decoding a tag set: %w", err)
 	}
 	return &set, nil
 }
 
+// tagReach is which statements read the tags a check adds under a key.
+type tagReach uint8
+
+const (
+	// toNone adds no key.
+	toNone tagReach = iota
+	// toDeny gives the keys to a Deny alone, where radosgw adds none.
+	toDeny
+	// toAll adds the keys radosgw adds.
+	toAll
+)
+
+// reach is toAll where radosgw adds the tags, and otherwise toDeny where a Deny
+// names them.
+func reach(added, denied bool) tagReach {
+	switch {
+	case added:
+		return toAll
+	case denied:
+		return toDeny
+	}
+	return toNone
+}
+
+func (t tagReach) add(env *policy.Env, key, value string) {
+	switch t {
+	case toAll:
+		env.Add(key, value)
+	case toDeny:
+		env.AddForDeny(key, value)
+	}
+}
+
 // addTags is rgw_iam_add_tags_from_bl's loop: each tag of set, in its order,
-// under s3:ExistingObjectTag/<key> when existing and then
-// s3:ResourceTag/<key> when resource. A nil set adds nothing.
-func addTags(env *policy.Env, set *tags.Set, existing, resource bool) {
+// under s3:ExistingObjectTag/<key> as existing has it and then
+// s3:ResourceTag/<key> as resource does. A nil set adds nothing.
+func addTags(env *policy.Env, set *tags.Set, existing, resource tagReach) {
 	if set == nil {
 		return
 	}
 	for _, t := range set.Tags {
-		if existing {
-			env.Add(existingObjectTagPrefix+"/"+t.Key, t.Value)
-		}
-		if resource {
-			env.Add(resourceTagPrefix+"/"+t.Key, t.Value)
-		}
+		existing.add(env, existingObjectTagPrefix+"/"+t.Key, t.Value)
+		resource.add(env, resourceTagPrefix+"/"+t.Key, t.Value)
 	}
 }

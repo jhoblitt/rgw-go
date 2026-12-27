@@ -289,6 +289,14 @@ func (p *Policy) DenyReads(key string, a Action) bool {
 	})
 }
 
+// DenyReadsUnder is DenyReads for every key that begins with prefix.
+func (p *Policy) DenyReadsUnder(prefix string, a Action) bool {
+	return slices.ContainsFunc(p.Statements, func(s *Statement) bool {
+		return s.Effect == Deny && s.coversAction(a) &&
+			slices.ContainsFunc(s.Conditions, func(c Condition) bool { return c.readsUnder(prefix) })
+	})
+}
+
 // ReadsUnder is whether some statement of p that covers action a, whatever its
 // Resource, has a condition that reads a key that begins with prefix, as its own
 // key or as a variable, in any case of ASCII's letters. Where it is false, Eval

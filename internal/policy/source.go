@@ -67,16 +67,15 @@ func (s *Source) slashed() Source {
 // leading "/", or with one where it has none.
 func (e *Env) respelled() Env {
 	c := e.Clone()
-	key := c.source.Key
-	sent, ok := strings.CutPrefix(c.source.Sent, "/")
-	if !ok {
-		sent = "/" + sent
-	}
-	if c.keys[key] != nil {
-		c.keys[key] = &envValues{added: []string{sent}, linked: []string{sent}}
-	}
-	if _, ok := c.deny[key]; ok {
-		c.deny[key] = sent
+	for _, keys := range []map[string]*envValues{c.keys, c.deny} {
+		if keys[c.source.Key] == nil {
+			continue
+		}
+		sent, ok := strings.CutPrefix(c.source.Sent, "/")
+		if !ok {
+			sent = "/" + sent
+		}
+		keys[c.source.Key] = &envValues{added: []string{sent}, linked: []string{sent}}
 	}
 	return c
 }

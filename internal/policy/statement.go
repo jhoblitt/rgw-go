@@ -216,7 +216,7 @@ func (s *Statement) EvalPrincipal(id Identity) Effect {
 // the condition needs to hold there as well. One that denies judges each as
 // Condition.EvalFor judges a Deny's, where Amazon S3's evaluation or
 // radosgw's holds, on Amazon S3's request context, env with the values
-// env.SetForDeny sets, and with Amazon S3's reading of a negated operator
+// env.SetForDeny and env.AddForDeny give, and with Amazon S3's reading of a negated operator
 // over several values (onAmazon); likewise on each second reading of a key
 // Amazon's texts leave open (env.SetForDenyOr, env.SetForDenyOrAbsent) and on
 // Amazon S3's reading of the keys env.MarkAbsent and env.SetAlso name, in every

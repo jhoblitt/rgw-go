@@ -44775,10 +44775,10 @@ Every new entry adds its row to this table, in document order.
   v19.2.7 and everybody, that user included, on v20.2.4. There an Allow on
   `StringNotEquals` grants whatever the tag holds.
 - **Releases:** v19.2.7 and v20.2.4; older releases not checked.
-- **rgw-go:** reproduces it (`needsTags`, `internal/authz/load.go`): on an
-  in-memory stand-in for RADOS since removed, bob's GetObject of an object
-  tagged `owner=bob` is served under the `StringEquals` Deny on both releases.
-  Plan task S33 loads the tags for a Deny.
+- **rgw-go:** reproduces it for an Allow alone (`needsTags`,
+  `internal/authz/load.go`). Since task S33 a Deny is judged with the tags its
+  variables name (`docs/differences.md`, "A Deny reads the tags its policy
+  variables name").
 - **Upstream:** none found on 2026-12-23, by a search of the tracker's full
   text and of ceph/ceph's pull requests for `ExistingObjectTag` and
   `rgw_check_policy_condition`. [#83760](https://tracker.ceph.com/issues/83760)
