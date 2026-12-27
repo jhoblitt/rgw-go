@@ -910,6 +910,44 @@ Added on 2026-12-26, from the third crash of radosgw-admin in the integration ga
 - **Exclusions and registry:** the crash's entry says what a core now yields.
 - **PR:** one. **Brief:** about 15 lines.
 
+### Task T-18: a spec run does not end with a librados client left open
+
+Added on 2026-12-26, from the review of T-12's last piece.
+
+- **Layer:** test tooling. **Cluster:** yes, both releases.
+- **Files:** `internal/testutil/cephlink/end.go` and its specs, `end_integration_test.go`.
+- **What happened:** one of about 70 runs of the driver's 106 OLH specs, on tentacle with 6 processes on 2026-12-26,
+  failed in one process's `AfterSuite` with every spec passed: "a client of librados is open that no spec will close".
+  It counted one client. The run had a fault planted in `finishOLHLog`, which has no part in opening or closing a
+  client. It was not reproduced.
+- **Why:** such a failure turns a sound run red, and names a spec that did nothing wrong. A gate or a CI job that meets
+  it is run again for nothing.
+- **Found by reading and by a run of a C program, 2026-12-26:**
+  1. `End` shuts the shared clients down and then counts, once, the threads named `ms_dispatch` under
+     `/proc/self/task`. `clients` takes each for an open client.
+  2. A thread that was joined can still be listed there for a moment: the kernel wakes the joiner before it takes the
+     thread's entry away. A program that joins a thread of that name and then opens its `comm` found it still there in
+     2 to 4 of 100 tries, 100,000 a run, on a loaded host with Linux 7.3.10. So a client that has been shut down can be
+     counted as open.
+  3. The failure names the first spec that was over while the client was open. For a client the process shares, that is
+     often the first spec that ran there, whatever it did, so the name does not tell a shared client from a spec's own.
+  4. That the one failure came this way is an inference. A spec that leaves a client open would fail most runs, not
+     one in 70. A client that is still being shut down on another goroutine would also be counted: `goceph.Connect`
+     does so where its context ends before the connection stands. No sign of that was seen, nor looked for.
+- **Behaviour:**
+  1. A client that has been shut down is never counted, however late the kernel takes its thread's entry away.
+  2. A client that a spec leaves open still fails the suite, and the failure still names the first spec that was over
+     while it was open.
+- **Decision:** the count is repeated until it is empty or a short limit has passed, and only what is left at the limit
+  fails. A sound run then waits no longer than the kernel does.
+- **Must not:** drop the check, or let an open client pass: with -race it can end the process with a signal after its
+  suite passed, as the file's own comment says.
+- **Specs:** the two specs of a process that ends stay as they are. One more has a thread of that name listed when the
+  count begins and gone soon after, and the suite passes; without the change it fails.
+- **s3-tests (PP-19):** none: this is test tooling.
+- **Exclusions and registry:** nothing.
+- **PR:** one. **Brief:** about 8 lines.
+
 ## Defects
 
 None. This unit's tooling meets no radosgw defect; T-gate checks that every other unit's
