@@ -71,7 +71,9 @@ func (s *Store) deleteVersioned(ctx context.Context, rec *op.BucketRecord, key m
 // held to the version the round removes as it was judged (op.DeleteParams.Expect)
 // unless p is Unjudged, and, for a null version, the key's head, which holds the
 // data judged. was is that of the last round, nil when it judged none, and
-// refusal stands when another write has replaced its data.
+// refusal stands when another write has replaced its data, one of the same bytes
+// too: its client may have found the version gone, which any round before may have
+// taken off the list.
 func (s *Store) nextVersioned(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams, was *op.ObjectState, refusal error) (*op.BucketRecord, op.DeleteParams, *op.ObjectState, error) {
 	var st *op.ObjectState
 	var err error
@@ -91,7 +93,7 @@ func (s *Store) nextVersioned(ctx context.Context, rec *op.BucketRecord, key met
 		if now, err = s.readOLHHead(ctx, rec, olhHeadKey(key)); err != nil {
 			return nil, p, nil, fmt.Errorf("reading the head of %s again: %w", versionName(rec, key), err)
 		}
-		if was != nil && otherData(was, now) {
+		if was != nil && (otherData(was, now) || storesNull(now) && !sameNullData(was, now)) {
 			return nil, p, nil, refusal
 		}
 	}

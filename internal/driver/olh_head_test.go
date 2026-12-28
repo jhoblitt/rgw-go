@@ -1245,8 +1245,8 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 				Expect(head().Data).To(Equal(body), "the null data")
 			})
 
-			DescribeTable("clears the OLH, reading no record, once a removal took the null version, but for a write since",
-				func(ctx SpecContext, meanwhile func(ctx context.Context, other func()), kept bool) {
+			DescribeTable("clears the OLH, reading no record, once one of the replay's removals took the null version",
+				func(ctx SpecContext, meanwhile func(ctx context.Context, other func())) {
 					olhHead("2", info("", false), withPending(tagP))
 					idx.past(ctx, links("", "").at(2))
 					idx.logs(ctx, map[uint64][]rgwcls.OLHLogEntry{3: {unlink(tagP), removal("", tagP)}}, unlinks("", tagP))
@@ -1259,21 +1259,16 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 					idx.meanwhile(func() { meanwhile(ctx, other) })
 					_, err := s.ApplyOLHLogForTest(ctx, idx.index(s), st, read, tagP, nil)
 					Expect(err).NotTo(HaveOccurred())
-					if kept {
-						Expect(idx.methods()).To(Equal([]string{"removeInstance", "trimLog"}))
-						Expect(idx.stored("")).To(BeTrue(), "the data written since")
-						return
-					}
 					Expect(idx.methods()).To(Equal([]string{"removeInstance", "clear"}))
 					Expect(head()).To(BeNil())
 				},
-				Entry("its removal landing", func(context.Context, func()) {}, false),
+				Entry("its removal landing", func(context.Context, func()) {}),
 				Entry("its removal finding its record gone", func(_ context.Context, other func()) {
 					other()
 					// A null write that stops before its index completion.
 					idx.data("")
-				}, true),
-				Entry("its removal finding its head gone", func(_ context.Context, other func()) { other() }, false),
+				}),
+				Entry("its removal finding its head gone", func(_ context.Context, other func()) { other() }),
 			)
 
 			// The record outlives the data where a removal's index completion

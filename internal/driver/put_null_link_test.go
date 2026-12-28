@@ -484,7 +484,7 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 		return func(ctx context.Context) {
 			GinkgoHelper()
 			_, cerr := s.CopyObject(ctx, from, rec, version(""), op.CopyParams{Attrs: attrs, ReplaceAttrs: true, Tag: "tx-self"})
-			Expect(cerr).NotTo(HaveOccurred(), "the copy stands")
+			Expect(cerr).To(MatchError(op.ErrSlowDown), "what the copy stored goes with the version")
 		}
 	}
 	// newUpload is a one-part upload of the null version, with the parts a
@@ -590,8 +590,10 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 	// its head in place, CompleteMultipartUpload's first link, and a
 	// conditional PutObject, whose condition writeNullVersion checks at its
 	// head write and whose link carries none (linkCond).
+	// A copy that keeps the tails has no need to wait: the delete's removal, still
+	// in the key's log, is for their data.
 	DescribeTable("waits and gives way for each linker of the null version",
-		func(ctx SpecContext, r denc.Release, prepare func(ctx context.Context) func(ctx context.Context)) {
+		func(ctx SpecContext, r denc.Release, prepare func(ctx context.Context) func(ctx context.Context), waited int) {
 			open(ctx, r)
 			namedPut(ctx, "v1", "one")
 			suspend()
@@ -604,21 +606,21 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 			before(links, start)
 			linker(ctx)
 			Expect(rm.finished()).To(Succeed(), "the delete")
-			Expect(waits()).To(Equal(1), "one backoff waited for the DEL")
+			Expect(waits()).To(Equal(waited), "backoffs that waited for the DEL")
 			settle(s)
 			Expect(nullDataListed()).To(BeEmpty(), "no list entry names the null version")
 			Expect(olhInfo().Target.Key.Instance).To(Equal("v1"), "the OLH names the version the delete made current")
 			Expect(nullData()).To(BeNil(), "the OLH head holds no data")
 			Expect(pending()).To(BeEmpty(), "no pending modification is left")
 		},
-		Entry("PutObject on Squid", cephtest.On(denc.Squid), denc.Squid, plainPut),
-		Entry("PutObject on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, plainPut),
-		Entry("a conditional PutObject on Squid", cephtest.On(denc.Squid), denc.Squid, condPut),
-		Entry("a conditional PutObject on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, condPut),
-		Entry("a CopyObject of the null version onto itself on Squid", cephtest.On(denc.Squid), denc.Squid, copySelf),
-		Entry("a CopyObject of the null version onto itself on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, copySelf),
-		Entry("CompleteMultipartUpload on Squid", cephtest.On(denc.Squid), denc.Squid, completeUpload),
-		Entry("CompleteMultipartUpload on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, completeUpload),
+		Entry("PutObject on Squid", cephtest.On(denc.Squid), denc.Squid, plainPut, 1),
+		Entry("PutObject on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, plainPut, 1),
+		Entry("a conditional PutObject on Squid", cephtest.On(denc.Squid), denc.Squid, condPut, 1),
+		Entry("a conditional PutObject on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, condPut, 1),
+		Entry("a CopyObject of the null version onto itself on Squid", cephtest.On(denc.Squid), denc.Squid, copySelf, 1),
+		Entry("a CopyObject of the null version onto itself on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, copySelf, 1),
+		Entry("CompleteMultipartUpload on Squid", cephtest.On(denc.Squid), denc.Squid, completeUpload, 1),
+		Entry("CompleteMultipartUpload on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, completeUpload, 1),
 	)
 
 	// A delete marker of a suspended bucket is linked over the null data,
@@ -2157,10 +2159,9 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 		// A completion's own replay of the logged removal leaves a pass no head
 		// to fence or empty between that completion's read of it and its write,
 		// so that write compares no tag. Over a later write's data, which the
-		// replay keeps, it does. guarded has the pass run before one that does;
-		// otherwise it runs before the write over the head read, the second after
-		// the exclusive create, and settles the DEL the completion's link would
-		// have given way to.
+		// replay keeps, it does. guarded has the pass run before one that does; otherwise it runs before the write over the
+		// head read, the second after the exclusive create, and settles the DEL
+		// the completion's link would have given way to.
 		DescribeTable("never costs a completion its upload to a pass just before its head write",
 			func(ctx SpecContext, r denc.Release, second, guarded bool) {
 				open(ctx, r)
@@ -2187,7 +2188,11 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 				})).Send()
 				_, err := s.Complete(ctx, up, parts)
 				settle(s)
-				Expect(ran.Hits()).To(Equal(map[bool]int{false: 1}[guarded]))
+				hits := 1
+				if guarded && !second {
+					hits = 0
+				}
+				Expect(ran.Hits()).To(Equal(hits))
 				Expect(headHoldsNullData()).To(BeTrue())
 				Expect(string(olhHead().Xattrs[meta.AttrETag])).To(HaveSuffix("-1"), "the completion's data")
 				if guarded && !second {

@@ -2,6 +2,7 @@ package driver
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -232,6 +233,10 @@ type nullSeen struct {
 	// ownRecorded says that the replay passed over a removal its own writer
 	// logged, since the head shows it as carried out (recorded).
 	ownRecorded bool
+	// ownPassed says that the replay left a removal that its own writer logged,
+	// for a later link of null data: one in the log, or one that listed the
+	// version again since.
+	ownPassed bool
 	// relist says that the class took the list entry of null data the replay
 	// kept, which the replay has to list again.
 	relist bool
@@ -251,10 +256,12 @@ func (n *nullSeen) page(head *op.ObjectState, removals []rgw.OLHLogEntry) {
 // replaced reports whether the null data of now, the head as read, took the
 // place of the data the removal under way was logged for: of data seen since
 // that removal was read. It notes now for each removal no data has been seen for.
+//
+// A rewrite of that data is the same data (sameNullData).
 func (n *nullSeen) replaced(now *op.ObjectState) bool {
 	n.note(now)
 	was := n.data[n.removing.OpTag]
-	return was != nil && otherNullData(was, now)
+	return was != nil && otherNullData(was, now) && !sameNullData(was, now)
 }
 
 // note keeps the null data of now for each removal of the page that no data has
@@ -315,15 +322,16 @@ func removalRecorded(head *op.ObjectState, e rgw.OLHLogEntry) bool {
 }
 
 // nullDataNames is what an op tag names the null data of head by
-// (meta.NewOLHOpTagFor): its tail tag, which attribute writes keep and every
-// write of data draws, and its mtime and ETag, which a lifecycle transition
-// keeps as it draws a tail tag. Both are empty where head holds none.
+// (meta.NewOLHOpTagFor): the root of its tail tag (meta.TailRoot), which attribute
+// writes, copies onto itself and rgw-go's lifecycle transitions keep and every
+// other write of data draws, and its mtime and ETag, which a radosgw's transition
+// keeps. Both are empty where head holds none.
 func nullDataNames(head *op.ObjectState) meta.OLHData {
 	if !storesNull(head) {
 		return meta.OLHData{}
 	}
 	return meta.OLHData{
-		Tail:    string(head.Attrs[meta.AttrTailTag]),
+		Tail:    meta.TailRoot(tailTag(head)),
 		Written: fmt.Sprintf("%d %s", head.Mtime.UnixNano(), head.Attrs[meta.AttrETag]),
 	}
 }
@@ -334,9 +342,11 @@ func nullDataNames(head *op.ObjectState) meta.OLHData {
 // listed again besides: the class took its list entry with the removal, which it
 // logs for whatever data the entry then names.
 //
-// The replay of the removal's own writer takes the data for its own: its delete is
-// still under way and counts as the later of the two, and one that is held to a
-// state compares the write tag.
+// The replay of the removal's own writer takes linked data for its own: its delete
+// is still under way and counts as the later of the two, and one that is held to a
+// state compares the write tag. Other data that no link has listed came after
+// another replay had taken what the removal is for, and a client may have found the
+// version gone by then.
 //
 // The op tag of an rgw-go removal tells the data it was logged for
 // (meta.NewOLHOpTagFor), whatever the clocks say. Linked data is removed all the
@@ -354,11 +364,8 @@ func nullDataNames(head *op.ObjectState) meta.OLHData {
 // on the index entry it read").
 func (b *bucketOLHIndex) writtenSince(ctx context.Context, key meta.ObjKey, st *op.ObjectState) (since, relist bool, err error) {
 	n := &b.nullSeen
-	if n.own {
-		return false, false, nil
-	}
 	same, told := meta.OLHOpTagData(n.removing.OpTag, nullDataNames(st))
-	if same {
+	if same || n.own && !told {
 		return false, false, nil
 	}
 	written := st.Mtime
@@ -372,6 +379,8 @@ func (b *bucketOLHIndex) writtenSince(ctx context.Context, key meta.ObjKey, st *
 		written, linked = en.Meta.Mtime, listsData(en)
 	}
 	switch {
+	case n.own:
+		return !linked, false, nil
 	case told:
 		return !linked || !n.marker, linked && !n.marker, nil
 	case linked:
@@ -388,6 +397,12 @@ func (b *bucketOLHIndex) writtenSince(ctx context.Context, key meta.ObjKey, st *
 	return ok && written.Unix() >= began.Unix(), false, nil
 }
 
+// tailTag is the tag head's data goes by: its tail tag, or its write tag where it
+// has none, as radosgw's garbage collection takes it (gcTag).
+func tailTag(head *op.ObjectState) string {
+	return cmp.Or(rgwBlStr(head.Attrs[meta.AttrTailTag]), rgwBlStr(head.Attrs[meta.AttrIDTag]))
+}
+
 // otherNullData reports whether now, the null data on a key's head, is another
 // write's than was, that of an earlier read. An attribute write and a
 // transition keep the data (replacedData); a write that stamps the same mtime
@@ -395,6 +410,16 @@ func (b *bucketOLHIndex) writtenSince(ctx context.Context, key meta.ObjKey, st *
 func otherNullData(was, now *op.ObjectState) bool {
 	etag := was.Attrs[meta.AttrETag]
 	return replacedData(was, now, etag) || !bytes.Equal(etag, now.Attrs[meta.AttrETag])
+}
+
+// sameNullData reports whether the null data of now, a key's OLH head, is that of
+// was, an earlier read, or that data written back since: by an attribute write, a
+// lifecycle transition, or a copy of the version onto itself. Such a write lands
+// on the head it read alone (headWrite.expect), so a removal that is to take was
+// has not taken it yet. The same bytes under another name are another write's.
+func sameNullData(was, now *op.ObjectState) bool {
+	a, b := nullDataNames(was), nullDataNames(now)
+	return a.Tail != "" && a.Tail == b.Tail || a.Written != "" && a.Written == b.Written
 }
 
 // storesNull reports whether st, the head of a key named without an instance as

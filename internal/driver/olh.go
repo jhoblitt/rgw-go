@@ -104,6 +104,18 @@ type olhLink struct {
 	Unchecked     bool
 }
 
+// keepsNewer reports whether the class links nothing, and answers success, over a
+// version of mtime because of UnmodSince: no removal of that one is logged
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1690-L1701 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1831-L1842 at v20.2.4).
+func (l olhLink) keepsNewer(mtime time.Time) bool {
+	since := l.UnmodSince
+	if !l.HighPrecision {
+		mtime, since = mtime.Truncate(time.Second), since.Truncate(time.Second)
+	}
+	return !l.UnmodSince.IsZero() && !mtime.Before(since)
+}
+
 // olhRelink is a link that lists again a version a refused removal left
 // unlisted (delete_versioned.go), or a version a lifecycle transition
 // rewrote (linkTransition, keepCurrent): no failure removes the version,
@@ -515,6 +527,9 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 			var rm *olhRemoval
 			if p.DeleteMarker && key.Instance == "" && p.Relink == nil && holdsNullData(head) {
 				rm = loggedRemoval(key, head, expect)
+				if p.keepsNewer(head.Mtime) {
+					rm.judged = nil
+				}
 			}
 			var linked *olhLinked
 			if chooses && p.Relink == nil {
@@ -978,11 +993,17 @@ func (s *Store) replayAndCheck(ctx context.Context, idx *bucketOLHIndex, head *o
 		// Another replay carried the removal out, or kept the version and first
 		// named the removal in the version's record. What is stored is no concern
 		// of the writer's where it was carried out, nor of the tag it held the
-		// removal to.
+		// removal to, but for a copy of what the removal is for, which that replay
+		// took for other data.
 		if !s.removalKept(ctx, idx.x.rec, rm.key, r.opTag) {
-			return nil
+			return s.copiedMeanwhile(ctx, idx.x.rec, rm)
 		}
 	case r.readAll && r.own:
+		if idx.nullSeen.ownPassed {
+			// The link is of a later write's data, which stays, or a copy's of what
+			// the removal is for, whose own replay may be still to come.
+			return s.copiedMeanwhile(ctx, idx.x.rec, rm)
+		}
 		return nil
 	}
 	if !r.readAll {
@@ -1994,18 +2015,21 @@ func (s *Store) lockHolds(st *op.ObjectState) bool {
 // removal to tag, as a delete given DeleteParams.Expect does. A writer that
 // is not guarded removes the version whatever it carries, as an admin
 // removal does, and for the null version only the data its op saw, tag
-// being the OLH head's write tag then.
+// being the OLH head's write tag then. judged is the OLH head with that data, nil
+// for a named version and for data whose removal the link does not log
+// (olhLink.keepsNewer).
 type olhRemoval struct {
 	key     meta.ObjKey
 	tag     []byte
 	guarded bool
+	judged  *op.ObjectState
 }
 
 // loggedRemoval is the olhRemoval of key, a version a link or unlink logged
 // for removal, head being the OLH head as the attempt's init left it and
 // expect the write tag the writer holds the removal to, nil for none.
 func loggedRemoval(key meta.ObjKey, head *op.ObjectState, expect []byte) *olhRemoval {
-	rm := &olhRemoval{key: key, tag: expect, guarded: expect != nil}
+	rm := &olhRemoval{key: key, tag: expect, guarded: expect != nil, judged: judgedNull(key, head)}
 	if expect == nil && key.Instance == "" {
 		rm.tag = expectTag(head)
 	}
@@ -2081,8 +2105,11 @@ func (s *Store) checkRemoval(ctx context.Context, idx *bucketOLHIndex, rm *olhRe
 			slog.String("version", what), slog.Any("error", serr))
 		named = true
 	}
-	if err != nil || !named {
+	if err != nil {
 		return err
+	}
+	if !named {
+		return s.copiedMeanwhile(ctx, rec, rm)
 	}
 	stored, err := s.versionStored(ctx, rec, rm.key)
 	switch {
@@ -2090,6 +2117,25 @@ func (s *Store) checkRemoval(ctx context.Context, idx *bucketOLHIndex, rm *olhRe
 		return fmt.Errorf("reading the head of %s again after its check: %w", what, err)
 	case stored:
 		return fmt.Errorf("%s: %w", what, errKeptStored)
+	}
+	return nil
+}
+
+// copiedMeanwhile answers errKeptStored for rm, a removal of the null version
+// that another replay has carried out or passed over, or that a later link in the
+// log dropped, when the head still holds the data that the removal is for: a copy of
+// the version onto itself wrote it back between that replay's read of the head and
+// its removal, or was linked after the delete's unlink (sameNullData).
+func (s *Store) copiedMeanwhile(ctx context.Context, rec *op.BucketRecord, rm *olhRemoval) error {
+	if rm.judged == nil || !holdsNullData(rm.judged) {
+		return nil
+	}
+	st, err := s.readOLHHead(ctx, rec, rm.key)
+	switch {
+	case err != nil:
+		return fmt.Errorf("reading the head of %s again after its check: %w", versionName(rec, rm.key), err)
+	case holdsNullData(st) && sameNullData(rm.judged, st):
+		return fmt.Errorf("%s was copied onto itself meanwhile: %w", versionName(rec, rm.key), errKeptStored)
 	}
 	return nil
 }

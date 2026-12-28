@@ -593,12 +593,14 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 		deleteMarker = info.Removed
 	}
 	var removals []rgw.OLHLogEntry
+	var ownNull bool
 	var link, remove bool
 	for _, epoch := range epochs {
 		for _, e := range log[epoch] {
 			switch e.Op {
 			case rgw.OLHOpRemoveInstance:
 				removals = append(removals, e)
+				ownNull = ownNull || opTag != "" && e.OpTag == opTag && e.Key.Instance == ""
 			case rgw.OLHOpLinkOLH:
 				if dataLink(e) {
 					removals = slices.DeleteFunc(removals, func(r rgw.OLHLogEntry) bool { return r.Key.Instance == e.Key.Instance })
@@ -616,6 +618,9 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 		}
 	}
 	removals = slices.DeleteFunc(removals, func(r rgw.OLHLogEntry) bool { return linkedLater[r.Key.Instance] })
+	if b, ok := idx.(*bucketOLHIndex); ok && ownNull {
+		b.nullSeen.ownPassed = !slices.ContainsFunc(removals, func(r rgw.OLHLogEntry) bool { return r.OpTag == opTag && r.Key.Instance == "" })
+	}
 	if b, ok := idx.(*bucketOLHIndex); ok && b.nullGuard != nil && slices.ContainsFunc(removals, func(r rgw.OLHLogEntry) bool {
 		return r.Key.Instance == "" && !b.judged[r.OpTag]
 	}) {
@@ -672,6 +677,9 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 				slog.String("bucket", head.Bucket.Info.Bucket.Name), slog.String("key", key.Name), slog.String("instance", key.Instance),
 				slog.String("op_tag", e.OpTag))
 			keepNew = keepNew || key.Instance == ""
+			if b, ok := idx.(*bucketOLHIndex); ok && own && key.Instance == "" {
+				b.nullSeen.ownPassed = true
+			}
 			if b, ok := idx.(*bucketOLHIndex); ok && b.nullSeen.relist {
 				unlisted, relist = append(unlisted, key), true
 				recorded = append(recorded, unlistedVersion{key: key, opTag: e.OpTag, state: removalRefused})

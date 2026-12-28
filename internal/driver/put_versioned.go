@@ -551,6 +551,11 @@ var errNullLinkGaveWay = fmt.Errorf("%w: a removal of the null version's data is
 // A write whose own data is on the head reads no more than before: a delete
 // that overlaps it may count as the earlier of the two.
 //
+// A copy of the null version onto itself (headWrite.expect) is so guarded from
+// its first round: a delete that logged its removal of the source since the copy
+// read it takes the copy along, which cannot have been made after that delete. The
+// copy then answers errNullLinkGaveWay.
+//
 // Two other answers stand: an entry gone, at the first read or after the
 // wait, is given to setOLH with no compare, and the class's ENOENT then
 // answers success once versionTaken finds the version gone and NoSuchKey
@@ -581,10 +586,40 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 			s.olhCancelModification(context.WithoutCancel(ctx), idx, l.Inited.head, l.Inited.opTag)
 		}
 	}
+	// giveWay reports whether the write is to link nothing for a removal that
+	// is owed, and has its link compare the OLH entry otherwise. It ends with an
+	// error where the data that goes may be that of a write answered 200: this
+	// write's, or one that the removal's op tag does not tell from later data.
+	giveWay := func() (bool, error) {
+		olh, owed, sure, err := s.removalOwed(ctx, idx, key, began)
+		switch {
+		case err != nil:
+			cancelInited()
+			return false, fmt.Errorf("reading the olh of %s before its link: %w", what, err)
+		case owed:
+			slog.DebugContext(ctx, "a delete is removing the null version that a write would list; the write links nothing",
+				slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name))
+			if hw.expect != nil || !sure {
+				cancelInited()
+				s.replayLog(ctx, idx, key, func(*op.ObjectState) bool { return true })
+				return true, fmt.Errorf("linking %s: %w", what, errNullLinkGaveWay)
+			}
+			cancelInited()
+		}
+		l.OLH = &olh
+		return owed, nil
+	}
 	var w removalWait
 	var turn *linkTurn
 	defer func() { turn.done() }()
 	for range olhAttempts {
+		l.OLH = nil
+		if hw.expect != nil {
+			owed, err := giveWay()
+			if err != nil || owed {
+				return err
+			}
+		}
 		entry, err := s.linkEntry(ctx, idx, key, &w)
 		var ru *removalUnderway
 		switch {
@@ -620,30 +655,17 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 			cancelInited()
 			return fmt.Errorf("reading the index entry of %s before its link: %w", what, err)
 		}
-		l.Entry, l.OLH = entry, nil
-		if entry != nil {
+		l.Entry = entry
+		if entry != nil && l.OLH == nil {
 			en, derr := decodeEntry(entry)
 			if derr != nil {
 				cancelInited()
 				return fmt.Errorf("the index entry of %s before its link: %w", what, derr)
 			}
 			if en.Tag != hw.tag {
-				olh, owed, sure, oerr := s.removalOwed(ctx, idx, key, began)
-				switch {
-				case oerr != nil:
-					cancelInited()
-					return fmt.Errorf("reading the olh of %s before the link of a write that another replaced: %w", what, oerr)
-				case owed:
-					slog.DebugContext(ctx, "a delete of the null version that replaced a write's data is removing it; the write links nothing",
-						slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name))
-					cancelInited()
-					if !sure {
-						s.replayLog(ctx, idx, key, func(*op.ObjectState) bool { return true })
-						return fmt.Errorf("linking %s: %w", what, errNullLinkGaveWay)
-					}
-					return nil
+				if owed, oerr := giveWay(); oerr != nil || owed {
+					return oerr
 				}
-				l.OLH = &olh
 			}
 		}
 		if err = s.setOLH(ctx, rec, key, l); !errors.Is(err, errRelinkMoved) {
@@ -692,12 +714,12 @@ func decodeEntry(bi *rgw.BIEntry) (rgw.DirEntry, error) {
 //
 // sure says that the op tag of one names the head's data. A radosgw's names none,
 // and its DELETE may have stopped after it logged the removal, to be carried out by
-// whoever reads the key next. So for a write that brought data of its own, began not
-// nil, such a removal is owed only where the write that stored the data can have been
-// answered before the DELETE began. It cannot in two cases, neither of which takes a
-// clock:
+// whoever reads the key next. So such a removal is owed only where the write that
+// stored the data can have been answered before the DELETE began. It cannot in two
+// cases, neither of which takes a clock:
 //   - The DELETE's pending attr was on the head the write read (began), so the
-//     DELETE began before the write did, and before whatever replaced its data.
+//     DELETE began before the write did, and before whatever replaced its data. A
+//     write that stored the data it read again says nothing by that, and gives nil.
 //   - The write that stored the data has its own pending attr on the head still
 //     (unanswered).
 func (s *Store) removalOwed(ctx context.Context, idx *bucketOLHIndex, key meta.ObjKey, began map[string]bool) (olh rgw.BIEntry, owed, sure bool, err error) {
@@ -732,7 +754,7 @@ func (s *Store) removalOwed(ctx context.Context, idx *bucketOLHIndex, key meta.O
 		return olh, true, true, nil
 	}
 	data := nullDataNames(head)
-	live := began != nil && unanswered(head)
+	live := unanswered(head)
 	for _, le := range removals {
 		if removalRecorded(head, le) {
 			continue

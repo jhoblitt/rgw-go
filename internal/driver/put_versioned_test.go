@@ -599,7 +599,7 @@ var _ = Describe("a versioned PutObject", cephtest.CheckCluster, func() {
 		)
 
 		DescribeTable("sends its init in its head write's op, the guards first, and links the null version under the init's op tag",
-			func(ctx SpecContext, setup func(context.Context), ifMatch, ifNoneMatch string, tagGuard bool) {
+			func(ctx SpecContext, setup func(context.Context), ifMatch, ifNoneMatch string) {
 				setup(ctx)
 				before := olhHead().Xattrs
 				c.ResetCounters()
@@ -621,11 +621,9 @@ var _ = Describe("a versioned PutObject", cephtest.CheckCluster, func() {
 				Expect(execIn(writes[0], len(guards), "obj_check_attrs_prefix", rgwcls.DecodeCheckAttrsPrefixOp)).
 					To(Equal(rgwcls.CheckAttrsPrefixOp{CheckPrefix: meta.AttrOLHPendingPrefix, FailIfExist: true}), "then no other writer's pending attr")
 				next := len(guards) + 1
-				if tagGuard {
-					Expect(steps[next]).To(Equal(&radosclient.CmpXattrStep{Name: meta.AttrIDTag, Op: radosclient.CmpEQ, Value: before[meta.AttrIDTag]}),
-						"then radosgw's guard on the write tag it read")
-					next++
-				}
+				Expect(steps[next]).To(Equal(&radosclient.CmpXattrStep{Name: meta.AttrIDTag, Op: radosclient.CmpEQ, Value: before[meta.AttrIDTag]}),
+					"then the guard on the write tag it read")
+				next++
 				Expect(steps[next]).To(Equal(&radosclient.CreateStep{Exclusive: false}), "the head write's own steps follow the guards")
 				for _, st := range steps[next:] {
 					_, cmp := st.(*radosclient.CmpXattrStep)
@@ -646,8 +644,8 @@ var _ = Describe("a versioned PutObject", cephtest.CheckCluster, func() {
 				prep := execIn(shardWrites("bucket_prepare_op")[0], 2, "bucket_prepare_op", rgwcls.DecodePrepareOp)
 				Expect(prep.BILogFlags).To(Equal(prepareFlags(rgwcls.BILogFlagVersionedOp)), "the guarded pass read an OLH head")
 			},
-			Entry("If-None-Match * over a current delete marker, with no write-tag guard", suspendedMarker, "", "*", false),
-			Entry("If-Match the current version's ETag, with radosgw's write-tag guard", suspendedCurrent, md5hex("one"), "", true),
+			Entry("If-None-Match * over a current delete marker, where radosgw compares no write tag", suspendedMarker, "", "*"),
+			Entry("If-Match the current version's ETag", suspendedCurrent, md5hex("one"), ""),
 		)
 
 		It("sends an unconditional write's init in its head write's op too, guarded on the OLH tag alone, and links under its op tag", func(ctx SpecContext) {

@@ -166,6 +166,20 @@ var _ = Describe("version names", func() {
 		Expect(len(meta.AttrOLHPendingPrefix+tag)).To(BeNumerically("<=", 100), "osd_max_attr_name_len's default")
 	})
 
+	It("gives every rewrite of some data the root of the first write's tail tag", func() {
+		const first = "f4e2.1234.5678_name with spaces.rewrites."
+		root := meta.TailRoot(first)
+		Expect(root).To(MatchRegexp(`^[0-9a-z]{24}$`))
+		once := meta.RewriteTag("one", first)
+		twice := meta.RewriteTag("two", once)
+		Expect(once).To(Equal("one.rewrites." + root))
+		Expect(meta.TailRoot(once)).To(Equal(root))
+		Expect(twice).To(Equal("two.rewrites." + root))
+		Expect(meta.TailRoot(twice)).To(Equal(root))
+		Expect(meta.TailRoot("another")).NotTo(Equal(root))
+		Expect(meta.TailRoot("")).To(BeEmpty(), "data without a tail tag has no root")
+	})
+
 	It("names pending modifications so that a later second sorts later", func() {
 		// 0xf and 0x10 differ in hex width, so only the zero padding orders them.
 		for range 64 {

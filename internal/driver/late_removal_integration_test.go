@@ -12,11 +12,13 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/objectlock"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsched"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
@@ -55,6 +57,20 @@ func (e lateRemoval) tail() cephtap.Match {
 		return cephtap.Calls("bucket_trim_olh_log")
 	}
 	return e.onHead(cephtap.Has[*radosclient.RemoveStep])
+}
+
+// prepares sends the prepare of an op of the null version's entry, as a gateway
+// does, and gives what completes it as another op.
+func (e lateRemoval) prepares(op rgwcls.ModifyOp, tag string) (complete func(as rgwcls.ModifyOp)) {
+	key := rgwcls.ObjKey{Name: "k"}
+	w := radosclient.NewWriteOp()
+	rgwcls.BucketPrepareOp(w, rgwcls.PrepareOp{Op: op, Key: key, Tag: tag}, cephlink.Release())
+	schedMust("preparing "+tag, e.write(schedIndex, schedShard(e.rec), w))
+	return func(as rgwcls.ModifyOp) {
+		c := radosclient.NewWriteOp()
+		rgwcls.BucketCompleteOp(c, rgwcls.CompleteOp{Op: as, Key: key, Tag: tag, Ver: rgwcls.EntryVer{Pool: -1}}, cephlink.Release())
+		schedMust("completing "+tag, e.write(schedIndex, schedShard(e.rec), c))
+	}
 }
 
 // logged has a DELETE of the null version stop once its removal is in the log.

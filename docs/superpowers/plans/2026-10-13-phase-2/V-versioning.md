@@ -6807,6 +6807,66 @@ v19.2.7. The seed shows it on both releases. Main has it, without V71: no DELETE
 - **Exclusions and registry:** none is known yet. If radosgw's class or gateway does it too, the registry gains an entry.
 - **PR:** one. **Brief:** about 20 lines.
 
+### Task V86: a copy of the null version onto itself undoes a DELETE that overlaps it
+
+Found on 2026-12-27 by V51's review, on a cluster of each release.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/put_versioned.go` (`linkNull`), `internal/driver/null_completion.go`, `internal/driver/olh.go`
+  (`checkRemoval`), `internal/driver/headwrite.go` (`guardHead`), specs; `docs/differences.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why.** On a bucket whose versioning is suspended, a DELETE of a key, plain or with `versionId=null`, that overlaps a copy
+  of the object onto itself is answered 204 while the copy is answered 200 and the object stays. Or the copy is answered
+  503 SlowDown with its head written, readable, and in no list of versions. 10 to 24 of 100 rounds on each release did so.
+  A copy whose source names no version ends alike when its steps are held; in 600 timed rounds on Squid none did, where 190
+  of 600 with `versionId=null` in the source did.
+  - The DELETE takes the version off the list first and the data from the head after. The copy's compare is of the head, so
+    it passes until that last step.
+  - The DELETE's removal is then refused, since a copy draws a write tag. Its replay takes the copy for a later write's data
+    and keeps it. A copy that shares the tails keeps the tail tag and is known by it; a short one and one that streams draw
+    a new one.
+  - Or the copy's link lands after the removal, in the log or before the replay's prepare, and the replay keeps what a later
+    link lists. The DELETE counted that as done.
+- **Decision:** the DELETE is the later of the two, because the copy read what the DELETE removes, and a request sent after
+  the DELETE could not have.
+  - The link of such a copy has V65's guard from its first round, for a radosgw's DELETE, which does not look at the head
+    again after its replay.
+    A copy that gives way answers 503, as its data goes.
+  - The DELETE, while it runs, takes a copy along that names the data it removes. Its own replay removes it, and where
+    another replay carried out or passed over its removal, it looks at the head and begins again.
+  - The copy names that data in its tail tag, by the tail tag of the write that brought the data. It lands on the head it
+    read alone, so the name proves that nothing came between. Equal content does not: an earlier form of this took null data
+    of the same ETag for the copy, and removed a PUT of the same bytes that began after the DELETE had taken effect. A PUT is
+    another write, whatever its bytes. Every round of the DELETE asks this, not the round after a kept removal alone: the
+    first round may have taken the version off the list, and a later one be refused before it takes anything.
+  - Once both have answered, the DELETE with 204, the key has no OLH head left. A round that a copy refused trims the log,
+    and a replay that read the log before can take the data after that. So the last of them to come clears the OLH by its
+    index entry, not by the log.
+  - Rejected: a copy that looks at the list before its head write and removes its own data after (V51's unfinished mend).
+    It costs five reads of the index and one of the head, and the DELETE has answered before the copy is gone.
+  - Rejected: a link that judges the removal by the data the copy was made from too. No order tells it from the rest.
+  - Rejected: short copies that keep the tail tag. It does not cover those that stream, whose tails need a tag of their own.
+- **Behaviour:**
+  1. When a DELETE of the null version answers 204, no copy onto itself that read the version before that answer is stored or
+     listed once both have answered. The marker of a plain DELETE is current.
+  2. The copy answers 200, or 404 when it has to begin again and finds nothing, or 503 when a DELETE has logged its removal
+     before the copy's link.
+  3. A PUT that a client sent after it found the object gone stays, whatever its bytes and whatever DELETE is still running.
+  4. A null PUT and a DELETE send what they sent before. A DELETE reads the head once more when another replay applied its
+     removal. A copy onto itself reads the index once more.
+- **What stays open:** a radosgw on either side, a radosgw's copy among them, which draws a tag that names nothing; a DELETE
+  that never answers.
+- **Specs,** on both releases, with every step held: the copy's head between the DELETE's read of it and its removal; before the
+  DELETE's unlink; under and before a GET that carries the removal out; the copy held at its link and at its head for the whole
+  DELETE. Each for a copy that shares the tails, a short one and one into another class, a DELETE by id and a plain one, over a
+  key with a version, one with none, and one without an OLH. A family of random schedules of the two besides. **Breaks:** the
+  guard of the link; each of the DELETE's looks.
+- **s3-tests (PP-19):** one of many rounds of a copy and a DELETE at once: once both have answered and the DELETE with 204, the
+  key is gone. One of many rounds of a DELETE beside a PUT of the same bytes with `If-None-Match: *`: where the PUT is
+  answered 200, what it stored stays.
+- **Exclusions and registry:** `docs/differences.md`, "A copy onto itself is guarded on the head it read".
+- **PR:** V79's.
+
 ## Defects
 
 The report's §6 table, then from row 18 the defects V4 and its review found, with the task that

@@ -18710,12 +18710,43 @@ does the following.
     names `versionId=null` answers 404.
   - The copy begins again in the same way when the read of the source's data is
     refused, which a copy makes of what its first read of the head did not bring.
-  - What is left, on a bucket whose versioning is suspended: a DELETE takes the
-    null version in the index first and its data from the head after, so a copy
-    onto that version can pass its compare over a DELETE that is under way. The
-    DELETE answers 204 and the copy 200, and the object stays, or the copy
-    answers 503 SlowDown with its data stored and in no list of versions. This
-    holds for a source that names no version too.
+  - On a bucket whose versioning is suspended, a DELETE takes the null version off
+    the list in the index first and its data from the head after, so a copy onto
+    that version can pass its compare over a DELETE that is under way. Such a
+    copy read data that the DELETE is to remove, so the DELETE counts as the
+    later of the two and takes the copy along: the DELETE answers 204, the copy
+    200 or 503, and nothing is left. radosgw's copy lists the version again, over the
+    delete marker of a plain DELETE too, and the object is back.
+    - The copy reads the key's OLH entry before its link and otherwise compares
+      that entry in the link, one read of the index more. While its log owes a
+      removal of the data on the head (`removalOwed`,
+      `internal/driver/put_versioned.go`), the copy links nothing, carries the
+      log out and answers 503 SlowDown, since what it stored goes.
+    - A copy onto itself that draws a tail tag names the data it read in that
+      tag, as an rgw-go lifecycle transition of a versioned bucket does: the tag
+      ends in `.rewrites.` and 24 characters made from the tail tag of the write
+      that brought the data, which a copy of a copy hands on (`meta.RewriteTag`,
+      `internal/meta/olh.go`). radosgw takes any string for a tag. Such a copy
+      lands on the head it read alone, so while the DELETE runs, null data with
+      that name is the data that the DELETE is removing.
+    - The DELETE takes such data along (`sameNullData`,
+      `internal/driver/null_completion.go`), until it answers. When
+      another request's replay has kept the copy, or the copy was linked before
+      the DELETE could carry its removal out, the DELETE begins again. It reads
+      the head once more in both cases. A client's DELETE, whose removal is held to
+      the write tag that it read ("A delete decides object lock on the bucket's
+      current record"), begins again wherever the copy landed first. A PUT of the
+      same bytes is another write and stays.
+    - A copy onto itself that a radosgw makes under an rgw-go DELETE has a tail
+      tag of its own when it stores the data anew. It is not told from a PUT of
+      the same bytes, so it stays, as beside a radosgw's DELETE. One that shares
+      the tails keeps the tail tag and goes.
+    - A copy that waits for a DELETE that is slow between its two writes to the
+      index still answers 503 SlowDown after up to 0.7 s, as every null write
+      does. Its data goes with that DELETE.
+    - A DELETE whose gateway stops before it answers leaves the copy or takes it.
+    - Beside a radosgw's DELETE or copy nothing changes on that gateway's side: its
+      late link lists the version again, and its DELETE does not begin again.
   - A copy that streamed and whose compare is refused reads the head once
     more before it frees its tails. When the head is its own, as an OSD that
     ran its op twice leaves it, or cannot be read, it answers 408
@@ -22831,15 +22862,16 @@ rgw-go does the following.
       characters long, where radosgw's are 32
       ([rgw_rados.cc:7873-7882](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7873-L7882),
       [rgw_rados.cc:8536-8545](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8536-L8545)):
-      the same 32, two digests of 14 characters each, of the head's tail
-      tag and of its mtime and ETag, and a digest of the rest, by which rgw-go knows a tag of its own.
+      the same 32, two digests of 14 characters each, of the name of the head's
+      data (its tail tag, or what a rewrite names in it) and of its mtime and
+      ETag, and a digest of the rest, by which rgw-go knows a tag of its own.
       radosgw and its class take an op tag of any length and read nothing from it
       ([cls_rgw_types.h:523](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw_types.h#L523),
       [cls_rgw_types.h:522](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw_types.h#L522)).
       The pending attribute's name is 85 characters, of the 100 that
       `osd_max_attr_name_len` allows by default; a cluster that sets it below 85
       refuses the DELETE.
-      An attribute write keeps the tail tag, and a lifecycle transition
+      An attribute write keeps the tail tag, and a radosgw's lifecycle transition
       the mtime and the ETag, so either is enough. No clock is asked.
       Were a later write's digest equal to that of the data the DELETE read, by
       chance, the removal would take the later write. That is one chance in
@@ -22865,8 +22897,12 @@ rgw-go does the following.
       configuration, and a delete of the bucket does. On any other bucket it
       stays so until the key is written again; phase 2 task V92 is to end that.
       radosgw's replay would have removed the write.
-    - The DELETE's own replay asks none of this. It is under way still, so it
-      counts as the later one, and one with a condition compares the write tag.
+    - The DELETE's own replay takes data that a link has listed, which it counts
+      as the earlier of the two: the DELETE is under way still, and one with a
+      condition compares the write tag. Data of another write that no link has
+      listed came after a replay had carried the DELETE's removal out, when a
+      client may have found the object gone. The DELETE leaves it, whatever its
+      bytes.
     - What stays open: listed null data is still taken for a radosgw's DELETE that
       stalled before its unlink, by a replay of either gateway. A rule by time
       would undo a DELETE of a radosgw whose clock is behind the writer's, which it

@@ -76,6 +76,22 @@ func (e lateRemoval) radosgwUnlink(tag string) {
 	e.requests = append(e.requests, r)
 }
 
+// radosgwLink is a radosgw's link of the null version that w stored, under the
+// modification of tag. The class makes it by whatever entry of the version there
+// is, which a radosgw does not compare. The modification ends with it.
+func (e lateRemoval) radosgwLink(w *request, tag string) {
+	o := radosclient.NewWriteOp()
+	rgwcls.LinkOLH(o, rgwcls.LinkOLHOp{
+		Key: rgwcls.ObjKey{Name: "k"}, OpTag: tag, OLHTag: string(e.state().olhAttrs[meta.AttrOLHIDTag]),
+		Meta:  rgwcls.DirEntryMeta{Category: rgwcls.CategoryMain, Mtime: time.Now(), ETag: "tag-" + w.Name},
+		LogOp: false, BILogFlags: rgwcls.BILogFlagVersionedOp | rgwcls.BILogNullVersion,
+	}, cephlink.Release())
+	schedMust("a radosgw's link", e.write(schedIndex, schedShard(e.rec), o))
+	h := radosclient.NewWriteOp()
+	h.RmXattr(meta.AttrOLHPendingPrefix + tag)
+	schedMust("the end of a radosgw's modification", e.write(schedData, e.headOID(""), h))
+}
+
 // overRemovals each bring a write of the null version, W, answered 200, beside a
 // removal of older null data that is in the key's OLH log. No DELETE begins after
 // W does.

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
@@ -183,6 +184,30 @@ func OLHOpTagData(opTag string, data OLHData) (same, told bool) {
 	}
 	return data.Tail != "" && opTag[olhTagLen:written] == olhDigest("tail "+data.Tail, olhNameLen) ||
 		data.Written != "" && opTag[written:mark] == olhDigest("written "+data.Written, olhNameLen), true
+}
+
+// rewriteMark comes before the root in a tag RewriteTag made.
+const rewriteMark = ".rewrites."
+
+const rewriteRootLen = 24
+
+// RewriteTag is tag, the write tag of a write that stores the data of the head it
+// read again, over that head alone, with the name of that data added: tail is the
+// tail tag of the head. TailRoot answers the same for the two. radosgw takes any
+// string for a tag.
+func RewriteTag(tag, tail string) string { return tag + rewriteMark + TailRoot(tail) }
+
+// TailRoot names the write that brought the data of a head with the tail tag
+// tail into its key: every rewrite of that data, and every rewrite of a rewrite, has
+// the root of the first. It is empty for an empty tail.
+func TailRoot(tail string) string {
+	if tail == "" {
+		return ""
+	}
+	if i := strings.LastIndex(tail, rewriteMark); i >= 0 && len(tail) == i+len(rewriteMark)+rewriteRootLen {
+		return tail[i+len(rewriteMark):]
+	}
+	return olhDigest("root "+tail, rewriteRootLen)
 }
 
 func olhWriter(writer string) string { return olhDigest(writer, olhWriterLen) }
