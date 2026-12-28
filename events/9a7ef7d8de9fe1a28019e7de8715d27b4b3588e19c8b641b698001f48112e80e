@@ -1,0 +1,1 @@
+{"v":3,"task":"V60","kind":"removed","actor":"phase2-controller","reason":"folded into V64 (one gateway completions of an entry reach librados in the order they leave), which is about the same order of completions; V26 delivered only the cancel floor; the histories are in sdd/reviews/V26-review.md, F2","parent":"0e8093a634885b7cec8d0f07e183741d00537265"}
