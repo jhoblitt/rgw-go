@@ -14161,7 +14161,13 @@ does the following.
   more are of the version's head, for its lock and its write tag, and of the
   key's log; the two writes more are the update of the OLH head and the trim of
   the log. They buy the refusal of a removal whose version was locked meanwhile,
-  which only the delete that holds the tag can make. For 100 versions of one key
+  which only the delete that holds the tag can make. The read of the head has to
+  stay: once the removal is logged, another request's replay can carry it out,
+  and a replay keeps a version under a legal hold or a COMPLIANCE retention, but
+  not one under a GOVERNANCE retention, as the log does not say whether the
+  delete was given a bypass. DeleteObjects makes the two reads and two writes
+  more for each version of a key without object lock; a DeleteObject of one
+  version makes one read more, that of the head. For 100 versions of one key
   in one request, reads and writes on v19.2.7:
 
   | | before | now |
@@ -19349,7 +19355,10 @@ does the following.
     no later link of its data drops, and compares that entry in its link (`linkTransition`,
     `internal/driver/put_versioned.go`; `keepCurrent`,
     `internal/driver/lc_transition.go`). A delete's unlink that lands after
-    the read refuses the link, and the next round gives way. A transition
+    the read refuses the link, and the next round gives way. The
+    transition's link has 100 rounds (`olhAttempts`): one that loses them all
+    to other writers ends with UnknownError, which no client sees, and
+    lifecycle decides the version again at its next pass. A transition
     that gives way ends as one whose link a delete refused: no `keepCurrent`
     and no notification. The delete's replay removes the rewritten head and
     hands its tails to the garbage collector. Without these guards the

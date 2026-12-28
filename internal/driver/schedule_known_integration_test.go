@@ -151,6 +151,22 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 			whole(e, d)
 			whole(e, w1)
 		}),
+		Entry("nothing, where a refused delete marker comes to a plain object written since the key's OLH was cleared", map[string]int{}, func(e *schedEnv) {
+			e.suspended()
+			e.onlyNull()
+			e.settled()
+			d := e.deletes(0, "D", "")
+			past(e, d, "bucket_read_olh_log")
+			schedReached(e.Past(d.Actor, cephsched.Sends(cephtap.Reads, e.on(schedData, e.headOID("")))), "the DELETE's read of the head")
+			whole(e, e.gets(0, "G"))                       // removes the data
+			whole(e, e.deletes(0, "N", meta.NullInstance)) // the marker, and with it the OLH
+			whole(e, e.writes(0, "W0", op.PutParams{}))
+			e.settled()
+			w1 := e.writes(0, "W1", op.PutParams{})
+			past(e, w1, "obj_remove")
+			whole(e, d)
+			whole(e, w1)
+		}),
 		Entry("nothing, where a DELETE is refused for a tag write and begins again", map[string]int{}, func(e *schedEnv) {
 			refusedFor(e, func() *request { return e.tagsKey(0, "O").request })
 		}),

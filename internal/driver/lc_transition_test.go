@@ -1317,3 +1317,24 @@ var _ = Describe("the lifecycle transition", cephtest.CheckCluster, func() {
 		})
 	})
 })
+
+// A transition reads the key's OLH entry and then the version's. Where the
+// second is past the first, it begins another round if the OLH entry has moved,
+// one that is gone too: a radosgw takes it beside the transition's pending
+// attribute.
+var _ = Describe("a transition's second look at the key's OLH entry", cephtest.CheckCluster, func() {
+	DescribeTable("says whether it moved",
+		func(ctx SpecContext, between func(ctx context.Context, d *taggedDeletes), moved bool) {
+			d := newTaggedDeletes(ctx, cephlink.Release())
+			d.enable(ctx)
+			d.put(ctx, "v1", "")
+			settle(d.s)
+			Expect(d.s.OLHMovedForTest(ctx, d.rec, versionOfK("v1"), func() { between(ctx, d) })).To(Equal(moved))
+		},
+		Entry("the entry as it was: no", func(context.Context, *taggedDeletes) {}, false),
+		Entry("another version put: yes", func(ctx context.Context, d *taggedDeletes) { d.put(ctx, "v2", "") }, true),
+		Entry("the entry taken: yes", func(ctx context.Context, d *taggedDeletes) {
+			Expect(d.s.ClearOLHIndexForTest(ctx, d.rec, versionOfK("v1"))).To(Succeed())
+		}, true),
+	)
+})

@@ -1107,6 +1107,18 @@ func (s *Store) HealOLHForTest(ctx context.Context, rec *op.BucketRecord, key me
 	return l.lost, l.healed
 }
 
+// OLHMovedForTest is olhMoved of the OLH entry of key's name, as read before
+// between runs.
+func (s *Store) OLHMovedForTest(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, between func()) (bool, error) {
+	idx := s.newOLHIndex(rec, key)
+	_, was, err := idx.getOLHBI(ctx, &op.ObjectState{Bucket: rec, Key: olhHeadKey(key)})
+	if err != nil {
+		return false, err
+	}
+	between()
+	return idx.olhMoved(ctx, was)
+}
+
 // ClearOLHIndexForTest is the index half of radosgw's clear_olh of key's
 // name, which radosgw also sends after a head removal that failed: the class
 // call alone, without the compare rgw-go's own clear adds.
