@@ -433,3 +433,37 @@
 
 # A Deny on s3:signatureAge, which a presigned URL's age meets; radosgw sets no such key (differences: "A Deny reads the condition keys Amazon S3 sets")
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_signature_age$
+
+# The tags a write sets, judged in each of its checks; radosgw leaves them out of a copy's, a PutObjectTagging's and those of an upload whose query names tagging (differences: "A copy is judged with the tags it stores", "PutObjectTagging is judged with the tags its body sets", "A write's ACL and tag headers need s3:PutObjectAcl and s3:PutObjectTagging")
+^s3tests\.functional\.test_s3::test_create_multipart_upload_tagging_query_deny$
+^s3tests\.functional\.test_s3::test_object_copy_source_tags_request_tag$
+^s3tests\.functional\.test_s3::test_object_copy_replace_without_tags$
+^s3tests\.functional\.test_s3::test_object_copy_source_tags_need_put_object_tagging$
+^s3tests\.functional\.test_s3::test_put_object_tagging_deny_request_tag$
+^s3tests\.functional\.test_s3::test_put_object_tagging_allow_request_tag$
+^s3tests\.functional\.test_s3::test_object_copy_source_tags_without_put_object_tagging$
+
+# A tagging document with a misspelled element, refused; radosgw drops the element and answers success (differences: "A tagging document with anything S3 does not define is refused")
+^s3tests\.functional\.test_s3::test_put_obj_tagging_misspelled_tag$
+^s3tests\.functional\.test_s3::test_bucket_tagging_misspelled_tag$
+^s3tests\.functional\.test_s3::test_post_object_tags_misspelled_tag$
+
+# aws:EpochTime under a numeric operator, a number of seconds; radosgw sets it to a date (differences: "The request's time is in the forms AWS defines")
+^s3tests\.functional\.test_s3::test_bucket_policy_condition_epoch_time_numeric$
+
+# A Deny on the encryption a copy asks for; radosgw sets no such key for a copy (differences: "A copy's encryption headers are condition keys")
+^s3tests\.functional\.test_s3::test_bucket_policy_deny_copy_obj_s3_enc$
+
+# A Deny on s3:x-amz-copy-source, which holds however the copy spells its source; radosgw compares the header as sent (differences: "A Deny reads a copy's source however the request spells it")
+^s3tests\.functional\.test_s3::test_bucket_policy_deny_copy_source_spellings$
+^s3tests\.functional\.test_s3::test_bucket_policy_deny_copy_source_version$
+^s3tests\.functional\.test_s3::test_bucket_policy_deny_copy_source_not_like_query$
+^s3tests\.functional\.test_s3::test_bucket_policy_deny_upload_part_copy_source$
+
+# A condition on s3:RequestObjectTagKeys, the keys of the tags a request sets; radosgw sets no such key (differences: "`s3:RequestObjectTagKeys` holds the keys of the tags a request sets")
+^s3tests\.functional\.test_s3::test_bucket_policy_deny_request_tag_keys$
+^s3tests\.functional\.test_s3::test_bucket_policy_deny_request_tag_keys_copy_and_multipart$
+^s3tests\.functional\.test_s3::test_bucket_policy_request_tag_keys_for_all_values$
+
+# A Deny whose policy variable names an object's tag; radosgw reads the tags only for a condition key (differences: "A Deny reads the tags its policy variables name")
+^s3tests\.functional\.test_s3::test_bucket_policy_deny_existing_tag_variable$
