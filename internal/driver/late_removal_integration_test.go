@@ -309,7 +309,6 @@ var _ = Describe("a null write beside a removal of the null version that is over
 				late := e.gets(0, "G0")
 				if logReadFirst {
 					e.past(late, "read of the log", cephtap.Calls("bucket_read_olh_log"))
-					schedReached(e.Until(late.Actor, cephsched.Waits), "G0's wait for the removal")
 				}
 				e.whole(records)
 				if len(e.state("v1").olh.PendingLog) == 0 {
@@ -321,8 +320,24 @@ var _ = Describe("a null write beside a removal of the null version that is over
 			})
 		},
 		Entry("from a replay that reads the log after the record", false),
-		Entry("from a replay that reads the log before the record, which lands while it waits", true),
+		Entry("from a replay that reads the log before the record, which lands before it reads the head", true),
 	)
+
+	// The DELETE's removal is logged for the older data, and its own replay counts
+	// it as later than what was listed when it was logged.
+	It("goes with a DELETE held to no state that logs its removal after the write's link", func() {
+		var d, w *request
+		holds := ends(false, func(e lateRemoval) {
+			d = e.deletesWith(false, op.DeleteParams{Unjudged: true, LockDecided: true})
+			e.until(d, "unlink", cephtap.Calls("bucket_unlink_instance"))
+			w = e.writes(0, "W", op.PutParams{})
+			e.whole(w)
+			e.whole(d)
+		})
+		Expect(w.Err).NotTo(HaveOccurred())
+		Expect(d.Err).NotTo(HaveOccurred())
+		Expect(holds).To(Equal("nobody"))
+	})
 
 	// The first removal of the log is recorded and the second is not. The data
 	// that the replay meets at the first was there once it had read the second.

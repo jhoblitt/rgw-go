@@ -33009,15 +33009,13 @@ Every new entry adds its row to this table, in document order.
   it in rgw-go too, after which the PUT's link fails. rgw-go's replay passes
   over a removal that the head records as carried out (`nullSeen.recorded`,
   `internal/driver/null_completion.go`), one left in the log by a replay that
-  stopped at its trim, or held by a slow replay beside a faster one. A removal
-  that is carried out and not recorded still takes a later PUT's data in rgw-go:
-  while the replay that carried it out has its head op still to send, whether it
-  is slow or has stopped, and where the head was removed since and its log left
-  behind, so that the PUT's head has no record. Phase 2 Task V79 is to mend
-  both. Pinned in
+  stopped at its trim, or held by a slow replay beside a faster one. It passes
+  over one that is not for the data on the head, too, recorded or not
+  (`bucketOLHIndex.writtenSince`). Pinned in
   `internal/driver/olh_head_test.go`,
-  `internal/driver/delete_versioned_test.go` and
-  `internal/driver/late_removal_integration_test.go`. Its lifecycle removes no null
+  `internal/driver/delete_versioned_test.go`,
+  `internal/driver/late_removal_integration_test.go` and
+  `internal/driver/removal_over_integration_test.go`. Its lifecycle removes no null
   version, and writes no null delete marker over one, that is not proven to
   be linked (`lcBucket.listedAs` and `lcBucket.nullLinked`,
   `internal/driver/lc_actions.go`; `docs/differences.md`, "Lifecycle removes
@@ -46415,11 +46413,11 @@ Every new entry adds its row to this table, in document order.
 - **Impact:** the null object of step 6 is lost. Until step 7 it is served and in
   no listing.
 - **Releases:** Squid and Tentacle, run.
-- **rgw-go:** has it too, in either gateway's place in steps 6 and 7, on a key
-  that a radosgw left so. Its own replay passes over a removal while the head has
-  another tag than the log's (`nullSeen`, `internal/driver/null_completion.go`),
-  and its repair makes the two equal. Phase 2 Task V79 is to mend that. rgw-go's
-  own cancel does not remove such a head.
+- **rgw-go:** does not reproduce it in step 7: its replay passes over a removal
+  that is not for the null data on the head (`bucketOLHIndex.writtenSince`,
+  `internal/driver/null_completion.go`), and the object is served by its id. A
+  radosgw's step 7 still takes an object that rgw-go stored in step 6. rgw-go's own
+  cancel does not remove such a head.
 - **Upstream:** none found for the two together. The first state is
   [#85646](https://tracker.ceph.com/issues/85646), and by reading its open fix in
   part, [ceph/ceph#72945](https://github.com/ceph/ceph/pull/72945), does not cover

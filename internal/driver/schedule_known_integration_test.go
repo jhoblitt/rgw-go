@@ -76,7 +76,7 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 			past(e, w, "bucket_complete_op")
 			whole(e, e.gets(0, "G2"))
 		}),
-		Entry("a replay takes a null write's data for a removal that another has carried out and not recorded yet", map[string]int{"V79 " + writeLost: 1}, func(e *schedEnv) {
+		Entry("a replay takes a null write's data for a removal that another has carried out and not recorded yet", map[string]int{}, func(e *schedEnv) {
 			e.suspended()
 			e.onlyNull()
 			e.logRemoval()
@@ -204,7 +204,7 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 			whole(e, d)
 			e.Until(p.Actor, never)
 		}),
-		Entry("the passes leave a completion answered 503 to its client", map[string]int{"V77 " + refusedNotListed: 1, "V77 " + keyServes: 1, "V77 " + logLeft: 1}, func(e *schedEnv) {
+		Entry("nothing, where a completion is answered 503 for a DELETE that read older data", map[string]int{}, func(e *schedEnv) {
 			e.keyOf("suspended plain")
 			s := &stopped{schedEnv: e}
 			up := s.starts("first", 0)
@@ -399,7 +399,6 @@ var knownDefects = []defect{
 	{"documented", []string{olderCurrent}, (*schedEnv).linkedBesideStalled},
 	{"WP-60", []string{heldMoved, uploadStuck}, (*schedEnv).olhOverCompletion},
 	{"V64", []string{entryOther, listedNoData, storedNotListed, storedNoEntry}, (*schedEnv).entryWentBackInOne},
-	{"V79", []string{writeLost}, (*schedEnv).takenAgain},
 	// The class's own, which writes that two gateways send, or that one awaits
 	// on a bucket ever versioned, cannot avoid:
 	// https://tracker.ceph.com/issues/80894.
@@ -843,118 +842,6 @@ func (e *schedEnv) recorded(instance string) (at []int, states [][]string) {
 func listsFirst(states []string) bool {
 	return slices.Contains(states, driver.RemovalRefused) &&
 		!slices.Contains(states, driver.RemovalPending) && !slices.Contains(states, driver.RemovalStalled)
-}
-
-// loggedNull are the removals of the null version that the key's OLH log was
-// given, by the op tag: the step of the schedule that logged each, 0 when it was
-// logged before.
-func (e *schedEnv) loggedNull() map[string]int {
-	logged := map[string]int{}
-	log := func(o cephtap.Op, at int) {
-		for _, step := range o.Steps() {
-			x, ok := step.(*radosclient.ExecStep)
-			if !ok {
-				continue
-			}
-			switch x.Method {
-			case "bucket_unlink_instance":
-				if u := rgwcls.DecodeUnlinkInstanceOp(denc.NewDecoder(x.In)); u.Key.Instance == "" {
-					logged[u.OpTag] = at
-				}
-			case "bucket_link_olh":
-				if l := rgwcls.DecodeLinkOLHOp(denc.NewDecoder(x.In)); l.Key.Instance == "" && l.DeleteMarker {
-					logged[l.OpTag] = at
-				}
-			}
-		}
-	}
-	for _, w := range carriedOut(e.lane.site.WritesTo(schedIndex, "", schedShard(e.rec))) {
-		log(w.Op, 0)
-	}
-	for _, st := range e.did(cephsched.Sends(cephtap.Writes, e.on(schedIndex, schedShard(e.rec)))) {
-		log(st.Op, st.At)
-	}
-	return logged
-}
-
-// replayWaits is how many backoffs a replay waits for the log before it carries
-// out a removal that may be over (takenRounds).
-const replayWaits = 3
-
-// takenAgain: a replay took the write's data for a removal that another replay
-// had carried out before the data landed, with its head op, which records that,
-// still to come. It is this defect only where nothing told the replay so. The
-// head that it had just read did not record the removal. It had met no data
-// there, from its read of the removal in the log until the write landed. And it
-// had waited its backoffs for the log, but where the write was linked by then,
-// whose entry gives no reason to.
-func (e *schedEnv) takenAgain(f *found) bool {
-	head := e.headSteps()
-	by := slices.IndexFunc(head, func(h headStep) bool { return h.stores && h.Who == f.about })
-	if by < 0 {
-		return false
-	}
-	// The data that was lost is the write's, or of one that took its place.
-	took := by
-	for took < len(head) && !head[took].takes {
-		took++
-	}
-	if took == len(head) || head[took].gone {
-		return false
-	}
-	landed := by
-	for i := by; i < took; i++ {
-		if head[i].stores {
-			landed = i
-		}
-	}
-	late, land := head[took], head[landed]
-	last := func(steps []cephsched.Step, who string, before int) (at int) {
-		for _, st := range steps {
-			if st.Who == who && st.At < before {
-				at = st.At
-			}
-		}
-		return at
-	}
-	headReads, logReads := e.headReads(), e.calls("bucket_read_olh_log")
-	judged, read := last(headReads, late.Who, late.At), last(logReads, late.Who, late.At)
-	waits := 0
-	for _, st := range e.Taken() {
-		if st.Who == late.Who && st.Wait == "backoff" && st.At > read && st.At < late.At {
-			waits++
-		}
-	}
-	linked := math.MaxInt
-	for _, st := range e.calls("bucket_link_olh") {
-		if st.Who == land.Who && st.At > land.At {
-			linked = min(linked, st.At)
-		}
-	}
-	if linked < read || waits < replayWaits && linked > judged {
-		return false
-	}
-	for tag, logged := range e.loggedNull() {
-		first := slices.IndexFunc(logReads, func(st cephsched.Step) bool {
-			return st.Who == late.Who && st.At > logged && st.At < late.At
-		})
-		over := slices.ContainsFunc(head[:landed], func(h headStep) bool {
-			return h.takes && h.At > logged && h.Who != late.Who && !e.noData(head, h.At)
-		})
-		if first < 0 || !over {
-			continue
-		}
-		recorded := slices.ContainsFunc(head, func(h headStep) bool {
-			return h.At > logged && h.At < judged && h.records() && slices.Contains(h.drops, meta.AttrOLHPendingPrefix+tag)
-		})
-		met := slices.ContainsFunc(headReads, func(st cephsched.Step) bool {
-			return st.Who == late.Who && st.At > logReads[first].At && st.At < land.At && !e.noData(head, st.At)
-		})
-		if !recorded && !met {
-			return true
-		}
-	}
-	return false
 }
 
 // landedOnUnread: a write that had read a head without data landed, comparing no

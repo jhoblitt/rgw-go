@@ -493,7 +493,16 @@ var _ = Describe("a null write beside the clear of its key's OLH", cephtest.Chec
 			It(fmt.Sprintf("links no version over data a removal took when the clear moves the entry under the write's read %d, on a bucket with flags %d", nth, flags), func(ctx SpecContext) {
 				open(ctx)
 				h := histories()["a GET replaying a delete that stopped"]
-				h.seed(ctx)
+				onlyNull(ctx)
+				// A radosgw's removal, whose op tag does not tell that the write's
+				// data is another's, by a clock ahead of the write's.
+				c.Apply(rookIndexPool, "", shard, func(w *radosclient.WriteOp, r denc.Release) {
+					rgwcls.UnlinkInstance(w, rgwcls.UnlinkInstanceOp{
+						Key: rgwcls.ObjKey{Name: "k"}, OpTag: fmt.Sprintf("%016xradosgwradosgw00", time.Now().Add(time.Hour).Unix()),
+						OLHTag:     string(c.Object(testDataPool, "", olhOID).Xattrs[meta.AttrOLHIDTag]),
+						BILogFlags: rgwcls.BILogFlagVersionedOp | rgwcls.BILogNullVersion,
+					}, r)
+				})
 				rec.Info.Flags = flags
 				third := s.NewIndexOpForTest(rec, plain, "third")
 				Expect(third.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())

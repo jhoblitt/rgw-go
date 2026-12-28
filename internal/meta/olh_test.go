@@ -138,6 +138,34 @@ var _ = Describe("version names", func() {
 		Expect(meta.OLHOpTagIsOf("", "writer")).To(BeFalse())
 	})
 
+	It("tells the data that a modification began on by either of its names, and that a radosgw's tag tells nothing", func() {
+		now := time.Unix(1_700_000_000, 0)
+		data := meta.OLHData{Tail: "tail-1", Written: "written-1"}
+		told := func(opTag string, d meta.OLHData) []bool {
+			same, told := meta.OLHOpTagData(opTag, d)
+			return []bool{same, told}
+		}
+		tag := meta.NewOLHOpTagFor(now, data)
+		Expect(tag).To(MatchRegexp("^[0-9a-f]{16}[0-9a-z]{48}$"), "a digest of 14 characters of each name")
+		Expect(tag[:16]).To(Equal(meta.NewOLHOpTag(now)[:16]))
+		Expect(meta.NewOLHOpTagFor(now, data)).NotTo(Equal(tag), "two modifications of one object")
+		Expect(told(tag, data)).To(Equal([]bool{true, true}))
+		Expect(told(tag, meta.OLHData{Tail: "tail-1", Written: "written-2"})).To(Equal([]bool{true, true}), "an attribute write")
+		Expect(told(tag, meta.OLHData{Tail: "tail-2", Written: "written-1"})).To(Equal([]bool{true, true}), "a transition")
+		Expect(told(tag, meta.OLHData{Tail: "tail-2", Written: "written-2"})).To(Equal([]bool{false, true}), "a later write")
+		none := meta.NewOLHOpTagFor(now, meta.OLHData{})
+		Expect(told(none, data)).To(Equal([]bool{false, true}))
+		Expect(told(none, meta.OLHData{})).To(Equal([]bool{false, true}), "an empty name matches nothing")
+		for _, other := range []string{"", tag[:63], tag[:32], meta.NewOLHOpTag(now), meta.NewOLHOpTagOf(now, "writer"), tag[:63] + "!"} {
+			Expect(told(other, data)).To(Equal([]bool{false, false}), other)
+		}
+	})
+
+	It("names a pending modification within an OSD's bound of an attr's name", func() {
+		tag := meta.NewOLHOpTagFor(time.Unix(1, 0), meta.OLHData{Tail: "tail"})
+		Expect(len(meta.AttrOLHPendingPrefix+tag)).To(BeNumerically("<=", 100), "osd_max_attr_name_len's default")
+	})
+
 	It("names pending modifications so that a later second sorts later", func() {
 		// 0xf and 0x10 differ in hex width, so only the zero padding orders them.
 		for range 64 {

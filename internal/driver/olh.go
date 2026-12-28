@@ -1574,7 +1574,9 @@ func (b *bucketOLHIndex) pruneUnlisted(ctx context.Context, keys []meta.ObjKey) 
 // later write's, the logged removal carried out already on the data it named,
 // is removed only while the log still holds the removal after a few backoffs
 // (perhapsTaken), and never when it took the place of null data this replay
-// saw there once it had read the removal in the log (nullSeen).
+// saw there once it had read the removal in the log (nullSeen), or when the
+// removal's op tag or the data entry shows that it was written since
+// (writtenSince).
 //
 // Null data on a head that shows the logged removal as carried out is kept
 // (nullSeen.recorded), ahead of any tag the removal is held to. A removal of a
@@ -1658,6 +1660,13 @@ func (b *bucketOLHIndex) removeVersion(ctx context.Context, key meta.ObjKey, exp
 		if logged && key.Instance == "" && storesNull(st) {
 			if b.nullSeen.replaced(st) {
 				return fmt.Errorf("%s: a write since its removal was read: %w", versionName(rec, key), errRemovalRelisted)
+			}
+			since, serr := b.writtenSince(ctx, key, st)
+			switch {
+			case serr != nil:
+				return fmt.Errorf("reading the index entry of %s before its removal: %w", versionName(rec, key), serr)
+			case since:
+				return fmt.Errorf("%s: %w: %w", versionName(rec, key), errRemovalRecorded, errRemovalRelisted)
 			}
 		}
 		if nerr := b.nullDataTaken(ctx, key, st); nerr != nil {

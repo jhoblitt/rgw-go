@@ -188,8 +188,8 @@ func (b *bucketOLHIndex) nullDataTaken(ctx context.Context, key meta.ObjKey, st 
 // another replay's removal may have left there (perhapsTaken), 17-35 ms. A live
 // replay has the entry's completion, a GC enqueue and its head op between its
 // removal and the record of it, and mostly gets there in that time. One that
-// takes longer is taken for one that stopped, and the removal is carried out on
-// what the head holds by then (phase 2 Task V79).
+// takes longer is taken for one that stopped, and the removal is carried out:
+// writtenSince has judged that the data is what it is for.
 const takenRounds = 3
 
 // perhapsTaken reports whether the logged removal of null data still on the
@@ -220,12 +220,14 @@ func perhapsTaken(cmps []rgw.BIEntry) (bool, error) {
 // the removal's, in whichever round or pass of the replay it is met, and a
 // removal of it is logged under an op tag of its own.
 //
-// The head may also record that the removal is over (recorded).
+// The head may also record that the removal is over (recorded), and the removal's
+// op tag or the data entry may tell the data from what it is for (writtenSince).
 type nullSeen struct {
 	data     map[string]*op.ObjectState
 	olh      string          // the tag of the OLH the page was read under, empty before the first
 	read     []string        // the null removals of the page being applied
 	removing rgw.OLHLogEntry // the removal under way
+	own      bool            // the replay's own writer logged it
 	// ownRecorded says that the replay passed over a removal its own writer
 	// logged, since the head shows it as carried out (recorded).
 	ownRecorded bool
@@ -303,6 +305,68 @@ func (n *nullSeen) recorded(now *op.ObjectState) bool {
 	}
 	_, pending := now.Attrs[meta.AttrOLHPendingPrefix+n.removing.OpTag]
 	return !pending
+}
+
+// nullDataNames is what an op tag names the null data of head by
+// (meta.NewOLHOpTagFor): its tail tag, which attribute writes keep and every
+// write of data draws, and its mtime and ETag, which a lifecycle transition
+// keeps as it draws a tail tag. Both are empty where head holds none.
+func nullDataNames(head *op.ObjectState) meta.OLHData {
+	if !storesNull(head) {
+		return meta.OLHData{}
+	}
+	return meta.OLHData{
+		Tail:    string(head.Attrs[meta.AttrTailTag]),
+		Written: fmt.Sprintf("%d %s", head.Mtime.UnixNano(), head.Attrs[meta.AttrETag]),
+	}
+}
+
+// writtenSince reports whether the null data of st, the head of key as read,
+// was written after the modification that logged the removal under way began,
+// and so is not what that removal is for.
+//
+// The replay of the removal's own writer takes the data for its own: its delete is
+// still under way and counts as the later of the two, and one that is held to a
+// state compares the write tag.
+//
+// The op tag of an rgw-go removal tells the data it was logged for
+// (meta.NewOLHOpTagFor), whatever the clocks say. Linked data is left to the
+// removal.
+//
+// A radosgw's op tag tells nothing, and only data no link has listed can be told
+// from what the removal is for: a removal takes the data entry along, so the next
+// write makes one that is not linked. It is later when its mtime is not before
+// the second the op tag opens with, where a tie keeps the data. Linked data is left to the removal, as radosgw's replay does. By time
+// alone, a DELETE that a radosgw whose clock is behind answers 204 would be
+// undone here (docs/differences.md, "A replay's removal of the null version ends
+// on the index entry it read").
+func (b *bucketOLHIndex) writtenSince(ctx context.Context, key meta.ObjKey, st *op.ObjectState) (since bool, err error) {
+	n := &b.nullSeen
+	if n.own {
+		return false, nil
+	}
+	same, told := meta.OLHOpTagData(n.removing.OpTag, nullDataNames(st))
+	if same {
+		return false, nil
+	}
+	written := st.Mtime
+	linked := false
+	en, _, err := b.dataEntry(ctx, key)
+	switch {
+	case errors.Is(err, radosclient.ErrNotFound):
+	case err != nil:
+		return false, err
+	case en.Exists:
+		written, linked = en.Meta.Mtime, listsData(en)
+	}
+	switch {
+	case told:
+		return !linked, nil
+	case linked:
+		return false, nil
+	}
+	began, ok := opTagTime(n.removing.OpTag)
+	return ok && written.Unix() >= began.Unix(), nil
 }
 
 // otherNullData reports whether now, the null data on a key's head, is another

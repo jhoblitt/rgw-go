@@ -136,9 +136,61 @@ func OLHOpTagIsOf(opTag, writer string) bool {
 	return len(opTag) == olhTagLen && opTag[olhTagLen-olhWriterLen:] == olhWriter(writer)
 }
 
-func olhWriter(writer string) string {
-	sum := sha256.Sum256([]byte(writer))
-	b := make([]byte, olhWriterLen)
+// The lengths of an op tag NewOLHOpTagFor made: the second and sixteen drawn
+// characters, as in every op tag, a digest of olhNameLen characters of each of
+// two names, and one of olhMarkLen characters of all that.
+//
+// radosgw makes its op tags 32 characters long
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7873-L7882 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8536-L8545 at v20.2.4)
+// but takes any: the index holds them as strings
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw_types.h#L523 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw_types.h#L522 at v20.2.4),
+// and nothing parses one. What bounds them is the name of the pending attr, which
+// an OSD refuses above osd_max_attr_name_len, 100 by default
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/common/options/global.yaml.in#L3746-L3749 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/common/options/global.yaml.in#L3803-L3806 at v20.2.4).
+// These make it 85.
+const (
+	olhNameLen    = 14
+	olhMarkLen    = 4
+	olhDataTagLen = olhTagLen + 2*olhNameLen + olhMarkLen
+)
+
+// OLHData is what NewOLHOpTagFor tells the data of a null version by: two names
+// of it, either of which is enough, as some writes that keep the data change one
+// of them. An empty name matches nothing.
+type OLHData struct{ Tail, Written string }
+
+// NewOLHOpTagFor is NewOLHOpTag followed by digests of data, the null data on
+// the head the modification begins on, so that OLHOpTagData tells later whether a
+// removal logged under the tag was logged for the data a head holds. The OLH log
+// names a version and not its data.
+//
+// Other data has a digest of data's by chance once in 36^14, 6e21. A removal
+// would then take a write that came after it.
+func NewOLHOpTagFor(now time.Time, data OLHData) string {
+	tag := NewOLHOpTag(now) + olhDigest("tail "+data.Tail, olhNameLen) + olhDigest("written "+data.Written, olhNameLen)
+	return tag + olhDigest(tag, olhMarkLen)
+}
+
+// OLHOpTagData reports whether the modification of opTag began on data, and
+// whether opTag says so, which only one of NewOLHOpTagFor's does.
+func OLHOpTagData(opTag string, data OLHData) (same, told bool) {
+	const written, mark = olhTagLen + olhNameLen, olhTagLen + 2*olhNameLen
+	if len(opTag) != olhDataTagLen || opTag[mark:] != olhDigest(opTag[:mark], olhMarkLen) {
+		return false, false
+	}
+	return data.Tail != "" && opTag[olhTagLen:written] == olhDigest("tail "+data.Tail, olhNameLen) ||
+		data.Written != "" && opTag[written:mark] == olhDigest("written "+data.Written, olhNameLen), true
+}
+
+func olhWriter(writer string) string { return olhDigest(writer, olhWriterLen) }
+
+// olhDigest is n characters of an op tag's alphabet made from v.
+func olhDigest(v string, n int) string {
+	sum := sha256.Sum256([]byte(v))
+	b := make([]byte, n)
 	for i := range b {
 		b[i] = lowerAlnum[int(sum[i])%len(lowerAlnum)]
 	}

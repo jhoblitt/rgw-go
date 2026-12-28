@@ -22769,7 +22769,7 @@ rgw-go does the following.
   back when it cancels"), so the late completion of a second replay can take
   the entry a null write has made since. That write's data then stays on the
   key's OLH head with no index entry: no listing shows it, and the write
-  answers an error. rgw-go's replay differs in five ways, for the null
+  answers an error. rgw-go's replay differs in six ways, for the null
   version alone:
   - Its completion compares the entry with the bytes it read (`completeNullDel`,
     `internal/driver/null_completion.go`). A refused compare reads the entry
@@ -22789,14 +22789,42 @@ rgw-go does the following.
     The replay backs off up to three times, 17-35 ms in all, and reads the log
     again: a removal gone from it is left, and one still there is carried out,
     as radosgw's is at once (`perhapsTaken`).
-    That wait is no proof. A replay sends the entry's completion and a
-    garbage collection enqueue between its removal and the head op that records
-    it, and until then nothing on the head says that the removal is over. Where
-    the head op comes later than the wait, or never, as its gateway stopped, a
-    null write that began meanwhile can lose its data to a read that comes
-    before the write's link, and is answered 200, though another DELETE of
-    `null` was answered 204 before the write began. Phase 2 Task V79 is to tell
-    such a removal from one still owed.
+    The wait is for a removal that the next item cannot judge.
+  - It passes over a removal that is not for the null data the head holds
+    (`bucketOLHIndex.writtenSince`), whatever became of the head since the
+    removal was carried out, and whoever carried it out. radosgw's replay takes
+    whatever data it finds.
+    - The op tag of an rgw-go DELETE tells the data that DELETE read. It is 64
+      characters long, where radosgw's are 32
+      ([rgw_rados.cc:7873-7882](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7873-L7882),
+      [rgw_rados.cc:8536-8545](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8536-L8545)):
+      the same 32, two digests of 14 characters each, of the head's tail
+      tag and of its mtime and ETag, and a digest of the rest, by which rgw-go knows a tag of its own.
+      radosgw and its class take an op tag of any length and read nothing from it
+      ([cls_rgw_types.h:523](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw_types.h#L523),
+      [cls_rgw_types.h:522](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw_types.h#L522)).
+      The pending attribute's name is 85 characters, of the 100 that
+      `osd_max_attr_name_len` allows by default; a cluster that sets it below 85
+      refuses the DELETE.
+      An attribute write keeps the tail tag, and a lifecycle transition
+      the mtime and the ETag, so either is enough. No clock is asked.
+      Were a later write's digest equal to that of the data the DELETE read, by
+      chance, the removal would take the later write. That is one chance in
+      36^14, 6e21, for each of the two digests.
+    - The op tag of a radosgw's DELETE tells only its second. The data is then
+      later than the removal when no link has listed it, since a removal takes
+      the data entry along, and when it was written not before the
+      second the op tag opens with.
+    - The DELETE's own replay asks none of this. It is under way still, so it
+      counts as the later one, and one with a condition compares the write tag.
+    - What stays open: listed null data is still taken for a DELETE that
+      stalled before its unlink, by a replay of either gateway. Phase 2 Task V79
+      is to end that for rgw-go's. A rule by time
+      would undo a DELETE of a radosgw whose clock is behind the writer's, which it
+      may have answered 204.
+    - Data that a passed-over removal leaves may be that of a write that stopped
+      before its link, which was never answered. It stays stored and unlisted
+      until the key's next write or DELETE.
   - It passes over a removal that the key's OLH head records as carried out,
     and keeps the null data there (`nullSeen.recorded`). The removal's epoch is
     not above the head's `olh.ver`, and the pending attribute of the DELETE
@@ -22826,10 +22854,9 @@ rgw-go does the following.
     replay does not end the removal: its head op compares the old tag and is
     refused, nothing is trimmed, and it reads the head and the log again. A
     removal still logged under the head's new tag is judged there, by the
-    record. One in a log of another tag stays in it until a request gives the
-    head that tag, as that DELETE's own replay does, or the key's next
-    versioned write, and can then be carried out on data written since. Phase 2
-    Task V79 is to end that.
+    record and by the data. One in a log of another tag stays in it until a
+    request gives the head that tag, as that DELETE's own replay does, or the
+    key's next versioned write.
   - It never removes null data that replaced data it saw on the head once it
     had read the removal in the log (`nullSeen`): the removal was logged before
     that data was written. radosgw's replay removes whatever data it finds. A

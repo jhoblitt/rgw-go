@@ -171,6 +171,9 @@ type request struct {
 	// removes says that the request removes the key's null version, and marks
 	// that it leaves a delete marker in its place.
 	removes, marks bool
+	// logged is the step after which the index has the removal of a request that
+	// is no actor of the schedule, 0 for one from before it.
+	logged int
 	// rewrites says that the request writes the head of the object it read, and
 	// none of data that is new.
 	rewrites bool

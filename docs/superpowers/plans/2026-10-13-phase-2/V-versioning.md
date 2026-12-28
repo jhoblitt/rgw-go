@@ -6199,6 +6199,11 @@ the skew is not needed. Main has it.
 
 ### Task V77: a null completion that gave way to a delete is listed again without its client
 
+**What is left since V79:** the order below with a radosgw's DELETE as D. The op tag of an rgw-go DELETE tells the data it
+read, so the next pass sees that the completion's is later, trims the removal and lists the version, which is the first of
+the two answers under "To settle first". The held order in `internal/driver/schedule_known_integration_test.go` ends without
+a fault.
+
 Found on 2026-12-25 by T-12's schedules: seed 6435 of the family of a head write carried out twice, on a suspended bucket.
 The orders below were then held on a cluster of each release. Main has it.
 

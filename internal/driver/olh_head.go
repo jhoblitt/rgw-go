@@ -195,7 +195,7 @@ func (s *Store) olhInitModification(ctx context.Context, head *op.ObjectState, c
 		w.SetXattr(meta.AttrOLHVer, []byte{})
 	}
 	now := s.now()
-	opTag = meta.NewOLHOpTag(now)
+	opTag = meta.NewOLHOpTagFor(now, nullDataNames(head))
 	if writer != "" {
 		opTag = meta.NewOLHOpTagOf(now, writer)
 	}
@@ -644,7 +644,7 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 			guard, gone = b.nullGuard, b.nullGone
 		}
 		if b, ok := idx.(*bucketOLHIndex); ok {
-			b.nullSeen.removing = e
+			b.nullSeen.removing, b.nullSeen.own = e, own
 		}
 		var err error
 		if !gone {
