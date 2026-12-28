@@ -926,17 +926,17 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v17.2.0 and later, and pacific from v16.2.12, which carries
   the backport 8c67a931c9e; checked at v19.2.6 and v20.2.4. Main is fixed at
   8aa24c51928, and the development tag v22.0.0 is the first tag with the fix.
-- **rgw-go:** rgw-go meets the defect as radosgw does until a release carries
-  the class fix (ceph/ceph#72097), but for the requests one gateway completes
-  within a second of each other: it gives a cancel the version one epoch below
-  the entry's newest completion there, and else sends radosgw's -1:0
+- **rgw-go:** until a release carries the class fix (ceph/ceph#72097), a
+  gateway can only send what a class without it leaves right. rgw-go's cancels
+  do: each goes at the version the entry has, in an op that compares the entry
+  as read (`docs/differences.md`, "A cancel leaves an index entry its version";
+  `indexOp.settle`, `internal/driver/entry_turn.go`). What is left between rgw-go gateways
+  is a stale completion, which lowers the entry for a third that is older than the first and
+  lands last; one gateway sends most of its own stale ones as cancels
   (`docs/differences.md`, "An index completion older than its entry's newest
-  goes as a cancel", which has the exceptions). The cancel is
-  `indexOp.cancel` (`internal/driver/indexop.go`), which the head write, the
-  delete and `set_attrs` call on failure, as does the removal of a multipart
-  upload's meta object (`internal/driver/mp_cleanup.go`); `indexop_test.go`
-  pins radosgw's request and the entry version it leaves, and
-  `completion_test.go` the other.
+  goes as a cancel", which has the exceptions). A radosgw's cancels and
+  completions lower an entry under rgw-go's writes too.
+  `internal/driver/entry_floor_integration_test.go` pins what each request leaves.
   - It needs no overlap between the write that is listed and
     the one that is stored: a PUT is answered 200, a second one after it is
     too, a third that overlapped the second loses and cancels, and the first's
@@ -951,12 +951,9 @@ Every new entry adds its row to this table, in document order.
     skips the object until then: rgw-go requires the entry's mtime and ETag of
     the head, and radosgw the mtime.
     Through radosgw the first two must be on different gateways, or overlap,
-    as librados keeps one gateway's completions in the order sent. Through one
-    rgw-go an older write is left listed when its completion comes over a
-    second after the others have answered, when three change places on their
-    way to librados, and, for a plain or null entry on a bucket ever versioned,
-    as easily as before, as rgw-go awaits those completions and does not
-    compare them. Met on 2026-12-22 in a spec of 50 writers of one key, and
+    as librados keeps one gateway's completions in the order sent. Through
+    rgw-go alone it no longer happens, as the third's cancel leaves the entry the
+    second's version. Met on 2026-12-22 in a spec of 50 writers of one key, and
     forced step by step in `internal/driver/lost_overwrite_test.go`, whose
     specs run on a cluster of each release.
   - It applies to a version's instance entry as to a plain entry:
@@ -969,8 +966,8 @@ Every new entry adds its row to this table, in document order.
     version, which radosgw completes on its instance key. Awaiting a versioned
     write's completion (`docs/differences.md`, "A versioned write awaits its
     index completion") orders it before that writer's own link only, not
-    against another writer's completion, so on either kind of entry the
-    class decides and no client can work around it.
+    against another writer's completion. A client can compare the entry in
+    the op that changes it, as rgw-go's cancels do.
   - After a removal, an attribute write's late completion following
     another attribute write's cancel re-creates the removed version's
     instance entry, unlisted and counted, as behind radosgw
@@ -44969,7 +44966,11 @@ Every new entry adds its row to this table, in document order.
     entry and removes that entry alone
     ([cls_rgw.cc:1095-1110](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1095-L1110),
     [cls_rgw.cc:1230-1245](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1230-L1245)).
-    The list entry and the OLH entry stay.
+    The list entry and the OLH entry stay. So it goes too for a write prepared
+    after a delete took the null version, when the link of the write whose data
+    the delete took lands before the cancel: the link lists the version by the
+    entry that the prepare made. No later delete finds the list entry, which
+    only the instance entry names.
   - A listing asks for the state of an entry that does not exist, finds the OLH
     head and lists the version
     ([rgw_rados.cc:10019-10031](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10019-L10031),
@@ -44989,7 +44990,11 @@ Every new entry adds its row to this table, in document order.
   null version on a bucket never versioned leaves it listed and served
   empty](#radosgws-delete-of-a-null-version-on-a-bucket-never-versioned-leaves-it-listed-and-served-empty)".
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it. Plan task V59 ends it.
+- **rgw-go:** the empty version is listed behind rgw-go too, until plan task V59
+  ends that. But its cancel keeps the instance entry of a version that a link
+  has listed, completing the op as an ADD (`docs/differences.md`, "A cancel
+  leaves an index entry its version"), so that the stats count the version and
+  a DELETE that names it removes it.
 - **Upstream:** none found on 2026-12-23, searching the tracker's full text for
   `convert_plain_entry_to_versioned` and for an empty pending null version. We
   have filed nothing.

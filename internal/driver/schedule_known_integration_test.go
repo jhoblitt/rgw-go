@@ -202,7 +202,7 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 		Expect(report.Known()).To(Equal(map[string]int{"WP-60 " + heldMoved: 2, "WP-60 " + uploadStuck: 2}), "%v", report)
 	})
 
-	It("is known by its steps: a tag write makes the entry again of a version that a removal took, over a cancel", func() {
+	It("leaves no entry where a tag write completes over a removal of its version and a cancel", func() {
 		report := runSchedules("known", 0, 1, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
 			e := &contested{schedEnv: l.open(s, 1), holds: map[string][]*request{}, writes: map[string]*request{}}
 			e.has("01")
@@ -215,7 +215,7 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 			return e.ends("by hand")
 		})
 		Expect(report.Kinds()).To(BeEmpty(), "%v", report)
-		Expect(report.Known()).To(Equal(map[string]int{"V26 " + entryStuck: 1}), "%v", report)
+		Expect(report.Known()).To(BeEmpty(), "%v", report)
 	})
 
 	// refusedNewer has a delete of v3, the newest, that a hold written behind its
@@ -329,7 +329,6 @@ type defect struct {
 var wentBackKinds = []string{listedNoData, storedNotListed, storedNoEntry, entryStuck, currents, stats, entryOther, keyServes, writeHidden}
 
 var knownDefects = []defect{
-	{"V26", []string{entryStuck}, (*schedEnv).completedOverCancel},
 	{"V46", []string{listedNoData, olhMissing, keyServes, servedOther}, (*schedEnv).linkedOverNothing},
 	{"V46", []string{wrongAnswer}, (*schedEnv).refusedForDelete},
 	{"V48", []string{tailsLeft}, (*schedEnv).partOfLoser},
@@ -694,42 +693,6 @@ func (e *schedEnv) relisted(f *found) bool {
 		}
 		return false
 	})
-}
-
-// completedOverCancel: a write that had prepared the version's entry before a
-// removal of the version completed made the entry again, a cancel in between
-// having set the entry's version back.
-func (e *schedEnv) completedOverCancel(f *found) bool {
-	prepared, removed, canceled := map[string]int{}, 0, 0
-	again := false
-	for _, st := range e.did(cephsched.Sends(cephtap.Writes, e.on(schedIndex, schedShard(e.rec)))) {
-		for _, step := range st.Op.Steps() {
-			x, ok := step.(*radosclient.ExecStep)
-			if !ok {
-				continue
-			}
-			switch x.Method {
-			case "bucket_prepare_op":
-				if o := rgwcls.DecodePrepareOp(denc.NewDecoder(x.In)); o.Key.Instance == f.about {
-					prepared[o.Tag] = st.At
-				}
-			case "bucket_complete_op":
-				o := rgwcls.DecodeCompleteOp(denc.NewDecoder(x.In))
-				if o.Key.Name != "k" || o.Key.Instance != f.about {
-					continue
-				}
-				switch o.Op {
-				case rgwcls.OpDel:
-					removed, canceled, again = st.At, 0, false
-				case rgwcls.OpCancel:
-					canceled = st.At
-				case rgwcls.OpAdd:
-					again = canceled > removed && removed > 0 && prepared[o.Tag] > 0 && prepared[o.Tag] < removed
-				}
-			}
-		}
-	}
-	return again
 }
 
 // linkedAtOldEpoch: a delete of the version had taken its entries from the index
@@ -1105,7 +1068,10 @@ func (e *schedEnv) wentBack() (old, newest indexStep, ok bool) {
 			continue
 		}
 		copied(st.At)
-		if st.op != rgwcls.OpCancel && (st.epoch == 0 || st.epoch > has) {
+		if st.op == rgwcls.OpCancel {
+			continue // it leaves the entry its version (cancelFaults)
+		}
+		if st.epoch == 0 || st.epoch > has {
 			if ok = st.epoch < newest.epoch; ok {
 				old = st
 			} else {

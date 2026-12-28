@@ -1575,7 +1575,7 @@ func (s *Store) relistBelow(ctx context.Context, clock *relistClock, rec *op.Buc
 		if listed, lerr := s.listed(ctx, rec, key, again); lerr != nil || listed {
 			return lerr
 		}
-		err = s.resetCurrent(ctx, rec, key, en, olh)
+		err = s.resetCurrent(ctx, rec, key, olh)
 		if err == nil {
 			var entry *rgw.BIEntry
 			if entry, err = s.belowEntry(ctx, rec, key, guard, rc); entry == nil {
@@ -1644,8 +1644,8 @@ func (s *Store) relinkBelow(ctx context.Context, rec *op.BucketRecord, key meta.
 	return s.setOLH(ctx, rec, key, olhLink{Epoch: epoch, Relink: &g, Entry: entry})
 }
 
-// resetCurrent clears every flag but FLAG_VER on en, key's instance record
-// as read: a prepare, then a cancel carrying en's own version, awaited. The
+// resetCurrent clears every flag but FLAG_VER on key's instance record: a
+// prepare, then a cancel that leaves the record its version, awaited. The
 // prepare's op compares olh, the name's OLH entry as relinkOLHEntry read it,
 // which the link that follows compares too: another relist's link landing
 // since moves that entry, and the reset, which would take the current flag
@@ -1673,10 +1673,10 @@ func (s *Store) relinkBelow(ctx context.Context, rec *op.BucketRecord, key meta.
 // them (docs/cgo-limitations.md, "Bucket index completions to one shard can
 // land out of order"), so the cancel reaches the shard after such a prepare,
 // and where the prepare never landed the class refuses it, EINVAL, with
-// nothing written
+// nothing written (settle)
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1066-L1073 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1201-L1208 at v20.2.4).
-func (s *Store) resetCurrent(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, en rgw.DirEntry, olh *rgw.BIEntry) error {
+func (s *Store) resetCurrent(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, olh *rgw.BIEntry) error {
 	x := s.newIndexOp(rec, key, "")
 	x.prepareCmps = []rgw.BIEntry{*olh}
 	perr := x.prepare(ctx, rgw.OpAdd)
@@ -1686,10 +1686,9 @@ func (s *Store) resetCurrent(ctx context.Context, rec *op.BucketRecord, key meta
 	case perr != nil && !outcomeUnknown(perr):
 		return perr
 	}
-	c := x.completion(rgw.OpCancel, en.Ver, rgw.DirEntryMeta{Category: rgw.CategoryNone})
 	pctx, done := pairContext(ctx)
 	defer done()
-	cerr := x.guardedWrite(pctx, func(w *radosclient.WriteOp) { rgw.BucketCompleteOp(w, c, x.s.release) })
+	cerr := x.settleSync(pctx, x.cancellation(), perr != nil)
 	switch {
 	case perr == nil:
 		return cerr

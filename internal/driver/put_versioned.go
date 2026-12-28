@@ -533,8 +533,9 @@ var errNullLinkGaveWay = fmt.Errorf("%w: a removal of the null version's data is
 // recorded, there being no removal to name, and is cleared by a later write
 // or delete of the key. A conditional write of the null version follows the
 // same rule, its condition checked at its head write and its link carrying
-// none (linkCond). Rounds that keep losing their compare to other writers
-// end at olhAttempts with UnknownError, as a relink's rounds do.
+// none (linkCond). A link that has lost a round goes on when it has its turn
+// among this gateway's (linkTurn). Rounds that keep losing their compare to
+// other writers end at olhAttempts with UnknownError, as a relink's rounds do.
 func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 	rec, key := hw.rec, hw.key
 	what := versionName(rec, key)
@@ -545,6 +546,8 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 		}
 	}
 	var w removalWait
+	var turn *linkTurn
+	defer func() { turn.done() }()
 	for range olhAttempts {
 		entry, err := s.linkEntry(ctx, idx, key, &w)
 		var ru *removalUnderway
@@ -586,6 +589,11 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 			return err
 		}
 		l.Inited = nil
+		if turn != nil {
+			turn.again()
+		} else if turn, err = s.w.completions.linkTurn(ctx, idx.x.waitKey()); err != nil {
+			return fmt.Errorf("linking %s: %w", what, err)
+		}
 	}
 	return fmt.Errorf("%w: linking %s: every one of %d rounds lost to another writer", op.ErrUnknown, what, olhAttempts)
 }
@@ -727,8 +735,8 @@ func (s *Store) dataGone(ctx context.Context, rec *op.BucketRecord, key meta.Obj
 // dropHeadless removes key's data entry when it is the one a write under tag
 // completed and the version's head is gone: the DEL completion
 // delete_obj_index sends for an object that no longer exists, with no tag,
-// pool -1 and epoch 0 (deleteObjIndex), in an op that compares the entry as
-// read and, when the entry names a list entry, that list entry as absent.
+// but at a version above the entry's (removing), in an op that compares the
+// entry as read and, when the entry names a list entry, that list entry as absent.
 // The class uncounts the entry and takes it out or, while another writer's
 // prepare is pending on it, keeps it as not existing, for that writer's
 // completion or cancel to remove. An op the compares refuse is sent again,
@@ -782,7 +790,7 @@ func (b *bucketOLHIndex) dropHeadless(ctx context.Context, key meta.ObjKey, tag 
 			cmps = append(cmps, rgw.BIEntry{Type: rgw.BIIndexPlain, Idx: rgw.ListIndexKey(en.Key, en.VersionedEpoch)})
 		}
 		x := &indexOp{s: s, rec: rec, obj: meta.Obj{Bucket: rec.Info.Bucket, Key: key}}
-		c := x.completion(rgw.OpDel, rgw.EntryVer{Pool: -1}, rgw.DirEntryMeta{Category: rgw.CategoryNone, Mtime: en.Meta.Mtime})
+		c := removing(x.completion(rgw.OpDel, rgw.EntryVer{Pool: -1}, rgw.DirEntryMeta{Category: rgw.CategoryNone, Mtime: en.Meta.Mtime}), en)
 		err = x.guardedWrite(ctx, func(w *radosclient.WriteOp) {
 			for _, e := range cmps {
 				w.OmapCmp(e.Idx, radosclient.CmpEQ, e.Data)

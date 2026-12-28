@@ -266,7 +266,19 @@ func (x *indexOp) completeSync(ctx context.Context, ver rgw.EntryVer, m rgw.DirE
 		return nil
 	}
 	c := x.completion(rgw.OpAdd, ver, m)
-	return x.guardedWrite(ctx, func(w *radosclient.WriteOp) { rgw.BucketCompleteOp(w, c, x.s.release) })
+	return x.sendSync(ctx, c)
+}
+
+// sendSync is guardedWrite of c, an ADD or a DEL, which follows the
+// completions of its name but not the cancels (awaitCompleted).
+func (x *indexOp) sendSync(ctx context.Context, c rgw.CompleteOp) error {
+	return x.guardReshard(ctx, func(sh indexShard) error {
+		if _, err := x.s.w.completions.awaitCompleted(ctx, x.waitKey()); err != nil {
+			return err
+		}
+		_, err := sh.pool.Write(ctx, sh.oid, x.completeOp(c), radosclient.OpFlagNone)
+		return err
+	})
 }
 
 // completeDelSync is completeDel's request sent and awaited as completeSync
@@ -288,7 +300,7 @@ func (x *indexOp) completeDelSync(ctx context.Context, ver rgw.EntryVer, removed
 		return x.completeNullDel(ctx, ver, removedMtime)
 	}
 	c := x.completion(rgw.OpDel, ver, rgw.DirEntryMeta{Category: rgw.CategoryNone, Mtime: removedMtime})
-	return x.guardedWrite(ctx, func(w *radosclient.WriteOp) { rgw.BucketCompleteOp(w, c, x.s.release) })
+	return x.sendSync(ctx, c)
 }
 
 // readShard runs read, a read without the reshard guard as radosgw's index
@@ -309,14 +321,22 @@ func (x *indexOp) completeDelSync(ctx context.Context, ver rgw.EntryVer, removed
 // key that finds its shard gone reads the shard the bucket now names"). Each
 // read follows the completions submitted before it as a guardedWrite does.
 func (x *indexOp) readShard(ctx context.Context, read func(sh indexShard) error) error {
+	return x.readMoved(ctx, func(sh indexShard) error {
+		if err := x.s.w.completions.awaitSent(ctx, x.waitKey()); err != nil {
+			return err
+		}
+		return read(sh)
+	})
+}
+
+// readMoved is readShard without its wait for the completions submitted before
+// the read, for one of those to read by.
+func (x *indexOp) readMoved(ctx context.Context, read func(sh indexShard) error) error {
 	var err error
 	for i := range reshardRetries {
 		sh, serr := x.currentShard(ctx)
 		if serr != nil {
 			return serr
-		}
-		if werr := x.s.w.completions.awaitSent(ctx, x.waitKey()); werr != nil {
-			return werr
 		}
 		err = read(sh)
 		if !errors.Is(err, radosclient.ErrNotFound) || i == reshardRetries-1 {
@@ -367,6 +387,9 @@ func (x *indexOp) prepare(ctx context.Context, mod rgw.ModifyOp) error {
 	if x.blind() {
 		return nil
 	}
+	if err := x.s.w.completions.admit(ctx, x.entryKey()); err != nil {
+		return err
+	}
 	err := x.guardReshard(ctx, func(sh indexShard) error {
 		_, err := sh.pool.Write(ctx, sh.oid, x.prepareOp(mod), radosclient.OpFlagNone)
 		return err
@@ -409,15 +432,20 @@ func (x *indexOp) completeDel(ver rgw.EntryVer, removedMtime time.Time) {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L9553-L9563 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L10485-L10495 at v20.2.4),
 // sent without waiting for it. The class copies that version onto the
-// entry before it writes the cancel back, so the next completion applies
-// at any epoch (tracker #80894), as it does behind radosgw. The completion
-// manager gives it a version just below the entry's newest completion when it
-// knows one (entryOrder).
+// entry before it writes the cancel back, so behind radosgw's the next
+// completion applies at any epoch (tracker #80894). The completion manager
+// therefore sends it on the entry as read, at the entry's own version (settle).
 func (x *indexOp) cancel() {
 	if x.blind() {
 		return
 	}
-	x.s.w.completions.submit(x, x.completion(rgw.OpCancel, rgw.EntryVer{Pool: -1, Epoch: 0}, rgw.DirEntryMeta{Category: rgw.CategoryNone}))
+	x.s.w.completions.submit(x, x.cancellation())
+}
+
+// cancellation is the cancel of x's op, which settle gives the version of the
+// entry it is sent on.
+func (x *indexOp) cancellation() rgw.CompleteOp {
+	return x.completion(rgw.OpCancel, rgw.EntryVer{Pool: -1}, rgw.DirEntryMeta{Category: rgw.CategoryNone})
 }
 
 // guardReshard is UpdateIndex::guard_reshard

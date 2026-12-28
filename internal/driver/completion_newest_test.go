@@ -4,10 +4,10 @@ package driver_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +19,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
@@ -37,7 +38,11 @@ var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 		c = newIndexSite(ctx)
 		key = meta.ObjKey{Name: "k"}
 		sent = &completeOps{}
-		c.After(func(_ context.Context, o cephtap.Op) { sent.record(o.Steps()) }, cephtap.Writes)
+		c.After(func(_ context.Context, o cephtap.Op) {
+			if !errors.Is(o.Err, radosclient.ErrCanceled) { // its entry had changed (settle)
+				sent.record(o.Steps())
+			}
+		}, cephtap.Writes)
 		rec = testBucket(bucketID, 11)
 		seedShards(c, rec)
 		seedRecordInstance(c, rec)
@@ -141,21 +146,22 @@ var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 		})
 	}
 
-	It("sends every completion at once, an older one and a cancel one epoch below the newest", func(ctx SpecContext) {
+	It("sends every completion at once, an older one as a cancel, and each cancel at the entry's version", func(ctx SpecContext) {
 		open := hold(ctx, "first")
+		none := rgwcls.EntryVer{Pool: -1} // of an entry that only prepares have made
 		steps := []struct {
-			op    string
-			at    uint64
-			goes  rgwcls.ModifyOp
-			below uint64
+			op   string
+			at   uint64
+			goes rgwcls.ModifyOp
+			ver  rgwcls.EntryVer
 		}{
-			{"ADD", 6, rgwcls.OpCancel, 6},
-			{"DEL", 6, rgwcls.OpCancel, 6},
-			{"DEL", 7, rgwcls.OpDel, 7}, // of the newest's version
-			{"CANCEL", 0, rgwcls.OpCancel, 6},
-			{"ADD", 9, rgwcls.OpAdd, 9},
-			{"DEL", 8, rgwcls.OpCancel, 8},
-			{"CANCEL", 0, rgwcls.OpCancel, 8},
+			{"ADD", 6, rgwcls.OpCancel, none},
+			{"DEL", 6, rgwcls.OpCancel, none},
+			{"DEL", 7, rgwcls.OpDel, ver(7)}, // of the newest's version
+			{"CANCEL", 0, rgwcls.OpCancel, ver(7)},
+			{"ADD", 9, rgwcls.OpAdd, ver(9)},
+			{"DEL", 8, rgwcls.OpCancel, ver(9)},
+			{"CANCEL", 0, rgwcls.OpCancel, ver(9)},
 		}
 		first := prepared(ctx, key, "first")
 		var xs []*driver.IndexOp
@@ -168,7 +174,7 @@ var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 			complete(s.op, xs[i], ver(s.at))
 			Eventually(landed).WithTimeout(soon).WithPolling(time.Millisecond).Should(HaveLen(i+1), "while the first has not answered")
 			o := sent.all()[i]
-			Expect([]any{o.Op, o.Ver}).To(Equal([]any{s.goes, ver(s.below)}), "%d: %s", i, s.op)
+			Expect([]any{o.Op, o.Ver}).To(Equal([]any{s.goes, s.ver}), "%d: %s", i, s.op)
 		}
 		open("first")
 		drained()
@@ -212,9 +218,6 @@ var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 		for _, o := range sent.all() {
 			if o.Op == rgwcls.OpCancel {
 				cancels++
-				i, err := strconv.ParseUint(strings.TrimPrefix(o.Tag, "tag-"), 10, 64)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(o.Ver.Epoch).To(And(BeNumerically(">=", i+1), BeNumerically("<", n)), o.Tag)
 			}
 		}
 		Expect(cancels).NotTo(BeZero())
@@ -235,11 +238,11 @@ var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 		release()
 		drained()
 		o := sent.all()[1]
-		Expect([]any{o.Tag, o.Op, o.Ver}).To(Equal([]any{"older", rgwcls.OpCancel, ver(2)}))
+		Expect([]any{o.Tag, o.Op, o.Ver}).To(Equal([]any{"older", rgwcls.OpCancel, ver(3)}))
 		listsAs(3)
 	})
 
-	It("remembers an entry's newest completion for a second after the last has answered, and has older ones go below it", func(ctx SpecContext) {
+	It("remembers an entry's newest completion for a second after the last has answered, and has older ones go as cancels", func(ctx SpecContext) {
 		hold(ctx)
 		Expect(st.OrderMemoryForTest()).To(Equal(time.Second))
 		const memory = 2 * time.Second
@@ -256,7 +259,7 @@ var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 		listsAs(9)
 		for _, o := range sent.all()[1:] {
 			Expect(o.Op).To(Equal(rgwcls.OpCancel), o.Tag)
-			Expect(o.Ver).To(Equal(ver(8)), o.Tag)
+			Expect(o.Ver).To(Equal(ver(9)), o.Tag)
 		}
 		forgotten()
 
@@ -313,11 +316,11 @@ var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 
 	for _, tc := range []struct {
 		name, op string
-		v, below rgwcls.EntryVer
+		v, after rgwcls.EntryVer // after is a later cancel's
 		lists    uint64
 	}{
-		{"an ADD of another pool", "ADD", rgwcls.EntryVer{Pool: 8, Epoch: 3}, rgwcls.EntryVer{Pool: 8, Epoch: 2}, 3},
-		{"a DEL at epoch 0", "DEL", ver(0), ver(0), 0},
+		{"an ADD of another pool", "ADD", rgwcls.EntryVer{Pool: 8, Epoch: 3}, rgwcls.EntryVer{Pool: 8, Epoch: 3}, 3},
+		{"a DEL at epoch 0", "DEL", ver(0), rgwcls.EntryVer{Pool: -1}, 0},
 	} {
 		It(fmt.Sprintf("takes %s for the newest, as the class applies it over any", tc.name), func(ctx SpecContext) {
 			hold(ctx)
@@ -329,7 +332,7 @@ var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 			listsAs(tc.lists)
 			complete("CANCEL", prepared(ctx, key, "loser"), rgwcls.EntryVer{})
 			drained()
-			Expect(sent.all()[2].Ver).To(Equal(tc.below))
+			Expect(sent.all()[2].Ver).To(Equal(tc.after))
 		})
 	}
 
@@ -431,16 +434,15 @@ var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 	}
 
 	It("lists the newest write though the only ones after it are older", func(ctx SpecContext) {
-		open := hold(ctx, "newest", "oldest", "older")
+		open := hold(ctx, "newest", "oldest")
 		newest, oldest, older := prepared(ctx, key, "newest"), prepared(ctx, key, "oldest"), prepared(ctx, key, "older")
 		complete("ADD", newest, ver(9))
 		complete("ADD", oldest, ver(6))
-		complete("ADD", older, ver(7))
 		open("newest")
 		Eventually(landed).WithTimeout(soon).Should(Equal([]string{"newest"}))
 		open("oldest")
 		Eventually(landed).WithTimeout(soon).Should(Equal([]string{"newest", "oldest"}))
-		open("older")
+		complete("ADD", older, ver(7)) // waiting beside the oldest, it would go in one op with it
 		drained()
 		listsAs(9)
 	})

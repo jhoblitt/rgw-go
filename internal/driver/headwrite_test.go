@@ -55,7 +55,7 @@ var _ = Describe("the head write's cancel", cephtest.CheckCluster, func() {
 			writes := 1
 			if wantCancel {
 				writes = 2
-				Expect(execIn(c.LastWrite(rookIndexPool, "", shard), 2, "bucket_complete_op", rgwcls.DecodeCompleteOp).Op).To(Equal(rgwcls.OpCancel))
+				Expect(settledIn(c.LastWrite(rookIndexPool, "", shard)).Op).To(Equal(rgwcls.OpCancel))
 			}
 			Expect(c.Writes(rookIndexPool, "", shard)).To(Equal(writes))
 		},
@@ -269,7 +269,7 @@ var _ = Describe("the head write's placement, atomicity, category and index knob
 		Expect(x.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
 		x.Cancel()
 		settle(s)
-		comp := execIn(c.LastWrite(rookIndexPool, "", indexShardOID(rec, "k")), 2, "bucket_complete_op", rgwcls.DecodeCompleteOp)
+		comp := settledIn(c.LastWrite(rookIndexPool, "", indexShardOID(rec, "k")))
 		Expect(comp.Op).To(Equal(rgwcls.OpCancel))
 		Expect(comp.RemoveObjs).To(Equal([]rgwcls.ObjKey{{Name: "p1"}}))
 	})

@@ -101,8 +101,7 @@ func OLHCondBackoffForTest(n int) time.Duration { return olhCondBackoff(n) }
 // OLHCondStaleForTest is olhCondStale for the external specs.
 func OLHCondStaleForTest() time.Duration { return olhCondStale() }
 
-// SetCondSleepForTest makes sleep how s's conditional links wait out a
-// backoff.
+// SetCondSleepForTest makes sleep how s waits out a backoff (condBackoff).
 func SetCondSleepForTest(s *Store, sleep func(ctx context.Context, d time.Duration) error) {
 	s.condSleep = sleep
 }

@@ -753,14 +753,13 @@ func (s *Store) cancelStaleOps(ctx context.Context, rec *op.BucketRecord, key me
 }
 
 // cancelPendingOp cancels the op pending under tag on key's index entry with
-// complete_op CANCEL under that tag, sent and awaited, its bilog flags x's. A
-// cancel the class answers EINVAL, its op completed or canceled meanwhile, is
-// no error.
+// complete_op CANCEL under that tag, awaited, which leaves the entry its
+// version (settle), its bilog flags x's. An op completed or canceled meanwhile
+// is no error.
 func (s *Store) cancelPendingOp(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, x *indexOp, tag string) error {
 	y := s.newIndexOp(rec, key, tag)
 	y.bilogFlags = x.bilogFlags
-	c := y.completion(rgw.OpCancel, rgw.EntryVer{Pool: -1}, rgw.DirEntryMeta{Category: rgw.CategoryNone})
-	werr := y.guardedWrite(ctx, func(w *radosclient.WriteOp) { rgw.BucketCompleteOp(w, c, s.release) })
+	werr := y.settleSync(ctx, y.cancellation(), false)
 	if werr != nil && !errors.Is(werr, radosclient.ErrInvalid) {
 		return op.FromRADOS(fmt.Errorf("canceling op %s on the index entry of %s: %w", tag, versionName(rec, key), werr), op.ScopeObject)
 	}

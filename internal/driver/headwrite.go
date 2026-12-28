@@ -941,7 +941,12 @@ func (s *Store) completePlain(ctx context.Context, rec *op.BucketRecord, key met
 		x.complete(ver, m)
 		return
 	}
-	if err := x.completeSync(context.WithoutCancel(ctx), ver, m); err != nil {
+	err := x.completeSync(context.WithoutCancel(ctx), ver, m)
+	if errors.Is(err, radosclient.ErrCanceled) {
+		x.complete(ver, m) // other gateways kept changing the entry (settle)
+		return
+	}
+	if err != nil && !errors.Is(err, errVersionTaken) {
 		slog.WarnContext(ctx, "bucket index completion failed; listing reconciles the entry",
 			slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name), slog.Any("error", err))
 	}

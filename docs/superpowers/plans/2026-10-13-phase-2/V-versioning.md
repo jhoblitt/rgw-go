@@ -2565,9 +2565,13 @@ and neither release's has it, so a gateway can only send what a class without it
      prepare whose outcome is unknown still reaches the shard after that prepare. No request waits for a
      cancel that it does not wait for today.
   6. A radosgw's cancels and stale completions still lower an entry, which is recorded.
-- **To settle first:**
-  1. What the read costs where many write one key and most of them lose: the 50 writers' spec, before and
-     after. If the rounds run out there, say what the manager does in place of a read.
+- **To settle first:** 1 is settled.
+  1. The read costs little and the refusals much: in the 50 writers' spec every cancel that landed refused the
+     others, over ten ops for each loser. So one op at a time goes out on an entry, and it ends all that wait there
+     (`entryTurn`): 200 clients with 4 PUTs each of one key cost about half the index writes that they cost before.
+     Turns alone would do for few writers only: a queue of 200 holds every link of a suspended bucket for seconds,
+     and turns that lapse refuse each other. An awaited completion no longer waits
+     for the cancels before it: behind their turns it came late, and lowered the entry of another gateway's.
   2. Whether a late completion can meet the entry of the null version's data after a removal, whose head stays
      as the OLH head. The specs pin the answer.
 - **Specs,** on a cluster of each release, the steps held with T-12's wrapper:
@@ -5163,7 +5167,8 @@ completion takes part.
 
 ### Task V60: on a bucket ever versioned, an older write of a key stays listed after a newer one through one gateway
 
-**Part of V26** (the owner, 2026-12-25), whose section binds the group.
+**Part of V26** (the owner, 2026-12-25), whose section binds the group. V26 mends the schedule below and builds neither
+Behaviour 1 nor 2, which are V64's now.
 
 V54's third review found it and forced it on both releases, on the emulator (2026-12-23). It is older than V54.
 

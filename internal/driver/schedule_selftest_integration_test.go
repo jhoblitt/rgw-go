@@ -425,6 +425,10 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 				panic(errors.New("the write's answer was not lost"))
 			}
 		}, nil),
+		Entry("a cancel that left an entry no version", entryLowered, func(e *schedEnv) { e.cancels(rgwcls.EntryVer{Pool: -1}, true) }, nil),
+		Entry("a cancel at the version that an entry had, and may have no more", entryLowered, func(e *schedEnv) {
+			e.cancels(e.state("v1").entries[rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, false)].Ver, false)
+		}, nil),
 		Entry("an entry that is of another write than the head", entryOther, nil, now(func(e *schedEnv, st *keyState) {
 			key := rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, false)
 			en := st.entries[key]
@@ -816,6 +820,21 @@ func (e *schedEnv) goesBack(newest, oldest, old string) {
 		})
 	}
 	e.sends(schedIndex, schedShard(e.rec), &request{}, "C", ops...)
+}
+
+// cancels prepares an op on the null version's entry and cancels it at ver, with
+// the entry compared or not.
+func (e *schedEnv) cancels(ver rgwcls.EntryVer, compares bool) {
+	null, r := rgwcls.ObjKey{Name: "k"}, cephlink.Release()
+	key := rgwcls.InstanceIndexKey(null, false)
+	e.sends(schedIndex, schedShard(e.rec), &request{}, "C", func(w *radosclient.WriteOp) {
+		rgwcls.BucketPrepareOp(w, rgwcls.PrepareOp{Op: rgwcls.OpAdd, Key: null, Tag: "t"}, r)
+	}, func(w *radosclient.WriteOp) {
+		if compares {
+			w.OmapCmp(key, radosclient.CmpEQ, encodeAt(e.state("v1").entries[key], r))
+		}
+		rgwcls.BucketCompleteOp(w, rgwcls.CompleteOp{Op: rgwcls.OpCancel, Key: null, Tag: "t", Ver: ver}, r)
+	})
 }
 
 // otherETag gives v1's entry the ETag of other data.

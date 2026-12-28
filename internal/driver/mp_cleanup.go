@@ -812,7 +812,7 @@ func (s *Store) endDeadWrite(ctx context.Context, rec *op.BucketRecord, key meta
 			slog.String("tag", p.Tag), slog.Time("since", p.Info.Timestamp))
 		x := s.newIndexOp(rec, v, p.Tag)
 		x.bilogFlags = rgw.BILogFlagVersionedOp
-		err := x.completeAsRead(ctx, w.bi, x.completion(rgw.OpCancel, rgw.EntryVer{Pool: -1}, rgw.DirEntryMeta{Category: rgw.CategoryNone}))
+		err := x.completeAsRead(ctx, w.bi, canceling(x.cancellation(), w.en))
 		switch {
 		case errors.Is(err, errNotRemovable):
 			return false, nil

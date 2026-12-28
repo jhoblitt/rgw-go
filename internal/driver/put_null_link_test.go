@@ -1720,6 +1720,35 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
+		DescribeTable("is finished above the entry's version, so that a write older than it makes no entry again",
+			func(ctx SpecContext, r denc.Release) {
+				open(ctx, r)
+				stoppedDelete(ctx, "first", op.PutParams{})
+				c.Apply(testDataPool, "", olhOID, func(w *radosclient.WriteOp, r denc.Release) {
+					rgwcls.ObjRemove(w, []string{meta.AttrOLHPrefix}, r)
+					w.SetMtime(now())
+				})
+				was, ok := instanceEntry()
+				Expect(ok).To(BeTrue())
+				Expect(was.Exists).To(BeTrue())
+				older := s.NewIndexOpForTest(rec, version(""), "older")
+				Expect(older.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+				aged()
+				_, err := pass(ctx)
+				Expect(err).NotTo(HaveOccurred())
+				en, ok := instanceEntry()
+				Expect(ok).To(BeTrue(), "the write is pending on it")
+				Expect(en.Exists).To(BeFalse())
+				Expect(en.Ver).To(Equal(rgwcls.EntryVer{Pool: was.Ver.Pool, Epoch: was.Ver.Epoch + 1}))
+				older.Complete(was.Ver, was.Meta)
+				settle(s)
+				_, ok = instanceEntry()
+				Expect(ok).To(BeFalse(), "the null version's entry")
+			},
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
+		)
+
 		// logRemoval logs a removal of the null version as an unlink does, and
 		// replays nothing.
 		logRemoval := func(ctx context.Context) {
@@ -2754,8 +2783,8 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 		)
 
 		// Both replays read the data. The write's head write refuses the second
-		// one's removal, and the cancel that follows leaves the entry at pool -1
-		// and epoch 0, over which any completion applies.
+		// one's removal, and the cancel that follows, a radosgw's, leaves the entry
+		// at pool -1 and epoch 0, over which any completion applies.
 		DescribeTable("replayed twice never costs a null write its entry when the second replay cancels",
 			func(ctx SpecContext, r denc.Release) {
 				open(ctx, r)
@@ -2768,8 +2797,7 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 				first := replayer(ctx, nullDelCompletion)
 				Expect(headHoldsNullData()).To(BeFalse(), "the first replay took the data")
 				onFirstWait(func() {
-					refused.Cancel()
-					settle(s)
+					Expect(refused.CancelAsRadosgwForTest(ctx)).To(Succeed())
 					en, ok := instanceEntry()
 					Expect(ok).To(BeTrue())
 					Expect(en.Ver).To(Equal(rgwcls.EntryVer{Pool: -1}), "the cancel reset the entry's version")
@@ -2827,7 +2855,7 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 
 		// The op that makes the entry one that does not exist is as old as the
 		// read of the head it was decided on: a write can land behind that read,
-		// and a refused replay's cancel put the entry's epoch back.
+		// and the cancel of a radosgw's refused replay put the entry's epoch back.
 		DescribeTable("leaves the entry of a write that lands as it finds the data taken",
 			func(ctx SpecContext, r denc.Release) {
 				open(ctx, r)
@@ -2843,8 +2871,7 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 					ran = true
 					_, err := nullPut(ctx, "tag-w", "written", op.PutParams{})
 					Expect(err).To(MatchError(op.ErrSlowDown))
-					refused.Cancel()
-					settle(s)
+					Expect(refused.CancelAsRadosgwForTest(ctx)).To(Succeed())
 				})
 				Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed())
 				Expect(ran).To(BeTrue(), "the second replay's op on the entry")

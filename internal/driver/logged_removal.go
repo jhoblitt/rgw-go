@@ -346,7 +346,7 @@ func (s *Store) finishNullRemoval(ctx context.Context, rec *op.BucketRecord, key
 		slog.WarnContext(ctx, "completing the removal of a recorded null version, whose remover stopped once its data was gone",
 			slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name),
 			slog.String("tag", dels[stale].Tag), slog.Time("since", dels[stale].Info.Timestamp))
-		cerr := s.completeStopped(ctx, rec, key, dels[stale].Tag, bi)
+		cerr := s.completeStopped(ctx, rec, key, dels[stale].Tag, en, bi)
 		switch {
 		case errors.Is(cerr, radosclient.ErrCanceled):
 			tries++
@@ -363,11 +363,11 @@ func (s *Store) finishNullRemoval(ctx context.Context, rec *op.BucketRecord, key
 
 // completeStopped completes the DEL pending under tag on the null version's
 // data entry of key, comparing that entry with entry, its bytes as read, and
-// answers ErrCanceled, nothing written, when it changed. The completion
-// carries epoch 0, which the class applies whatever the entry's own.
-func (s *Store) completeStopped(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, tag string, entry rgw.BIEntry) error {
+// answers ErrCanceled, nothing written, when it changed. en is entry decoded, whose
+// version the completion goes above (removing).
+func (s *Store) completeStopped(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, tag string, en rgw.DirEntry, entry rgw.BIEntry) error {
 	x := s.newIndexOp(rec, key, tag)
 	x.bilogFlags = rgw.BILogFlagVersionedOp | rgw.BILogNullVersion
 	c := x.completion(rgw.OpDel, rgw.EntryVer{Pool: -1}, rgw.DirEntryMeta{Category: rgw.CategoryNone})
-	return x.completeComparing(ctx, []rgw.BIEntry{entry}, c)
+	return x.completeComparing(ctx, []rgw.BIEntry{entry}, removing(c, en))
 }
