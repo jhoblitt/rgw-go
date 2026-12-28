@@ -19437,6 +19437,14 @@ does the following.
     links under the tag it read, which the class accepts once the last version
     is gone, and a radosgw would then find the head under another tag and leave
     its own PUT reading 404.
+  - A head without any OLH attribute stays as it is, too. It is a plain object that
+    a null write stored after a replay had removed the OLH head and before that
+    replay clears the entry from the index. With the entry's tag it would name an
+    OLH that the index is about to lose, and the key would read 404 though the
+    write was answered 200 and is listed. The write's own link makes the OLH.
+  - A null write whose link the index refuses, because a replay has cleared the
+    key's OLH entry since the write read its own, begins its link again, where it
+    would answer 404 NoSuchKey with its data stored (`setOLH`).
   - A write of rgw-go's that finds its link under one tag and the head under
     another, a repair and a delete of the last version having come between its
     init and its link, gives the head the entry's tag and replays again. The

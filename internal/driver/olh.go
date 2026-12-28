@@ -556,10 +556,10 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 		}
 		if errors.Is(err, radosclient.ErrCanceled) {
 			// An entry that is gone needs no repair: a link above its epochs
-			// takes it as absent, and one cleared since condEntry read it is
-			// read again.
+			// takes it as absent, and one that a replay cleared since condEntry
+			// or the caller read it is read again.
 			rerr := s.repairRefused(after, idx, head, opTag)
-			if (above || a.entry != nil) && errors.Is(rerr, radosclient.ErrNotFound) {
+			if (above || a.entry != nil || len(held) > 0) && errors.Is(rerr, radosclient.ErrNotFound) {
 				rerr = nil
 			}
 			if rerr != nil && !errors.Is(rerr, radosclient.ErrCanceled) {
@@ -1077,6 +1077,11 @@ func (s *Store) replayAndCheck(ctx context.Context, idx *bucketOLHIndex, head *o
 //     not look for its log under another. The op's version guard keeps out one
 //     that comes meanwhile.
 //
+// A head without an OLH tag is a plain object that a null write has stored since
+// another replay removed the head. It stays one: that replay's clear is still to
+// take the OLH entry, and would leave the head an OLH that the index does not
+// have, by which no read finds the data. The write's own link makes the OLH.
+//
 // What fails is logged: the write landed, and the key's next one carries it out.
 func (s *Store) takeEntryTag(ctx context.Context, idx *bucketOLHIndex, head *op.ObjectState) *op.ObjectState {
 	var err error
@@ -1091,6 +1096,9 @@ func (s *Store) takeEntryTag(ctx context.Context, idx *bucketOLHIndex, head *op.
 		}
 		if e.Tag == headOLHTag(cur) {
 			return cur
+		}
+		if !olhTagged(cur) {
+			return nil
 		}
 		var guard uint64
 		if e.Tag != headOLHTag(head) {

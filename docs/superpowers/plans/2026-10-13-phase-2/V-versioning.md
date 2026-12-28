@@ -6671,13 +6671,13 @@ they do not hold this.
     write or DELETE does, and what a radosgw reads there were not looked at.
   - A PUT is answered 404 NoSuchKey, which says nothing about whether it was stored. The DELETE beside it has taken the
     object in the end, so no acknowledged write is lost by that.
-- **To settle first:**
-  1. The cause of each, by the order held step by step, with the head and the entry dumped after each step.
-  2. Whether requests that all finish can bring either, a slow DELETE in the dead one's place. Every schedule of this
-     family starts from the dead one.
-  3. Whether the second fault is this task's or V46's. V46's Behaviour 3 keeps 404 for a write whose entry is gone while its
-     data is on the head. Here the entry that W2 missed is the key's OLH entry, not its own. The two tasks have to give
-     one answer.
+- **Settled on 2026-12-27,** each order held step by step:
+  1. The first cause is as the trace reads. W2 stored a plain object after G0 had removed the OLH head, and `takeEntryTag`
+     gave that head the tag of an OLH entry that G0 then cleared. It now leaves a head without any OLH attribute alone.
+  2. The second is W2's link, refused because the OLH entry that it read is gone. `setOLH` now begins the link again there,
+     as it does where a condition's entry is gone. It is this task's and not V46's: the link compares nothing of V46's.
+  3. Both need a replay stopped between the removal of the OLH head and the clear of the index, by whatever request, and no
+     request that dies.
 - **Behaviour:**
   1. A null write answered 200 reads as written, by its key and by its version, until another write or a DELETE that
      overlapped it or came later takes its place, whichever replays run beside it.
