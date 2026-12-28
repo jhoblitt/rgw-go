@@ -357,7 +357,8 @@ func (s *Store) linkCond(hw *headWrite) olhCondition {
 // tails when its link fails"). The head and its tails stay otherwise,
 // whatever is answered. Where a delete took the version before the write's index
 // completion, that completion makes no entry again, nothing is linked, and the
-// answer is NoSuchKey, as for a head found gone (settled). A link the class
+// answer is NoSuchKey, as for a head found gone (settled); of the null version, the
+// OLH's log is carried out once more (replayBehindRemoval). A link the class
 // refuses because a delete took the version after its head write succeeds, the
 // delete owning the tails, as setOLH says for a link with olhLink.WriteTag.
 //
@@ -374,7 +375,11 @@ func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver 
 			s.olhCancelModification(context.WithoutCancel(ctx), s.newOLHIndex(hw.rec, hw.key), in.left, in.opTag)
 		}
 		switch {
-		case errors.Is(err, errVersionTaken), outcomeUnknown(err):
+		case errors.Is(err, errVersionTaken):
+			if hw.key.Instance == "" {
+				s.replayBehindRemoval(ctx, s.newOLHIndex(hw.rec, hw.key), hw.key)
+			}
+		case outcomeUnknown(err):
 		case completion:
 			removed = s.removeRefused(ctx, x, hw, ver.Epoch, err)
 		default:
@@ -557,18 +562,28 @@ var errNullLinkGaveWay = fmt.Errorf("%w: a removal of the null version's data is
 // read it takes the copy along, which cannot have been made after that delete. The
 // copy then answers errNullLinkGaveWay.
 //
-// Two other answers stand: an entry gone, at the first read or after the
-// wait, is given to setOLH with no compare, and the class's ENOENT then
-// answers success once versionTaken finds the version gone and NoSuchKey
-// while the head still holds the write; and an entry that does not exist
-// with no DEL pending on it, the placeholder a completed DEL leaves while
-// another writer's op is pending, answers errNullLinkGaveWay with nothing
-// recorded, there being no removal to name, and is cleared by a later write
-// or delete of the key. A conditional write of the null version follows the
-// same rule, its condition checked at its head write and its link carrying
-// none (linkCond). A link that has lost a round goes on when it has its turn
-// among this gateway's (linkTurn). Rounds that keep losing their compare to
-// other writers end at olhAttempts with UnknownError, as a relink's rounds do.
+// An entry gone, at the first read or after the wait, is compared as absent
+// (olhLink.Absent): the class's ENOENT answers success once versionTaken finds
+// the version gone and NoSuchKey while the head still holds the write, and a
+// placeholder that a late removal's prepare wrote since refuses the link, which
+// would list the version over no data. A placeholder with no DEL to wait for
+// answers success too where the head holds no null data (versionTaken), and
+// over data errNullLinkGaveWay with nothing recorded, there being no removal to
+// name; a later write or delete of the key clears it.
+//
+// The write's own completion can land after the removal's and make the entry
+// again over a head whose data is gone, or whose head a clear of the OLH took
+// along. So each attempt of the link looks for null data on the head it read
+// (olhLink.Stored). Where there is none the write links nothing, takes that
+// entry out (dropHeadless) and answers success, the delete having come after it.
+// A removal that takes the data after that read changes the entry, and a clear
+// finds the link's pending attr.
+//
+// A conditional write of the null version follows the same rule, its condition
+// checked at its head write and its link carrying none (linkCond). A link that has
+// lost a round goes on when it has its turn among this gateway's (linkTurn). Rounds
+// that keep losing their compare to other writers end at olhAttempts with
+// UnknownError, as a relink's rounds do.
 func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 	rec, key := hw.rec, hw.key
 	what := versionName(rec, key)
@@ -587,6 +602,12 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 			s.olhCancelModification(context.WithoutCancel(ctx), idx, l.Inited.head, l.Inited.opTag)
 		}
 	}
+	// linksNothing ends a write that has no link to come. Whatever it answers, its
+	// pending attr can have refused the clear of a DELETE that has answered since.
+	linksNothing := func() {
+		cancelInited()
+		s.replayBehindRemoval(ctx, idx, key)
+	}
 	// giveWay reports whether the write is to link nothing for a removal that
 	// is owed, and has its link compare the OLH entry otherwise. It ends with an
 	// error where the data that goes may be that of a write answered 200: this
@@ -595,7 +616,7 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 		olh, owed, sure, err := s.removalOwed(ctx, idx, key, began)
 		switch {
 		case err != nil:
-			cancelInited()
+			linksNothing()
 			return false, fmt.Errorf("reading the olh of %s before its link: %w", what, err)
 		case owed:
 			slog.DebugContext(ctx, "a delete is removing the null version that a write would list; the write links nothing",
@@ -605,7 +626,7 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 				s.replayLog(ctx, idx, key, func(*op.ObjectState) bool { return true })
 				return true, fmt.Errorf("linking %s: %w", what, errNullLinkGaveWay)
 			}
-			cancelInited()
+			linksNothing()
 		}
 		l.OLH = &olh
 		return owed, nil
@@ -614,7 +635,7 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 	var turn *linkTurn
 	defer func() { turn.done() }()
 	for range olhAttempts {
-		l.OLH = nil
+		l.OLH, l.Absent = nil, nil
 		if hw.expect != nil {
 			owed, err := giveWay()
 			if err != nil || owed {
@@ -623,53 +644,53 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 		}
 		entry, err := s.linkEntry(ctx, idx, key, &w)
 		var ru *removalUnderway
+		var gone *entryGone
 		switch {
 		case errors.As(err, &ru):
 			if s.versionTaken(ctx, rec, key, l.WriteTag) {
 				slog.DebugContext(ctx, "a delete took the null version before its link; the write stands",
 					slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name))
-				cancelInited()
+				linksNothing()
 				return nil
 			}
-			if len(ru.dels) == 0 {
-				// The entry went while the wait ran, or it is a placeholder a
-				// prepare wrote while another removal held the entry. An entry
-				// gone while the head still holds the write is no removal of
-				// the write's own data, and keeps the answer the write has
-				// today: the link meets the class's ENOENT.
-				_, gerr := s.nullDataEntry(ctx, rec, key)
-				switch {
-				case errors.Is(gerr, radosclient.ErrNotFound):
-					l.Entry = nil
-					return s.setOLH(ctx, rec, key, l)
-				case gerr != nil:
-					cancelInited()
-					return fmt.Errorf("reading the index entry of %s again before its link: %w", what, gerr)
-				}
+			if ru.absent == nil {
+				linksNothing()
+				s.recordGaveWay(ctx, rec, key, err, nil)
+				return fmt.Errorf("linking %s: %w: %w", what, errNullLinkGaveWay, err)
 			}
-			cancelInited()
-			s.recordGaveWay(ctx, rec, key, err, nil)
-			return fmt.Errorf("linking %s: %w: %w", what, errNullLinkGaveWay, err)
-		case errors.Is(err, radosclient.ErrNotFound):
-			entry = nil
+			// An entry gone while the head still holds the write is no removal
+			// of the write's own data: the link meets the class's ENOENT.
+			l.Absent = ru.absent
+		case errors.As(err, &gone):
+			l.Absent = gone.absent
 		case err != nil:
-			cancelInited()
+			linksNothing()
 			return fmt.Errorf("reading the index entry of %s before its link: %w", what, err)
 		}
-		l.Entry = entry
+		l.Entry, l.Stored = entry, entry != nil
+		tag := hw.tag
 		if entry != nil && l.OLH == nil {
 			en, derr := decodeEntry(entry)
 			if derr != nil {
-				cancelInited()
+				linksNothing()
 				return fmt.Errorf("the index entry of %s before its link: %w", what, derr)
 			}
-			if en.Tag != hw.tag {
+			if tag = en.Tag; tag != hw.tag {
 				if owed, oerr := giveWay(); oerr != nil || owed {
 					return oerr
 				}
 			}
 		}
-		if err = s.setOLH(ctx, rec, key, l); !errors.Is(err, errRelinkMoved) {
+		err = s.setOLH(ctx, rec, key, l)
+		switch {
+		case errors.Is(err, errHeadEmptied):
+			slog.DebugContext(ctx, "a delete took the null version's data before its link; the write stands",
+				slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name))
+			idx.dropHeadless(context.WithoutCancel(ctx), key, tag)
+			l.Inited = nil // canceled
+			linksNothing()
+			return nil
+		case !errors.Is(err, errRelinkMoved):
 			return err
 		}
 		l.Inited = nil
@@ -679,7 +700,17 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 			return fmt.Errorf("linking %s: %w", what, err)
 		}
 	}
+	linksNothing()
 	return fmt.Errorf("%w: linking %s: every one of %d rounds lost to another writer", op.ErrUnknown, what, olhAttempts)
+}
+
+// replayBehindRemoval carries the log of key's OLH out once more for a null write
+// whose data a removal took and which has canceled its modification, as set_olh
+// does after a failed link: the write's pending attr can have kept the OLH head of
+// a key whose last version is gone, and a read of the key would find an empty
+// object there.
+func (s *Store) replayBehindRemoval(ctx context.Context, idx *bucketOLHIndex, key meta.ObjKey) {
+	s.replayLog(ctx, idx, key, func(head *op.ObjectState) bool { return !storesNull(head) })
 }
 
 // replayLog carries the log of key's OLH out while its head, as read, is one that
@@ -704,7 +735,7 @@ func decodeEntry(bi *rgw.BIEntry) (rgw.DirEntry, error) {
 
 // removalOwed reports whether the pending log of key's OLH holds a removal of
 // the null version that no later link of its data drops and that is still to
-// take the null data on the head, or has just taken it. olh is the OLH entry the
+// take the null data on the head. olh is the OLH entry the
 // log was read from, for the caller's link to compare, a missing one as empty.
 //
 // A removal that a replay has recorded on the head is over (removalRecorded),
@@ -752,7 +783,7 @@ func (s *Store) removalOwed(ctx context.Context, idx *bucketOLHIndex, key meta.O
 		return rgw.BIEntry{}, false, false, err
 	}
 	if !storesNull(head) {
-		return olh, true, true, nil
+		return olh, false, false, nil // the link finds that the data is gone (linkEntry, olhLink.Stored)
 	}
 	data := nullDataNames(head)
 	live := unanswered(head)

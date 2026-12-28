@@ -143,13 +143,16 @@ var (
 func overRemovals() []overRemoval {
 	both := []bool{false, true}
 	onlyNull := []bool{true}
+	// The second DELETE clears the OLH of a key without another version, over which
+	// the write links nothing.
+	older := []bool{false}
 	return []overRemoval{
 		{"second: a slow DELETE's, a GET before the write's completion", both, secondState(beforeCompletion, slowDelete)},
-		{"second: a slow DELETE's, a GET before the write's link", both, secondState(beforeLink, slowDelete)},
-		{"second: a slow plain DELETE's, a GET before the write's link", []bool{false}, secondState(beforeLink, slowMarker)},
+		{"second: a slow DELETE's, a GET before the write's link", older, secondState(beforeLink, slowDelete)},
+		{"second: a slow plain DELETE's, a GET before the write's link", older, secondState(beforeLink, slowMarker)},
 		{"second: a slow GET's, a GET before the write's completion", both, secondState(beforeCompletion, slowGet)},
-		{"second: a slow GET's, a GET before the write's link", both, secondState(beforeLink, slowGet)},
-		{"second: a radosgw's removal and a slow GET, a GET before the write's link", both, secondState(beforeLink, radosgwLogged)},
+		{"second: a slow GET's, a GET before the write's link", older, secondState(beforeLink, slowGet)},
+		{"second: a radosgw's removal and a slow GET, a GET before the write's link", older, secondState(beforeLink, radosgwLogged)},
 		{"second: a DELETE that stops before its head op", both, func(e lateRemoval, write lateWrite) *request {
 			begin := write(e)
 			d := slowDelete(e)

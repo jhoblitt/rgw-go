@@ -563,8 +563,10 @@ func (s *Store) removeVersionOnce(ctx context.Context, rec *op.BucketRecord, key
 	en, bi, err := s.getInstanceEntryBI(ctx, rec, v)
 	if null && errors.Is(err, errNothingBehindMarker) {
 		// A delete that removed the last version and could not clear the OLH
-		// leaves it to the next. A clear that lands between the reads of the
-		// entry, one a write's, moves it to the plain key read before it.
+		// leaves it to the next, with the head or without. A clear that lands
+		// between the reads of the entry, one a write's, moves it to the plain key
+		// read before it.
+		s.replayBehindRemoval(ctx, s.newOLHIndex(rec, v), v)
 		marked, cerr := s.clearStrandedOLH(ctx, rec, v)
 		switch {
 		case cerr != nil:

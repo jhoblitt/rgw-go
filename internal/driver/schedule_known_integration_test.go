@@ -376,8 +376,6 @@ type defect struct {
 var wentBackKinds = []string{listedNoData, storedNotListed, storedNoEntry, entryStuck, currents, stats, entryOther, keyServes, writeHidden}
 
 var knownDefects = []defect{
-	{"V46", []string{listedNoData, olhMissing, keyServes, servedOther}, (*schedEnv).linkedOverNothing},
-	{"V46", []string{wrongAnswer}, (*schedEnv).refusedForDelete},
 	{"V48", []string{tailsLeft}, (*schedEnv).partOfLoser},
 	{"V50", []string{tailsQueued, tailsGone, unreadable, copyBroken}, (*schedEnv).landedTwice},
 	{"V52", []string{strayHead, listedNoData, unreadable, servedOther, keyServes, olhMissing}, (*schedEnv).wroteEmptyHead},
@@ -590,29 +588,9 @@ func (e *schedEnv) leftByTheDead(f *found) bool {
 	return false
 }
 
-// linkedOverNothing: a write listed the null version after a removal had taken
-// its data.
-func (e *schedEnv) linkedOverNothing(f *found) bool {
-	took := tookLast(e.headSteps(), math.MaxInt)
-	return f.about == nullData && took != nil && slices.ContainsFunc(e.calls("bucket_link_olh"), func(st cephsched.Step) bool {
-		return st.At > took.At && e.request(st.Who).stores != ""
-	})
-}
-
 // partOfLoser: the tail is a part of a completion whose head write did not land.
 func (e *schedEnv) partOfLoser(f *found) bool {
 	return strings.Contains(f.about, "_k.2~") && !e.named(f.about)
-}
-
-// refusedForDelete: a write answered NoSuchKey, since the index had its entry no
-// more: a removal had taken its data, which it is to answer success for.
-func (e *schedEnv) refusedForDelete(f *found) bool {
-	r, head := e.request(f.about), e.headSteps()
-	if r.stores == "" || !errors.Is(r.Err, op.ErrNoSuchKey) {
-		return false
-	}
-	i := slices.IndexFunc(head, func(h headStep) bool { return h.stores && h.Who == r.Name })
-	return i >= 0 && slices.ContainsFunc(head[i+1:], func(h headStep) bool { return h.takes && h.At < r.Ended })
 }
 
 // indexStep is a prepare or a completion of the null version's entry, or a clear

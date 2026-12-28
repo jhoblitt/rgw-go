@@ -18739,7 +18739,17 @@ does the following.
       the head once more in both cases. A client's DELETE, whose removal is held to
       the write tag that it read ("A delete decides object lock on the bucket's
       current record"), begins again wherever the copy landed first. A PUT of the
-      same bytes is another write and stays.
+      same bytes is another write and stays, whichever round of the DELETE it
+      meets.
+    - A DELETE whose removal the copy refused trims the log, with the data kept
+      for its next round. A replay that read the log before that can still take
+      the data, and then no log says that the key's OLH is to go. A read would
+      find an empty object at a key that no listing shows. So a replay that finds
+      its log empty and the null version named by the head gone clears the OLH
+      (`clearEmptied`, `internal/driver/olh.go`), and a copy or a PUT that links
+      nothing runs one once it has taken its pending attribute off, which can have
+      refused that. Where every one of them stopped first, a DELETE of `versionId=null` clears it.
+      radosgw's replay trims the log only once its removals are done.
     - A copy onto itself that a radosgw makes under an rgw-go DELETE has a tail
       tag of its own when it stores the data anew. It is not told from a PUT of
       the same bytes, so it stays, as beside a radosgw's DELETE. One that shares
@@ -20342,6 +20352,14 @@ does the following.
     unlisted"), unless the delete's removal is still in the key's OLH log and
     was logged no earlier than the write: that pass then removes its data.
 
+  Where the version is gone and the key's OLH head is left without data, the
+  write replays the OLH's log once more before it answers, as `set_olh` does
+  after a link that failed. Its pending attr may have kept a delete from clearing
+  the OLH of a key without versions, and a read of the key would answer 200 with
+  an empty object until something else replayed the log. Where the entry was gone
+  and another null write has made one since, the write begins its link again
+  with that one.
+
   The link cancels no DEL itself, whatever its age, so a removal whose
   remover stopped after its prepare holds the key's null writes until the
   record's consumer clears it: a write sent again answers 503 again, and the
@@ -20368,10 +20386,10 @@ does the following.
 
   Two other states keep the answer the write has today. An entry gone, at
   the first read or after the wait, while the head still holds the write is
-  still 404 NoSuchKey. An entry that exists and does not exist, with no DEL
-  pending on it, the placeholder a completed DEL leaves while another
-  writer's op is pending, answers 503 SlowDown with nothing recorded, there
-  being no removal to name: the write's data stays on the head unlisted, a
+  still 404 NoSuchKey. A placeholder, an entry that does not
+  exist, with no DEL pending on it, which a completed DEL leaves while another
+  writer's op is pending, answers 503 SlowDown over null data, with nothing
+  recorded, there being no removal to name: the write's data stays on the head unlisted, a
   stat of the key answers the previous write's entry and a read its bytes,
   and a later write or delete of the key clears it. Rounds that keep losing
   their compare to other writers of the entry end at 100 with UnknownError,
@@ -20379,21 +20397,19 @@ does the following.
   follows the same rule, its link carrying no condition (above). A named
   version's first link is unchanged.
 
-  One schedule can still end listed over no data. A write that reads its
-  entry as gone links with no compare, expecting the class's ENOENT; a replay
-  that read the head before another took its data can prepare its own DEL
-  between the two, and the link then lands on the placeholder that prepare
-  wrote, which the replay's end removes. It takes a null write and two
-  replays of one logged removal. A replay of rgw-go's that finds the data gone
-  sends no such prepare, and one that finds the entry alone gone waits for the
-  removal to leave the log first (entry "A replay's removal of the null
-  version ends on the index entry it read"), so of rgw-go's requests alone
-  only one whose waits have run out sends it. The
-  write answers 200, as it does where a delete took its version, and the
-  null version stays listed, current, with size 0. The schedules of
-  `internal/driver/schedule_families_integration_test.go` meet it on both
-  releases, by rgw-go's requests alone (Task V46). Schedules against an
-  in-memory stand-in for RADOS since removed met it with radosgw's replay too.
+  The write can meet no entry, a late replay's placeholder, or an entry that
+  its own completion made again after the removal's. In each case the removal has
+  taken its data, and it answers 200 with nothing linked, as where a delete took
+  its version:
+  - An entry read as gone is compared as absent in the link's op, with the version
+    marker it is behind (`olhLink.Absent`, `internal/driver/olh.go`), so a prepare
+    that lands since refuses the link.
+  - Behind a placeholder the head decides: without null data there the version is
+    taken (`versionTaken`), and with it the write keeps its 503, since any op's
+    prepare writes a placeholder.
+  - Its own entry is linked only over a head that holds null data, judged in each
+    attempt of the link (`olhLink.Stored`). Over any other, or where the clear of
+    the key's OLH has removed the head, the write takes the entry out again.
 
   radosgw's write links with neither the wait nor the compare, and so
   reaches the rest of what this closes: the key listed with the null version current
