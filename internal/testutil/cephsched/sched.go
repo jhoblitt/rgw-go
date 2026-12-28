@@ -153,10 +153,13 @@ type Sched struct {
 	mu      sync.Mutex
 	holding bool
 	held    []*held
-	actors  []*Actor
-	trace   []taken
-	steps   []Step
-	broken  error
+	// dead are the actors that died, as of the last look at what may happen
+	// next. Their steps are held whatever holding is, until the end.
+	dead   map[string]bool
+	actors []*Actor
+	trace  []taken
+	steps  []Step
+	broken error
 	// going is who was let go and has no answer yet: Ceph's first one to them
 	// is to the step's operation. refusal is that answer, "" for a success.
 	going, refusal string
@@ -164,7 +167,7 @@ type Sched struct {
 
 func newSched(seed uint64, out *outside, beat func()) *Sched {
 	r := rand.New(rand.NewPCG(seed, 12)) //nolint:gosec // a schedule its seed gives again
-	return &Sched{Rand: r, out: out, seed: seed, beat: beat, draw: newDrawer(seed, r)}
+	return &Sched{Rand: r, out: out, seed: seed, beat: beat, draw: newDrawer(seed, r), dead: map[string]bool{}}
 }
 
 // Seed is what the schedule is drawn from.
@@ -241,7 +244,7 @@ func (s *Sched) hold(ctx context.Context, st Step) {
 	st.Who = Who(ctx)
 	h := &held{Step: st, leave: make(chan struct{})}
 	s.mu.Lock()
-	if !s.holding {
+	if !s.holding && !s.dead[st.Who] {
 		s.mu.Unlock()
 		return
 	}
@@ -251,6 +254,11 @@ func (s *Sched) hold(ctx context.Context, st Step) {
 	case <-h.leave:
 	case <-ctx.Done():
 		s.mu.Lock()
+		if s.dead[st.Who] {
+			s.mu.Unlock()
+			<-h.leave
+			return
+		}
 		s.held = slices.DeleteFunc(s.held, func(o *held) bool { return o == h })
 		s.mu.Unlock()
 	}
@@ -286,6 +294,9 @@ func (s *Sched) choices() (who []string, by map[string][]*held) {
 	defer s.mu.Unlock()
 	by = map[string][]*held{}
 	for _, a := range s.actors {
+		if a.dead() {
+			s.dead[a.Name] = true
+		}
 		if a.Began == 0 && !a.dead() && (a.When == nil || a.When()) {
 			by[a.Name] = nil
 			who = append(who, a.Name)
@@ -448,6 +459,7 @@ func (s *Sched) idle(so time.Duration) time.Duration {
 func (s *Sched) end() {
 	s.mu.Lock()
 	s.holding = false
+	clear(s.dead)
 	for _, h := range s.held {
 		close(h.leave)
 	}
