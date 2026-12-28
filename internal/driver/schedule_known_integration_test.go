@@ -113,7 +113,7 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 			whole(e, e.writes(0, "W1", op.PutParams{}))
 			whole(e, w0)
 		}),
-		Entry("a clear of the key's OLH takes the data of a write answered 503", map[string]int{"V70 " + tailsLeft: 1, "V70 " + entryStuck: 1}, func(e *schedEnv) {
+		Entry("nothing, where a clear of the key's OLH meets the data of a write answered 503", map[string]int{}, func(e *schedEnv) {
 			e.suspended()
 			e.onlyNull()
 			e.settled()
@@ -384,9 +384,6 @@ var knownDefects = []defect{
 	{"V52", []string{keyServes, servedOther}, (*schedEnv).servedEmptyHead},
 	{"V52", []string{logLeft, storedNotListed, storedNoEntry}, (*schedEnv).wroteOverRefusedClear},
 	{"V52", []string{storedNotListed, storedNoEntry}, (*schedEnv).storedOverEmpty},
-	{"V70", []string{tailsLeft}, (*schedEnv).clearedWithData},
-	{"V70", []string{entryStuck}, (*schedEnv).clearedBeforeEntry},
-	{"V70", []string{stats}, (*schedEnv).clearedBeforeCount},
 	{"V76", []string{refusedNotListed}, (*schedEnv).recordRemovedLate},
 	{"V77", []string{refusedNotListed, keyServes, logLeft}, (*schedEnv).heldForUpload},
 	{"V78", []string{olderCurrent}, (*schedEnv).linkedAtOldEpoch},
@@ -432,15 +429,10 @@ type headStep struct {
 }
 
 func (h *headStep) olhGuarded() bool { return slices.Contains(h.compares, meta.AttrOLHIDTag) }
-func (h *headStep) tagGuarded() bool { return slices.Contains(h.compares, meta.AttrIDTag) }
 
 // records reports whether it is a replay's head op, which says up to where in
 // the log the head is.
 func (h *headStep) records() bool { return slices.Contains(h.sets, meta.AttrOLHVer) }
-
-// clears reports whether it is the clear of the key's OLH, without a look at the
-// data there.
-func (h *headStep) clears() bool { return h.gone && h.olhGuarded() && !h.tagGuarded() }
 
 func newHeadStep(st cephsched.Step) headStep {
 	h := headStep{Step: st}
@@ -815,34 +807,6 @@ func (e *schedEnv) recorded(instance string) (at []int, states [][]string) {
 func listsFirst(states []string) bool {
 	return slices.Contains(states, driver.RemovalRefused) &&
 		!slices.Contains(states, driver.RemovalPending) && !slices.Contains(states, driver.RemovalStalled)
-}
-
-// clearedWithData: the clear of the key's OLH removed the head with the data
-// that a write had stored there since the removal.
-func (e *schedEnv) clearedWithData(f *found) bool {
-	h := e.lostTail(f.about)
-	return h != nil && h.clears()
-}
-
-// clearedBeforeEntry: such a clear left the write's entry behind.
-func (e *schedEnv) clearedBeforeEntry(f *found) bool {
-	head := e.headSteps()
-	return f.about == nullData && slices.ContainsFunc(head, func(h headStep) bool { return h.clears() && !e.noData(head, h.At) })
-}
-
-// clearedBeforeCount: the next write of the key, which found no head after such
-// a clear, took the place of the entry left behind, and the entry is still counted.
-func (e *schedEnv) clearedBeforeCount(f *found) bool {
-	if f.extra != 1 {
-		return false
-	}
-	head := e.headSteps()
-	for i := range head {
-		if head[i].clears() && !e.noData(head, head[i].At) {
-			return slices.ContainsFunc(head[i+1:], func(h headStep) bool { return h.stores })
-		}
-	}
-	return false
 }
 
 // lastStored is the head's last step that stored data or took it, nil unless it

@@ -1844,13 +1844,14 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 			Expect(ws[0].Steps()).To(Equal([]radosclient.Step{tagGuard(), &radosclient.RmXattrStep{Name: old}}))
 			rm := ws[1]
 			steps := rm.Steps()
-			Expect(steps).To(HaveLen(4))
+			Expect(steps).To(HaveLen(5))
 			Expect(steps[:2]).To(Equal([]radosclient.Step{
 				tagGuard(),
 				&radosclient.CmpXattrStep{Name: meta.AttrOLHVer, Op: radosclient.CmpEQ, Value: []byte("10")},
 			}))
 			Expect(execIn(rm, 2, "obj_check_attrs_prefix", rgwcls.DecodeCheckAttrsPrefixOp)).To(Equal(rgwcls.CheckAttrsPrefixOp{CheckPrefix: meta.AttrOLHPendingPrefix, FailIfExist: true}))
-			Expect(steps[3]).To(Equal(&radosclient.RemoveStep{}))
+			Expect(steps[3]).To(Equal(&radosclient.CmpXattrStep{Name: meta.AttrIDTag, Op: radosclient.CmpEQ, Value: st.Attrs[meta.AttrIDTag]}))
+			Expect(steps[4]).To(Equal(&radosclient.RemoveStep{}))
 			Expect(head()).To(BeNil())
 			Expect(idx.methods()).To(Equal([]string{"clear"}))
 			Expect(idx.asked()[0].Key).To(Equal(st.Key))
@@ -1872,6 +1873,7 @@ var _ = Describe("the OLH head operations", cephtest.CheckCluster, func() {
 			Entry("a pending attr remains", func() { setAttr(meta.AttrOLHPendingPrefix+"x", pendingAt(now)) }),
 			Entry("olh.ver moved", func() { setAttr(meta.AttrOLHVer, []byte("11")) }),
 			Entry("the OLH tag changed", func() { setAttr(meta.AttrOLHIDTag, []byte("another")) }),
+			Entry("the write tag changed", func() { setAttr(meta.AttrIDTag, []byte("another")) }),
 		)
 
 		It("clears the index of a head already gone", func(ctx SpecContext) {

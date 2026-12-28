@@ -45708,14 +45708,10 @@ Every new entry adds its row to this table, in document order.
   refuses the clear.
 - **Releases:** v19.2.7, v20.2.4 and v20.2.6; v19.2.8, v21.2.2 and main at
   f56e083a420 (2026-12-24) by the source.
-- **rgw-go:** has the entry left behind and not the failure: its head write brings
-  the pending attribute with it, so a clear takes only the data of a PUT that has
-  answered 503 already. That PUT leaves its data stored, so the clear leaves its
-  tails too, which radosgw's does not (`docs/differences.md`, "The clear of a
-  key's OLH leaves the tails of a null write answered 503"). Run on 2026-12-23 on
-  clusters of both releases. Phase 2 Task V70
-  has the clear compare the head's write tag. A radosgw's clear beside it still
-  takes the data of such a write.
+- **rgw-go:** not affected. Its clear compares the head's write tag too
+  (`docs/differences.md`, "The clear of a key's OLH compares the head's write
+  tag"). A radosgw's clear beside it still takes the data of a write that has
+  answered 503.
 - **Upstream:** not filed. Searches on 2026-12-24 of tracker.ceph.com's full
   text for `clear_olh`, `apply_olh_log`, `suspended null version orphan` and `olh
   orphaned tail objects versioning suspended`, and of ceph/ceph's pull requests

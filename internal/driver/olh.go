@@ -1635,6 +1635,9 @@ func (b *bucketOLHIndex) removeVersion(ctx context.Context, key meta.ObjKey, exp
 		if err != nil {
 			return err
 		}
+		if key.Instance == "" {
+			b.nullSeen.noteLeft(st)
+		}
 		if !st.Exists {
 			return fmt.Errorf("%w: the version has no head", op.ErrNoSuchKey)
 		}
@@ -2212,7 +2215,7 @@ func (s *Store) removeKept(ctx context.Context, idx *bucketOLHIndex, rm *olhRemo
 // clearVersionlessOLH clears the OLH of key's name, as a replay's tail does
 // (clearOLHHead), when its index entry holds no version. The head is read
 // before the entry and the clear guarded on the head as read, its OLH tag,
-// its olh.ver and no pending attr, so a writer whose init lands after the
+// its olh.ver, its write tag and no pending attr, so a writer whose init lands after the
 // read refuses it, as does one whose link landed before it, whose pending
 // attr the read finds or whose version the entry holds.
 func (s *Store) clearVersionlessOLH(ctx context.Context, idx *bucketOLHIndex, key meta.ObjKey) error {
@@ -2235,7 +2238,7 @@ func (s *Store) clearVersionlessOLH(ctx context.Context, idx *bucketOLHIndex, ke
 			slog.String("bucket", idx.x.rec.Info.Bucket.Name), slog.String("key", key.Name), slog.Any("error", perr))
 		return nil
 	}
-	if err = s.clearOLHHead(ctx, idx, head, ver, holdsNullData(head) || head.Manifest != nil); errors.Is(err, radosclient.ErrCanceled) {
+	if err = s.clearOLHHead(ctx, idx, head, ver, holdsNullData(head) || head.Manifest != nil, expectTag(head)); errors.Is(err, radosclient.ErrCanceled) {
 		return nil
 	}
 	return err

@@ -240,6 +240,9 @@ type nullSeen struct {
 	// relist says that the class took the list entry of null data the replay
 	// kept, which the replay has to list again.
 	relist bool
+	// left is the write tag of the head without null data that the removal under
+	// way read last.
+	left []byte
 }
 
 // page starts the apply of a page of the log that holds removals, read under
@@ -274,6 +277,13 @@ func (n *nullSeen) note(now *op.ObjectState) {
 		if n.data[tag] == nil {
 			n.data[tag] = now
 		}
+	}
+}
+
+// noteLeft keeps the write tag of now where it holds no null data.
+func (n *nullSeen) noteLeft(now *op.ObjectState) {
+	if !storesNull(now) {
+		n.left = expectTag(now)
 	}
 }
 

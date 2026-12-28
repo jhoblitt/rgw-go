@@ -20948,17 +20948,21 @@ does the following.
   ("A write replaces no version under an object lock"). This holds for PutObject, CopyObject and
   CompleteMultipartUpload. A write that nothing races sends the same operations,
   with one compare more in its head write.
-- **The clear of a key's OLH leaves the tails of a null write answered 503
-  (known gap).** A DELETE of the key's only version, the null one, ends in a
-  clear that removes the key's OLH head. A null PutObject that stored its data
-  there since the removal, and gave up its link with 503, loses that data to the
-  clear. Its tails stay in the data pool, named by nothing. radosgw's clear takes
-  such data too, but its PutObject answers 404 and removes the tails it wrote
+- **The clear of a key's OLH compares the head's write tag.** A DELETE of the
+  key's only version, the null one, ends in a clear that removes the key's OLH
+  head. A null PutObject can store its data there after the removal and give up
+  its link with 503. radosgw's clear compares the OLH alone and takes such data
   (`docs/ceph-upstream-bugs.md`, "[radosgw's clear_olh removes the data of a null
   PutObject that has not linked
   yet](ceph-upstream-bugs.md#radosgws-clear_olh-removes-the-data-of-a-null-putobject-that-has-not-linked-yet)").
-  Both leave the write's index entry, counted in the bucket's stats. Phase 2 Task
-  V70 has the clear compare the head's write tag.
+  rgw-go's compares the write tag too, or that there is none once its own replay
+  took the data (`clearOLHHead`, `internal/driver/olh_head.go`). Refused, it
+  leaves the head and the log for the next replay, which keeps the data. The pass
+  over the bucket's record of unlisted versions, which finishes a removal whose data
+  it has found gone, looks at each head it reads again, so it keeps a write stored
+  meanwhile and an object lock on it (`applyOLHLog`). Null
+  data that a clear does take, that of a write whose index completion failed, has
+  its tails queued for garbage collection, which radosgw leaves in the pool.
 - **A refused versioned removal re-links the version, unless a newer null
   write owns the null key.** A versioned delete removes a version in two
   steps: the class's unlink, or the null delete marker's link, takes its

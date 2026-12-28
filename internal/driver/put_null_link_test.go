@@ -3641,6 +3641,26 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 		)
 	})
 
+	// No removal in the log names such data, and no record of it shows, so the
+	// clear of the key's OLH takes it with the head.
+	DescribeTable("has its tails queued by the DELETE of the key's last listed version, its index completion lost",
+		func(ctx SpecContext, r denc.Release) {
+			open(ctx, r)
+			namedPut(ctx, "v1", "one")
+			suspend()
+			c.On(cephtap.Calls("bucket_complete_op")).Refuse(cephtap.ETIMEDOUT)
+			_, err := nullPut(ctx, "tag-lost", strings.Repeat("x", 5<<20), op.PutParams{})
+			Expect(err).To(HaveOccurred())
+			Expect(headHoldsNullData()).To(BeTrue())
+			Expect(allGCEntries(c)).To(BeEmpty())
+			Expect(s.DeleteObject(ctx, rec, version("v1"), op.DeleteParams{})).Error().NotTo(HaveOccurred())
+			Expect(olhHead()).To(BeNil(), "the clear removed the head")
+			Expect(allGCEntries(c)).To(HaveLen(1), "the tails")
+		},
+		Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+		Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
+	)
+
 	DescribeTable("leaves a named version's first link as it was: no entry read and no compare",
 		func(ctx SpecContext, r denc.Release) {
 			open(ctx, r)
