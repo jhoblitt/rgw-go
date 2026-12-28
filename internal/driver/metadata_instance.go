@@ -277,7 +277,7 @@ func (s *Store) putInstance(ctx context.Context, key string, e op.MetadataEntry,
 	if err != nil {
 		return err
 	}
-	v := writeVersion(read, old != nil, e)
+	v := writeVersion(read, old != nil)
 	_, err = s.sysobj.write(ctx, s.instanceObj(info.Bucket), encodeAt(info, s.release), attrs, old == nil, e.Mtime, v)
 	if err != nil {
 		s.abandonMark(ctx, claim, err)

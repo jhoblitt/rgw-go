@@ -207,7 +207,7 @@ func (s *Store) putEntryPoint(ctx context.Context, key string, e op.MetadataEntr
 	if old != nil {
 		attrs = old.attrs
 	}
-	err = s.writeEntryPoint(ctx, ep, attrs, old == nil, e.Mtime, writeVersion(read, old != nil, e))
+	err = s.writeEntryPoint(ctx, ep, attrs, old == nil, e.Mtime, writeVersion(read, old != nil))
 	if err != nil {
 		s.abandonMark(ctx, claim, err)
 		return err

@@ -16,9 +16,8 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// A metadata put stores the document under the version the document carries,
-// which is an older one than the record's when an earlier copy is edited and
-// put back. The gateway here has its cache on and no watch, so its own notify
+// A document put back carries the version its record had when it was read, an
+// older one than the record's when an earlier copy is edited. The gateway here has its cache on and no watch, so its own notify
 // does not reach it.
 var _ = Describe("a metadata document put back while its notify is lost", cephtest.CheckCluster, func() {
 	const lim = time.Minute

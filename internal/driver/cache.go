@@ -259,8 +259,9 @@ func (c *objectCache) wrote(o *cacheOp, info cacheInfo) {
 // it restarts the entry's expiry and moves it to the LRU's back, then merges
 // info into it by info.flags. An entry with a higher version of info's tag is
 // erased instead. Either of the two may be the later: a read answered before
-// another puts a version that is gone, and a metadata document put back takes
-// the record's version down. v20.2.5 keeps the entry
+// another puts a version that is gone, and a radosgw's put of a metadata
+// document takes the record's version down, which none of rgw-go's does
+// (writeVersion). v20.2.5 keeps the entry
 // (https://github.com/ceph/ceph/blob/v20.2.6/src/rgw/rgw_cache.cc#L153-L164),
 // and so serves the record from before such a document
 // (docs/ceph-upstream-bugs.md, "radosgw v20.2.5 and v20.2.6 serve the old

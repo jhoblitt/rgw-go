@@ -234,7 +234,7 @@ var _ = Describe("the otp metadata section", cephtest.CheckCluster, func() {
 			mtime, ok := w.Mtime()
 			Expect(ok).To(BeTrue(), "the op carries the document's mtime")
 			Expect(mtime).To(BeTemporally("==", otpStamp))
-			Expect(storedVersion(otpKey)).To(Equal(meta.ObjVersion{Ver: 5, Tag: "doc"}))
+			Expect(storedVersion(otpKey).Ver).To(BeEquivalentTo(1))
 			Expect(object(otpKey).Mtime).To(BeTemporally("==", otpStamp))
 			Expect(object(otpKey).Omap[otp.HeaderKey]).To(Equal(classHeader(ctx, "a", "b")), "the class's own bytes")
 			Expect(bytes.Equal(record(otpKey, "a").OTP.SeedBin, []byte("12345678901234567890"))).To(BeTrue(), "otp_set parsed the seed")
@@ -268,14 +268,8 @@ var _ = Describe("the otp metadata section", cephtest.CheckCluster, func() {
 			Entry("a fresh tag at version 1 for a new object", nil, meta.ObjVersion{}, "version.set", func(v meta.ObjVersion) bool {
 				return v.Ver == 1 && len(v.Tag) == 24 && v.Tag[0] == '_'
 			}),
-			Entry("the document's ver when it has a tag", &meta.ObjVersion{Ver: 7, Tag: "old"}, meta.ObjVersion{Ver: 3, Tag: "doc"}, "version.set",
-				func(v meta.ObjVersion) bool { return v == meta.ObjVersion{Ver: 3, Tag: "doc"} }),
-			Entry("an increment of the stored version for a tag at version 0, as prepare_op_for_write sends cls_version_inc",
-				&meta.ObjVersion{Ver: 7, Tag: "old"}, meta.ObjVersion{Tag: "doc"}, "version.inc",
-				func(v meta.ObjVersion) bool { return v == meta.ObjVersion{Ver: 8, Tag: "old"} }),
-			Entry("version 2 under the class's fresh tag for a tag at version 0 over nothing, as cls_version_inc initializes then increments",
-				nil, meta.ObjVersion{Tag: "doc"}, "version.inc",
-				func(v meta.ObjVersion) bool { return v.Ver == 2 && v.Tag != "" && v.Tag != "doc" }),
+			Entry("a fresh tag at version 1 for a ver with a tag, which it does not write", &meta.ObjVersion{Ver: 7, Tag: "old"}, meta.ObjVersion{Ver: 3, Tag: "doc"}, "version.set",
+				func(v meta.ObjVersion) bool { return v.Ver == 1 && len(v.Tag) == 24 && v.Tag[0] == '_' }),
 		)
 
 		It("keeps a remaining device's replay state, and leaves the header exactly the document's ids", func(ctx SpecContext) {
@@ -436,7 +430,7 @@ var _ = Describe("the otp metadata section", cephtest.CheckCluster, func() {
 				Expect(o.Applied).To(BeTrue())
 				Expect(o.UpdateStatus()).To(Equal(status))
 				Expect(o.OnDisk).To(Equal(meta.ObjVersion{}), "RGWX_UPDATE_VERSION reports ver:0,tag:")
-				Expect(storedVersion(otpKey)).To(Equal(meta.ObjVersion{Ver: 9, Tag: "t"}))
+				Expect(storedVersion(otpKey).Tag).NotTo(Equal("t"), "the put wrote it")
 			},
 			Entry("on Squid, whose do_put answers STATUS_APPLIED", cephtest.On(denc.Squid), denc.Squid, "applied"),
 			Entry("on Tentacle, whose put answers what the mdlog's complete_entry returns", cephtest.On(denc.Tentacle), denc.Tentacle, ""),
@@ -474,7 +468,7 @@ var _ = Describe("the otp metadata section", cephtest.CheckCluster, func() {
 			again := &op.GetMetadata{Section: "otp", Key: otpKey}
 			Expect(run(ctx, s, again)).To(Succeed())
 			Expect(again.Result.Doc).To(Equal(g.Result.Doc))
-			Expect(again.Result.Version).To(Equal(g.Result.Version))
+			Expect(again.Result.Version.Tag).NotTo(Equal(g.Result.Version.Tag), "a put writes a version of its own")
 			Expect(again.Result.Mtime).To(BeTemporally("==", g.Result.Mtime))
 		})
 	})

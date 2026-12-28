@@ -5496,6 +5496,46 @@ numbered here (PP-12).
   notify is sent. The registry gains "radosgw tells no gateway of a metadata change that timed out".
 - **PR:** one, with F71. **Brief:** about 15 lines.
 
+### Task F106: a metadata put raises the version of its record
+
+Found on 2026-12-27 by the second review of [#994](https://github.com/jhoblitt/rgw-go/pull/994), run on both releases,
+and numbered here (PP-12).
+
+- **Layer:** op and driver. **Cluster:** yes, both releases.
+- **Files:** `writeVersion` (`internal/driver/metadata.go`), `putOTP` (`internal/driver/metadata_otp.go`),
+  `op.PutUserOptions` and `PutMetadataUser` (`internal/op`), their specs; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, as F71's: the put changes users, access keys, buckets and their policies. Adversarial
+  review applies (PP-14).
+- **Why.** A write is guarded by the version it read. A put stores the version its document names, so a copy that is
+  edited and put back takes the record's version down. The next write brings it back to a version the record had with
+  another content, and a slow request that read that content passes its check and writes it over the put. In review, a
+  suspension made so was lifted.
+- **What radosgw does:** the same at v19.2.7 and v20.2.4. [ceph/ceph#71779](https://github.com/ceph/ceph/pull/71779),
+  merged on 2026-09-24 and first in v22.0.0, reads the document's `ver` no more
+  ([rgw_metadata.cc:318-329](https://github.com/ceph/ceph/blob/a9e3451f5882d4d3f2aa6373297235c6c9f96d83/src/rgw/rgw_metadata.cc#L318-L329)).
+- **Behaviour,** on both releases, the records' formats unchanged:
+  1. A put of a `user`, a `bucket` or a `bucket.instance` over a stored record writes the version it read plus one,
+     under the same tag, whatever version the document names.
+  2. A put that makes a record, and every `otp` put, which writes its object anew, gives it a fresh tag. A version of a
+     record that was removed does not come back either.
+  3. `update-type=update-by-version` compares the document's version as before: it decides whether the put applies, and
+     no more.
+- **What stays:** F71's rule that the cache drops an entry when an older version of it is put. No put of rgw-go's lowers
+  a version now, but one by a radosgw of the releases rgw-go runs beside does.
+- **Specs, on a cluster of each release:**
+  - For each of the three sections, documents of an older, the same, a higher and another tag's version: each put
+    raises the record's version by one.
+  - An `otp` document put back, and a user's after its removal: the tag is another.
+  - A user's document put back with a suspension, then one more write: a write that read the user before the put is
+    refused, and the user stays suspended. A real radosgw on the same site takes the version back, and there the write
+    lifts the suspension.
+- **Deliberate breaks:** the document's version written for a stored record; for a new one; for an otp object.
+- **s3-tests (PP-19):** none: s3-tests does not call the metadata API.
+- **Exclusions and registry:** `docs/differences.md`, "The metadata sections write only what keeps a user or bucket
+  whole". The registry gains "radosgw's metadata put sets the record's version back".
+- **PR:** one, with F71. **Brief:** about 15 lines.
+
 ## When the tasks were numbered, and their reviews
 
 The list is closed, and F92, F95 and F96 are not on it: they and every later task say in their own sections where they were

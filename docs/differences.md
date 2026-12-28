@@ -97,7 +97,9 @@ review and verified against the tree.
   gateway's own write counts as a notify does, so this holds when its
   notify fails too. Of two versions of one record, the entry holds neither
   once the lower is put after the higher, since either may be the later one:
-  radosgw puts the lower at v19.2.7 and v20.2.4. v20.2.5 and v20.2.6 keep the
+  a metadata put of radosgw's lowers a record's version, though none of
+  rgw-go's does ("The metadata sections write only what keeps a user or
+  bucket whole"). radosgw caches the lower at v19.2.7 and v20.2.4. v20.2.5 and v20.2.6 keep the
   higher, and with it the old record after a metadata put that lowered the
   version (`docs/ceph-upstream-bugs.md`, "radosgw v20.2.5 and v20.2.6 serve
   the old record after a metadata put that lowers its version"). radosgw caches
@@ -2469,8 +2471,20 @@ review and verified against the tree.
     wins. On Tentacle radosgw writes a bucket instance unguarded
     (docs/ceph-upstream-bugs.md, "radosgw's bucket instance metadata put
     overwrites unguarded on Tentacle"). A put over an object that carries
-    no version answers 500 InternalError. The version written is the
-    document's when it has a tag, as radosgw's tracker writes it.
+    no version answers 500 InternalError.
+  - Every put, the `otp` section's too, raises the version of the record it
+    finds, by one under the same tag, or gives a new record, and an otp
+    object, which it writes anew, a fresh tag. radosgw at v19.2.7 and v20.2.4
+    writes the document's `ver` when it has a tag
+    ([rgw_metadata.cc:521-533](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_metadata.cc#L521-L533),
+    [rgw_metadata.cc:316-328](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_metadata.cc#L316-L328)).
+    That takes a record back to a version it had, so a write that read it then
+    succeeds and undoes the put (docs/ceph-upstream-bugs.md, "radosgw's metadata
+    put sets the record's version back"). rgw-go does as
+    [ceph/ceph#71779](https://github.com/ceph/ceph/pull/71779) does
+    ([rgw_metadata.cc:318-329](https://github.com/ceph/ceph/blob/a9e3451f5882d4d3f2aa6373297235c6c9f96d83/src/rgw/rgw_metadata.cc#L318-L329)),
+    but for `update-type=update-by-version`, which compares the document's
+    `ver` still, as v19.2.7's does.
   - A key holding a NUL byte, on every get, put and remove, and a document
     naming one in a bucket id, marker, owner, explicit placement pool, attr
     name, user id, email, account id or access or Swift key id answer 400

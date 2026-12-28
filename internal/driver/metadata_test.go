@@ -140,12 +140,11 @@ var _ = Describe("MetadataStore", cephtest.CheckCluster, func() {
 		u.Info.Email = "alice2@example.com"
 		data, err := json.Marshal(u)
 		Expect(err).NotTo(HaveOccurred())
-		write := meta.ObjVersion{Ver: e.Version.Ver + 1, Tag: e.Version.Tag}
-		Expect(s.Put(ctx, "user", "alice", op.MetadataEntry{Data: data, Version: write}, op.PutMetadataOptions{IfVersion: &e.Version})).To(Succeed())
+		Expect(s.Put(ctx, "user", "alice", op.MetadataEntry{Data: data}, op.PutMetadataOptions{IfVersion: &e.Version})).To(Succeed())
 		rec, err := s.GetUserByEmail(ctx, "alice2@example.com")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rec.Info.DisplayName).To(Equal("Alice Renamed"))
-		Expect(rec.Version).To(Equal(write), "the document's version is the one written")
+		Expect(rec.Version).To(Equal(meta.ObjVersion{Ver: e.Version.Ver + 1, Tag: e.Version.Tag}))
 		_, err = s.GetUserByEmail(ctx, "alice@example.com")
 		Expect(err).To(MatchError(op.ErrNoSuchUser), "the old email's index is gone")
 		stale := e.Version

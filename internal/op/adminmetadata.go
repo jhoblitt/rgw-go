@@ -335,7 +335,7 @@ func (o *PutMetadata) Execute(ctx context.Context, r *Request) error {
 		o.OnDisk = cur.Version
 	}
 	err = r.Env.Metadata.Put(ctx, o.Section, o.Key,
-		MetadataEntry{Key: o.Key, Data: data, Version: incoming, Mtime: mtime},
+		MetadataEntry{Key: o.Key, Data: data, Mtime: mtime},
 		PutMetadataOptions{IfVersion: new(cur.Version)})
 	if err != nil {
 		return err
@@ -364,8 +364,8 @@ func realTime(t time.Time) int64 {
 }
 
 // decodeMetadataPut reads a put's body as RGWMetadataManager::put does: a
-// JSON document whose "ver" is the version to write, "mtime" the mtime, and
-// "data" the section's document, which it must hold. Each refusal is
+// JSON document whose "ver" is the version checkVersions compares, "mtime" the
+// mtime, and "data" the section's document, which it must hold. Each refusal is
 // ErrInvalidArgument, the manager's -EINVAL. Absent members are zero, as
 // JSONDecoder::decode_json resets them. The members are read as the
 // section decoders read theirs ("The metadata sections write only what

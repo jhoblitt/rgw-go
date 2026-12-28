@@ -4,6 +4,7 @@ package driver_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	. "github.com/onsi/ginkgo/v2"
@@ -37,7 +39,7 @@ func startAdminRadosgw(ctx context.Context, c *site, on rgwpause.Site) *adminGat
 	admin := meta.NewUserInfo()
 	admin.UserID, admin.DisplayName = meta.UserID{ID: "admin"}, "Admin"
 	admin.AccessKeys = map[string]meta.AccessKey{"ADMIN": {ID: "ADMIN", Secret: "secret", Active: true}}
-	admin.Caps = meta.Caps{"buckets": meta.CapAll}
+	admin.Caps = meta.Caps{"buckets": meta.CapAll, "metadata": meta.CapAll}
 	seedUser(c, admin, nil, meta.ObjVersion{Ver: 1, Tag: "admin"})
 	return &adminGateway{rgwpause.Start(ctx, on)}
 }
@@ -45,22 +47,28 @@ func startAdminRadosgw(ctx context.Context, c *site, on rgwpause.Site) *adminGat
 // send sends method to /admin/bucket with the query, and is the answer's
 // status.
 func (g *adminGateway) send(ctx context.Context, method string, query url.Values) (int, error) {
-	const noBody = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-	req, err := http.NewRequestWithContext(ctx, method, g.URL+"/admin/bucket?"+query.Encode(), http.NoBody)
+	status, _, err := g.ask(ctx, method, "/admin/bucket?"+query.Encode(), "")
+	return status, err
+}
+
+// ask sends method to path with the body, and is the answer's status and body.
+func (g *adminGateway) ask(ctx context.Context, method, path, body string) (int, []byte, error) {
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+	req, err := http.NewRequestWithContext(ctx, method, g.URL+path, strings.NewReader(body))
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	req.Header.Set("X-Amz-Content-Sha256", noBody)
-	if err = signtest.Sign(ctx, req, aws.Credentials{AccessKeyID: "ADMIN", SecretAccessKey: "secret"}, noBody, "default"); err != nil {
-		return 0, err
+	req.Header.Set("X-Amz-Content-Sha256", sum)
+	if err = signtest.Sign(ctx, req, aws.Credentials{AccessKeyID: "ADMIN", SecretAccessKey: "secret"}, sum, "default"); err != nil {
+		return 0, nil, err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	answer, err := io.ReadAll(resp.Body)
-	GinkgoWriter.Printf("radosgw's answer to %s of %v: %s %s\n", method, query, resp.Status, answer)
-	return resp.StatusCode, errors.Join(err, resp.Body.Close())
+	GinkgoWriter.Printf("radosgw's answer to %s of %s: %s %s\n", method, path, resp.Status, answer)
+	return resp.StatusCode, answer, errors.Join(err, resp.Body.Close())
 }
 
 // linkOf is the query of a link of the bucket name to uid, with the new name

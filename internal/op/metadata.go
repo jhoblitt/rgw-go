@@ -16,8 +16,10 @@ import (
 
 // MetadataEntry is one entry of a metadata section as the admin API shows it.
 type MetadataEntry struct {
-	Key     string
-	Data    json.RawMessage
+	Key  string
+	Data json.RawMessage
+	// Version is the stored one. A Put does not read it: each raises the
+	// version it finds.
 	Version meta.ObjVersion
 	Mtime   time.Time
 	// Doc is the entry's document as RGWMetadataObject::dump writes it,
@@ -137,8 +139,9 @@ func GetMetadataUser(ctx context.Context, users UserStore, key string) (Metadata
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_metadata.cc#L255-L278 at v19.2.6),
 // and the write is made under the version read, or as an exclusive create
 // when there is none; a version opts.IfVersion names that the read does not
-// find is ErrConcurrentModification. The write version is e.Version's when
-// it has a tag.
+// find is ErrConcurrentModification. The write raises the version read;
+// e.Version is not written ("The metadata sections write only what keeps a
+// user or bucket whole", docs/differences.md).
 //
 // Each refusal comes before anything is written:
 //   - a document that does not decode is ErrInvalidArgument;
@@ -206,7 +209,7 @@ func PutMetadataUser(ctx context.Context, users UserStore, accounts AccountStore
 	if doc.HasAttrs {
 		rec.Attrs = doc.Attrs
 	}
-	put := PutUserOptions{Exclusive: cur == nil, Mtime: e.Mtime, WriteVersion: e.Version}
+	put := PutUserOptions{Exclusive: cur == nil, Mtime: e.Mtime}
 	var old *meta.UserInfo
 	if cur != nil {
 		put.IfVersion = &rec.Version
