@@ -171,7 +171,15 @@ func overRemovals() []overRemoval {
 			e.whole(e.gets(0, "G"))
 			e.whole(v)
 		})},
+		{"third: a long stall, then a PUT of a version", both, thirdState(2*time.Hour, slowDelete, func(e lateRemoval) { e.whole(e.versionPut("V")) })},
+		{"third: a long stall with If-Match, then a PUT of a version", both, thirdState(2*time.Hour, matchDelete, func(e lateRemoval) { e.whole(e.versionPut("V")) })},
+		{"third: a short stall, then a GET", []bool{false}, thirdState(0, slowDelete, func(e lateRemoval) { e.whole(e.gets(0, "G")) })},
+		{"third: a short stall with If-Match, then a GET", []bool{false}, thirdState(0, matchDelete, func(e lateRemoval) { e.whole(e.gets(0, "G")) })},
 	}
+}
+
+func matchDelete(e lateRemoval) *request {
+	return e.deletesIfMatch("D", string(e.state("v1").versions[""].attrs[meta.AttrETag]))
 }
 
 // lostHead is a removal that was carried out and never trimmed, whose head is
@@ -202,6 +210,26 @@ func neverCleared(then func(e lateRemoval, v *request)) func(e lateRemoval, writ
 		e.until(w, "link", beforeLink)
 		then(e, v)
 		e.whole(w)
+		return w
+	}
+}
+
+func thirdState(stall time.Duration, del func(e lateRemoval) *request, then func(e lateRemoval)) func(e lateRemoval, write lateWrite) *request {
+	return func(e lateRemoval, write lateWrite) *request {
+		begin := write(e)
+		d := del(e)
+		unlink := cephtap.Calls("bucket_unlink_instance")
+		e.until(d, "unlink", unlink)
+		if stall > 0 {
+			time.Sleep(stall)
+			e.whole(e.gets(0, "G0"))
+		}
+		e.whole(e.deletes(0, "Y", meta.NullInstance))
+		w := begin()
+		e.whole(w)
+		e.past(d, "unlink", unlink)
+		d.Dies = new(0)
+		then(e)
 		return w
 	}
 }
@@ -275,6 +303,12 @@ func (e lateRemoval) logsUnder(w *request) {
 	if !errors.Is(w.Err, op.ErrNoSuchKey) { // which a transition that gave way answers
 		schedMust("the write under the DELETE", w.Err)
 	}
+}
+
+func listsNull(st *keyState) bool {
+	return slices.ContainsFunc(st.listed, func(en rgwcls.DirEntry) bool {
+		return en.Key.Instance == "" && en.Flags&rgwcls.FlagDeleteMarker == 0
+	})
 }
 
 // runOrder gives the state that order leaves once the key has come to rest, and
@@ -360,9 +394,7 @@ var _ = Describe("a removal of the null version that is in the key's OLH log", c
 						return
 					}
 					Expect(faults).To(BeEmpty())
-					Expect(slices.ContainsFunc(st.listed, func(en rgwcls.DirEntry) bool {
-						return en.Key.Instance == "" && en.Flags&rgwcls.FlagDeleteMarker == 0
-					})).To(BeTrue(), "the null version is listed")
+					Expect(listsNull(st)).To(BeTrue(), "the null version is listed")
 				})
 			}
 		}
@@ -406,24 +438,49 @@ var _ = Describe("a removal of the null version that is in the key's OLH log", c
 		Expect(holds).To(Equal("W"))
 	})
 
-	// Only the op tag is left to say when the removal began, to the second.
-	It("keeps a PutObject of the second in which a radosgw's removal began whose pending attr is gone", func() {
-		var w *request
-		_, holds, faults := ran(false, false, true, func(e lateRemoval) {
-			e.whole(e.deletes(0, "X", meta.NullInstance)) // W's entry is then one that no link has listed
-			tag := e.radosgwInit()
-			o := radosclient.NewWriteOp()
-			o.RmXattr(meta.AttrOLHPendingPrefix + tag)
-			schedMust("the end of a pending attr", e.write(schedData, e.headOID(""), o))
-			w = e.writes(0, "W", op.PutParams{})
-			e.past(w, "completion", beforeCompletion)
-			e.radosgwUnlink(tag)
-			e.whole(e.gets(0, "G"))
-			e.whole(w)
+	// The class takes W's list entry with a removal logged for older data, so the
+	// replay that keeps W lists it again.
+	lists := func(stops bool) (listed, unlisted bool, current string) {
+		st, _, _ := ran(false, false, false, func(e lateRemoval) {
+			d := slowDelete(e)
+			unlink := cephtap.Calls("bucket_unlink_instance")
+			e.until(d, "unlink", unlink)
+			e.whole(e.deletes(0, "Y", meta.NullInstance))
+			e.whole(e.writes(0, "W", op.PutParams{}))
+			e.past(d, "unlink", unlink)
+			d.Dies = new(0)
+			g := e.gets(0, "G")
+			if stops {
+				e.past(g, "trim", cephtap.Calls("bucket_trim_olh_log"))
+				g.Dies = new(0)
+			} else {
+				e.whole(g)
+			}
+			unlisted = !listsNull(e.state())
+			r := e.joins(&request{}, "R", func(ctx context.Context) error {
+				st, err := existing(e.gateways[0].StatObject(ctx, e.rec, schedKey("")))
+				if err == nil {
+					current = st.Key.Instance
+				}
+				return err
+			})
+			e.whole(r)
+			schedMust("reading the key", r.Err)
 		})
-		Expect(w.Err).NotTo(HaveOccurred())
-		Expect(faults).To(BeEmpty())
-		Expect(holds).To(Equal("W"))
+		return listsNull(st), unlisted, current
+	}
+	It("lists the write that it keeps again itself, with the write current", func() {
+		listed, unlisted, current := lists(false)
+		Expect(unlisted).To(BeFalse(), "before a lifecycle pass")
+		Expect(current).To(BeEmpty())
+		Expect(listed).To(BeTrue())
+	})
+	// docs/differences.md says what is left until then.
+	It("leaves the write that it keeps to a lifecycle pass where the replay stops after the trim", func() {
+		listed, unlisted, current := lists(true)
+		Expect(unlisted).To(BeTrue(), "before a lifecycle pass")
+		Expect(current).To(Equal("v1"))
+		Expect(listed).To(BeTrue(), "after it")
 	})
 
 	for name, order := range owedRemovals {

@@ -626,7 +626,7 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 		w.SetXattr(meta.AttrOLHInfo, encodeAt(target, s.release))
 	}
 	var refused error
-	var keepHead, keepNew, nullTaken bool
+	var keepHead, keepNew, nullTaken, relist bool
 	var unlisted, ownRefused []meta.ObjKey
 	var recorded []unlistedVersion
 	if b, ok := idx.(*bucketOLHIndex); ok {
@@ -644,7 +644,10 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 			guard, gone = b.nullGuard, b.nullGone
 		}
 		if b, ok := idx.(*bucketOLHIndex); ok {
-			b.nullSeen.removing, b.nullSeen.own = e, own
+			b.nullSeen.removing, b.nullSeen.own, b.nullSeen.relist = e, own, false
+			b.nullSeen.marker = slices.ContainsFunc(log[e.Epoch], func(l rgw.OLHLogEntry) bool {
+				return l.Op == rgw.OLHOpLinkOLH && l.DeleteMarker && l.OpTag == e.OpTag
+			})
 		}
 		var err error
 		if !gone {
@@ -669,6 +672,10 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 				slog.String("bucket", head.Bucket.Info.Bucket.Name), slog.String("key", key.Name), slog.String("instance", key.Instance),
 				slog.String("op_tag", e.OpTag))
 			keepNew = keepNew || key.Instance == ""
+			if b, ok := idx.(*bucketOLHIndex); ok && b.nullSeen.relist {
+				unlisted, relist = append(unlisted, key), true
+				recorded = append(recorded, unlistedVersion{key: key, opTag: e.OpTag, state: removalRefused})
+			}
 		case errors.Is(err, errRemovalLeftLog):
 			// Another replay has trimmed the log this one read, so the rest
 			// of what it read may be gone too: the pass ends before its next
@@ -713,6 +720,9 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 		heldNull: !keepHead && !nullTaken && (holdsNullData(head) || head.Manifest != nil), opTag: opTag,
 	}
 	err := s.finishOLHLog(ctx, idx, head, t)
+	if relist && err == nil {
+		s.relistKept(ctx, head)
+	}
 	if len(unlisted) > 0 {
 		idx.pruneUnlisted(context.WithoutCancel(ctx), unlisted)
 	}
@@ -1025,4 +1035,17 @@ func decodeOLHInfo(head *op.ObjectState, b []byte) (meta.OLHInfo, error) {
 func indexToObjKey(k rgw.ObjKey) meta.ObjKey {
 	name, ns := parseIndexKey(k.Name)
 	return meta.ObjKey{Name: name, Instance: k.Instance, NS: ns}
+}
+
+// relistKept lists again the null data of head's key, which a replay kept from a
+// removal logged for older data and has recorded (recordUnlisted): the class
+// took its list entry with the removal. A relist that fails leaves the record to
+// a lifecycle pass.
+func (s *Store) relistKept(ctx context.Context, head *op.ObjectState) {
+	rec := head.Bucket
+	v := olhHeadKey(head.Key)
+	if err := s.runRelist(ctx, rec, v, s.relistNull); err != nil {
+		slog.WarnContext(ctx, "listing again null data that a removal logged for older data took off the listing failed; a lifecycle pass or a bucket delete lists it",
+			slog.String("version", versionName(rec, v)), slog.Any("error", err))
+	}
 }

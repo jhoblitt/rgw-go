@@ -228,9 +228,13 @@ type nullSeen struct {
 	read     []string        // the null removals of the page being applied
 	removing rgw.OLHLogEntry // the removal under way
 	own      bool            // the replay's own writer logged it
+	marker   bool            // the link of a null delete marker logged it
 	// ownRecorded says that the replay passed over a removal its own writer
 	// logged, since the head shows it as carried out (recorded).
 	ownRecorded bool
+	// relist says that the class took the list entry of null data the replay
+	// kept, which the replay has to list again.
+	relist bool
 }
 
 // page starts the apply of a page of the log that holds removals, read under
@@ -323,15 +327,18 @@ func nullDataNames(head *op.ObjectState) meta.OLHData {
 
 // writtenSince reports whether the null data of st, the head of key as read,
 // was written after the modification that logged the removal under way began,
-// and so is not what that removal is for.
+// and so is not what that removal is for. relist reports data that has to be
+// listed again besides: the class took its list entry with the removal, which it
+// logs for whatever data the entry then names.
 //
 // The replay of the removal's own writer takes the data for its own: its delete is
 // still under way and counts as the later of the two, and one that is held to a
 // state compares the write tag.
 //
 // The op tag of an rgw-go removal tells the data it was logged for
-// (meta.NewOLHOpTagFor), whatever the clocks say. Linked data is left to the
-// removal.
+// (meta.NewOLHOpTagFor), whatever the clocks say. Linked data is removed all the
+// same where a null delete marker took its place in the listing, which has shown
+// the marker since.
 //
 // A radosgw's op tag tells nothing, and only data no link has listed can be told
 // from what the removal is for: a removal takes the data entry along, so the next
@@ -342,14 +349,14 @@ func nullDataNames(head *op.ObjectState) meta.OLHData {
 // alone, a DELETE that a radosgw whose clock is behind answers 204 would be
 // undone here (docs/differences.md, "A replay's removal of the null version ends
 // on the index entry it read").
-func (b *bucketOLHIndex) writtenSince(ctx context.Context, key meta.ObjKey, st *op.ObjectState) (since bool, err error) {
+func (b *bucketOLHIndex) writtenSince(ctx context.Context, key meta.ObjKey, st *op.ObjectState) (since, relist bool, err error) {
 	n := &b.nullSeen
 	if n.own {
-		return false, nil
+		return false, false, nil
 	}
 	same, told := meta.OLHOpTagData(n.removing.OpTag, nullDataNames(st))
 	if same {
-		return false, nil
+		return false, false, nil
 	}
 	written := st.Mtime
 	linked := false
@@ -357,25 +364,25 @@ func (b *bucketOLHIndex) writtenSince(ctx context.Context, key meta.ObjKey, st *
 	switch {
 	case errors.Is(err, radosclient.ErrNotFound):
 	case err != nil:
-		return false, err
+		return false, false, err
 	case en.Exists:
 		written, linked = en.Meta.Mtime, listsData(en)
 	}
 	switch {
 	case told:
-		return !linked, nil
+		return !linked || !n.marker, linked && !n.marker, nil
 	case linked:
-		return false, nil
+		return false, false, nil
 	}
 	if v, ok := st.Attrs[meta.AttrOLHPendingPrefix+n.removing.OpTag]; ok {
 		info, derr := decodeAttr(v, meta.DecodeOLHPendingInfo)
 		if derr != nil {
-			return false, fmt.Errorf("the pending olh modification %s: %w", n.removing.OpTag, derr)
+			return false, false, fmt.Errorf("the pending olh modification %s: %w", n.removing.OpTag, derr)
 		}
-		return written.After(info.Time), nil
+		return written.After(info.Time), false, nil
 	}
 	began, ok := opTagTime(n.removing.OpTag)
-	return ok && written.Unix() >= began.Unix(), nil
+	return ok && written.Unix() >= began.Unix(), false, nil
 }
 
 // otherNullData reports whether now, the null data on a key's head, is another

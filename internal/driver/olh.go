@@ -1661,11 +1661,12 @@ func (b *bucketOLHIndex) removeVersion(ctx context.Context, key meta.ObjKey, exp
 			if b.nullSeen.replaced(st) {
 				return fmt.Errorf("%s: a write since its removal was read: %w", versionName(rec, key), errRemovalRelisted)
 			}
-			since, serr := b.writtenSince(ctx, key, st)
+			since, relist, serr := b.writtenSince(ctx, key, st)
 			switch {
 			case serr != nil:
 				return fmt.Errorf("reading the index entry of %s before its removal: %w", versionName(rec, key), serr)
 			case since:
+				b.nullSeen.relist = b.nullSeen.relist || relist
 				return fmt.Errorf("%s: %w: %w", versionName(rec, key), errRemovalRecorded, errRemovalRelisted)
 			}
 		}

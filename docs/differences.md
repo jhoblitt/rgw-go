@@ -22816,11 +22816,26 @@ rgw-go does the following.
       the data entry along, and when it was written after the time in the
       DELETE's pending attribute, or, with that gone from the head, not before
       the second the op tag opens with.
+    - Null data that was listed before the removal was logged has lost its list
+      entry to it: a DELETE that stalled before its unlink sends it over a write
+      made since. rgw-go's replay lists such data again, through the bucket's
+      record of unlisted versions, unless the DELETE left a null delete marker,
+      which every listing has shown since: then the data goes, and the DELETE
+      counts as the later of the two. A DELETE without a condition whose gateway
+      stopped is so passed over too.
+    - A replay that stops between its trim of the log and that listing, or whose
+      listing fails, as on an index shard that does not answer, leaves the write
+      stored, readable by `versionId=null`, and in no listing, and a
+      GET of the key answers its version before. The bucket's record of unlisted
+      versions names the write by then. A lifecycle pass lists it again and makes
+      it current, once the record is 512 s old, on a bucket that has a lifecycle
+      configuration, and a delete of the bucket does. On any other bucket it
+      stays so until the key is written again; phase 2 task V92 is to end that.
+      radosgw's replay would have removed the write.
     - The DELETE's own replay asks none of this. It is under way still, so it
       counts as the later one, and one with a condition compares the write tag.
-    - What stays open: listed null data is still taken for a DELETE that
-      stalled before its unlink, by a replay of either gateway. Phase 2 Task V79
-      is to end that for rgw-go's. A rule by time
+    - What stays open: listed null data is still taken for a radosgw's DELETE that
+      stalled before its unlink, by a replay of either gateway. A rule by time
       would undo a DELETE of a radosgw whose clock is behind the writer's, which it
       may have answered 204.
     - Data that a passed-over removal leaves may be that of a write that stopped
