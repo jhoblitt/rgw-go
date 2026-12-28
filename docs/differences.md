@@ -19957,6 +19957,39 @@ does the following.
     head's null data for the null version, and links nothing once it is
     gone.
 
+  A write of the null version whose data another write has replaced links that
+  other write's data, and may do so late, once the other has been answered and
+  a DELETE that began since has logged its removal. So it also reads the key's
+  OLH entry, links nothing while its log owes a removal of the null data on the
+  head (`removalOwed`, `internal/driver/put_versioned.go`), and otherwise
+  compares that entry in its link. It answers 200 where it links, and where the
+  removal is an rgw-go DELETE's of that very data. A removal that
+  the head records as carried out, or that an rgw-go DELETE logged for other
+  data, is not owed. When the other write stops before its own link, that write
+  was never answered, and its data stays unlisted until the key's next write or
+  DELETE.
+
+  The op tag of a radosgw's DELETE does not tell which data it is for, and a
+  radosgw can stop after it logged a removal, for whoever reads the key next to
+  carry out. So a write that gives way to such a removal carries it out and
+  answers 503 SlowDown, not 200. The removal is not owed, and the write links the
+  data and answers 200, in two cases, neither of which asks a clock: the DELETE's pending
+  attribute was on the head that the write read, so the DELETE began before
+  both writes; or the write that stored the data still has its own pending
+  attribute there (`unanswered`), so no DELETE can have begun after its answer.
+  The price is that a radosgw's DELETE that begins after the second write has
+  stored its data, and before that write is answered or after it has died, may
+  be undone by the first write's late link, as every late link did before. An
+  rgw-go DELETE tells its data and is not affected. An attribute write between
+  the two takes the second write's tag off the head, and a second write that a
+  radosgw made leaves none that is told; only the first of the two cases holds
+  then, and otherwise the first write answers 503.
+
+  radosgw's link has no such guard. Its late link lists the version
+  again behind an rgw-go DELETE's removal, whose replay then keeps it. And
+  rgw-go's replay keeps it behind a radosgw's DELETE, where radosgw's own replay
+  removes the data.
+
   A write's own first link is among them for the null version alone. A
   named version's needs neither the wait nor the compare, as no client
   knows its id before the link. The first link of a write of the null

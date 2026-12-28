@@ -5546,6 +5546,10 @@ releases. V49's author traced five seeds, and all five are one mechanism.
     replay does: it is over when its epoch is not above the head's `olh.ver` and its writer's pending attr is gone from
     there. The head is the one read after the log, just before the link, in each attempt; `setOLH` reads one there now.
     A head read before the log would show a removal as owed whose head op came between the two reads.
+  - **A radosgw's removal** tells no data, and its DELETE may have stopped, for the next read of the key to carry out. A
+    write that gave way to it and answered 200 could be lost. So the write answers 503 then, and the removal is owed only where the data on the head can have been
+    answered for before that DELETE began: not where the DELETE's pending attr was on the head the write read, and not where
+    the write that stored the data still has its own pending attr there.
   - Whether the data is the write's own is told by the tag on the null data entry it has just read, so a write that
     nothing overwrote pays nothing.
   - A write whose own data is stored keeps its link as it is. A DELETE that overlaps it may count as the earlier of the
@@ -5558,7 +5562,8 @@ releases. V49's author traced five seeds, and all five are one mechanism.
   1. A DELETE of `null`, or a plain DELETE on a suspended bucket, that begins once a null write has answered and ends
      with 204 leaves none of that write's data, and does not leave it listed, whatever older null writes are still
      running.
-  2. The overwritten write that gives way answers 200, links nothing, records nothing and cancels its pending attr.
+  2. The overwritten write that gives way links nothing, records nothing and cancels its pending attr. It answers 200 to an
+     rgw-go DELETE's removal, which names the data it takes, and 503 to a radosgw's, which it carries out.
   3. With no such removal in the log, or none that is still owed, it links as now, and the null version is listed though
      the write that replaced its data stops before its link.
   4. A write that nothing overwrote sends the same ops as before. One that was overwritten sends one index read more a
@@ -5568,6 +5573,8 @@ releases. V49's author traced five seeds, and all five are one mechanism.
   - A removal still owed that was logged before the replacing write's data landed: the overwritten write gives way to it
     too. The replacing write lists its data itself. If it stops before that, its data stays unlisted until the key's
     next write or DELETE, as after any write that stops there.
+  - **A radosgw's DELETE that begins between the replacing write's head and its answer,** or after that write has died, may
+    be undone by the overwritten write's late link, as before this task. The other choice loses a write that was answered.
   - **Beside a radosgw the case remains, both ways.** A radosgw's link has no such guard, so its late link can undo an
     rgw-go DELETE: the data is listed again, and the DELETE's replay keeps it. And an rgw-go replay can undo a radosgw's
     DELETE: it finds the late link after that DELETE's removal in the log and keeps the version, where radosgw's own

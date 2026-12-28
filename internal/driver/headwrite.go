@@ -600,7 +600,7 @@ func (s *Store) unguardedNullInit(hw *headWrite, st *op.ObjectState) *nullInit {
 	if !nullDataWrite(hw, st) {
 		return nil
 	}
-	return s.newNullInit(st, nil)
+	return s.newNullInit(hw, st, nil)
 }
 
 // doWriteMeta is one pass of _do_write_meta

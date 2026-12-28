@@ -88,7 +88,7 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 			past(e, w, "bucket_complete_op")
 			whole(e, e.gets(0, "G1"))
 		}),
-		Entry("a write's late link undoes the DELETE of the one that replaced it", map[string]int{"V65 " + deleteKept: 1}, func(e *schedEnv) {
+		Entry("a write's late link undoes the DELETE of the one that replaced it", map[string]int{}, func(e *schedEnv) {
 			e.suspended()
 			w0 := e.writes(0, "W0", op.PutParams{})
 			past(e, w0, "bucket_complete_op")
@@ -96,7 +96,7 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 			past(e, e.deletes(0, "D", meta.NullInstance), "bucket_unlink_instance")
 			whole(e, w0)
 		}),
-		Entry("a write's late link undoes the delete marker over the one that replaced it", map[string]int{"V65 " + deleteKept: 1}, func(e *schedEnv) {
+		Entry("a write's late link undoes the delete marker over the one that replaced it", map[string]int{}, func(e *schedEnv) {
 			e.suspended()
 			w0 := e.writes(0, "W0", op.PutParams{})
 			past(e, w0, "bucket_complete_op")
@@ -384,7 +384,6 @@ var knownDefects = []defect{
 	{"V52", []string{keyServes, servedOther}, (*schedEnv).servedEmptyHead},
 	{"V52", []string{logLeft, storedNotListed, storedNoEntry}, (*schedEnv).wroteOverRefusedClear},
 	{"V52", []string{storedNotListed, storedNoEntry}, (*schedEnv).storedOverEmpty},
-	{"V65", []string{deleteKept}, (*schedEnv).relisted},
 	{"V69", []string{tailsLeft}, (*schedEnv).landedOnUnread},
 	{"V70", []string{tailsLeft}, (*schedEnv).clearedWithData},
 	{"V70", []string{entryStuck}, (*schedEnv).clearedBeforeEntry},
@@ -701,31 +700,6 @@ func (e *schedEnv) storedOverEmpty(f *found) bool {
 		}
 	}
 	return false
-}
-
-// relisted: a write whose data another had replaced listed the null version
-// again behind the DELETE's removal of it.
-func (e *schedEnv) relisted(f *found) bool {
-	logged := math.MaxInt
-	for _, method := range []string{"bucket_unlink_instance", "bucket_link_olh"} {
-		for _, st := range e.calls(method) {
-			if st.Who == f.about {
-				logged = min(logged, st.At)
-			}
-		}
-	}
-	head := e.headSteps()
-	return slices.ContainsFunc(e.calls("bucket_link_olh"), func(st cephsched.Step) bool {
-		if st.At < logged || e.request(st.Who).stores == "" {
-			return false
-		}
-		for _, h := range slices.Backward(head) {
-			if h.stores && h.At < st.At {
-				return h.Who != st.Who
-			}
-		}
-		return false
-	})
 }
 
 // linkedAtOldEpoch: a delete of the version had taken its entries from the index

@@ -205,6 +205,8 @@ type schedEnv struct {
 	keeps bool
 	// small has every object fit in its head, without a tail.
 	small bool
+	// inits counts the modifications that the schedule made as a radosgw does.
+	inits int
 	// bare says that the key's head has no data when the schedule begins.
 	bare bool
 }

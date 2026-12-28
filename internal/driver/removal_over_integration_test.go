@@ -48,15 +48,16 @@ func (e lateRemoval) headLost() {
 	schedMust("removing the head", e.write(schedData, e.headOID(""), w))
 }
 
-// radosgwTag is the op tag of a radosgw's modification that begins now.
-func radosgwTag() string { return fmt.Sprintf("%016x%s", time.Now().Unix(), "radosgwradosgw00") }
-
 // radosgwInit is a radosgw's init of a modification on the key's OLH head, which
 // is one, and radosgwUnlink its unlink of the null version under that.
-func (e lateRemoval) radosgwInit() string {
-	tag := radosgwTag()
+func (e lateRemoval) radosgwInit() string { return e.radosgwInitAt(time.Now()) }
+
+// radosgwInitAt is radosgwInit by a radosgw whose clock says at.
+func (e lateRemoval) radosgwInitAt(at time.Time) string {
+	e.inits++
+	tag := fmt.Sprintf("%016xradosgwradosgw%02d", at.Unix(), e.inits)
 	w := radosclient.NewWriteOp()
-	w.SetXattr(meta.AttrOLHPendingPrefix+tag, encodeAt(meta.OLHPendingInfo{Time: time.Now()}, cephlink.Release()))
+	w.SetXattr(meta.AttrOLHPendingPrefix+tag, encodeAt(meta.OLHPendingInfo{Time: at}, cephlink.Release()))
 	schedMust("a radosgw's init", e.write(schedData, e.headOID(""), w))
 	return tag
 }
@@ -340,41 +341,20 @@ func runOrder(judged bool, order func(e lateRemoval)) (st *keyState, holds strin
 }
 
 var _ = Describe("a removal of the null version that is in the key's OLH log", cephtest.CheckCluster, func() {
-	// ran gives the state that order leaves, with the null version the key's only
-	// one or over v1, and whose data that is.
-	// Where the data is stored and unlisted, as a null write over a head that is gone
-	// leaves it, faults names that.
-	ran := func(plain, only, judged bool, order func(e lateRemoval)) (st *keyState, holds string, faults []string) {
+	ran := func(plain, only, judged bool, order func(e lateRemoval)) (*keyState, string, []string) {
 		GinkgoHelper()
-		report := runSchedules("removal over", 0, 1, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
-			e := lateRemoval{l.open(s, 1)}
-			if plain {
+		return runOrder(judged, func(e lateRemoval) {
+			switch {
+			case plain:
 				e.old()
-			} else {
+			case only:
+				e.suspended()
+				e.onlyNull()
+			default:
 				e.suspended()
 			}
-			if only && !plain {
-				e.onlyNull()
-			}
 			order(e)
-			s.Rest()
-			e.settled()
-			e.rest(3)
-			st = e.state("v1", "v2")
-			holds = e.holder(st).name()
-			if !judged {
-				return cephsched.Outcome{Line: holds + " holds the null version"}
-			}
-			return e.judge(st, nil)
 		})
-		AddReportEntry("schedule", report.Last.String(), ReportEntryVisibilityFailureOrVerbose)
-		Expect(report.Err()).NotTo(HaveOccurred())
-		if len(report.Found) > 0 {
-			for _, f := range report.Found[0].Outcome.Faults {
-				faults = append(faults, f.Kind)
-			}
-		}
-		return st, holds, faults
 	}
 
 	for _, o := range overRemovals() {

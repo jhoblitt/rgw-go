@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
@@ -125,10 +127,16 @@ type nullInit struct {
 // newNullInit is the init a null write's head write over head, the OLH head
 // as the attempt read or followed it, carries, under guard. A head
 // without an OLH tag gets olhInitModification's fresh one, olh.info naming
-// itself and an empty olh.ver, as a plain object becoming versioned does.
-func (s *Store) newNullInit(head *op.ObjectState, guard *olhCondGuard) *nullInit {
+// itself and an empty olh.ver, as a plain object becoming versioned does. The op
+// tag names the write by its write tag, by which unanswered finds the pending
+// attr, but for a write that stores the data it read again.
+func (s *Store) newNullInit(hw *headWrite, head *op.ObjectState, guard *olhCondGuard) *nullInit {
 	now := s.now()
-	in := &nullInit{guard: guard, opTag: meta.NewOLHOpTag(now), pending: encodeAt(meta.OLHPendingInfo{Time: now}, s.release)}
+	opTag := meta.NewOLHOpTag(now)
+	if hw.expect == nil {
+		opTag = meta.NewOLHOpTagOf(now, hw.tag)
+	}
+	in := &nullInit{guard: guard, opTag: opTag, pending: encodeAt(meta.OLHPendingInfo{Time: now}, s.release)}
 	left := copyOLHHead(head)
 	if !olhTagged(head) {
 		in.olhTag = []byte(meta.NewOLHTag())
@@ -254,7 +262,7 @@ func (s *Store) writeNullVersion(ctx context.Context, hw *headWrite, x *indexOp,
 			return x.abandon(err)
 		}
 		if !e.wait {
-			res, werr := s.doWriteMeta(ctx, hw, x, head, e.cur, mtime, false, s.newNullInit(head, e.guard))
+			res, werr := s.doWriteMeta(ctx, hw, x, head, e.cur, mtime, false, s.newNullInit(hw, head, e.guard))
 			if !errors.Is(werr, errOLHGuardRefused) {
 				return res, werr
 			}
@@ -529,6 +537,20 @@ var errNullLinkGaveWay = fmt.Errorf("%w: a removal of the null version's data is
 // abort (recordedCompletionHeld). So the give-way stands and the record's
 // consumer does the repair.
 //
+// A write whose data another write of the null version has replaced lists that
+// write's data, and lands late: a delete that began once that other write had
+// been answered may have logged its removal already. Such a round reads the
+// key's OLH entry after the data entry. It gives way while the entry's log
+// owes a removal of the null data on the head (removalOwed), with nothing linked
+// and nothing recorded, and answers success where the removal names that very
+// data, and errNullLinkGaveWay where it may as well be for older data, a
+// radosgw's. Otherwise its link compares the
+// OLH entry as read (olhLink.OLH), so that an unlink landing after the read
+// refuses the link and the next round decides again. Without the guard the
+// delete's replay would find the version listed after its removal and keep it.
+// A write whose own data is on the head reads no more than before: a delete
+// that overlaps it may count as the earlier of the two.
+//
 // Two other answers stand: an entry gone, at the first read or after the
 // wait, is given to setOLH with no compare, and the class's ENOENT then
 // answers success once versionTaken finds the version gone and NoSuchKey
@@ -545,6 +567,15 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 	rec, key := hw.rec, hw.key
 	what := versionName(rec, key)
 	idx := s.newOLHIndex(rec, key)
+	// began is what was under way when the write read the head it wrote over, nil
+	// for a write that stored the data it read again.
+	var began map[string]bool
+	if hw.expect == nil {
+		began = map[string]bool{}
+		if l.Inited != nil {
+			began = pendingOpTags(l.Inited.head)
+		}
+	}
 	cancelInited := func() {
 		if l.Inited != nil {
 			s.olhCancelModification(context.WithoutCancel(ctx), idx, l.Inited.head, l.Inited.opTag)
@@ -589,7 +620,32 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 			cancelInited()
 			return fmt.Errorf("reading the index entry of %s before its link: %w", what, err)
 		}
-		l.Entry = entry
+		l.Entry, l.OLH = entry, nil
+		if entry != nil {
+			en, derr := decodeEntry(entry)
+			if derr != nil {
+				cancelInited()
+				return fmt.Errorf("the index entry of %s before its link: %w", what, derr)
+			}
+			if en.Tag != hw.tag {
+				olh, owed, sure, oerr := s.removalOwed(ctx, idx, key, began)
+				switch {
+				case oerr != nil:
+					cancelInited()
+					return fmt.Errorf("reading the olh of %s before the link of a write that another replaced: %w", what, oerr)
+				case owed:
+					slog.DebugContext(ctx, "a delete of the null version that replaced a write's data is removing it; the write links nothing",
+						slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name))
+					cancelInited()
+					if !sure {
+						s.replayLog(ctx, idx, key, func(*op.ObjectState) bool { return true })
+						return fmt.Errorf("linking %s: %w", what, errNullLinkGaveWay)
+					}
+					return nil
+				}
+				l.OLH = &olh
+			}
+		}
 		if err = s.setOLH(ctx, rec, key, l); !errors.Is(err, errRelinkMoved) {
 			return err
 		}
@@ -601,6 +657,115 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 		}
 	}
 	return fmt.Errorf("%w: linking %s: every one of %d rounds lost to another writer", op.ErrUnknown, what, olhAttempts)
+}
+
+// replayLog carries the log of key's OLH out while its head, as read, is one that
+// due takes. It outlives ctx, and a failure is logged.
+func (s *Store) replayLog(ctx context.Context, idx *bucketOLHIndex, key meta.ObjKey, due func(*op.ObjectState) bool) {
+	after := context.WithoutCancel(ctx)
+	head, err := s.readOLHHead(after, idx.x.rec, olhHeadKey(key))
+	if err == nil && isOLHHead(head) && due(head) {
+		s.updateOLHAfterFailure(after, idx, head)
+	}
+}
+
+// decodeEntry is the directory entry that bi holds.
+func decodeEntry(bi *rgw.BIEntry) (rgw.DirEntry, error) {
+	d := denc.NewDecoder(bi.Data)
+	en := rgw.DecodeDirEntry(d)
+	if err := d.Err(); err != nil {
+		return rgw.DirEntry{}, fmt.Errorf("%w: %w: %w", op.ErrUnknown, errUndecodable, err)
+	}
+	return en, nil
+}
+
+// removalOwed reports whether the pending log of key's OLH holds a removal of
+// the null version that no later link of its data drops and that is still to
+// take the null data on the head, or has just taken it. olh is the OLH entry the
+// log was read from, for the caller's link to compare, a missing one as empty.
+//
+// A removal that a replay has recorded on the head is over (removalRecorded),
+// and stays in the log when its gateway stopped before the trim. One whose op
+// tag tells other data than the head's is not for that data. The head is read
+// after the log: one read before could show a removal as owed whose record
+// landed between the two reads.
+//
+// sure says that the op tag of one names the head's data. A radosgw's names none,
+// and its DELETE may have stopped after it logged the removal, to be carried out by
+// whoever reads the key next. So for a write that brought data of its own, began not
+// nil, such a removal is owed only where the write that stored the data can have been
+// answered before the DELETE began. It cannot in two cases, neither of which takes a
+// clock:
+//   - The DELETE's pending attr was on the head the write read (began), so the
+//     DELETE began before the write did, and before whatever replaced its data.
+//   - The write that stored the data has its own pending attr on the head still
+//     (unanswered).
+func (s *Store) removalOwed(ctx context.Context, idx *bucketOLHIndex, key meta.ObjKey, began map[string]bool) (olh rgw.BIEntry, owed, sure bool, err error) {
+	rec := idx.x.rec
+	e, olh, err := idx.getOLHBI(ctx, &op.ObjectState{Bucket: rec, Key: olhHeadKey(key)})
+	switch {
+	case errors.Is(err, radosclient.ErrNotFound):
+		return rgw.BIEntry{Type: rgw.BIIndexOLH, Idx: rgw.OLHDataKey(idx.olhKey().Name)}, false, false, nil
+	case err != nil:
+		return rgw.BIEntry{}, false, false, err
+	}
+	var removals []rgw.OLHLogEntry
+	for _, epoch := range slices.Sorted(maps.Keys(e.PendingLog)) {
+		for _, le := range e.PendingLog[epoch] {
+			switch {
+			case le.Key.Instance != "":
+			case le.Op == rgw.OLHOpRemoveInstance:
+				removals = append(removals, le)
+			case dataLink(le):
+				removals = nil
+			}
+		}
+	}
+	if len(removals) == 0 {
+		return olh, false, false, nil
+	}
+	head, err := s.readOLHHead(ctx, rec, olhHeadKey(key))
+	if err != nil {
+		return rgw.BIEntry{}, false, false, err
+	}
+	if !storesNull(head) {
+		return olh, true, true, nil
+	}
+	data := nullDataNames(head)
+	live := began != nil && unanswered(head)
+	for _, le := range removals {
+		if removalRecorded(head, le) {
+			continue
+		}
+		same, told := meta.OLHOpTagData(le.OpTag, data)
+		sure = sure || same
+		owed = owed || same || !told && !live && !began[le.OpTag]
+	}
+	return olh, owed, sure, nil
+}
+
+// pendingOpTags is the op tags of the modifications pending on head.
+func pendingOpTags(head *op.ObjectState) map[string]bool {
+	tags := map[string]bool{}
+	for name := range head.Attrs {
+		if tag, ok := strings.CutPrefix(name, meta.AttrOLHPendingPrefix); ok {
+			tags[tag] = true
+		}
+	}
+	return tags
+}
+
+// unanswered reports whether the null write that stored the data of head has its
+// modification pending there (newNullInit). The replay of its link takes that
+// off before the write is answered.
+func unanswered(head *op.ObjectState) bool {
+	writer := rgwBlStr(head.Attrs[meta.AttrIDTag])
+	for tag := range pendingOpTags(head) {
+		if meta.OLHOpTagIsOf(tag, writer) {
+			return true
+		}
+	}
+	return false
 }
 
 // errTransitionGaveWay ends a lifecycle transition's link, or keepCurrent's,

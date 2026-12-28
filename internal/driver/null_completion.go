@@ -304,11 +304,14 @@ func (n *nullSeen) recorded(now *op.ObjectState) bool {
 	if headOLHTag(now) != n.olh {
 		return n.olh != ""
 	}
-	if n.removing.Epoch > olhVer(now) {
-		return false
-	}
-	_, pending := now.Attrs[meta.AttrOLHPendingPrefix+n.removing.OpTag]
-	return !pending
+	return removalRecorded(now, n.removing)
+}
+
+// removalRecorded reports whether head, which has the OLH that logged e, a
+// removal, shows it as carried out (nullSeen.recorded).
+func removalRecorded(head *op.ObjectState, e rgw.OLHLogEntry) bool {
+	_, pending := head.Attrs[meta.AttrOLHPendingPrefix+e.OpTag]
+	return e.Epoch <= olhVer(head) && !pending
 }
 
 // nullDataNames is what an op tag names the null data of head by

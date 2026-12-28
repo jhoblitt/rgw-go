@@ -69,6 +69,9 @@ const (
 // (linkEntry), which the link's op compares unchanged beside any olhRelink
 // OLH entry: a removal's prepare landing after that read adds its DEL to
 // the entry, and the link is refused with nothing linked (errRelinkMoved).
+// OLH, when not nil, is the name's OLH entry as the caller read it, a missing
+// one as empty, which the link's op compares in the same way: an unlink that
+// lands after the read refuses the link.
 // CondInLink holds a named version's Cond in the link's op (condEntry), so
 // that no link of the version lands for the check after it to void: the
 // removal of a voided one is in the name's OLH log, and any gateway that
@@ -94,6 +97,7 @@ type olhLink struct {
 	KeepVersion   bool
 	WriteTag      []byte
 	Entry         *rgw.BIEntry
+	OLH           *rgw.BIEntry
 	CondInLink    bool
 	Refused       *bool
 	Writer        string
@@ -340,7 +344,7 @@ func (s *Store) stopsAfterLink() bool { return olhStopAfterLink != nil && olhSto
 //     checked after it lands, before the replay (checkOLHLink), or with
 //     p.CondInLink compares in its op the OLH entry its attempt read, and an
 //     attempt it refuses goes round again to check the condition anew. The
-//     OLH entry p.Relink names and p.Entry are compared in the link's op
+//     OLH entry p.Relink names, p.Entry and p.OLH are compared in the link's op
 //     too, and a link so compared that the index refuses answers
 //     errRelinkMoved once the head is repaired, for its caller's next round.
 //     Each backoff
@@ -378,8 +382,10 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 	if p.Relink != nil && p.Relink.olh != nil {
 		f.cmps = append(f.cmps, *p.Relink.olh)
 	}
-	if p.Entry != nil {
-		f.cmps = append(f.cmps, *p.Entry)
+	for _, bi := range []*rgw.BIEntry{p.Entry, p.OLH} {
+		if bi != nil {
+			f.cmps = append(f.cmps, *bi)
+		}
 	}
 	removes := !p.DeleteMarker && p.Relink == nil && !p.KeepVersion
 	refused := func() {
