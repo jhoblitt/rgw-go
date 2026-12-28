@@ -21946,13 +21946,47 @@ rgw-go does the following.
     lands there refuses the links under way. One that has lost a round goes on
     in turn with the others of its gateway (`linkTurn`), as all at once they
     refuse one another, and fail the writes that lose every round.
-  - A cancel does not remove the entry of a version that a link has listed,
-    whose list entry no delete would find again
+
+    That trades time for writes that succeed. Where clients write one key of a
+    suspended bucket all at once, the turns make their PUTs slower on a fast
+    cluster and faster on a slow one. Where a PUT takes 5 ms, 20 clients took
+    2.3 times as long as without turns (0.56 s for 0.24 s), and 200 clients
+    between a third of the time and 2.8 times, by the run and the time added to
+    each op. Where a PUT takes 80 ms, 800 PUTs by 200 clients took 34 to 54 s for
+    over 310 s. None failed, where up to 39 had with UnknownError. One PUT can
+    wait long: the slowest there took 50 s, and 96 s through two gateways, for
+    283 s without turns. Those that wait have no order among them. What bounds
+    the wait is the writers ahead: each link ends within `olhAttempts` rounds,
+    100, and one that makes no progress for a second (`turnWait`) loses its
+    turn. No time limit does, and the client's leaving does not end it, as the
+    data is stored by then. A key that one client writes waits for nothing.
+  - A cancel does not remove the entry of a version with data that a link has
+    listed, whose list entry no delete would find again
     (`docs/ceph-upstream-bugs.md`, "[radosgw lists an empty null version when a
     failed null write overlaps a key's first named
     version](ceph-upstream-bugs.md#radosgw-lists-an-empty-null-version-when-a-failed-null-write-overlaps-a-keys-first-named-version)").
     The op completes as an ADD, so the version stays listed, is counted, and
-    goes with the next DELETE that names it.
+    goes with the next DELETE that names it. A delete marker needs no entry for
+    that. The last canceled op on a null marker's removes the entry, the marker
+    stays listed, and a DELETE that names it takes it. A named marker's entry
+    stays as it was under one canceled op. Several leave it without the marker's
+    flags, and a DELETE then takes the marker from the listing and leaves the
+    entry, but no request has an op on such an entry.
+  - A write that rewrites a version in place, an attribute write, a copy onto
+    itself, a lifecycle transition, or the completion of the entry that a
+    CompleteMultipartUpload recorded, can complete after a removal has taken
+    the version, or after a newer write. radosgw sends its ADD whatever is
+    there, and makes the entry again of a version that has no head: unlisted,
+    counted in the bucket's stats, and listed by a transition's link. rgw-go
+    decides the ADD on the entry it reads, and compares that entry too. The ADD
+    goes as a cancel where the entry has a newer version, and where the head is
+    gone, which it reads when the entry does not tell: one that does not exist
+    at an older version or none, or that a radosgw's cancel has put back.
+  - A copy onto itself or a transition of a version that was removed before its
+    index completion links nothing, and answers NoSuchKey, as over a head that
+    is gone. radosgw links the entry it has made again, and answers success.
+  - Every attribute write costs one read of the shard more. On a bucket never
+    versioned, and for a named version, no request waits for it.
   - A removal that finishes another's, whose delete or gateway stopped, takes
     the entry one epoch above its version, or cancels where the entry does not
     exist, and not at -1:0 (`removing`).

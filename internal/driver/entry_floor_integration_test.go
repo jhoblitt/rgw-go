@@ -8,18 +8,23 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/onsi/gomega/types"
 
+	"github.com/jhoblitt/rgw-go/internal/acl"
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
+	"github.com/jhoblitt/rgw-go/internal/tags"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
@@ -369,6 +374,67 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		Expect(pending(en)).To(ConsistOf("other1", "other2", "other3", "later"))
 	})
 
+	// The first gateway to read the entry, for the cancel, hears of it after a
+	// removal, and after another op of its own has taken the turn over.
+	It("stays as it was under a cancel decided on it as two holders of the turn read it", func(ctx SpecContext) {
+		adds(late, prepares(ctx, late, "first", rgwcls.OpAdd), 10)
+		mine, inPlace := prepares(ctx, s, "mine", rgwcls.OpAdd), prepares(ctx, s, "in place", rgwcls.OpAdd).InPlaceForTest()
+		read, hears, refused, ended := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+		c.On(cephtap.Reads, cephtap.Object(oid)).After(func(context.Context, cephtap.Op) {
+			close(read)
+			<-hears
+		}).Send()
+		mine.Cancel()
+		Eventually(ctx, read).Should(BeClosed())
+		removes(ctx, 20)
+		head := c.On(cephtap.Reads, func(o cephtap.Op) bool { return o.OID != oid }).Hold()
+		DeferCleanup(head.Open)
+		inPlace.Complete(ver(30), rgwcls.DirEntryMeta{ETag: "30"})
+		second := head.Next(ctx)
+		c.On(cancelsOp("mine")).After(func(_ context.Context, o cephtap.Op) {
+			defer GinkgoRecover()
+			close(refused)
+			<-ended
+			Expect(o.Err).To(HaveOccurred(), "the op that compares the entry before its removal")
+		}).Send()
+		defer c.After(func(context.Context, cephtap.Op) { close(ended) }, func(o cephtap.Op) bool { return o.Err == nil && cancelsOp("mine")(o) })()
+		close(hears)
+		Eventually(ctx, refused).Should(BeClosed())
+		second.Refuse(cephtap.EIO)
+		head.Open()
+		settle(s)
+		en, _ := entry()
+		Expect([]any{en.Exists, en.Ver, pending(en)}).To(Equal([]any{false, ver(20), []string{"in place"}}))
+	})
+
+	// All the holders hear of the entry at once, and decide on the same ops.
+	It("stays as it was under many cancels that three holders of the turn end at once", func(ctx SpecContext) {
+		adds(late, prepares(ctx, late, "first", rgwcls.OpAdd), 10)
+		losers := make([]*driver.IndexOp, 200)
+		for i := range losers {
+			losers[i] = prepares(ctx, s, fmt.Sprint("loser", i), rgwcls.OpAdd)
+			if i%2 == 1 {
+				losers[i].InPlaceForTest()
+			}
+		}
+		var reads sync.WaitGroup
+		reads.Add(3)
+		c.On(cephtap.Reads, cephtap.Object(oid)).Times(3).After(func(context.Context, cephtap.Op) {
+			reads.Done()
+			reads.Wait()
+		}).Send()
+		for i, x := range losers {
+			if i%2 == 1 {
+				x.Complete(ver(uint64(5+i%3)), rgwcls.DirEntryMeta{ETag: "older"})
+			} else {
+				x.Cancel()
+			}
+		}
+		settle(s)
+		en, _ := entry()
+		Expect([]any{en.Meta.ETag, en.Ver, len(en.PendingMap)}).To(Equal([]any{"10", ver(10), 0}))
+	})
+
 	It("takes few ops of many writes canceled at once", func(ctx SpecContext) {
 		adds(late, prepares(ctx, late, "first", rgwcls.OpAdd), 10)
 		losers := make([]*driver.IndexOp, 50)
@@ -413,4 +479,437 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		Expect(en.Ver).To(Equal(ver(10)))
 		Expect(en.PendingMap).To(BeEmpty())
 	})
+})
+
+// bucketStates are the buckets of the specs below, and the version of k that
+// each writes.
+var bucketStates = []struct {
+	name     string
+	flags    uint32
+	instance string
+}{
+	{"never versioned", 0, ""},
+	{"versioned", meta.BucketVersioned, "v1"},
+	{"suspended", meta.BucketVersioned | meta.BucketVersionsSuspended, ""},
+}
+
+var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster, func() {
+	var (
+		c        *site
+		rec      *op.BucketRecord
+		oid      string
+		key      meta.ObjKey
+		one, two *driver.Store
+	)
+	start := func(ctx context.Context, flags uint32, instance string) {
+		GinkgoHelper()
+		c = newPutSite(ctx)
+		rec = testBucket(putBucketID, 11)
+		rec.Info.Flags = flags
+		seedShards(c, rec)
+		seedRecordInstance(c, rec)
+		oid = indexShardOID(rec, "k")
+		key = meta.ObjKey{Name: "k", Instance: instance}
+		for _, g := range []**driver.Store{&one, &two} {
+			var err error
+			release := cephlink.Release()
+			*g, err = openOn(ctx, c, nil, driver.Options{Release: &release})
+			Expect(err).NotTo(HaveOccurred())
+		}
+	}
+	put := func(ctx context.Context, g *driver.Store, k meta.ObjKey, tag string) {
+		GinkgoHelper()
+		p := op.PutParams{Attrs: map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(alice, "Alice"))}, Size: int64(len(tag)), Tag: tag}
+		Expect(g.PutObject(ctx, rec, k, strings.NewReader(tag), p)).Error().NotTo(HaveOccurred())
+	}
+	named := func() meta.ObjKey {
+		if rec.Info.Versioned() && key.Instance == "" {
+			return meta.ObjKey{Name: "k", Instance: meta.NullInstance}
+		}
+		return key
+	}
+	tag := func(ctx context.Context, g *driver.Store) {
+		GinkgoHelper()
+		st, err := g.StatObject(ctx, rec, named())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(g.SetObjectAttrs(ctx, st, map[string][]byte{tags.Attr: []byte("t")}, nil)).To(Succeed())
+	}
+	remove := func(ctx context.Context, g *driver.Store) {
+		GinkgoHelper()
+		Expect(g.DeleteObject(ctx, rec, named(), op.DeleteParams{Again: permitted})).Error().NotTo(HaveOccurred())
+		settle(g)
+	}
+	entry := func() (rgwcls.DirEntry, bool) {
+		GinkgoHelper()
+		if key.Instance == "" {
+			if en, ok := c.Entry(rookIndexPool, "", oid, "k"); ok && en.Flags&rgwcls.FlagVerMarker == 0 {
+				return en, ok
+			}
+		}
+		return c.InstanceEntry(rookIndexPool, "", oid, rgwcls.ObjKey{Name: "k", Instance: key.Instance})
+	}
+	headTag := func() string {
+		GinkgoHelper()
+		return strings.TrimSuffix(string(c.Object(testDataPool, "", putBucketID+"_"+key.OID()).Xattrs[meta.AttrIDTag]), "\x00")
+	}
+	// theirs is a radosgw's cancel of an op of its own on the entry.
+	theirs := func(ctx context.Context) {
+		GinkgoHelper()
+		x := two.NewIndexOpForTest(rec, key, "theirs")
+		Expect(x.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+		c.Apply(rookIndexPool, "", oid, func(w *radosclient.WriteOp, r denc.Release) {
+			rgwcls.BucketCompleteOp(w, rgwcls.CompleteOp{
+				Op: rgwcls.OpCancel, Key: rgwcls.ObjKey{Name: "k", Instance: key.Instance}, Tag: "theirs", Ver: rgwcls.EntryVer{Pool: -1},
+			}, r)
+		})
+	}
+
+	for _, b := range bucketStates {
+		// The first gateway's completion waits, whatever it is, while the second
+		// does what the entry says, and then goes on.
+		DescribeTable("is right where its completion is late, on a bucket "+b.name,
+			func(ctx SpecContext, meanwhile func(ctx context.Context), leaves func()) {
+				start(ctx, b.flags, b.instance)
+				put(ctx, two, meta.ObjKey{Name: "k", Instance: b.instance}, "put")
+				settle(two)
+				gate := c.On(cephtap.Calls("bucket_complete_op")).Hold()
+				DeferCleanup(gate.Open)
+				done := make(chan struct{})
+				go func() {
+					defer GinkgoRecover()
+					defer close(done)
+					tag(ctx, one)
+				}()
+				held := gate.Next(ctx)
+				meanwhile(ctx)
+				held.Send()
+				gate.Open()
+				Eventually(ctx, done).Should(BeClosed())
+				settle(one)
+				leaves()
+			},
+			Entry("and nothing else happens", func(context.Context) {}, func() {
+				en, _ := entry()
+				Expect([]any{en.Exists, en.Tag}).To(Equal([]any{true, headTag()}))
+				Expect(en.PendingMap).To(BeEmpty())
+			}),
+			Entry("behind another op's prepare", func(ctx context.Context) {
+				Expect(two.NewIndexOpForTest(rec, key, "other").Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+			}, func() {
+				en, _ := entry()
+				Expect([]any{en.Exists, en.Tag}).To(Equal([]any{true, headTag()}))
+				Expect(en.PendingMap).To(HaveLen(1))
+			}),
+			Entry("behind a removal", func(ctx context.Context) { remove(ctx, two) }, func() {
+				_, ok := entry()
+				Expect(ok).To(BeFalse(), "an entry of a version that is gone")
+			}),
+			Entry("behind a removal and a radosgw's cancel", func(ctx context.Context) {
+				remove(ctx, two)
+				theirs(ctx)
+			}, func() {
+				_, ok := entry()
+				Expect(ok).To(BeFalse(), "an entry of a version that is gone")
+			}),
+			Entry("behind a newer write", func(ctx context.Context) {
+				tag(ctx, two)
+				settle(two)
+			}, func() {
+				en, _ := entry()
+				Expect([]any{en.Exists, en.Tag, en.Ver.Pool}).To(Equal([]any{true, headTag(), c.PoolID(testDataPool)}))
+				Expect(en.Ver.Epoch).To(Equal(c.Object(testDataPool, "", putBucketID+"_"+key.OID()).Version), "the newer write's")
+				Expect(en.PendingMap).To(BeEmpty())
+			}),
+			Entry("behind a newer write and a radosgw's cancel", func(ctx context.Context) {
+				tag(ctx, two)
+				settle(two)
+				theirs(ctx)
+			}, func() {
+				en, _ := entry()
+				Expect([]any{en.Exists, en.Tag}).To(Equal([]any{true, headTag()}))
+				Expect(en.PendingMap).To(BeEmpty())
+			}),
+			Entry("behind a radosgw's cancel alone", theirs, func() {
+				en, _ := entry()
+				Expect([]any{en.Exists, en.Tag}).To(Equal([]any{true, headTag()}))
+				Expect(en.PendingMap).To(BeEmpty())
+			}),
+		)
+	}
+
+	It("is made where the completion of the PUT before it is still to come", func(ctx SpecContext) {
+		start(ctx, 0, "")
+		gate := c.On(cephtap.Calls("bucket_complete_op")).Hold()
+		DeferCleanup(gate.Open)
+		put(ctx, one, key, "put")
+		held := gate.Next(ctx)
+		tag(ctx, two)
+		settle(two)
+		en, _ := entry()
+		Expect([]any{en.Exists, en.Tag}).To(Equal([]any{true, headTag()}))
+		held.Send()
+		settle(one)
+		en, _ = entry()
+		Expect([]any{en.Exists, en.Tag}).To(Equal([]any{true, headTag()}))
+		Expect(en.PendingMap).To(BeEmpty())
+	})
+
+	// The key's OLH head stays where another version is listed, without data.
+	It("is not made again of a null version that a removal took from beside another", func(ctx SpecContext) {
+		start(ctx, meta.BucketVersioned, "")
+		put(ctx, two, meta.ObjKey{Name: "k", Instance: "v1"}, "named")
+		rec.Info.Flags |= meta.BucketVersionsSuspended
+		put(ctx, two, key, "null")
+		settle(two)
+		gate := c.On(cephtap.Calls("bucket_complete_op")).Hold()
+		DeferCleanup(gate.Open)
+		done := make(chan struct{})
+		go func() {
+			defer GinkgoRecover()
+			defer close(done)
+			tag(ctx, one)
+		}()
+		held := gate.Next(ctx)
+		remove(ctx, two)
+		theirs(ctx)
+		held.Send()
+		gate.Open()
+		Eventually(ctx, done).Should(BeClosed())
+		settle(one)
+		Expect(c.Object(testDataPool, "", putBucketID+"_k").Xattrs).NotTo(BeEmpty(), "the key's OLH head")
+		en, ok := entry()
+		Expect(ok).To(BeFalse(), "%v", en)
+	})
+
+	// The write was prepared on the key's plain entry, which the first version's
+	// link then makes the null version's.
+	DescribeTable("holds no op of a write canceled once versioning is enabled",
+		func(ctx SpecContext, exists bool, meanwhile func(ctx context.Context)) {
+			start(ctx, 0, "")
+			if exists {
+				put(ctx, two, key, "put")
+				settle(two)
+			}
+			refused := one.NewIndexOpForTest(rec, key, "refused")
+			Expect(refused.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+			rec.Info.Flags = meta.BucketVersioned
+			meanwhile(ctx)
+			settle(two)
+			refused.Cancel()
+			settle(one)
+			en, _ := entry()
+			Expect(en.PendingMap).To(BeEmpty())
+		},
+		Entry("and nothing is linked", true, func(context.Context) {}),
+		Entry("and a version is linked", true, func(ctx context.Context) { put(ctx, two, meta.ObjKey{Name: "k", Instance: "v1"}, "v1") }),
+		Entry("and a delete marker is linked", true, func(ctx context.Context) {
+			Expect(two.DeleteObject(ctx, rec, key, op.DeleteParams{Again: permitted})).Error().NotTo(HaveOccurred())
+		}),
+		Entry("and a version is linked, of a key without an object", false, func(ctx context.Context) { put(ctx, two, meta.ObjKey{Name: "k", Instance: "v1"}, "v1") }),
+	)
+
+	// A CompleteMultipartUpload sent again, or an abort, ends the index op of the
+	// version that the completion before it recorded.
+	It("is not made again of a recorded completion's version that a removal took", func(ctx SpecContext) {
+		start(ctx, meta.BucketVersioned, "v1")
+		gate := c.On(cephtap.Calls("bucket_complete_op")).Refuse(cephtap.ETIMEDOUT)
+		p := op.PutParams{Attrs: map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(alice, "Alice"))}, Size: 4, Tag: "recorded"}
+		Expect(one.PutObject(ctx, rec, key, strings.NewReader("data"), p)).Error().To(HaveOccurred())
+		Expect(gate.Hits()).To(Equal(1))
+		cur, err := one.StatObject(ctx, rec, key)
+		Expect(err).NotTo(HaveOccurred())
+		en, _ := entry()
+		Expect([]any{en.Exists, len(en.PendingMap)}).To(Equal([]any{false, 1}))
+
+		c.Remove(testDataPool, "", putBucketID+"_"+key.OID())
+		x := two.NewIndexOpForTest(rec, key, "removal")
+		Expect(x.Prepare(ctx, rgwcls.OpDel)).To(Succeed())
+		x.CompleteDel(rgwcls.EntryVer{Pool: c.PoolID(testDataPool), Epoch: cur.Epoch + 1}, time.Time{})
+		settle(two)
+		theirs(ctx)
+		Expect(two.CompleteRecordedEntryForTest(ctx, rec, cur, "recorded")).To(MatchError(op.ErrNoSuchKey))
+		_, ok := entry()
+		Expect(ok).To(BeFalse(), "an entry of a version that is gone")
+	})
+	It("is made of a recorded completion's version that has its head", func(ctx SpecContext) {
+		start(ctx, meta.BucketVersioned, "v1")
+		c.On(cephtap.Calls("bucket_complete_op")).Refuse(cephtap.ETIMEDOUT)
+		p := op.PutParams{Attrs: map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(alice, "Alice"))}, Size: 4, Tag: "recorded"}
+		Expect(one.PutObject(ctx, rec, key, strings.NewReader("data"), p)).Error().To(HaveOccurred())
+		cur, err := one.StatObject(ctx, rec, key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(two.CompleteRecordedEntryForTest(ctx, rec, cur, "recorded")).To(Succeed())
+		en, _ := entry()
+		Expect([]any{en.Exists, en.Tag, len(en.PendingMap)}).To(Equal([]any{true, "recorded", 0}))
+	})
+
+	It("loses the op of a canceled write between two tag writes, however many wait", func(ctx SpecContext) {
+		start(ctx, 0, "")
+		put(ctx, one, key, "before")
+		settle(one)
+		mine := one.NewIndexOpForTest(rec, key, "mine")
+		Expect(mine.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+		var done sync.WaitGroup
+		tags := func() {
+			done.Go(func() {
+				defer GinkgoRecover()
+				tag(ctx, one)
+			})
+		}
+		read := c.On(cephtap.Reads, c.At(rookIndexPool, "", oid)).Hold()
+		DeferCleanup(read.Open)
+		sent := &completeOps{}
+		c.On(cephtap.Calls("bucket_complete_op")).After(func(context.Context, cephtap.Op) {
+			tags()
+			Eventually(one.WaitingToSettleForTest).Should(Equal(3))
+		}).Send()
+		defer c.After(func(_ context.Context, o cephtap.Op) {
+			if o.Err == nil {
+				sent.record(o.Steps())
+			}
+		}, cephtap.Writes)()
+		tags()
+		held := read.Next(ctx)
+		mine.Cancel()
+		Eventually(one.WaitingToSettleForTest).Should(Equal(2))
+		held.Send()
+		read.Open()
+		done.Wait()
+		settle(one)
+		Expect(sent.all()).To(HaveExactElements(HaveField("Op", rgwcls.OpAdd), HaveField("Tag", "mine"), HaveField("Op", rgwcls.OpAdd)))
+	})
+
+	// listed is k's null version, as the list entries of the shard have it.
+	listed := func() (null []rgwcls.DirEntry) {
+		GinkgoHelper()
+		for _, en := range c.ListEntries(rookIndexPool, "", oid, "k") {
+			if en.Key.Instance == "" {
+				null = append(null, en)
+			}
+		}
+		return null
+	}
+	It("keeps a listed delete marker, which a DELETE takes, when the last op on it is canceled", func(ctx SpecContext) {
+		start(ctx, meta.BucketVersioned, "v1")
+		put(ctx, one, key, "v1")
+		Expect(one.DeleteObject(ctx, rec, meta.ObjKey{Name: "k"}, op.DeleteParams{Again: permitted})).Error().NotTo(HaveOccurred())
+		settle(one)
+		marker := c.ListEntries(rookIndexPool, "", oid, "k")[0]
+		Expect(marker.Flags & rgwcls.FlagDeleteMarker).NotTo(BeZero())
+		key.Instance = marker.Key.Instance
+		was, _ := entry()
+		mine := one.NewIndexOpForTest(rec, key, "mine")
+		Expect(mine.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+		mine.Cancel()
+		settle(one)
+		en, ok := entry()
+		Expect([]any{ok, en.Flags, len(en.PendingMap)}).To(Equal([]any{true, was.Flags, 0}))
+		remove(ctx, one)
+		_, ok = entry()
+		Expect(ok).To(BeFalse())
+		Expect(c.ListEntries(rookIndexPool, "", oid, "k")).To(HaveExactElements(HaveField("Key.Instance", "v1")))
+	})
+
+	It("does not outlast a null version unlinked as the last op on it is canceled", func(ctx SpecContext) {
+		start(ctx, meta.BucketVersioned, "")
+		put(ctx, one, meta.ObjKey{Name: "k", Instance: "v1"}, "v1")
+		rec.Info.Flags |= meta.BucketVersionsSuspended
+		put(ctx, one, key, "null")
+		settle(one)
+		mine, gone := one.NewIndexOpForTest(rec, key, "mine"), two.NewIndexOpForTest(rec, key, "gone")
+		Expect(mine.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+		Expect(gone.Prepare(ctx, rgwcls.OpDel)).To(Succeed())
+		en, _ := entry()
+		c.Apply(rookIndexPool, "", oid, func(w *radosclient.WriteOp, r denc.Release) {
+			rgwcls.BucketCompleteOp(w, rgwcls.CompleteOp{
+				Op: rgwcls.OpDel, Key: rgwcls.ObjKey{Name: "k"}, Tag: "gone", Ver: rgwcls.EntryVer{Pool: en.Ver.Pool, Epoch: en.Ver.Epoch + 1},
+			}, r)
+		})
+		en, _ = entry()
+		Expect([]any{en.Exists, len(listed())}).To(Equal([]any{false, 1}))
+		c.On(cephtap.Calls("bucket_complete_op")).Before(func(context.Context, cephtap.Op) {
+			olh, _ := c.OLHEntry(rookIndexPool, "", oid, "k")
+			c.Apply(rookIndexPool, "", oid, func(w *radosclient.WriteOp, r denc.Release) {
+				rgwcls.UnlinkInstance(w, rgwcls.UnlinkInstanceOp{Key: rgwcls.ObjKey{Name: "k"}, OpTag: "unlink", OLHEpoch: olh.Epoch + 1, OLHTag: olh.Tag}, r)
+			})
+			Expect(listed()).To(BeEmpty())
+		}).Send()
+		mine.Cancel()
+		settle(one)
+		en, ok := entry()
+		Expect(ok).To(BeFalse(), "an entry that no listing has: %+v", en)
+	})
+
+	// Each writer of the key waits for the answer to its last before the next one.
+	DescribeTable("takes no more index writes than its writers' own, and holds none of their ops, with many writers at once",
+		func(ctx SpecContext, state int, write func(ctx context.Context, tag string)) {
+			b := bucketStates[state]
+			start(ctx, b.flags, b.instance)
+			if b.instance == "" && rec.Info.Versioned() {
+				put(ctx, one, meta.ObjKey{Name: "k", Instance: "v1"}, "v1") // has each PUT link the null version
+			}
+			put(ctx, one, key, "before")
+			settle(one)
+			shard := c.At(rookIndexPool, "", oid)
+			defer c.Before(func(context.Context, cephtap.Op) { time.Sleep(5 * time.Millisecond) }, shard)()
+			const writers, times = 200, 4
+			prepares := c.Record(cephtap.Calls("bucket_prepare_op"), shard)
+			ends := c.Record(cephtap.Calls("bucket_complete_op"), shard)
+			links := c.Record(cephtap.Calls("bucket_link_olh"), shard)
+			var all sync.WaitGroup
+			for i := range writers {
+				all.Go(func() {
+					defer GinkgoRecover()
+					for j := range times {
+						write(ctx, fmt.Sprintf("w%d-%d", i, j))
+					}
+				})
+			}
+			all.Wait()
+			Eventually(one.PendingCompletionsForTest).WithTimeout(10 * time.Second).Should(BeZero())
+			en, _ := entry()
+			Expect(en.PendingMap).To(BeEmpty())
+			Expect([]any{en.Exists, en.Tag}).To(Equal([]any{true, headTag()}))
+			Expect(prepares.Ops()).To(HaveLen(writers * times))
+			Expect(len(ends.Ops())).To(BeNumerically("<=", writers*times), "the refused ones too")
+			Expect(len(links.Ops())).To(BeNumerically("<=", writers*times), "the refused ones too")
+		},
+		Entry("PUTs, on a bucket never versioned", 0, func(ctx context.Context, tag string) { put(ctx, one, key, tag) }),
+		Entry("PUTs, on a suspended bucket", 2, func(ctx context.Context, tag string) { put(ctx, one, key, tag) }),
+		Entry("tag writes, on a versioned bucket", 1, func(ctx context.Context, _ string) {
+			st, err := one.StatObject(ctx, rec, named())
+			Expect(err).NotTo(HaveOccurred())
+			err = one.SetObjectAttrs(ctx, st, map[string][]byte{tags.Attr: []byte("t")}, nil)
+			Expect(err).To(Or(Not(HaveOccurred()), MatchError(op.ErrConcurrentModification)))
+		}),
+	)
+
+	// The requests to Ceph of a write that nothing races.
+	DescribeTable("costs no more than its write takes",
+		func(ctx SpecContext, state int, want map[string]string) {
+			b := bucketStates[state]
+			start(ctx, b.flags, b.instance)
+			put(ctx, one, key, "before")
+			settle(one)
+			got := map[string]string{}
+			count := func(what string, do func()) {
+				GinkgoHelper()
+				reads, writes := c.Record(cephtap.Reads), c.Record(cephtap.Writes)
+				do()
+				settle(one)
+				got[what] = fmt.Sprintf("%d reads, %d writes", len(reads.Ops()), len(writes.Ops()))
+			}
+			count("tag", func() { tag(ctx, one) })
+			next := key
+			if next.Instance != "" {
+				next.Instance = "v2"
+			}
+			count("PUT", func() { put(ctx, one, next, "after") })
+			count("DELETE", func() { remove(ctx, one) })
+			Expect(got).To(Equal(want))
+		},
+		Entry("on a bucket never versioned", 0, map[string]string{"tag": "2 reads, 3 writes", "PUT": "2 reads, 4 writes", "DELETE": "1 reads, 3 writes"}),
+		Entry("on a versioned bucket", 1, map[string]string{"tag": "2 reads, 3 writes", "PUT": "3 reads, 7 writes", "DELETE": "5 reads, 7 writes"}),
+		Entry("on a suspended bucket", 2, map[string]string{"tag": "2 reads, 3 writes", "PUT": "3 reads, 4 writes", "DELETE": "7 reads, 8 writes"}),
+	)
 })

@@ -102,6 +102,11 @@ type indexOp struct {
 	// removeObjs are the entries the completion or cancel closing this op
 	// retires in the same class call, rgw_cls_obj_complete_op::remove_objs.
 	removeObjs []rgw.ObjKey
+	// inPlace marks a write that rewrites a version it read, an attribute
+	// write or one with headWrite.expect. A removal of that version can
+	// complete before the write does, so its ADD is decided on the entry as
+	// read (settle).
+	inPlace bool
 	// noLog is a write_meta caller's log_op false, which keeps the change
 	// out of the bucket index log whatever the zone's log_data: what
 	// RadosMultipartUpload::init passes for the meta object
@@ -261,11 +266,18 @@ func (x *indexOp) guardedWrite(ctx context.Context, call func(w *radosclient.Wri
 // keep none with a link (docs/cgo-limitations.md, "Bucket index completions
 // to one shard can land out of order"; docs/differences.md, "A versioned
 // write awaits its index completion").
+//
+// A write in place is decided on the entry as read (settle). It answers
+// errVersionTaken, an error that proves the completion did not land, where a
+// removal took what the write rewrote.
 func (x *indexOp) completeSync(ctx context.Context, ver rgw.EntryVer, m rgw.DirEntryMeta) error {
 	if x.blind() {
 		return nil
 	}
 	c := x.completion(rgw.OpAdd, ver, m)
+	if x.inPlace {
+		return x.settleSync(ctx, c, false)
+	}
 	return x.sendSync(ctx, c)
 }
 

@@ -110,7 +110,7 @@ var _ = Describe("SetObjectAttrs", cephtest.CheckCluster, func() {
 			Expect(prep.Tag).To(Equal(attrsTag), "one tag for the prepare and the head")
 			en := entry()
 			Expect(c.Writes(rookIndexPool, "", shard)).To(Equal(2), "the prepare and the complete")
-			Expect(execIn(c.LastWrite(rookIndexPool, "", shard), 2, "bucket_complete_op", rgwcls.DecodeCompleteOp).Op).To(Equal(rgwcls.OpAdd))
+			Expect(settledIn(c.LastWrite(rookIndexPool, "", shard)).Op).To(Equal(rgwcls.OpAdd))
 			Expect(en.Tag).To(Equal(attrsTag))
 			Expect(en.Ver).To(Equal(rgwcls.EntryVer{Pool: c.PoolID(testDataPool), Epoch: head.Version}))
 			Expect(en.Meta).To(Equal(rgwcls.DirEntryMeta{

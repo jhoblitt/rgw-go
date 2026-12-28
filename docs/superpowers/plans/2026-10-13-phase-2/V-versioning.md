@@ -2553,10 +2553,14 @@ and neither release's has it, so a gateway can only send what a class without it
      and the next round reads again.
   2. No completion in place, the last group above, makes again an entry that a removal has completed on, or
      applies below the entry's version. After its head write the writer reads the entry and sends nothing when
-     its tag is no longer pending, Behaviour 1's cancel when the entry does not exist or holds a version at or
-     above its own, and otherwise its ADD, under the same compare.
-  3. Each writer answers as today, with two exceptions. A write with `headWrite.expect` whose completion
-     cancels links nothing and answers as over a removed head, NoSuchKey. `completeRecordedEntry`'s callers
+     its tag is no longer pending, Behaviour 1's cancel when the entry holds a version at or above its own, and
+     otherwise its ADD, under the same compare. An entry that does not exist at a lower version or none, or that
+     exists at another pool's, does not tell: the first is also what the write's own prepare makes where there was
+     none, as for every `completeRecordedEntry`, and what a PUT whose completion is late leaves, and the second is
+     what a radosgw's cancel leaves of any entry. The head, read after the entry, decides these: a removal prepares
+     on the entry before it takes the head, so one that the read misses changes the entry or is pending on it.
+  3. Each writer answers as today, with two exceptions. A write with `headWrite.expect` whose version a removal
+     took links nothing and answers as over a removed head, NoSuchKey. `completeRecordedEntry`'s callers
      answer as for a completion that fails.
   4. The completions of other writes of a plain or null key keep their form, so an ordinary write costs no op
      more. What V54 leaves open between two gateways stays recorded.
@@ -2565,21 +2569,26 @@ and neither release's has it, so a gateway can only send what a class without it
      prepare whose outcome is unknown still reaches the shard after that prepare. No request waits for a
      cancel that it does not wait for today.
   6. A radosgw's cancels and stale completions still lower an entry, which is recorded.
-- **To settle first:** 1 is settled.
+- **Settled first:**
   1. The read costs little and the refusals much: in the 50 writers' spec every cancel that landed refused the
      others, over ten ops for each loser. So one op at a time goes out on an entry, and it ends all that wait there
      (`entryTurn`): 200 clients with 4 PUTs each of one key cost about half the index writes that they cost before.
      Turns alone would do for few writers only: a queue of 200 holds every link of a suspended bucket for seconds,
      and turns that lapse refuse each other. An awaited completion no longer waits
      for the cancels before it: behind their turns it came late, and lowered the entry of another gateway's.
-  2. Whether a late completion can meet the entry of the null version's data after a removal, whose head stays
-     as the OLH head. The specs pin the answer.
+  2. A late completion can meet the null version's entry after a removal. The OLH head stays there without
+     data, which the read of the head tells.
+- **What waits on V64:** V60's Behaviours 1 and 2 are not built here. Three completions of a key that land newest,
+  oldest, middle still list the wrong object, as on main, with awaited completions and through one gateway too: the
+  class skips the oldest and leaves its version on the entry, over which the middle one applies (tracker #80894). The
+  order of an entry's completions is V64's, and V60's two behaviours with it.
 - **Specs,** on a cluster of each release, the steps held with T-12's wrapper:
   - Q3: an attribute write's completion held after its head write; a second one prepares; a delete removes the
     version; the second one's head write is refused and cancels; the first one's completion lands. No entry of
     the version is left, and the stats count the versions stored. The same with a lifecycle transition as the
     late writer, and with two late completions, the older first.
-  - V60's order, through one gateway and through two: the newer write listed.
+  - V60's order, a loser's cancel between the two completions, through one gateway and through two: the newer write
+    listed.
   - Each cancel above on an entry with another op pending: the entry's version as it was. The cancel of a failed
     write's new entry still removes it.
   - A prepare, a completion and a removal between the read and the op: refused, then judged anew.

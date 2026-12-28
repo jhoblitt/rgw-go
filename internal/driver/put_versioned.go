@@ -343,9 +343,11 @@ func (s *Store) linkCond(hw *headWrite) olhCondition {
 // though radosgw's processor then deletes the tails the head names
 // (docs/ceph-upstream-bugs.md, "radosgw's versioned PutObject deletes its
 // tails when its link fails"). The head and its tails stay otherwise,
-// whatever is answered. A link the class refuses because a delete took the
-// version after its head write succeeds, the delete owning the tails, as
-// setOLH says for a link with olhLink.WriteTag.
+// whatever is answered. Where a delete took the version before the write's index
+// completion, that completion makes no entry again, nothing is linked, and the
+// answer is NoSuchKey, as for a head found gone (settled). A link the class
+// refuses because a delete took the version after its head write succeeds, the
+// delete owning the tails, as setOLH says for a link with olhLink.WriteTag.
 //
 // The first link of the null version waits for a removal of the null data and
 // gives way to it (linkNull). A named version's first link needs no wait: its
@@ -360,7 +362,7 @@ func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver 
 			s.olhCancelModification(context.WithoutCancel(ctx), s.newOLHIndex(hw.rec, hw.key), in.left, in.opTag)
 		}
 		switch {
-		case outcomeUnknown(err):
+		case errors.Is(err, errVersionTaken), outcomeUnknown(err):
 		case completion:
 			removed = s.removeRefused(ctx, x, hw, ver.Epoch, err)
 		default:
@@ -612,16 +614,13 @@ var errTransitionGaveWay = fmt.Errorf("%w: a delete's removal of the version is 
 // landing between the rewrite's head write and its completion took the head,
 // and the class then applies or cancels that completion as the version the
 // entry carries says. The removal's DEL completion leaves the entry at the
-// removal's version, above the rewrite's, so the completion is a stale one, a
-// cancel, and removes the entry left behind. But a cancel at pool -1 and
-// epoch 0 landing between the two, that of an attribute write that read the
-// head before the removal took it and then found it gone, sets the entry's
-// version back, and the completion then lands as an ADD, making the entry
-// again with no head (docs/ceph-upstream-bugs.md, "cls_rgw complete_op
-// writes a stale epoch back when it cancels"). A transition
-// whose head is gone links nothing, removes the entry its completion made,
-// if it is still that one (dropHeadless), and answers errTransitionGaveWay:
-// radosgw's transition links that entry, lists it and notifies.
+// removal's version, above the rewrite's, so the completion goes as a cancel,
+// which removes the entry left behind, and the transition ends there
+// (settled). A removal that takes the head after the completion landed is this
+// read's to find. A transition whose head is gone links nothing, removes the
+// entry its completion made, if it is still that one (dropHeadless), and
+// answers errTransitionGaveWay: radosgw's transition links that entry, lists it
+// and notifies.
 //
 // Then it links in rounds, each guarded as a relist's link is. A round reads
 // the name's OLH entry and gives way, linking nothing, while the entry's

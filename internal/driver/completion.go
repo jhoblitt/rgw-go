@@ -30,7 +30,7 @@ type completion struct {
 
 // onEntry reports whether comp is decided on the entry as read (settle).
 func (comp *completion) onEntry() bool {
-	return comp.c.Op == rgw.OpCancel
+	return comp.c.Op == rgw.OpCancel || comp.x.inPlace && comp.c.Op == rgw.OpAdd
 }
 
 // completionID is what makes two completions a reshard refused the same
@@ -229,7 +229,8 @@ func (m *completionManager) submit(x *indexOp, c rgw.CompleteOp) {
 }
 
 // send sends comp to sh with locator, as its entry's order has it leave. One
-// whose op is no longer pending on the entry has ended.
+// whose op is no longer pending on the entry, or whose version a removal took,
+// has ended.
 func (m *completionManager) send(comp *completion, sh indexShard, locator string) error {
 	m.leave(comp)
 	c := comp.c

@@ -839,7 +839,9 @@ func (s *Store) linkFound(ctx context.Context, up *op.Upload, cur *op.ObjectStat
 // completeRecordedEntry completes the instance entry of rl's version, which
 // its recorded completion prepared under its write tag and never completed,
 // from cur, the version's head, as that completion's own index completion
-// would have, sent and awaited (completeSync).
+// would have, sent and awaited (completeSync). It answers errVersionTaken, and
+// leaves the entry gone, where a removal has taken the version since cur was
+// read.
 func (s *Store) completeRecordedEntry(ctx context.Context, rec *op.BucketRecord, cur *op.ObjectState, rl recordedLink) error {
 	ref, err := s.headRef(ctx, rec, rl.key)
 	if err != nil {
@@ -847,6 +849,7 @@ func (s *Store) completeRecordedEntry(ctx context.Context, rec *op.BucketRecord,
 	}
 	x := s.newIndexOp(rec, rl.key, rl.writeTag)
 	x.bilogFlags |= rgw.BILogFlagVersionedOp
+	x.inPlace = true
 	return x.completeSync(ctx, rgw.EntryVer{Pool: ref.pool.ID(), Epoch: cur.Epoch}, s.attrsEntry(cur, nil, cur.Mtime))
 }
 

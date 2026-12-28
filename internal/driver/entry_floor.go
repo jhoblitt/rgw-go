@@ -20,8 +20,8 @@ import (
 // an older write is listed in place of the one stored (docs/ceph-upstream-bugs.md,
 // "cls_rgw complete_op writes a stale epoch back when it cancels").
 //
-// So a cancel, and the completion of a write that rewrites an entry in place, is
-// decided on the entry as read and sent in an op that
+// So a cancel, and the completion of a write that rewrites an entry in place
+// (indexOp.inPlace), is decided on the entry as read and sent in an op that
 // compares it (settle). Nothing can land between the two: the op is refused then,
 // and decided again.
 

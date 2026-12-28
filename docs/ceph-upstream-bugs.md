@@ -930,13 +930,17 @@ Every new entry adds its row to this table, in document order.
   gateway can only send what a class without it leaves right. rgw-go's cancels
   do: each goes at the version the entry has, in an op that compares the entry
   as read (`docs/differences.md`, "A cancel leaves an index entry its version";
-  `indexOp.settle`, `internal/driver/entry_turn.go`). What is left between rgw-go gateways
-  is a stale completion, which lowers the entry for a third that is older than the first and
+  `indexOp.settle`, `internal/driver/entry_turn.go`). So does the completion of
+  a write that rewrites a version in place. What is left between rgw-go gateways
+  is a stale completion of a write that made new data, or of an unversioned
+  delete, which lowers the entry for a third that is older than the first and
   lands last; one gateway sends most of its own stale ones as cancels
   (`docs/differences.md`, "An index completion older than its entry's newest
   goes as a cancel", which has the exceptions). A radosgw's cancels and
   completions lower an entry under rgw-go's writes too.
-  `internal/driver/entry_floor_integration_test.go` pins what each request leaves.
+  `internal/driver/entry_floor_integration_test.go` and
+  `internal/driver/schedule_floor_integration_test.go` pin what each request
+  leaves.
   - It needs no overlap between the write that is listed and
     the one that is stored: a PUT is answered 200, a second one after it is
     too, a third that overlapped the second loses and cancels, and the first's
@@ -967,15 +971,14 @@ Every new entry adds its row to this table, in document order.
     write's completion (`docs/differences.md`, "A versioned write awaits its
     index completion") orders it before that writer's own link only, not
     against another writer's completion. A client can compare the entry in
-    the op that changes it, as rgw-go's cancels do.
+    the op that changes it, as rgw-go's cancels and completions in place do.
   - After a removal, an attribute write's late completion following
-    another attribute write's cancel re-creates the removed version's
-    instance entry, unlisted and counted, as behind radosgw
-    (`docs/differences.md`, "A replay keeps a version a link lists again
-    after it read the log"). The lifecycle transition reads the version's
-    head again before its link and, the head gone, links nothing and removes
-    the entry its completion made (`linkTransition` and `dropHeadless`,
-    `internal/driver/put_versioned.go`).
+    another attribute write's cancel, or following an older one's late
+    completion, re-creates the removed version's instance entry behind radosgw.
+    rgw-go did so until 2026-12-26, on clusters of v19.2.7 and v20.2.4 with the
+    steps held. Now a removal's version stays on the entry, and a late
+    completion that finds a radosgw's cancel there reads the head. Where the
+    late completion is a radosgw's, it still makes the entry again.
   - Between two replays of one logged removal of the null version it can take
     a later null write's entry, whose data is then in no listing. There are
     two ways. A replay that finds the data gone still prepares and completes a

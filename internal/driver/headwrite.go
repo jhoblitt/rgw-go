@@ -298,6 +298,7 @@ func (s *Store) writeMeta(ctx context.Context, hw *headWrite, x *indexOp) (headR
 		return s.doWriteMeta(ctx, hw, x, missing, missing, mtime, true, nil)
 	}
 	if hw.expect != nil {
+		x.inPlace = true
 		res, err := s.doWriteMeta(ctx, hw, x, hw.expect, hw.expect, mtime, false, s.unguardedNullInit(hw, hw.expect))
 		refused, ok := errors.AsType[*headRefused](err)
 		if !ok {

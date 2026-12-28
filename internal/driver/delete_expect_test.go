@@ -283,26 +283,32 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 			return lastListed.Swap(callsMethod(steps, "bucket_list")) && slices.ContainsFunc(steps, getsOLHEntry)
 		}, fn)
 	}
-	// attrWriteLate is attrWrite whose index completion, which radosgw sends
-	// unawaited, lands only at release, as another gateway's attr write that
-	// has not reached the shard looks to rgw-go (late): until then the
-	// version's instance record keeps the flags the unlink left on it.
+	// attrWriteLate is attrWrite by another gateway, whose index completion
+	// lands only at release: until then the version's instance record keeps the
+	// flags the unlink left on it.
 	attrWriteLate := func(ctx context.Context, instance string) (release func()) {
 		GinkgoHelper()
-		land := late(ctx, func(w *radosclient.WriteOp) bool {
-			for _, st := range w.Steps() {
-				if x, ok := st.(*radosclient.ExecStep); ok && x.Method == "bucket_complete_op" {
-					c := rgwcls.DecodeCompleteOp(denc.NewDecoder(x.In))
-					return c.Op == rgwcls.OpAdd && strings.Contains(c.Meta.Owner, "carol")
-				}
+		mine := s
+		open(ctx, cephlink.Release())
+		another := s
+		s = mine
+		gate := c.On(func(o cephtap.Op) bool {
+			if o.Kind != cephtap.KindWrite {
+				return false
 			}
-			return false
-		})
+			cp, ok := completionOf(o.Write)
+			return ok && cp.Op == rgwcls.OpAdd && strings.Contains(cp.Meta.Owner, "carol")
+		}).Hold()
+		atEnd(gate.Open)
 		policy := encode(acl.DefaultPolicy(meta.UserOwner(meta.UserID{ID: "carol"}), "Carol"))
-		Expect(s.SetObjectAttrs(ctx, head(ctx, instance), map[string][]byte{meta.AttrACL: policy}, nil)).To(Succeed())
+		st, answered := head(ctx, instance), make(chan error, 1)
+		go func() { answered <- another.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrACL: policy}, nil) }() // the null version's awaits it
+		gate.Next(ctx)
 		return func() {
 			GinkgoHelper()
-			Expect(land()).To(Succeed())
+			gate.Open()
+			Eventually(answered).WithTimeout(10 * time.Second).Should(Receive(Succeed()))
+			settle(another)
 		}
 	}
 

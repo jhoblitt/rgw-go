@@ -34,6 +34,12 @@ func (x *IndexOp) CompleteDelSyncForTest(ctx context.Context, ver rgw.EntryVer) 
 	return x.completeDelSync(ctx, ver, time.Time{})
 }
 
+// CompleteRecordedEntryForTest is completeRecordedEntry of the version whose
+// head is cur, which its completion prepared under tag.
+func (s *Store) CompleteRecordedEntryForTest(ctx context.Context, rec *op.BucketRecord, cur *op.ObjectState, tag string) error {
+	return s.completeRecordedEntry(ctx, rec, cur, recordedLink{key: cur.Key, writeTag: tag})
+}
+
 // CancelAsRadosgwForTest cancels the op as radosgw does, at -1:0 whatever the
 // entry's version is.
 func (x *IndexOp) CancelAsRadosgwForTest(ctx context.Context) error {
@@ -50,4 +56,10 @@ func (s *Store) WaitingToSettleForTest() (n int) {
 		n += len(t.waiting)
 	}
 	return n
+}
+
+// InPlaceForTest marks the op as one of a write that rewrites a version in place.
+func (x *IndexOp) InPlaceForTest() *IndexOp {
+	x.inPlace = true
+	return x
 }
