@@ -22813,8 +22813,9 @@ rgw-go does the following.
       36^14, 6e21, for each of the two digests.
     - The op tag of a radosgw's DELETE tells only its second. The data is then
       later than the removal when no link has listed it, since a removal takes
-      the data entry along, and when it was written not before the
-      second the op tag opens with.
+      the data entry along, and when it was written after the time in the
+      DELETE's pending attribute, or, with that gone from the head, not before
+      the second the op tag opens with.
     - The DELETE's own replay asks none of this. It is under way still, so it
       counts as the later one, and one with a condition compares the write tag.
     - What stays open: listed null data is still taken for a DELETE that

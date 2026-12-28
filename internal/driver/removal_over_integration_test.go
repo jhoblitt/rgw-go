@@ -86,13 +86,80 @@ type overRemoval struct {
 	run  func(e lateRemoval, write lateWrite) *request
 }
 
+func secondState(before cephtap.Match, slow func(e lateRemoval) *request) func(e lateRemoval, write lateWrite) *request {
+	return func(e lateRemoval, write lateWrite) *request {
+		begin := write(e)
+		e.settled()
+		first := slow(e)
+		e.until(first, "head op", e.headOp())
+		e.whole(e.deletes(0, "N", meta.NullInstance))
+		w := begin()
+		e.until(w, "step", before)
+		e.whole(e.gets(0, "G1"))
+		e.whole(w)
+		if first.Dies == nil {
+			e.whole(first)
+		}
+		return w
+	}
+}
+
+func slowMarker(e lateRemoval) *request { return e.deletes(0, "D", "") }
+
 func slowDelete(e lateRemoval) *request { return e.deletes(0, "D", meta.NullInstance) }
 
-var beforeLink = cephtap.Calls("bucket_link_olh")
+func slowGet(e lateRemoval) *request {
+	e.logged()
+	return e.gets(0, "G0")
+}
+
+func radosgwLogged(e lateRemoval) *request {
+	e.radosgwUnlink(e.radosgwInit())
+	return e.gets(0, "G0")
+}
+
+var (
+	beforeCompletion = cephtap.Calls("bucket_complete_op")
+	beforeLink       = cephtap.Calls("bucket_link_olh")
+)
 
 func overRemovals() []overRemoval {
+	both := []bool{false, true}
 	onlyNull := []bool{true}
 	return []overRemoval{
+		{"second: a slow DELETE's, a GET before the write's completion", both, secondState(beforeCompletion, slowDelete)},
+		{"second: a slow DELETE's, a GET before the write's link", both, secondState(beforeLink, slowDelete)},
+		{"second: a slow plain DELETE's, a GET before the write's link", []bool{false}, secondState(beforeLink, slowMarker)},
+		{"second: a slow GET's, a GET before the write's completion", both, secondState(beforeCompletion, slowGet)},
+		{"second: a slow GET's, a GET before the write's link", both, secondState(beforeLink, slowGet)},
+		{"second: a radosgw's removal and a slow GET, a GET before the write's link", both, secondState(beforeLink, radosgwLogged)},
+		{"second: a DELETE that stops before its head op", both, func(e lateRemoval, write lateWrite) *request {
+			begin := write(e)
+			d := slowDelete(e)
+			e.until(d, "head op", e.headOp())
+			d.Dies = new(0)
+			w := begin()
+			e.until(w, "link", beforeLink)
+			e.whole(e.gets(0, "G1"))
+			e.whole(w)
+			return w
+		}},
+		{"second: a DELETE whose head op is refused", both, func(e lateRemoval, write lateWrite) *request {
+			begin := write(e)
+			refused := e.lane.site.On(e.headOp()).Every().MayTakeNone().Refuse(cephtap.EIO)
+			d := slowDelete(e)
+			e.whole(d)
+			refused.Disarm()
+			d.may = append(d.may, d.Err)
+			if refused.Hits() == 0 {
+				panic(errors.New("no head op was refused"))
+			}
+			w := begin()
+			e.until(w, "link", beforeLink)
+			e.whole(e.gets(0, "G1"))
+			e.whole(w)
+			return w
+		}},
 		{"first: a lost head, then a PUT of a version", []bool{false}, lostHead(func(e lateRemoval) { e.whole(e.versionPut("V")) })},
 		{"first: a lost head, then a DELETE by id of the listed version and a PUT", []bool{false}, lostHead(func(e lateRemoval) {
 			e.whole(e.joins(&request{}, "R", func(ctx context.Context) error { return e.remove(ctx, 0, "v1") }))
@@ -168,6 +235,22 @@ var owedRemovals = map[string]func(e lateRemoval){
 	},
 	"of data that a transition has moved since": func(e lateRemoval) {
 		e.logsUnder(e.transitions(0, "T"))
+	},
+	// Its entry was never linked, and says when it was written. The head's own time
+	// is that of a radosgw's last removal of an expired pending attr.
+	"of a radosgw's, of data that no link has listed, on a head touched since": func(e lateRemoval) {
+		e.whole(e.deletes(0, "X", meta.NullInstance))
+		e.requests = nil
+		w := e.writes(0, "old2", op.PutParams{})
+		e.until(w, "link", beforeLink)
+		w.Dies = new(0)
+		time.Sleep(2 * time.Second)
+		e.radosgwUnlink(e.radosgwInit())
+		time.Sleep(2 * time.Second)
+		o := radosclient.NewWriteOp()
+		o.RmXattr(meta.AttrOLHPendingPrefix + "expired")
+		o.SetMtime(time.Now())
+		schedMust("touching the head", e.write(schedData, e.headOID(""), o))
 	},
 	// Its entry was never linked.
 	"of data that no link has listed": func(e lateRemoval) {
@@ -284,6 +367,64 @@ var _ = Describe("a removal of the null version that is in the key's OLH log", c
 			}
 		}
 	}
+
+	// The marker was listed over the write as soon as it landed.
+	It("leaves the marker of a plain DELETE that stalled before a write, and stopped after its link", func() {
+		st, holds, faults := ran(false, false, true, func(e lateRemoval) {
+			begin := latePut(e)
+			d := slowMarker(e)
+			e.until(d, "link", beforeLink)
+			e.whole(begin())
+			e.past(d, "link", beforeLink)
+			d.Dies = new(0)
+			e.whole(e.gets(0, "G"))
+		})
+		Expect(faults).To(BeEmpty())
+		Expect(holds).To(Equal("nobody"))
+		Expect(slices.ContainsFunc(st.listed, func(en rgwcls.DirEntry) bool {
+			return en.Key.Instance == "" && en.Flags&rgwcls.FlagDeleteMarker != 0 && en.Flags&rgwcls.FlagCurrent != 0
+		})).To(BeTrue(), "the marker is current")
+	})
+
+	// Only the op tag is left to say when the removal began, to the second.
+	It("keeps a PutObject of the second in which a radosgw's removal began whose pending attr is gone", func() {
+		var w *request
+		_, holds, faults := ran(false, false, true, func(e lateRemoval) {
+			e.whole(e.deletes(0, "X", meta.NullInstance)) // W's entry is then one that no link has listed
+			tag := e.radosgwInit()
+			o := radosclient.NewWriteOp()
+			o.RmXattr(meta.AttrOLHPendingPrefix + tag)
+			schedMust("the end of a pending attr", e.write(schedData, e.headOID(""), o))
+			w = e.writes(0, "W", op.PutParams{})
+			e.past(w, "completion", beforeCompletion)
+			e.radosgwUnlink(tag)
+			e.whole(e.gets(0, "G"))
+			e.whole(w)
+		})
+		Expect(w.Err).NotTo(HaveOccurred())
+		Expect(faults).To(BeEmpty())
+		Expect(holds).To(Equal("W"))
+	})
+
+	// Only the op tag is left to say when the removal began, to the second.
+	It("keeps a PutObject of the second in which a radosgw's removal began whose pending attr is gone", func() {
+		var w *request
+		_, holds, faults := ran(false, false, true, func(e lateRemoval) {
+			e.whole(e.deletes(0, "X", meta.NullInstance)) // W's entry is then one that no link has listed
+			tag := e.radosgwInit()
+			o := radosclient.NewWriteOp()
+			o.RmXattr(meta.AttrOLHPendingPrefix + tag)
+			schedMust("the end of a pending attr", e.write(schedData, e.headOID(""), o))
+			w = e.writes(0, "W", op.PutParams{})
+			e.past(w, "completion", beforeCompletion)
+			e.radosgwUnlink(tag)
+			e.whole(e.gets(0, "G"))
+			e.whole(w)
+		})
+		Expect(w.Err).NotTo(HaveOccurred())
+		Expect(faults).To(BeEmpty())
+		Expect(holds).To(Equal("W"))
+	})
 
 	for name, order := range owedRemovals {
 		It("carries out one "+name, func() {

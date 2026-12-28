@@ -335,8 +335,10 @@ func nullDataNames(head *op.ObjectState) meta.OLHData {
 //
 // A radosgw's op tag tells nothing, and only data no link has listed can be told
 // from what the removal is for: a removal takes the data entry along, so the next
-// write makes one that is not linked. It is later when its mtime is not before
-// the second the op tag opens with, where a tie keeps the data. Linked data is left to the removal, as radosgw's replay does. By time
+// write makes one that is not linked. It is later when its mtime is after the
+// time the removal began, in the pending attr of its writer while the head has
+// that, and otherwise in the second the op tag opens with, where a tie keeps the
+// data. Linked data is left to the removal, as radosgw's replay does. By time
 // alone, a DELETE that a radosgw whose clock is behind answers 204 would be
 // undone here (docs/differences.md, "A replay's removal of the null version ends
 // on the index entry it read").
@@ -364,6 +366,13 @@ func (b *bucketOLHIndex) writtenSince(ctx context.Context, key meta.ObjKey, st *
 		return !linked, nil
 	case linked:
 		return false, nil
+	}
+	if v, ok := st.Attrs[meta.AttrOLHPendingPrefix+n.removing.OpTag]; ok {
+		info, derr := decodeAttr(v, meta.DecodeOLHPendingInfo)
+		if derr != nil {
+			return false, fmt.Errorf("the pending olh modification %s: %w", n.removing.OpTag, derr)
+		}
+		return written.After(info.Time), nil
 	}
 	began, ok := opTagTime(n.removing.OpTag)
 	return ok && written.Unix() >= began.Unix(), nil
