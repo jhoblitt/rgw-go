@@ -39,6 +39,8 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 		clock atomic.Int64
 		attrs map[string][]byte
 		key   meta.ObjKey
+		// from is key as the copy's source names it.
+		from meta.ObjKey
 	)
 	const headOID = putBucketID + "_k"
 	now := func() time.Time { return time.Unix(0, clock.Add(int64(time.Millisecond))).UTC() }
@@ -57,6 +59,7 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 	}
 	BeforeEach(func(ctx SpecContext) {
 		s, key = nil, meta.ObjKey{Name: "k"}
+		from = key
 		clock.Store(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC).UnixNano())
 		c = newPutSite(ctx)
 		rec = testBucket(putBucketID, 11)
@@ -79,13 +82,13 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 	}
 	prefetch := func(ctx context.Context) *op.ObjectState {
 		GinkgoHelper()
-		st, err := s.PrefetchObject(ctx, rec, key)
+		st, err := s.PrefetchObject(ctx, rec, from)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(st.Exists).To(BeTrue(), "k exists")
 		return st
 	}
-	copyFrom := func(ctx context.Context, from *op.ObjectState) error {
-		_, err := s.CopyObject(ctx, from, rec, key, op.CopyParams{
+	copyFrom := func(ctx context.Context, src *op.ObjectState) error {
+		_, err := s.CopyObject(ctx, src, rec, key, op.CopyParams{
 			Attrs:        map[string][]byte{meta.AttrACL: attrs[meta.AttrACL], meta.AttrMetaPrefix + "new": []byte("1\x00")},
 			ReplaceAttrs: true, Tag: "tx-self",
 		})
@@ -202,7 +205,10 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 			{"an object in another storage class", oldBody, 3, put(oldBody, "COLD")},
 		}
 	}
-	const bigHead = "an object whose head holds more than a chunk"
+	const (
+		bigHead    = "an object whose head holds more than a chunk"
+		noManifest = "an object without a manifest"
+	)
 	sources := func() []source {
 		return append(append(sharing(), streamed()...), []source{
 			{bigHead, oldBody, 3, func(ctx context.Context, r denc.Release) {
@@ -212,7 +218,7 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 				open(ctx, r, overwriteStripe)
 				s.SetRandForTest(uniqueRand())
 			}},
-			{"an object without a manifest", "old", 0, without(meta.AttrManifest)},
+			{noManifest, "old", 0, without(meta.AttrManifest)},
 		}...)
 	}
 	releases := func() []denc.Release { return []denc.Release{denc.Squid, denc.Tentacle} }
@@ -230,6 +236,21 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 				}
 			}
 		}
+	}
+	// eachNamed is each, for a source named without a version and for one that
+	// names the null version, which is the same head.
+	eachNamed := func(srcs []source, what string, body func(ctx SpecContext, kind bucketKind, src source)) {
+		each(srcs, what, body)
+		each(srcs, "from versionId=null, "+what, func(ctx SpecContext, kind bucketKind, src source) {
+			from.Instance = meta.NullInstance
+			if kind.olh && src.name == noManifest {
+				st, err := s.PrefetchObject(ctx, rec, from)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(st.Exists).To(BeFalse(), "an OLH head without a manifest holds no null version")
+				return
+			}
+			body(ctx, kind, src)
+		})
 	}
 	// headWrites takes the writes that store a head.
 	headWrites := func(o cephtap.Op) bool { return o.Kind == cephtap.KindWrite && storesHead(o.Write) }
@@ -252,6 +273,10 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 	// during is when another request begins and ends while the copy runs: as
 	// soon as the copy has read its source, or just before its head write.
 	for _, during := range []string{"after the source is read", "before the head write"} {
+		named := each
+		if during == "before the head write" {
+			named = eachNamed
+		}
 		race := func(ctx context.Context, from *op.ObjectState, other func()) error {
 			if during == "before the head write" {
 				atHeadWrite(other)
@@ -262,13 +287,14 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 			settle(s)
 			return err
 		}
-		each(sources(), "leaves the PutObject that ends "+during, func(ctx SpecContext, _ bucketKind, _ source) {
-			Expect(race(ctx, prefetch(ctx), func() { mustPut(ctx, key, "tag-new", newBody, "") })).To(MatchError(op.ErrConcurrentModification))
+		named(sources(), "leaves the PutObject that ends "+during, func(ctx SpecContext, _ bucketKind, _ source) {
+			Expect(race(ctx, prefetch(ctx), func() { mustPut(ctx, key, "tag-new", newBody, "") })).
+				To(And(MatchError(op.ErrConcurrentModification), MatchError(op.ErrCopySourceChanged)))
 			Expect(stored(ctx)).To(Equal(abbreviated(newBody)), "the write answered 200 has its data")
 			Expect(stat(ctx).WriteTag).To(Equal("tag-new\x00"))
 			intact(ctx)
 		})
-		each(sources(), "leaves the key deleted by the DeleteObject that ends "+during, func(ctx SpecContext, kind bucketKind, _ source) {
+		named(sources(), "leaves the key deleted by the DeleteObject that ends "+during, func(ctx SpecContext, kind bucketKind, _ source) {
 			err := race(ctx, prefetch(ctx), func() { deleteK(ctx) })
 			if kind.olh {
 				// The head stays, the key's OLH, without the null version's data.
@@ -280,7 +306,7 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 			}
 			intact(ctx)
 		})
-		each(sources(), "is refused by the attribute write that ends "+during, func(ctx SpecContext, _ bucketKind, src source) {
+		named(sources(), "is refused by the attribute write that ends "+during, func(ctx SpecContext, _ bucketKind, src source) {
 			Expect(race(ctx, prefetch(ctx), func() {
 				Expect(s.SetObjectAttrs(ctx, stat(ctx), map[string][]byte{tags.Attr: []byte("new-tags")}, nil)).To(Succeed())
 			})).To(MatchError(op.ErrConcurrentModification))
@@ -289,7 +315,7 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 			Expect(stat(ctx).Attrs).NotTo(HaveKey(meta.AttrMetaPrefix + "new"))
 			intact(ctx)
 		})
-		each(sources(), "is refused by the reader's fence that ends "+during, func(ctx SpecContext, _ bucketKind, src source) {
+		named(sources(), "is refused by the reader's fence that ends "+during, func(ctx SpecContext, _ bucketKind, src source) {
 			Expect(race(ctx, prefetch(ctx), func() {
 				_, err := s.FenceHeadForTest(ctx, rec, key)
 				Expect(err).NotTo(HaveOccurred())
@@ -299,6 +325,18 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 			intact(ctx)
 		})
 	}
+
+	// Under memory pressure the read of the source brings none of the head's
+	// data, and the copy reads it, from the head it was told of alone.
+	eachNamed(append(sharing(), streamed()...), "leaves the PutObject that ends before it reads the head's data", func(ctx SpecContext, _ bucketKind, _ source) {
+		from := prefetch(ctx)
+		from.ReleaseHead()
+		mustPut(ctx, key, "tag-new", newBody, "")
+		Expect(copyFrom(ctx, from)).To(MatchError(op.ErrCopySourceChanged))
+		settle(s)
+		Expect(stored(ctx)).To(Equal(abbreviated(newBody)))
+		intact(ctx)
+	})
 
 	// A head radosgw wrote before it had write tags and manifests has neither.
 	each([]source{{"an object with no manifest and no write tag", "old", 0, without(meta.AttrManifest, meta.AttrIDTag, meta.AttrTailTag)}},
@@ -391,7 +429,7 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 
 	// ops is the writes and reads of k's head and of its index shard.
 	type ops struct{ headWrites, headReads, indexWrites, indexReads int }
-	each(sources(), "costs one guarded head write", func(ctx SpecContext, kind bucketKind, src source) {
+	eachNamed(sources(), "costs one guarded head write", func(ctx SpecContext, kind bucketKind, src source) {
 		from := prefetch(ctx)
 		c.ResetCounters()
 		Expect(copyFrom(ctx, from)).To(Succeed())
@@ -597,17 +635,6 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 				rec.Info.Flags |= meta.BucketVersionsSuspended
 				from := prefetch(ctx)
 				Expect(from.Key.Instance).To(Equal("v1"))
-				mustPut(ctx, key, "tag-new", newBody, "")
-				Expect(copyFrom(ctx, from)).To(Succeed(), "an overwrite like any other")
-				settle(s)
-				Expect(stored(ctx)).To(Equal(abbreviated(body)))
-			})
-			It(fmt.Sprintf("is none from a source that names the null version, of %d bytes on %s", len(body), r), cephtest.On(r), func(ctx SpecContext) {
-				open(ctx, r, overwriteStripe)
-				s.SetRandForTest(uniqueRand())
-				mustPut(ctx, key, "tag-old", body, "")
-				from, err := s.PrefetchObject(ctx, rec, meta.ObjKey{Name: "k", Instance: meta.NullInstance})
-				Expect(err).NotTo(HaveOccurred())
 				mustPut(ctx, key, "tag-new", newBody, "")
 				Expect(copyFrom(ctx, from)).To(Succeed(), "an overwrite like any other")
 				settle(s)

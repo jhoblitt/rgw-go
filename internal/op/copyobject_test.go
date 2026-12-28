@@ -40,10 +40,11 @@ func (c countingBuckets) GetBucket(ctx context.Context, tenant, name string) (*o
 type copyTags struct {
 	op.ObjectStore
 	tags []string
+	dsts []*op.BucketRecord
 }
 
 func (s *copyTags) CopyObject(ctx context.Context, src *op.ObjectState, dst *op.BucketRecord, key meta.ObjKey, p op.CopyParams) (*op.PutResult, error) {
-	s.tags = append(s.tags, p.Tag)
+	s.tags, s.dsts = append(s.tags, p.Tag), append(s.dsts, dst)
 	return s.ObjectStore.CopyObject(ctx, src, dst, key, p)
 }
 
