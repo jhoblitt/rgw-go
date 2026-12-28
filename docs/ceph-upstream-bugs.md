@@ -43523,13 +43523,12 @@ Every new entry adds its row to this table, in document order.
   and lifecycle's
   "[radosgw's lifecycle current expiration removes an object under object lock](#radosgws-lifecycle-current-expiration-removes-an-object-under-object-lock)".
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** affected in one state only. The head write asks before it replaces
+- **rgw-go:** not affected. The head write asks before it replaces
   a version with a lock, and the lock refuses the write with 403 AccessDenied
   (`docs/differences.md`, "A write replaces no version under an object lock").
-  One state is left, for PutObject, CopyObject, CompleteMultipartUpload and a
-  write with `If-None-Match: *` over a null delete marker: one that read the
-  key's OLH head while it held neither null data nor a write tag replaces a null
-  version that was stored and locked since. Phase 2 task V69 closes it.
+  Until phase 2 task V69 one state was left: a write that had read the key's OLH
+  head while it held neither null data nor a write tag replaced a null version that
+  was stored and locked since.
 - **Upstream:** known upstream before this entry through a private report,
   which this registry does not link. No public tracker issue or pull
   request is cited.
@@ -43570,14 +43569,13 @@ Every new entry adds its row to this table, in document order.
     "[radosgw's writes naming no version replace an object under object lock when the bucket's versioning is not enabled](#radosgws-writes-naming-no-version-replace-an-object-under-object-lock-when-the-buckets-versioning-is-not-enabled)"
     shows.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** exposed in one state only. A write that would replace a version
+- **rgw-go:** not exposed. A write that would replace a version
   with a lock under a record without object lock reads the bucket's record past
   the cache, and answers 503 SlowDown when versioning is enabled there
   (`docs/differences.md`, "A write replaces no version under an object lock").
-  One state is left, for PutObject, CopyObject, CompleteMultipartUpload and a
-  write with `If-None-Match: *` over a null delete marker: one that read the
-  key's OLH head while it held neither null data nor a write tag replaces a null
-  version that was stored and locked since. Phase 2 task V69 closes it.
+  Until phase 2 task V69 one state was left: a write that had read the key's OLH
+  head while it held neither null data nor a write tag replaced a null version that
+  was stored and locked since.
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of versioning and lifecycle,
   2026-11-21; seen on rgw-go over that stand-in at both releases, with a write
@@ -45646,13 +45644,18 @@ Every new entry adds its row to this table, in document order.
 - **Trigger:** two writes at once of one key in a suspended bucket, after a DELETE
   of its null version that leaves the key other versions.
 - **Impact:** the first write's tails stay in the data pool for good, named by no
-  head, no index entry and no GC entry. Nothing is lost: the second write is the
-  key's, as for any write that lands later.
+  head, no index entry and no GC entry. The second write is the key's, as for any
+  write that lands later. An object lock is bypassed: where the first version
+  got a legal hold or a retention before the second write lands, which takes
+  versioning and object lock enabled meanwhile, that write replaces the locked
+  version, by the source.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it (`guardHead`, `internal/driver/headwrite.go`), step
-  by step and in random schedules, on clusters of both releases. Plan task V69
-  has the second write compare that the head still has no write tag. A radosgw's
-  write beside it still compares nothing.
+- **rgw-go:** not affected. Its write compares that the head still has no write
+  tag (`nullOverOLH`, `internal/driver/headwrite.go`; `docs/differences.md`, "A
+  null write over an OLH head without data is guarded too"). Before that it did
+  the same, step by step and in random schedules, with a locked version replaced
+  too, on clusters of both releases. A radosgw's write beside it still compares
+  nothing.
 - **Upstream:** none found on 2026-12-23, searching the tracker's full text and
   ceph/ceph's pull requests for `set_attr_id_tag`, `prepare_atomic_modification`
   and `complete_atomic_modification`.

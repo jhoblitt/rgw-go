@@ -14282,9 +14282,9 @@ does the following.
 
   A refused write replaces nothing and leaves nothing, and a completion keeps
   its upload. The write lands only on the head so checked: a lock written after
-  the read refuses it, and the head is read and checked again, but for the one
-  state that the next paragraph names. For that, the head
-  write compares `user.rgw.idtag` with what was read of it, or its absence, where
+  the read refuses it, and the head is read and checked again, also where the write
+  would then yield to another's data and answer 200 as the older of the two. For
+  that, the head write compares `user.rgw.idtag` with what was read of it, or its absence, where
   radosgw compares nothing: over data without the attribute, and for
   `If-None-Match: *` over a null version behind a delete marker. Every attribute
   write gives the head a new one. A lifecycle transition stores
@@ -14292,14 +14292,17 @@ does the following.
   without a lock makes the requests it made before, and one over a version with a
   lock reads the bucket's record once more, under a record without object lock.
 
-  One state is left. In a bucket with versioning suspended, the head of a key
-  with an OLH holds neither null data nor a write tag after a DELETE that names
-  no version, or one of `null`. A write that has read such a head compares no
-  write tag in its head write. When another write stores the null version before
-  that, and the version is then locked, the first replaces it, its lock with it,
-  and answers 200. That holds for PutObject, CopyObject and
-  CompleteMultipartUpload, and for a write with `If-None-Match: *` over a null
-  delete marker. Phase 2 task V69 closes it.
+  That includes a head without null data. In a bucket with versioning suspended,
+  the head of a key with an OLH holds neither null data nor a write tag after a
+  DELETE that names no version, or one of `null`, and a write that has read such a
+  head compares that there is still no tag ("A null write over an OLH head without
+  data is guarded too"). When another write has stored the null version since, and
+  the version has been locked, that compare refuses the write, and the lock then
+  decides its answer: 403 or 503 as above, for PutObject, CopyObject and
+  CompleteMultipartUpload, where it would answer 200 as the older of two writes
+  over a version without a lock. A write with `If-None-Match: *` over a null delete
+  marker is refused by the compare too, and answers 412 on its condition, which
+  comes before the lock. Phase 2 task V69 closed this state.
 - **A delete under a record older than MFA delete asks for no code (known
   gap).** A delete that names a version asks for the owner's code when the
   bucket's record, as the request loaded it, has MFA delete, as radosgw's does
@@ -20928,6 +20931,23 @@ does the following.
   entry names stay. The object store's delete does this;
   the S3 deletes pass `Expect` on a bucket with object lock ("A delete that
   removes a version for good on an object-lock bucket checks its lock").
+- **A null write over an OLH head without data is guarded too.** After a DELETE
+  of a key's null version, or under a null delete marker, the key's OLH head has
+  no data and no write tag. radosgw's next null write compares no tag there, nor
+  for `If-None-Match: *` on any head, so of two that read such a head the second
+  lands on the first: the first one's tails stay in the data pool, named by
+  nothing, and a version that was locked in between is replaced with its hold or
+  retention (`docs/ceph-upstream-bugs.md`, "[Two writes over an OLH head without
+  data leave the first one's
+  tails](ceph-upstream-bugs.md#two-writes-over-an-olh-head-without-data-leave-the-first-ones-tails)").
+  rgw-go's write compares the write tag as it read it, or that there is none
+  (`nullOverOLH`, `internal/driver/headwrite.go`). Refused, it is judged as over
+  a head with data: it answers 200 as the older of the two and frees its own
+  tails, or a conditional write checks its condition again, 412 for
+  `If-None-Match: *`. Where the version it finds is locked, the lock refuses it
+  ("A write replaces no version under an object lock"). This holds for PutObject, CopyObject and
+  CompleteMultipartUpload. A write that nothing races sends the same operations,
+  with one compare more in its head write.
 - **The clear of a key's OLH leaves the tails of a null write answered 503
   (known gap).** A DELETE of the key's only version, the null one, ends in a
   clear that removes the key's OLH head. A null PutObject that stored its data

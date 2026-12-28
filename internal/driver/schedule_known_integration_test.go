@@ -104,7 +104,7 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 			past(e, e.deletes(0, "D", ""), "bucket_link_olh")
 			whole(e, w0)
 		}),
-		Entry("two writes over a head without data, and the first one's tails stay", map[string]int{"V69 " + tailsLeft: 1}, func(e *schedEnv) {
+		Entry("nothing, where two writes read the same head without data", map[string]int{}, func(e *schedEnv) {
 			e.suspended()
 			schedMust("removing the null version", e.remove(context.Background(), 0, meta.NullInstance))
 			e.requests, e.bare = nil, true
@@ -384,7 +384,6 @@ var knownDefects = []defect{
 	{"V52", []string{keyServes, servedOther}, (*schedEnv).servedEmptyHead},
 	{"V52", []string{logLeft, storedNotListed, storedNoEntry}, (*schedEnv).wroteOverRefusedClear},
 	{"V52", []string{storedNotListed, storedNoEntry}, (*schedEnv).storedOverEmpty},
-	{"V69", []string{tailsLeft}, (*schedEnv).landedOnUnread},
 	{"V70", []string{tailsLeft}, (*schedEnv).clearedWithData},
 	{"V70", []string{entryStuck}, (*schedEnv).clearedBeforeEntry},
 	{"V70", []string{stats}, (*schedEnv).clearedBeforeCount},
@@ -816,13 +815,6 @@ func (e *schedEnv) recorded(instance string) (at []int, states [][]string) {
 func listsFirst(states []string) bool {
 	return slices.Contains(states, driver.RemovalRefused) &&
 		!slices.Contains(states, driver.RemovalPending) && !slices.Contains(states, driver.RemovalStalled)
-}
-
-// landedOnUnread: a write that had read a head without data landed, comparing no
-// write tag, on what another had stored there since.
-func (e *schedEnv) landedOnUnread(f *found) bool {
-	h := e.lostTail(f.about)
-	return h != nil && h.stores && !h.tagGuarded() && e.emptyFor(e.headSteps(), h.Who, h.At)
 }
 
 // clearedWithData: the clear of the key's OLH removed the head with the data

@@ -5734,8 +5734,10 @@ Found on 2026-12-23 by T-12's schedules, on a cluster of each release.
 - **Why.** After a DELETE of `null` the key's OLH head stands without data and without a write tag. A null write
   compares the tag only where it read one. Two that read such a head at once land one on the other, and neither is
   refused. The second read no manifest, so it queues nothing, and the first one's tails stay in the data pool, named by
-  nothing. No data is lost: the second write is the key's. radosgw does the same (registry, "Two writes over an OLH head
-  without data leave the first one's tails"). This leak and V70's together were met in 13 of 9,000 schedules on each
+  nothing. Without a lock no data is lost: the second write is the key's. With one it is (V28's review, 2026-12-27, on
+  both releases): when versioning and object lock are enabled after the first write and its version is locked, by a legal
+  hold or a retention, the second write, begun before, replaces the locked version and answers 200. radosgw does the same
+  (registry, "Two writes over an OLH head without data leave the first one's tails"). This leak and V70's together were met in 13 of 9,000 schedules on each
   release.
 - **Decision:** a null write that read an OLH head without a write tag compares in its head op that there still is none.
   Refused, it is judged as over any head that changed since it was read.
@@ -5743,7 +5745,9 @@ Found on 2026-12-23 by T-12's schedules, on a cluster of each release.
   1. Of two null writes that both read such a head, the second to land is refused. It answers 200 as the older of the
      two and frees its own tails, or writes again over the head it finds and queues that one's, as on a head with data.
   2. A conditional write judges its condition again on the head it finds, `If-None-Match: *` too.
-  3. A write that nothing races sends the same ops, with one compare more in the head op.
+  3. Where the version it finds is locked, V28's check decides before it yields or writes again: 403, or 503 under a
+     record that is out of date. A condition that fails, `If-None-Match: *` always, comes first, with 412.
+  4. A write that nothing races sends the same ops, with one compare more in the head op.
 - **Tried** in a scratch tree, on clusters of both releases: the compare ended the leak, step by step and in the seed
   that had met it. With the rules of V52, V68, V69 and V70 together, 36,000 schedules on Squid left no tails, without
   the judge's exception for two writes, and met no fault that main does not have.
@@ -5755,6 +5759,8 @@ Found on 2026-12-23 by T-12's schedules, on a cluster of each release.
   taken for success over a head without data.
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** an entry in `docs/differences.md`; the registry entry's **rgw-go** line.
+  A locked version, by a hold and by a retention of each mode, that landed while a PutObject, one with `If-None-Match: *`,
+  a CopyObject or a CompleteMultipartUpload stood before its head op stays with its lock.
 - V46 changes who reaches the clear. **PR:** one. **Brief:** about 10 lines.
 
 ### Task V70: the clear of a key's OLH takes a null write's data and leaves its tails

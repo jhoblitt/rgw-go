@@ -283,11 +283,12 @@ func (s *Store) writeNullVersion(ctx context.Context, hw *headWrite, x *indexOp,
 
 // olhGuardRefused reports whether err, the failure of hw's head write over
 // st carrying an init (nullInit), is the refusal of the init's guards rather
-// than of radosgw's own guard on the head's write tag (tagGuarded). An
-// ENOENT is the init's: its first guard, on the OLH tag, answers it on a head
-// removed since the read. Without a tag guard, as for If-None-Match: *, an
-// ECANCELED is the init's too; with one, it is the init's only when the head
-// still holds the write tag st read.
+// than of the guard on the head's write tag. An ENOENT is the init's: its first
+// guard, on the OLH tag, answers it on a head removed since the read. Where
+// radosgw compares no write tag (tagGuarded), over a head without one or for
+// If-None-Match: *, an ECANCELED counts as the init's whichever compare refused
+// it, so that the condition is checked again on the head there now. Elsewhere it
+// is the init's only when the head still holds the write tag st read.
 func (s *Store) olhGuardRefused(ctx context.Context, hw *headWrite, st *op.ObjectState, err error) bool {
 	switch {
 	case errors.Is(err, radosclient.ErrNotFound):

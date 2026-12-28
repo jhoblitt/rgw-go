@@ -2156,14 +2156,13 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
-		// A completion's own replay of the logged removal leaves a pass no head
-		// to fence or empty between that completion's read of it and its write,
-		// so that write compares no tag. Over a later write's data, which the
-		// replay keeps, it does. guarded has the pass run before one that does; otherwise it runs before the write over the
-		// head read, the second after the exclusive create, and settles the DEL
-		// the completion's link would have given way to.
+		// The completion compares the write tag of the head it read, or that there
+		// was none, where its own replay has carried the logged removal out. The
+		// pass finds no head there to fence or empty, and settles the DEL the
+		// completion's link would have given way to. Over a later write's data it
+		// fences that head, and the completion's head write is sent again.
 		DescribeTable("never costs a completion its upload to a pass just before its head write",
-			func(ctx SpecContext, r denc.Release, second, guarded bool) {
+			func(ctx SpecContext, r denc.Release, second bool) {
 				open(ctx, r)
 				namedPut(ctx, "v0", "zero")
 				suspend()
@@ -2176,43 +2175,24 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 				aged()
 				writes := cephtap.Step(func(x *radosclient.SetXattrStep) bool { return x.Name == meta.AttrManifest })
 				compares := cephtap.Step(func(x *radosclient.CmpXattrStep) bool { return x.Name == meta.AttrIDTag })
-				var headWrite cephtap.Pick
-				if guarded {
-					headWrite = c.On(cephtap.Writes, writes, compares).MayTakeNone()
-				} else {
-					headWrite = c.On(cephtap.Writes, writes).Skip(1)
-				}
-				ran := headWrite.Before(just(func() {
+				ran := c.On(cephtap.Writes, writes, compares).Before(just(func() {
 					_, perr := pass(ctx)
 					Expect(perr).NotTo(HaveOccurred())
 				})).Send()
 				_, err := s.Complete(ctx, up, parts)
 				settle(s)
-				hits := 1
-				if guarded && !second {
-					hits = 0
-				}
-				Expect(ran.Hits()).To(Equal(hits))
+				Expect(ran.Hits()).To(Equal(1))
 				Expect(headHoldsNullData()).To(BeTrue())
 				Expect(string(olhHead().Xattrs[meta.AttrETag])).To(HaveSuffix("-1"), "the completion's data")
-				if guarded && !second {
-					Expect(err).To(MatchError(op.ErrSlowDown))
-					Expect(uploads(ctx)).To(Equal(1), "the client can send it again")
-					return
-				}
 				Expect(err).NotTo(HaveOccurred())
 				Expect(uploads(ctx)).To(BeZero())
 				Expect(nullDataListed()).To(HaveLen(1))
 				Expect(currents()).To(Equal([]string{""}))
 			},
-			Entry("a guarded one, on Squid", cephtest.On(denc.Squid), denc.Squid, false, true),
-			Entry("a guarded one, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, true),
-			Entry("a guarded one over a later write, on Squid", cephtest.On(denc.Squid), denc.Squid, true, true),
-			Entry("a guarded one over a later write, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, true),
-			Entry("the one that lands, on Squid", cephtest.On(denc.Squid), denc.Squid, false, false),
-			Entry("the one that lands, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, false),
-			Entry("the one that lands, over a later write, on Squid", cephtest.On(denc.Squid), denc.Squid, true, false),
-			Entry("the one that lands, over a later write, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, false),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("over a later write, on Squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("over a later write, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 
 		// The reader of a named version's record fences that version's head and
