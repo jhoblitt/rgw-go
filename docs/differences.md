@@ -17494,6 +17494,20 @@ does the following.
     missing. radosgw checks only the part infos the meta object lists, so it
     writes a head naming parts whose objects are gone, which reads as
     NoSuchKey.
+  - Where rgw-go asks for every object of the parts, not their heads alone ("Beside a
+    completion that stalled past its lock, CompleteMultipartUpload leaves one version
+    of an upload"), and one of them is gone while the upload stands, the answer is 400
+    InvalidPart too. A retry would find the same, and AWS says of that error "One or
+    more of the specified parts could not be found"
+    ([CompleteMultipartUpload, Errors](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html#API_CompleteMultipartUpload_Errors)).
+    Where only some of the part is gone, the client can send it again and complete.
+    Where it is wholly gone the client must abort and start again, as the part cannot be
+    sent again until plan task WP-53: either gateway stores it under its first name,
+    which the part's record refuses
+    ([cls_rgw.cc:4379-4388](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L4379-L4388),
+    [cls_rgw.cc:4781-4790](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L4781-L4790)),
+    and answers 409 BucketAlreadyExists. radosgw answers the completion 200.
+    A completion sent again once the upload is gone answers a 500 for such a part.
   - A stored part ETag that is not 32 hex digits answers 400 InvalidPart.
     radosgw's `hex_to_buf` hashes whatever it decodes of it into the
     object's ETag (`:3503-3505` at v19.2.6, `:4351-4353` at v20.2.4). Every
@@ -17641,9 +17655,12 @@ does the following.
 
   A completed object that a floor radosgw wrote and that was overwritten or
   deleted before the retry no longer names the upload, and leaves no
-  record; its tails, the parts, are then queued for the GC, and rgw-go,
-  like radosgw, completes the upload over them unless the GC has already
-  removed a part head. A completed version that a later write made
+  record; its tails, the parts, are then queued for the GC. rgw-go, like
+  radosgw, completes the upload over them unless the GC has already removed a
+  part head, but gives its object references of its own on them first, so that it
+  outlives the GC, or answers 500 where a part is gone ("Beside a completion that
+  stalled past its lock, CompleteMultipartUpload leaves one version of an upload").
+  A completed version that a later write made
   noncurrent still names the upload, and rgw-go finishes or refuses the
   completion as above, where radosgw, which reads the current version
   alone, completes the upload again into a second version naming the same
@@ -17702,9 +17719,10 @@ does the following.
       upload, or its removal failed: it then answers 200 and gives the lock back
       ([rgw_op.cc:6588-6599](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6588-L6599),
       [rgw_op.cc:7506-7517](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7506-L7517)).
-      In the first case both answer 200 and both objects are lost: rgw-go replaces
-      the radosgw's, whose completion queued for the GC the parts that rgw-go's
-      object names. In the second the parts are queued likewise.
+      In the first case both answer 200, and rgw-go's object replaces the radosgw's.
+      It has references of its own on the parts (next entry), so it keeps its data
+      though the radosgw's completion queued them for the GC. In the second the parts
+      are queued likewise.
 - **Beside a completion that stalled past its lock, CompleteMultipartUpload
   leaves one version of an upload.** On a bucket with versioning enabled each
   completion writes a head of its own, so neither meets the other's. Two radosgws
@@ -17721,6 +17739,7 @@ does the following.
     minutes by default, it answers the 500 and writes nothing. It ends an older one,
     as an abort does ("AbortMultipartUpload leaves a completed upload's parts
     alone"), and goes on. A radosgw whose write was ended answers 404 NoSuchKey.
+    Of the null version's writes see below.
   - **rgw-go stalled after its own link.** It removes the upload only while it holds
     the lock. Where the upload is gone, and another version names its parts, it
     removes its own version and answers the 500. It does the same where a radosgw
@@ -17728,13 +17747,52 @@ does the following.
     Where another rgw-go holds the lock, and neither is so, it leaves the upload to
     that one, which finishes the same completion.
   - Unless it was the first to take the upload's lock, and removed the upload before
-    that lapsed, rgw-go answers 200 for a named version only once that has a
+    that lapsed, rgw-go answers 200 for a version only once that has a
     reference of its own on every object of its parts, as a copy has on the tails it
     shares. An earlier completion or abort may have queued the parts for the GC, or
     may yet, though it stopped before it removed the upload. A version that stays has them
     whatever the answer, also where rgw-go cannot learn who holds the lock or what
     else the key holds, and answers 500. Where a part is gone, as after a radosgw's
-    abort and the GC, it removes its version and answers the 500.
+    abort and the GC, it removes its version and answers 400 InvalidPart, or the 500
+    where the upload is gone or in another's hands.
+  - **The null version**, the object of a bucket without versioning or of a suspended
+    one, has one head, and the later completion's replaces the earlier one's. The
+    parts they share are then queued for the GC, though the later object names them.
+    A delete of the object queues them too, or a write over it, while the upload still
+    stands to be completed again. So there rgw-go gives the references to the object
+    that the key has, its own or that of a completion that replaced it. Then it looks
+    for writes of the key under way, any of which may be another completion's, and
+    waits up to three seconds for those it met to end. Last it moves the object's
+    version, which refuses the removal of an object read before by a completion or an
+    abort that undoes its own. It refuses no write, as that compares the object's write
+    tag, which stays. A write that lands queues the parts under the object's own tag,
+    and so takes its references alone. It answers 200 only once the upload is gone, too:
+    a radosgw could complete one that stands, over parts that nothing keeps by then.
+    Otherwise it answers the 500, and the object and the upload stay for a retry.
+  - A completion that is not the first to take the upload's lock, or that finds before
+    its head write that its own lapsed, gives those references before it writes the head
+    of a null version. Where a part is gone it writes nothing, and the object that the
+    key had stays. The references are given back where the head is not written, or is
+    removed again. While the head write itself stalls past the lock, an abort through
+    either gateway can still end the upload, and no radosgw need take part. After the head
+    write of a first completion, a radosgw's abort can still end the upload, or take its
+    parts. rgw-go then answers the 500 and removes the object that it wrote, unless that
+    changed since, and what that had replaced does not come back, though a client was
+    answered 200 for it. It was so before rgw-go gave these references, too. Plan task
+    WP-68 is to close that.
+  - A write of the null version past the tag timeout may be another completion's, and
+    nothing ends it. rgw-go answers 200 beside it, and leaves the upload and the
+    reference that the parts had before, on which the object of that write would rest.
+    A later completion frees them once that write has ended or landed: a listing of the
+    key by either gateway ends one whose gateway stopped, where the key has no other
+    version. So does an abort then. An abort that comes before leaves the reference, as
+    that write may still land, and nobody comes after it: every object of the parts that
+    the object names stays stored once the object is deleted. The abort logs a warning,
+    and `rgw-orphan-list` names them. Plan task WP-69 is to close that. Where that
+    reference is spent already, rgw-go answers the 500.
+  - A completion that finds the null version an earlier one left finishes it by the same
+    rules, and so does one sent again once the upload is gone. Tags or an ACL that a
+    client gave the object meanwhile change nothing of the answer.
   - The version that goes first gets those references too. Any gateway may replay a
     version's removal from the key's OLH log, with what it read of the version
     before, and queues its parts for the GC. That then drops rgw-go's reference
@@ -17755,14 +17813,16 @@ does the following.
     answer 200, as the rgw-go that stopped may have answered 200 for its own. Each has
     its data without the other, and keeps it where a radosgw completes the upload yet
     again. Where the GC took a part of rgw-go's before the retry, every retry answers
-    500 InternalError until the upload ends. So it is where the retry finishes a
+    400 InvalidPart until the upload ends. So it is where the retry finishes a
     radosgw's version.
   - Whoever then removes the upload through rgw-go drops the reference the parts had
     before, so that they go with the last version that names them. It leaves that
     reference where another version has none of its own. A copy that a client made of
     the version onto its key has.
-  - An abort of an upload whose version is linked does the same. Where it finds a
-    write of a version under way it answers 503 ServiceUnavailable, and where it cannot
+  - An abort of an upload whose version is linked does the same, and so does one of an
+    upload whose null version has references of its own. One that has none rests on the
+    reference the parts had before, which that abort leaves. An abort that finds a
+    write of a version under way answers 503 ServiceUnavailable, and one that cannot
     give the version its references, or read the key's versions, a 500. The upload then
     stands for the next. A part that is gone stops no abort. Beside PUTs of the key it
     seldom answers the 503 yet: one that ends while the abort runs has it answer 204,
@@ -17774,13 +17834,18 @@ does the following.
     its own, and marks its head, so that the completion that wrote it no longer
     removes it. It answers the 500 while a write of a version is under way, and where
     a part is gone, however often the completion is sent.
-  - The first completion of an upload sends no request more while its lock stands.
+  - The first completion of an upload sends no request more while its lock stands. For
+    the null version its removal of the upload asserts the lock, in the same request.
     Another one reads the bucket's record and the null version's index entry besides,
     and for a write under way the shard's header. A completion that is not the first,
     took its lapsed lock back, or failed to remove the upload sends up to two requests
     to each object of the parts. So does an abort of an upload whose version is linked,
     and the first completion sent again once the upload is gone. All of these read the
     key's versions too, and most send a request for each other one that names the parts.
+    A client can have any upload of its own cost that, once, by a completion that is
+    refused, as for a wrong list of parts, before the right one. For the null version and
+    two parts of two objects each, that one then sends 45 requests, 46 on a suspended
+    bucket, 18 of them writes, where it sent 26 and 27, 9 of them writes.
   - For a large object that takes minutes, and the first completion sent again may not
     be answered before its client gives up. It goes on without the client. Any other
     sent to the same rgw-go meanwhile waits for it and sends nothing to the parts, and
@@ -17795,24 +17860,21 @@ does the following.
     - A radosgw that began while the bucket was suspended writes the null version, and
       past the tag timeout nothing ends that write. Where versioning was enabled since,
       both answer 200, and deleting either version loses the other's data.
-    - The null version gets no references. In a bucket without versioning, or a
-      suspended one, a completion through either gateway may so answer 200 for parts
-      that are queued for the GC, which takes the data. No gateway need have stopped.
-      Plan task WP-65 is to close it for rgw-go. The parts are queued
-      - by a delete of the object, or a write over it, while the upload still stands. A
-        completion leaves it standing, and answers 200, where parts are sent again all
-        the while it runs, and a radosgw also where it stopped before the removal;
-      - by a radosgw's abort that stopped before it removed the upload, or that ran to
-        its end beside an rgw-go whose lock had lapsed once it stored the object;
-      - by the second of two completions that cross once the first one's lock lapsed,
-        with nothing deleted: it replaces the first one's object, over the same parts.
-
-      Where rgw-go completed the upload first, its record has rgw-go refuse a completion
-      sent again after the delete. A radosgw reads no record, and answers 200.
-    - A completion sent again is answered by the ETag alone where the version is the
-      null one or has an id with an underscore, which no gateway gives, or where every
-      part of it was sent again, since the names of its parts then do not tell the
-      upload.
+    - A radosgw answers 200 for a null version over parts that are queued for the GC, and
+      rgw-go cannot keep it from that. The parts are queued by a delete of the object, or
+      a write over it, while the upload stands, by a radosgw's abort that stopped before it
+      removed the upload, and by the second of two completions that cross. The object
+      keeps its data only where an rgw-go meets it before the GC takes a part, and
+      gives it the references: as a completion whose object it replaced, or as one sent
+      again. Where rgw-go completed the upload first, its record has rgw-go refuse a
+      completion sent again after the delete. A radosgw reads no record, and answers 200.
+    - A radosgw that stalled past its lock before it prepared its index entry is not seen
+      beside the null version either. Its object then replaces the one rgw-go answered
+      200 for. It stores the same data, unless it names other parts, and is lost once the
+      GC runs.
+    - A completion sent again is answered by the ETag alone where the version has an id
+      with an underscore, which no gateway gives, or where every part of it was sent
+      again, since the names of its parts then do not tell the upload.
     - radosgw's lifecycle and bucket removal abort an upload without its lock
       ([rgw_lc.cc:924](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L924),
       [rgw_lc.cc:944](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L944),
@@ -17830,14 +17892,21 @@ does the following.
     - The reference the parts had before stays where a write was under way when
       another gateway ended the upload, for the version it may store. If it stores
       none, the parts stay stored once rgw-go's version is deleted. So they do where
-      rgw-go stops between the removal of the upload and the drop, where a retry
-      through rgw-go gave a radosgw's version a reference and the radosgw then removed
-      the upload, and where a completion that stopped between its head and its link
+      rgw-go stops between the removal of the upload and the drop, where it stops, in a
+      completion sent again once the upload is gone, between the first reference that it
+      gives and the last that it drops, and nobody sends another, where rgw-go, in a
+      retry or beside a radosgw that holds the upload, gave the radosgw's version a
+      reference and the radosgw then removed the upload, and where a completion that stopped between its head and its link
       left a head that names the parts and that nothing lists.
     - A completion may stall until a retry gave its version references, a client
       deleted that, and the GC, two hours later by default, dropped them. Where it then
       meets another version, it takes them again before its removal finds the version
       gone. The GC drops a reference of one name once, so the parts stay stored.
+    - An rgw-go that stops once it gave the parts references for a head that it has yet
+      to write, or has no answer to a head write that never lands, leaves those. An abort
+      through rgw-go drops them by the completion's record. After a radosgw's abort, or
+      its completion, which read none, the parts stay stored, the latter's once its object
+      is deleted. Plan task WP-69 is to close that.
     - Nothing frees such parts by itself. `rgw-orphan-list` names them once no version
       does, and they can then be removed by hand.
     - A client that deletes rgw-go's version, before rgw-go removes it, frees the
@@ -17868,7 +17937,10 @@ does the following.
       [rgw_bucket.cc:876-913](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L876-L913)).
     - In a bucket whose versioning was suspended in between, rgw-go still finds a
       version written before, stored or under way, but its own null version stays,
-      whoever stores another. An indexless bucket is answered as before.
+      whoever stores another, with references of its own. An indexless bucket shows no
+      write under way, so rgw-go answers 200 there beside one. It also leaves the
+      parts there the reference they had before, which such a write may need. Where
+      none lands, the parts stay stored once the object is deleted.
 - **A completed object names a part after a gap in the part numbers under its
   own prefix.** A part that was sent again is stored under a random prefix, and
   an object takes the prefix of its lowest part. Of two parts of one size and
@@ -17947,7 +18019,8 @@ does the following.
   rgw-go therefore makes the same check before it writes over an object, and
   before any head write once half of `rgw_mp_lock_max_time` has passed by the
   gateway's clock. A head write that itself stalls after that check still loses the
-  replaced object, as on radosgw. An ordinary completion sends one operation more,
+  replaced object, as on radosgw, and so does a first completion that stalls past its
+  lock after its head write, where a radosgw's abort then has the GC take the parts. An ordinary completion sends one operation more,
   the assertion, and one over an object two; a replay, and an abort that keeps such
   a head's parts, one more, the version's move.
 

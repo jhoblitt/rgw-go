@@ -303,6 +303,9 @@ type partCleanup struct {
 	earlier    []*earlierUpload
 	search     *earlierSearch
 	prefixes   map[uint32]map[string]bool
+	// tag is, for an abort, that of a completion which stored no head, though it may
+	// have given one references on the parts (completionHold.own), or empty.
+	tag string
 }
 
 // partUpload is an upload of part num by the manifest the part registered with,
@@ -1119,8 +1122,10 @@ func hasUnnamed(parts []meta.UploadPartInfo, named namedParts) bool {
 // completion that takes the lock over finds either no upload or every part in
 // place. An ECANCELED, a part registered meanwhile, starts again. A removal that
 // fails, or is refused as the hold lapsed, is logged, as retireUpload logs it, and
-// leaves the upload to a later request: a named version has references of its own
-// (besideStored), so its data stays whoever completes the upload again. sole is
+// leaves the upload to a later request: head has references of its own
+// (besideStored, keepNull), so its data stays whoever completes the upload again.
+// Beside the null version that is an error all the same, since a radosgw that does
+// replaces it, over the parts' first reference, which may be spent. sole is
 // besideStored's, for the removal to drop the parts' first one. released reports
 // that the lock went with the meta object.
 func (s *Store) retireStanding(ctx context.Context, up *op.Upload, hold *completionHold, ms *metaState, head *op.ObjectState, tag []byte, sole bool) (released bool, err error) {
@@ -1129,7 +1134,7 @@ func (s *Store) retireStanding(ctx context.Context, up *op.Upload, hold *complet
 	}
 	ref, search := hold.ref, earlierSearch{until: hold.searchUntil()}
 	for attempt := 1; ; attempt++ {
-		cleanup, err := s.standingCleanup(ctx, up, ref, head, tag, !isNullVersion(head.Key), &search)
+		cleanup, err := s.standingCleanup(ctx, up, ref, head, tag, !indexless(up.Bucket), &search)
 		if err != nil {
 			return false, err
 		}
@@ -1151,6 +1156,9 @@ func (s *Store) retireStanding(ctx context.Context, up *op.Upload, hold *complet
 		}
 		if err != nil && !errors.Is(err, radosclient.ErrNotFound) {
 			slog.ErrorContext(ctx, "failed to remove the multipart meta object", slog.String("oid", ref.oid), slog.Any("error", err))
+			if isNullVersion(head.Key) {
+				return false, fmt.Errorf("%w: finishing upload %s: %w", op.ErrCompletionInProgress, up.ID, errNotEnded)
+			}
 			return false, nil
 		}
 		return true, nil

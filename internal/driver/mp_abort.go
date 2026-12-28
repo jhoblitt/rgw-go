@@ -213,7 +213,14 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 				slog.InfoContext(ctx, "removing a completed upload; its parts stay the object's", slog.String("upload", up.ID))
 				d.removeObjs, d.accounted = cleanup.removeObjs, ms.size
 				if isNullVersion(head.Key) {
-					return s.retireAborted(ctx, up, d, &cleanup)
+					// One that rests on the parts' first reference keeps it.
+					owns, oerr := s.ownsParts(ctx, head, map[string]map[string]bool{})
+					if oerr != nil {
+						return oerr
+					}
+					if !owns {
+						return s.retireAborted(ctx, up, d, &cleanup)
+					}
 				}
 				reg, lerr := s.listAllParts(ctx, ref, up.ID)
 				if lerr != nil {
@@ -283,6 +290,9 @@ func (s *Store) abortRound(ctx context.Context, up *op.Upload, ref mpRef, a *abo
 	if err := s.lockTermLeft(up, a); err != nil {
 		return err
 	}
+	if recorded && isNullVersion(recordedKey(up.Key, ms.attrs)) {
+		cleanup.tag = string(tag)
+	}
 	return s.retireAborted(ctx, up, d, &cleanup)
 }
 
@@ -341,6 +351,9 @@ func (s *Store) retireAborted(ctx context.Context, up *op.Upload, d metaDelete, 
 	if err := s.deleteMeta(ctx, d); err != nil {
 		logUnanswered(ctx, up, cleanup, err)
 		return abortErr(up, err)
+	}
+	if cleanup.tag != "" {
+		s.enqueueGCWhile(ctx, s.retired(ctx, cleanup), cleanup.tag, uploadGone)
 	}
 	s.queueRetired(ctx, up, cleanup, uploadGone)
 	return nil

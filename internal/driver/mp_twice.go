@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/lock"
 	"github.com/jhoblitt/rgw-go/internal/cls/refcount"
@@ -34,6 +35,9 @@ import (
 var (
 	errPartGone      = errors.New("an object of a completed upload's parts is gone")
 	errWriteUnderway = errors.New("a write of a version is underway")
+	// errWriteLeft is that a write of the null version is left past the tag timeout.
+	// Its gateway stopped, or stalled and goes on: nothing tells, and nothing ends it.
+	errWriteLeft = errors.New("a write of the null version is left past the tag timeout")
 )
 
 // partsGone ends the tag, a version's own, that the first object of its parts has
@@ -46,12 +50,20 @@ const partsGone = "gone"
 // sole says that it has references of its own (ownParts) and that no other
 // version needs the reference the parts had before or can come to, so that that
 // one goes with the upload (dropFirstRef).
+//
+// For the null version (lostNull), first says that its completion was the first to
+// lock the upload, whose meta object is ref, and replaced is the manifest of another
+// completion's head that stands in the place of this one's, or nil.
 type madeVersion struct {
 	tag      string
 	epoch    uint64
 	prefixes map[string]bool
 	manifest *meta.Manifest
 	sole     bool
+
+	first    bool
+	ref      mpRef
+	replaced *meta.Manifest
 }
 
 // earlierCompletion is a stored version of up's key that names an object of up,
@@ -63,14 +75,18 @@ type madeVersion struct {
 // Another version's write that may yet land is errWriteUnderway, since the index
 // does not say of which request it is. One past the shard's tag timeout is
 // ended (endDeadWrites): the completion that sent it answers an error, for a
-// version nothing lists. Of the null version's writes only a young one counts, and
-// beside a named version alone: nothing ends such a write, and a completion that
-// writes the null version replaces what the other wrote, as the other does its.
+// version nothing lists. Nothing ends a write of the null version. Beside a named
+// version only a young one counts. Where up's version is the null one too, one past
+// the timeout is errWriteLeft, and as every PUT of the key is such a write, the young
+// ones it met are waited for (awaitNullWrites). They can store the null version alone,
+// so that is all that is read again.
 func (s *Store) earlierCompletion(ctx context.Context, up *op.Upload, prefixes map[string]bool, tag string) (*op.ObjectState, error) {
 	up, err := s.freshUpload(ctx, up)
 	if err != nil {
 		return nil, err
 	}
+	rec, key := up.Bucket, olhHeadKey(up.Key)
+	inProgress := fmt.Errorf("%w: %s: %w", op.ErrCompletionInProgress, versionName(rec, key), errWriteUnderway)
 	v, err := s.scanKeyVersions(ctx, up, tag)
 	if err != nil {
 		return nil, err
@@ -78,11 +94,27 @@ func (s *Store) earlierCompletion(ctx context.Context, up *op.Upload, prefixes m
 	if other, oerr := s.otherNaming(ctx, v, up.Key, tag, prefixes); oerr != nil || other != nil {
 		return other, oerr
 	}
-	rec, key := up.Bucket, olhHeadKey(up.Key)
-	inProgress := fmt.Errorf("%w: %s: %w", op.ErrCompletionInProgress, versionName(rec, key), errWriteUnderway)
-	if up.Key.Instance != "" {
-		if young, yerr := s.youngWrite(ctx, rec, key, &v.null, tag); yerr != nil || young {
-			return nil, cmpErr(yerr, inProgress)
+	met, old, err := s.nullWrites(ctx, rec, key, &v.null, tag)
+	if err != nil {
+		return nil, err
+	}
+	if len(met) > 0 {
+		if !isNullVersion(up.Key) {
+			return nil, inProgress
+		}
+		if old, err = s.awaitNullWrites(ctx, rec, key, met, tag); err != nil {
+			return nil, err
+		}
+		if len(met) > 0 {
+			return nil, inProgress
+		}
+		head, herr := s.uploadHead(ctx, rec, key)
+		if herr != nil {
+			return nil, herr
+		}
+		v.heads = append([]*op.ObjectState{head}, slices.DeleteFunc(v.heads, func(st *op.ObjectState) bool { return isNullVersion(st.Key) })...)
+		if other, oerr := s.otherNaming(ctx, v, up.Key, tag, prefixes); oerr != nil || other != nil {
+			return other, oerr
 		}
 	}
 	// An entry that was completed or linked before is of no completion, whose
@@ -95,7 +127,33 @@ func (s *Store) earlierCompletion(ctx context.Context, up *op.Upload, prefixes m
 			return nil, cmpErr(eerr, inProgress)
 		}
 	}
+	if old && isNullVersion(up.Key) {
+		return nil, errWriteLeft
+	}
 	return nil, nil
+}
+
+// awaitNullWrites waits until the writes met, by tag, have left the entry of key's null
+// version, and takes each that did out of met. Those left after holdTries looks at the
+// entry, the caller's first, stay in it. old is nullWrites'.
+func (s *Store) awaitNullWrites(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, met map[string]bool, tag string) (old bool, err error) {
+	for try := 0; len(met) > 0 && try < holdTries-1; try++ {
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(min(s.w.holdWait<<try, 100*s.w.holdWait)):
+		}
+		en, eerr := s.getInstanceEntry(ctx, rec, key)
+		if eerr != nil && !errors.Is(eerr, radosclient.ErrNotFound) {
+			return false, op.FromRADOS(fmt.Errorf("reading the index entry of %s: %w", versionName(rec, key), eerr), op.ScopeObject)
+		}
+		var young map[string]bool
+		if young, old, err = s.nullWrites(ctx, rec, key, &en, tag); err != nil {
+			return false, err
+		}
+		maps.DeleteFunc(met, func(w string, _ bool) bool { return !young[w] })
+	}
+	return old, nil
 }
 
 // cmpErr is err, or other when that is nil.
@@ -106,21 +164,29 @@ func cmpErr(err, other error) error {
 	return other
 }
 
-// youngWrite reports whether a write other than tag's, no older than the shard's
-// tag timeout, is prepared on en, an entry of key.
-func (s *Store) youngWrite(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, en *rgw.DirEntry, tag string) (bool, error) {
+// nullWrites is the tags of the writes other than tag's, no older than the shard's
+// tag timeout, that are prepared on en, the entry of key's null version, and whether
+// an older one is.
+func (s *Store) nullWrites(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, en *rgw.DirEntry, tag string) (young map[string]bool, old bool, err error) {
 	writes := slices.DeleteFunc(slices.Clone(en.PendingMap), func(p rgw.PendingEntry) bool {
 		return p.Tag == tag || p.Info.Op == uint8(rgw.OpDel)
 	})
 	if len(writes) == 0 {
-		return false, nil
+		return nil, false, nil
 	}
 	timeout, err := s.indexTagTimeout(ctx, s.newIndexOp(rec, key, ""))
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
-	now := s.now()
-	return slices.ContainsFunc(writes, func(p rgw.PendingEntry) bool { return !now.After(p.Info.Timestamp.Add(timeout)) }), nil
+	now, young := s.now(), map[string]bool{}
+	for _, p := range writes {
+		if now.After(p.Info.Timestamp.Add(timeout)) {
+			old = true
+		} else {
+			young[p.Tag] = true
+		}
+	}
+	return young, old, nil
 }
 
 // otherNaming is naming for a completion under tag of key. Once that has made its
@@ -133,7 +199,7 @@ func (s *Store) otherNaming(ctx context.Context, v keyVersions, key meta.ObjKey,
 	}
 	refs := map[string]map[string]bool{}
 	for _, st := range v.heads {
-		if !st.Exists || st.Key.Instance == key.Instance || !namesUploadObjects(st.Manifest, prefixes) {
+		if !st.Exists || st.Key.Instance == key.Instance || isNullVersion(st.Key) && isNullVersion(key) || !namesUploadObjects(st.Manifest, prefixes) {
 			continue
 		}
 		if owns, err := s.ownsParts(ctx, st, refs); err != nil || !owns {
@@ -158,6 +224,9 @@ func (s *Store) otherNaming(ctx context.Context, v keyVersions, key meta.ObjKey,
 // Otherwise the completion ends with err, and released reports that the upload is
 // gone.
 func (s *Store) lostUpload(ctx context.Context, up *op.Upload, hold *completionHold, made *madeVersion, cause error) (again, released bool, err error) {
+	if isNullVersion(up.Key) {
+		return s.lostNull(ctx, up, hold, made, cause)
+	}
 	failed := cause != nil && !errors.Is(cause, radosclient.ErrNotFound) && errno(cause) != syscall.EBUSY
 	state, serr := uploadStateOf(ctx, hold, cause)
 	released, made.sole = state == uploadEnded, false
@@ -196,8 +265,8 @@ func (s *Store) lostUpload(ctx context.Context, up *op.Upload, hold *completionH
 }
 
 // keepOwn gives made, the version of up's completion under hold, the references a
-// success rests on (ownParts), or removes it where a part of it is gone. An error
-// is the completion's answer. released is lostUpload's.
+// success rests on (ownParts), or removes it where a part of it is gone, which is
+// errPartGone. An error is the completion's answer. released is lostUpload's.
 func (s *Store) keepOwn(ctx context.Context, up *op.Upload, hold *completionHold, made *madeVersion, released bool) error {
 	gone, err := s.ownParts(ctx, up, made.manifest, made.tag)
 	if err != nil {
@@ -206,7 +275,7 @@ func (s *Store) keepOwn(ctx context.Context, up *op.Upload, hold *completionHold
 		return fmt.Errorf("%w: keeping the parts of upload %s: %w", op.ErrInternalError, up.ID, err)
 	}
 	if gone {
-		return s.giveWay(ctx, up, hold, made, released)
+		return fmt.Errorf("%w: %w", s.giveWay(ctx, up, hold, made, released), errPartGone)
 	}
 	return nil
 }
@@ -307,7 +376,8 @@ func holderOf(ctx context.Context, ref mpRef) (lockHolder, error) {
 // either may be deleted.
 //
 // sole reports that no other version needs the reference the parts had before
-// (otherNaming), so that it goes with the upload. The upload stands on an error,
+// (otherNaming), so that it goes with the upload. A bucket without an index does not
+// show a write under way, which may, so there it never does. The upload stands on an error,
 // errWriteUnderway among them: the write may need that reference, which would else
 // stay for good. Only errPartGone, that a part of cur is gone, comes with sole. It
 // refuses every retry, and no abort, which alone ends such an upload.
@@ -323,19 +393,25 @@ func (s *Store) besideStored(ctx context.Context, up *op.Upload, cur *op.ObjectS
 		return false, fail(err)
 	}
 	other, err := s.earlierCompletion(ctx, &at, prefixes, tag)
+	left := errors.Is(err, errWriteLeft)
 	if errors.Is(err, errWriteUnderway) {
 		return false, err
 	}
-	if err != nil {
+	if err != nil && !left {
 		return false, fail(err)
 	}
 	if other != nil {
 		slog.WarnContext(ctx, "two completions of an upload each stored a version", slog.String("upload", up.ID), slog.String("version", versionName(cur.Bucket, cur.Key)), slog.String("other", versionName(other.Bucket, other.Key)))
 	}
-	if gone {
-		err = fail(errPartGone)
+	if left { // of the null version, so for an abort: no gateway comes after it
+		slog.WarnContext(ctx, "aborting a completed upload beside a write of the key left past the tag timeout: its parts may stay stored once the object is deleted",
+			slog.String("bucket", up.Bucket.Info.Bucket.Name), slog.String("key", up.Key.Name), slog.String("upload", up.ID))
 	}
-	return other == nil, err
+	sole = other == nil && !left && !indexless(cur.Bucket)
+	if gone {
+		return sole, fail(errPartGone)
+	}
+	return sole, nil
 }
 
 // vouch makes cur, a current version whose manifest names up, safe to answer a
@@ -357,13 +433,16 @@ func (s *Store) vouch(ctx context.Context, up *op.Upload, cur *op.ObjectState) e
 	if err != nil {
 		return err
 	}
-	sole := false
-	if refs := first.held.Refs; !refs[tag+"\x00"] || refs[""] {
+	looks, sole := !first.held.Refs[tag+"\x00"] || first.held.Refs[""] && !indexless(cur.Bucket), false
+	if isNullVersion(cur.Key) {
+		return s.vouchNull(ctx, &at, cur, looks)
+	}
+	if looks {
 		other, oerr := s.earlierCompletion(ctx, &at, manifestPrefixes(cur.Manifest), tag)
 		if oerr != nil {
 			return oerr
 		}
-		sole = other == nil
+		sole = other == nil && !indexless(cur.Bucket)
 	}
 	gone, err := s.ownParts(ctx, &at, cur.Manifest, tag)
 	if err != nil {

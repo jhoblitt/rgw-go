@@ -361,7 +361,7 @@ var _ = Describe("Abort", cephtest.CheckCluster, func() {
 			settle(s)
 			Expect(c.Object(extraPoolName, "", mOID)).To(BeNil())
 			Expect(execMethods(c.WritesTo(extraPoolName, "", mOID))).To(Equal([]string{"lock", "lock", "assert_locked", "obj_remove", "check_conds", "unlock"}), "the first lock op finds the completion's")
-			Expect(c.Reads(extraPoolName, "", mOID)).To(Equal(2), "the meta object's attrs and the part listing")
+			Expect(c.Reads(extraPoolName, "", mOID)).To(Equal(3), "the meta object's attrs and the part listing, twice for an object with references of its own")
 			Expect(allGCEntries(c)).To(BeEmpty(), "no part goes to the GC")
 			dels := indexCompletions(c, shard, rgwcls.OpDel)
 			Expect(dels).To(HaveLen(1))

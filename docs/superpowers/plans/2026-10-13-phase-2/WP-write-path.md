@@ -3677,13 +3677,12 @@ Found on 2026-12-26 by WP-59, and shown by its fourth review to need no gateway 
   These are from the review's random histories: 1,260 on each release, seeds 201 to 209, parts 0 and 1, 35 of each
   on a bucket never versioned and a suspended one. 33 on each release lost an object that an rgw-go had answered 200
   for, and 8 more on Squid and 9 on Tentacle one that a radosgw alone had. At main of that day the same seeds lost
-  32 and 34 that an rgw-go had answered for. Seed 303 is from a later run of 980 on each release. The program is the
-  review's own, `zz81_integration_test.go` in its scratch directory on the owner's host, with `zz59`, `zz62` and
-  `zz80` for its helpers. With these in `internal/driver` this runs a part of a seed, and an `H2LOST` line names each
-  loss and its chain:
+  32 and 34 that an rgw-go had answered for. Seed 303 is from a later run of 980 on each release. The
+  repository has them in `internal/driver/null_histories_integration_test.go`. This runs a part of a seed, which fails
+  with each loss and its chain where the driver is as it was before this task:
 
   ```sh
-  ZZ_SEED=206 make check-cluster RELEASE=squid PKGS=./internal/driver FOCUS='ZZH2 histories "" 1'
+  make check-cluster RELEASE=squid PKGS=./internal/driver FOCUS='random histories .* versioning "", seed 206, part 1'
   ```
 - **Behaviour:**
   1. An object that rgw-go answered a completion 200 for reads whole after the GC, whoever deleted, completed or

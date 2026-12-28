@@ -492,7 +492,8 @@ var _ = Describe("a completion that stalled past its lock while another gateway 
 			Expect(w.fault(ctx, u, nil)).To(BeEmpty(), "%s: after the retries", what)
 		}
 		for _, over := range []bool{false, true} {
-			// rgw-go holds the lock all along, and no clock stands still.
+			// rgw-go holds the lock all along, and no clock stands still. The radosgw
+			// prepares its index op once rgw-go has looked for such a write.
 			It(fmt.Sprintf("leaves the object of other parts that a radosgw's stalled completion lands just before its own, over another %t, in a bucket with %s", over, in), func(ctx SpecContext) {
 				w := newMixedSite(ctx, versioning)
 				gw := rgwpause.Start(ctx, w)
@@ -509,7 +510,7 @@ var _ = Describe("a completion that stalled past its lock while another gateway 
 					if change.before != nil {
 						u = change.before(ctx, w, u)
 					}
-					landing := gw.Hold(rgwpause.At{Object: w.bucket(ctx).Info.Bucket.Marker + "_" + key, Step: "setxattr user.rgw.manifest", Nth: nth})
+					landing := gw.Hold(rgwpause.At{Pool: w.ZoneParams().PlacementPools["default-placement"].IndexPool, Step: "exec rgw.bucket_prepare_op"})
 					first := make(chan error, 1)
 					go func() { _, err := u.complete(ctx, late); first <- err }()
 					Expect(landing.Reached(ctx)).Error().NotTo(HaveOccurred())

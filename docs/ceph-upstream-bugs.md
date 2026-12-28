@@ -12658,17 +12658,12 @@ Every new entry adds its row to this table, in document order.
   and `RadosMultipartUpload::abort`
   ([rgw_sal_rados.cc:3155-3267](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3155-L3267))
   are v19.2.6's line for line.
-- **rgw-go:** does not reproduce it for an upload rgw-go completes, and
-  reproduces it in two mixed-fleet cases: a retry, by rgw-go, of an upload
-  whose meta object a floor radosgw left behind and whose object, in a bucket
-  without versioning or a suspended one, was then
-  overwritten or deleted, since that meta object carries no record and no version
-  of the key names the upload any longer (a named version gets references of its
-  own on the parts first, or the completion answers 500: `docs/differences.md`,
+- **rgw-go:** does not reproduce it. A retry through rgw-go, of an upload whose meta
+  object a floor radosgw left behind, gives its object references of its own on the
+  parts before it answers 200, and answers 400 InvalidPart where one is gone (`docs/differences.md`,
   "Beside a completion that stalled past its lock, CompleteMultipartUpload leaves
-  one version of an upload"); and a floor radosgw's retry or
-  abort of an upload rgw-go recorded, since a floor radosgw ignores the
-  record. It writes the
+  one version of an upload"). A floor radosgw's retry or abort of an upload rgw-go
+  recorded does reproduce it, since a floor radosgw ignores the record. rgw-go writes the
   completion record of ceph/ceph#72103, as that PR stands at its second
   commit, 2c1db8239cc (2026-09-28), on the meta object before the head
   write: `user.rgw.mp_completion_tag`, the head's idtag with its NUL, and
@@ -13372,9 +13367,10 @@ Every new entry adds its row to this table, in document order.
   queues nothing (`Store.Abort`, `internal/driver/mp_abort.go`;
   `docs/differences.md`, "AbortMultipartUpload removes the upload before it
   frees the parts"). A completion through rgw-go after a radosgw's abort that
-  stopped so loses the data too where it writes the null version or an object of
-  a bucket without versioning. A named version gets references of its own on the
-  parts first, and answers 500 where one is gone.
+  stopped so gives its object references of its own on the parts before it answers
+  200, and answers 400 InvalidPart where one is gone (`docs/differences.md`, "Beside a completion
+  that stalled past its lock, CompleteMultipartUpload leaves one version of an
+  upload").
 - **Upstream:** [#80896](https://tracker.ceph.com/issues/80896) (Fix
   Under Review) covers it as one facet. Its fix,
   [ceph/ceph#72103](https://github.com/ceph/ceph/pull/72103), does not: at

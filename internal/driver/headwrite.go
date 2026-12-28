@@ -141,8 +141,8 @@ type headResult struct {
 	// tails whatever its completion or its link then answered.
 	written bool
 	// removed reports that the head of a completion is gone again, with its index
-	// entry: its link was refused (removeRefused), or a radosgw holds its upload
-	// (loseHold).
+	// entry: its link was refused (removeRefused), or another request ended its
+	// upload, or a radosgw holds it (loseHold).
 	removed bool
 }
 
@@ -704,6 +704,11 @@ func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, 
 		return x.abandon(op.FromRADOS(err, op.ScopeObject))
 	}
 	x.guarded = !assumeNoent
+	if hw.hold.needsOwn() {
+		if err = hw.hold.takeOwn(ctx); err != nil {
+			return x.abandon(err)
+		}
+	}
 	if !x.prepared {
 		if meetsStrandedOLH(hw, st, x) {
 			// Before the prepare, which the class would write behind a version
@@ -731,8 +736,15 @@ func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, 
 		}
 		if holdsData(st) {
 			// st may be another completion's and name no part this one knows,
-			// where the lock lapsed in a stall no clock here saw.
-			if err = hw.hold.check(ctx); err != nil {
+			// where the lock lapsed in a stall no clock here saw. References take a
+			// while on a large object, so the hold is checked again after them.
+			err = hw.hold.check(ctx)
+			if err == nil && hw.hold.needsOwn() {
+				if err = hw.hold.takeOwn(ctx); err == nil {
+					err = hw.hold.check(ctx)
+				}
+			}
+			if err != nil {
 				return x.abandon(err)
 			}
 		}
