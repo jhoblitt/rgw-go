@@ -472,6 +472,14 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 			e.bare = true
 			e.sends(schedData, e.headOID(""), rewrite(), "T", func(w *radosclient.WriteOp) { w.SetXattr(tags.Attr, []byte("tagged")) })
 		}, func(e *schedEnv, _ *keyState) { e.takeOff(schedData, e.headOID("v1")) }),
+		Entry("V52, a transition", "V52", storedNoEntry, func(e *schedEnv) {
+			manifest := e.state("v1").versions[""].attrs[meta.AttrManifest]
+			schedMust("removing the null version", e.remove(context.Background(), 0, meta.NullInstance))
+			e.bare = true
+			e.sends(schedData, e.headOID(""), rewrite(), "T", func(w *radosclient.WriteOp) { w.SetXattr(meta.AttrManifest, manifest) })
+		}, func(e *schedEnv, _ *keyState) {
+			e.dropEntries(rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "v1"}, false))
+		}),
 	)
 
 	// A replay made by hand, G, takes the data of the write W for a removal of

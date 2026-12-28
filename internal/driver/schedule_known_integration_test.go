@@ -131,6 +131,19 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 		Entry("nothing, where a DELETE is refused for a transition and begins again", map[string]int{}, func(e *schedEnv) {
 			refusedFor(e, func() *request { return e.transitions(0, "O") })
 		}),
+		Entry("a transition leaves the null version that a write has replaced and links between its reads", map[string]int{"documented " + wrongAnswer: 1}, func(e *schedEnv) {
+			e.suspended()
+			e.settled()
+			t := e.transitions(0, "T")
+			schedReached(e.Past(t.Actor, cephsched.Sends(cephtap.Writes, e.on(schedData, e.headOID("")))), "the transition's head")
+			whole(e, e.deletes(0, "D", meta.NullInstance))
+			w := e.writes(0, "W", op.PutParams{})
+			past(e, w, "bucket_complete_op")
+			past(e, t, "bucket_complete_op")
+			past(e, t, "bi_get") // the OLH entry, which names v1
+			whole(e, w)
+			whole(e, t)
+		}),
 		Entry("a pass removes the record that a write answered 503 counts on", map[string]int{"V76 " + refusedNotListed: 1}, func(e *schedEnv) {
 			e.suspended()
 			s := &stopped{schedEnv: e}
@@ -235,6 +248,25 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 		Expect(report.Known()).To(Equal(map[string]int{"documented " + olderCurrent: 1}), "%v", report)
 	})
 
+	It("is known by its steps: a refused delete makes its version current while its replay's removal of a newer one stalls that one's", func() {
+		report := byHand(func(e *contested) {
+			e.has("123")
+			newer, older := e.sends(0, "E3"), e.sends(1, "E2")
+			past(e.schedEnv, newer, "bucket_read_olh_log")
+			past(e.schedEnv, newer, "bi_get") // v3's entry, before the other removal's prepare
+			past(e.schedEnv, older, "bucket_unlink_instance")
+			past(e.schedEnv, older, "bucket_prepare_op") // of v3's removal
+			whole(e.schedEnv, e.sends(2, "A2"))
+			whole(e.schedEnv, e.sends(3, "A3"))
+			for e.Let(&cephsched.Actor{Name: gatewayName(0)}) {
+			}
+			whole(e.schedEnv, newer) // gives way to that removal
+			whole(e.schedEnv, older) // whose head op the tag write refuses
+		})
+		Expect(report.Kinds()).To(BeEmpty(), "%v", report)
+		Expect(report.Known()).To(Equal(map[string]int{"documented " + olderCurrent: 1}), "%v", report)
+	})
+
 	DescribeTable("is not taken for the one that docs/differences.md states: a version made current once the newer one's refusal is recorded",
 		func(looks bool) {
 			report := byHand(func(e *contested) {
@@ -304,7 +336,8 @@ var knownDefects = []defect{
 	{"V50", []string{tailsQueued, tailsGone, unreadable, copyBroken}, (*schedEnv).landedTwice},
 	{"V52", []string{strayHead, listedNoData, unreadable, servedOther, keyServes, olhMissing}, (*schedEnv).wroteEmptyHead},
 	{"V52", []string{keyServes, servedOther}, (*schedEnv).servedEmptyHead},
-	{"V52", []string{logLeft}, (*schedEnv).wroteOverRefusedClear},
+	{"V52", []string{logLeft, storedNotListed, storedNoEntry}, (*schedEnv).wroteOverRefusedClear},
+	{"V52", []string{storedNotListed, storedNoEntry}, (*schedEnv).storedOverEmpty},
 	{"V65", []string{deleteKept}, (*schedEnv).relisted},
 	{"V69", []string{tailsLeft}, (*schedEnv).landedOnUnread},
 	{"V70", []string{tailsLeft}, (*schedEnv).clearedWithData},
@@ -317,6 +350,9 @@ var knownDefects = []defect{
 	// refused versioned removal re-links the version, unless a newer null write
 	// owns the null key".
 	{"documented", []string{olderCurrent}, (*schedEnv).linkedBeforeRefusal},
+	{"documented", []string{olderCurrent}, (*schedEnv).linkedBesideStalled},
+	// "A lifecycle transition makes no version current over a newer one".
+	{"documented", []string{wrongAnswer}, (*schedEnv).leftReplaced},
 	{"WP-60", []string{heldMoved, uploadStuck}, (*schedEnv).olhOverCompletion},
 	{"V60", []string{entryOther}, (*schedEnv).entryWentBackAwaited},
 	{"V64", []string{entryOther, listedNoData, storedNotListed, storedNoEntry}, (*schedEnv).entryWentBackInOne},
@@ -545,6 +581,18 @@ func (e *schedEnv) refusedForDelete(f *found) bool {
 	return i >= 0 && slices.ContainsFunc(head[i+1:], func(h headStep) bool { return h.takes && h.At < r.Ended })
 }
 
+// leftReplaced: a transition linked nothing, since the version it was to link was
+// later than the one that the key's OLH entry named when it read that. Another
+// write had replaced the data that the transition stored, and links the version.
+func (e *schedEnv) leftReplaced(f *found) bool {
+	r, head := e.request(f.about), e.headSteps()
+	if !errors.Is(r.Err, driver.ErrOLHEntryBehind) {
+		return false
+	}
+	i := slices.IndexFunc(head, func(h headStep) bool { return h.stores && h.Who == r.Name })
+	return i >= 0 && slices.ContainsFunc(head[i+1:], func(h headStep) bool { return h.stores && h.At < r.Ended && h.Who != r.Name })
+}
+
 // indexStep is a prepare or a completion of the null version's entry, or a clear
 // of the key's OLH, that the class carried out.
 type indexStep struct {
@@ -597,7 +645,8 @@ func (e *schedEnv) wroteEmptyHead(f *found) bool {
 
 // wroteOverRefusedClear: the log is what a replay leaves whose clear a writer's
 // pending attribute refused, which is no fault of a key without versions
-// (olhFaults), and the data on the head is what wroteEmptyHead left there.
+// (olhFaults), and the data on the head, which has no entry, is what
+// wroteEmptyHead left there.
 func (e *schedEnv) wroteOverRefusedClear(f *found) bool {
 	return e.wroteEmptyHead(f) && slices.ContainsFunc(e.Taken(), func(st cephsched.Step) bool {
 		if st.Refused == "" || !cephsched.Sends(cephtap.Writes, e.on(schedData, e.headOID("")))(st) {
@@ -606,6 +655,20 @@ func (e *schedEnv) wroteOverRefusedClear(f *found) bool {
 		h := newHeadStep(st)
 		return h.gone && h.olhGuarded()
 	})
+}
+
+// storedOverEmpty: the data on the head is what a request that rewrites it, a
+// transition, stored over a head that had none when it read it. The request then
+// finds the version's entry gone, makes none and answers that there is no such
+// key.
+func (e *schedEnv) storedOverEmpty(f *found) bool {
+	head := e.headSteps()
+	for _, h := range slices.Backward(head) {
+		if h.stores || h.takes {
+			return f.ofNull() && h.stores && e.request(h.Who).rewrites && e.emptyFor(head, h.Who, h.At)
+		}
+	}
+	return false
 }
 
 // relisted: a write whose data another had replaced listed the null version
@@ -701,6 +764,26 @@ func (e *schedEnv) linkedAtOldEpoch(f *found) bool {
 // not yet say that its removal was refused, as it did later. A relist that did
 // not look, or that read the refusal, is no such one.
 func (e *schedEnv) linkedBeforeRefusal(f *found) bool {
+	looked, ok := e.olderRelisted(f)
+	at, states := e.recorded(f.about)
+	read, _ := slices.BinarySearch(at, looked) // the records written before the look
+	return ok && (read == 0 || !listsFirst(states[read-1])) && slices.ContainsFunc(states[read:], listsFirst)
+}
+
+// linkedBesideStalled: the relist of an older version made it current when the
+// record of this one said that its removal was refused, and named a DEL besides
+// that its own relist had given way to.
+func (e *schedEnv) linkedBesideStalled(f *found) bool {
+	looked, ok := e.olderRelisted(f)
+	at, states := e.recorded(f.about)
+	read, _ := slices.BinarySearch(at, looked)
+	return ok && read > 0 && slices.Contains(states[read-1], driver.RemovalRefused) && slices.Contains(states[read-1], driver.RemovalStalled)
+}
+
+// olderRelisted is when the relist that made an older version than f's current
+// had last looked for newer ones held out of the listing, and whether it looked
+// after this one's entries had gone.
+func (e *schedEnv) olderRelisted(f *found) (looked int, ok bool) {
 	unlinked, taken := map[string]int{}, math.MaxInt // when each version's entries went last, and this one's first
 	var linked cephsched.Step
 	older := ""
@@ -728,7 +811,6 @@ func (e *schedEnv) linkedBeforeRefusal(f *found) bool {
 			}
 		}
 	}
-	looked := 0
 	// A replay's prune lists the same object, but not by the key.
 	ofKey := cephtap.Step(func(x *radosclient.OmapGetValsStep) bool { return x.FilterPrefix != "" })
 	for _, st := range e.did(cephsched.Sends(cephtap.Reads, e.on(schedIndex, driver.UnlistedOIDForTest(&e.rec.Info)), ofKey)) {
@@ -736,15 +818,12 @@ func (e *schedEnv) linkedBeforeRefusal(f *found) bool {
 			looked = st.At
 		}
 	}
-	at, refused := e.refusals(f.about)
-	read, _ := slices.BinarySearch(at, looked) // the records written before the look
-	return looked > taken && (read == 0 || !refused[read-1]) && slices.Contains(refused[read:], true)
+	return looked, looked > taken
 }
 
-// refusals are the steps that wrote a record of the version, each with whether
-// the record then said that a removal of it was refused and named none that may
-// still take it, which is when a relist lists the version before an older one.
-func (e *schedEnv) refusals(instance string) (at []int, refused []bool) {
+// recorded are the steps that wrote a record of the version, each with the
+// states of the removals that the record then named.
+func (e *schedEnv) recorded(instance string) (at []int, states [][]string) {
 	key := driver.UnlistedKeyForTest(schedKey(instance))
 	for _, st := range e.did(cephsched.Sends(cephtap.Writes, e.on(schedIndex, driver.UnlistedOIDForTest(&e.rec.Info)))) {
 		for _, step := range st.Op.Steps() {
@@ -756,13 +835,17 @@ func (e *schedEnv) refusals(instance string) (at []int, refused []bool) {
 				Removals map[string]string `json:"removals"`
 			}
 			schedMust("the record of "+shown(instance), json.Unmarshal(set.Values[key], &note))
-			states := slices.Collect(maps.Values(note.Removals))
-			at = append(at, st.At)
-			refused = append(refused, slices.Contains(states, driver.RemovalRefused) &&
-				!slices.Contains(states, driver.RemovalPending) && !slices.Contains(states, driver.RemovalStalled))
+			at, states = append(at, st.At), append(states, slices.Collect(maps.Values(note.Removals)))
 		}
 	}
-	return at, refused
+	return at, states
+}
+
+// listsFirst reports whether a record with states has a relist list its version
+// before an older one: a removal of it was refused, and none may still take it.
+func listsFirst(states []string) bool {
+	return slices.Contains(states, driver.RemovalRefused) &&
+		!slices.Contains(states, driver.RemovalPending) && !slices.Contains(states, driver.RemovalStalled)
 }
 
 // loggedNull are the removals of the null version that the key's OLH log was

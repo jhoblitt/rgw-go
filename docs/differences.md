@@ -20501,15 +20501,19 @@ does the following.
       of an older version of the key, so two refused guarded deletes of one
       key, lifecycle's expirations among them; the second, a removal of the
       held version whose prepare lands inside the relist and stays past its
-      wait. The older version's relist links its own current at a fresh
-      epoch, and the held version is then listed below it, which stays
-      current over it until the key's next write. With v1, v2 and v3
-      written, v3's delete refused and its relist ended before its link, and
-      a remover of v3 stopped after its prepare, a refused delete of v2
-      within the tag timeout leaves v2 current and v3 in no listing; a
-      lifecycle pass 512 s later cancels the DEL and lists v3 below v2, so
-      the key lists v2, v3 and v1 and reads v2 until its next write. The
-      older version's relist goes on rather than end there, which would
+      wait. That removal can be the one that the older version's delete
+      carries out for the newer's, from the OLH log, though the write tag then
+      refuses it and it cancels its DEL: the schedules of
+      `internal/driver/schedule_refused_integration_test.go` meet it, and tell
+      it by its steps (`linkedBesideStalled`). The older version's relist links
+      its own current at a fresh epoch, and the held version is then listed
+      below it, which stays current over it until the key's next write. With
+      v1, v2 and v3 written, v3's delete refused and its relist ended before
+      its link, and a remover of v3 stopped after its prepare, a refused
+      delete of v2 within the tag timeout leaves v2 current and v3 in no
+      listing; a lifecycle pass 512 s later cancels the DEL and lists v3 below
+      v2, so the key lists v2, v3 and v1 and reads v2 until its next write.
+      The older version's relist goes on rather than end there, which would
       leave it unlisted until a pass even where the remover is live and its
       removal then completes.
     - A newer version whose remover's replay comes after the wait and then
