@@ -41,6 +41,18 @@ func cancelsOp(tag string) cephtap.Match {
 	})
 }
 
+// inTime bounds a spec that waits for a gateway with its context, so that it fails,
+// and does not hold up the suite, where what it waits for never comes.
+const inTime = SpecTimeout(time.Minute)
+
+// awaits holds a hook until done closes, or the spec whose context ctx is ends.
+func awaits(ctx context.Context, done <-chan struct{}) {
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
 // A cancel, by whichever of its senders, of an op on a version's entry.
 var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() {
 	const pool = 7
@@ -122,7 +134,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 			en, _ := entry()
 			Expect([]any{en.Exists, en.Meta.ETag, en.Ver}).To(Equal([]any{true, "10", ver(10)}))
 			Expect(pending(en)).To(Equal([]string{"other"}))
-		})
+		}, inTime)
 		// What lands between the entry's read and the cancel.
 		for _, between := range []struct {
 			what   string
@@ -166,7 +178,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 				c.On(cancelsOp(by.tag)).Before(func(ctx context.Context, _ cephtap.Op) { between.does(ctx) }).Send()
 				Expect(by.send(ctx, mine)).To(Succeed())
 				between.leaves()
-			})
+			}, inTime)
 		}
 	}
 
@@ -183,7 +195,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		en, _ := entry()
 		Expect(en.Ver).To(Equal(ver(20)))
 		completion.Send()
-	})
+	}, inTime)
 
 	It("waits for the completions of its gateway before an abort's cancel", func(ctx SpecContext) {
 		older, newer := prepares(ctx, late, "older", rgwcls.OpAdd), prepares(ctx, s, "newer", rgwcls.OpAdd)
@@ -205,7 +217,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		Expect(err).NotTo(HaveOccurred())
 		en, _ := entry()
 		Expect([]any{en.Meta.ETag, en.Ver, len(en.PendingMap)}).To(Equal([]any{"12", ver(12), 0}))
-	})
+	}, inTime)
 
 	It("is a newer write's, whose awaited completion waits for no cancel", func(ctx SpecContext) {
 		adds(late, prepares(ctx, late, "first", rgwcls.OpAdd), 10)
@@ -222,7 +234,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		settle(s)
 		en, _ := entry()
 		Expect([]any{en.Meta.ETag, en.Ver, len(en.PendingMap)}).To(Equal([]any{"12", ver(12), 0}))
-	})
+	}, inTime)
 
 	It("stays as it was under an older removal of the null version", func(ctx SpecContext) {
 		null := meta.ObjKey{Name: "k"}
@@ -238,14 +250,14 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		en, _ := c.Entry(rookIndexPool, "", oid, "k")
 		Expect([]any{en.Exists, en.Ver}).To(Equal([]any{true, ver(20)}))
 		Expect(pending(en)).To(Equal([]string{"other"}))
-	})
+	}, inTime)
 
 	It("goes with a failed write's new entry", func(ctx SpecContext) {
 		prepares(ctx, s, "mine", rgwcls.OpAdd).Cancel()
 		settle(s)
 		_, ok := entry()
 		Expect(ok).To(BeFalse())
-	})
+	}, inTime)
 
 	It("stays as it was under each cancel by an abort of the writes of a version without a head", func(ctx SpecContext) {
 		for _, tag := range []string{"one", "two", "three"} {
@@ -261,7 +273,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		}
 		_, ok := entry()
 		Expect(ok).To(BeFalse())
-	})
+	}, inTime)
 
 	It("stays as it was where the entry changes under more tries of a cancel than one call makes", func(ctx SpecContext) {
 		adds(late, prepares(ctx, late, "first", rgwcls.OpAdd), 10)
@@ -278,7 +290,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		en, _ := entry()
 		Expect(en.Ver).To(Equal(ver(10)))
 		Expect(pending(en)).To(And(HaveLen(races), Not(ContainElement("mine"))))
-	})
+	}, inTime)
 
 	// cancelsAtOnce cancels an op of s under each of five tags, all of them waiting
 	// by the time that the first reads the entry, and is the writes they took.
@@ -315,13 +327,13 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 				Expect(en.IndexVer+1).To(Equal(c.Header(rookIndexPool, "", oid).Ver), "the index version of the last write")
 			}
 		},
-		Entry("a write that landed", func(ctx context.Context) {
+		Entry("a write that landed", inTime, func(ctx context.Context) {
 			adds(late, prepares(ctx, late, "first", rgwcls.OpAdd), 10)
 		}, HaveExactElements(And(HaveField("Exists", true), HaveField("Ver", ver(10)), HaveField("Meta.ETag", "10"), HaveField("PendingMap", BeEmpty())), true)),
-		Entry("an op of another gateway", func(ctx context.Context) {
+		Entry("an op of another gateway", inTime, func(ctx context.Context) {
 			prepares(ctx, late, "other", rgwcls.OpAdd)
 		}, HaveExactElements(And(HaveField("Exists", false), HaveField("PendingMap", HaveExactElements(HaveField("Tag", "other")))), true)),
-		Entry("nothing", func(context.Context) {}, HaveExactElements(rgwcls.DirEntry{}, false)),
+		Entry("nothing", inTime, func(context.Context) {}, HaveExactElements(rgwcls.DirEntry{}, false)),
 	)
 
 	DescribeTable("has its cancels go one by one, for the class to write each",
@@ -333,7 +345,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 			Expect(en.Ver).To(Equal(ver(10)))
 			Expect(en.PendingMap).To(BeEmpty())
 		},
-		Entry("where a newer release wrote it", func(context.Context) {
+		Entry("where a newer release wrote it", inTime, func(context.Context) {
 			newer := func() {
 				c.Edit(rookIndexPool, "", oid, func(o *cephstate.Object) {
 					k := rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "v1"}, false)
@@ -346,7 +358,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 			newer()
 			c.After(func(context.Context, cephtap.Op) { newer() }, cephtap.Calls("bucket_complete_op"))
 		}),
-		Entry("where a reshard copies the shard from its log", cephtest.On(denc.Tentacle), func(ctx context.Context) {
+		Entry("where a reshard copies the shard from its log", inTime, cephtest.On(denc.Tentacle), func(ctx context.Context) {
 			setReshardStatus(ctx, c, oid, rgwcls.ReshardInLogRecord)
 		}),
 	)
@@ -372,7 +384,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		Expect(tries).To(Equal(4))
 		en, _ := entry()
 		Expect(pending(en)).To(ConsistOf("other1", "other2", "other3", "later"))
-	})
+	}, inTime)
 
 	// The first gateway to read the entry, for the cancel, hears of it after a
 	// removal, and after another op of its own has taken the turn over.
@@ -382,7 +394,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		read, hears, refused, ended := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 		c.On(cephtap.Reads, cephtap.Object(oid)).After(func(context.Context, cephtap.Op) {
 			close(read)
-			<-hears
+			awaits(ctx, hears)
 		}).Send()
 		mine.Cancel()
 		Eventually(ctx, read).Should(BeClosed())
@@ -394,7 +406,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		c.On(cancelsOp("mine")).After(func(_ context.Context, o cephtap.Op) {
 			defer GinkgoRecover()
 			close(refused)
-			<-ended
+			awaits(ctx, ended)
 			Expect(o.Err).To(HaveOccurred(), "the op that compares the entry before its removal")
 		}).Send()
 		defer c.After(func(context.Context, cephtap.Op) { close(ended) }, func(o cephtap.Op) bool { return o.Err == nil && cancelsOp("mine")(o) })()
@@ -405,7 +417,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		settle(s)
 		en, _ := entry()
 		Expect([]any{en.Exists, en.Ver, pending(en)}).To(Equal([]any{false, ver(20), []string{"in place"}}))
-	})
+	}, inTime)
 
 	// All the holders hear of the entry at once, and decide on the same ops.
 	It("stays as it was under many cancels that three holders of the turn end at once", func(ctx SpecContext) {
@@ -433,7 +445,134 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		settle(s)
 		en, _ := entry()
 		Expect([]any{en.Meta.ETag, en.Ver, len(en.PendingMap)}).To(Equal([]any{"10", ver(10), 0}))
-	})
+	}, inTime)
+
+	// The holder of the turn hangs on its read, with two others waiting.
+	It("is freed of the ops that wait behind a holder of the turn that hangs", func(ctx SpecContext) {
+		adds(late, prepares(ctx, late, "first", rgwcls.OpAdd), 10)
+		hung, waits, gives := prepares(ctx, s, "hung", rgwcls.OpAdd), prepares(ctx, s, "waits", rgwcls.OpAdd), prepares(ctx, s, "gives up", rgwcls.OpAdd).InPlaceForTest()
+		first := c.On(cephtap.Reads, cephtap.Object(oid)).Hold()
+		DeferCleanup(first.Open)
+		hung.Cancel()
+		held, began := first.Next(ctx), time.Now()
+		read := make(chan time.Time, 1)
+		c.On(cephtap.Reads, cephtap.Object(oid)).Before(func(context.Context, cephtap.Op) { read <- time.Now() }).Send()
+		waits.Cancel()
+		within, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+		defer stop()
+		Expect(gives.CompleteSync(within, ver(12), rgwcls.DirEntryMeta{ETag: "12"})).To(MatchError(context.DeadlineExceeded))
+		var took time.Time
+		Eventually(ctx, read).Should(Receive(&took), "the turn is taken over")
+		Expect(took.Sub(began)).To(BeNumerically(">=", 900*time.Millisecond), "while the holder may be about to answer")
+		Eventually(func() []string { en, _ := entry(); return pending(en) }).WithTimeout(soon).Should(Equal([]string{"gives up"}), "with the first holder's read still held")
+		held.Send()
+		settle(s)
+		en, _ := entry()
+		Expect([]any{en.Meta.ETag, en.Ver, pending(en)}).To(Equal([]any{"10", ver(10), []string{"gives up"}}))
+	}, inTime)
+
+	It("answers a write in place whose ADD another holder of the turn finds landed", func(ctx SpecContext) {
+		adds(late, prepares(ctx, late, "first", rgwcls.OpAdd), 10)
+		mine, other := prepares(ctx, s, "mine", rgwcls.OpAdd).InPlaceForTest(), prepares(ctx, s, "other", rgwcls.OpAdd)
+		landed, hears := make(chan struct{}), make(chan struct{})
+		c.On(cephtap.Calls("bucket_complete_op")).After(func(context.Context, cephtap.Op) {
+			close(landed)
+			awaits(ctx, hears)
+		}).Send()
+		done := make(chan error, 1)
+		go func() { done <- mine.CompleteSync(ctx, ver(12), rgwcls.DirEntryMeta{ETag: "12"}) }()
+		Eventually(ctx, landed).Should(BeClosed())
+		other.Cancel()
+		settle(s) // by the turn that it takes over from mine
+		close(hears)
+		var err error
+		Eventually(ctx, done).Should(Receive(&err))
+		Expect(err).NotTo(HaveOccurred())
+		en, _ := entry()
+		Expect([]any{en.Meta.ETag, en.Ver, len(en.PendingMap)}).To(Equal([]any{"12", ver(12), 0}))
+	}, inTime)
+
+	It("holds up no prepare once nobody waits for its turn, though no op landed", func(ctx SpecContext) {
+		adds(late, prepares(ctx, late, "first", rgwcls.OpAdd), 10)
+		mine, tries, prepared := prepares(ctx, s, "mine", rgwcls.OpAdd).InPlaceForTest(), 0, make(chan struct{})
+		c.On(cephtap.Calls("bucket_complete_op")).Times(3).Before(func(within context.Context, _ cephtap.Op) {
+			tries++
+			prepares(within, late, fmt.Sprint("other", tries), rgwcls.OpAdd)
+		}).Send()
+		c.On(cephtap.Calls("bucket_complete_op")).Before(func(context.Context, cephtap.Op) {
+			go func() {
+				defer GinkgoRecover()
+				defer close(prepared)
+				prepares(ctx, s, "later", rgwcls.OpAdd)
+			}()
+			Consistently(prepared).WithTimeout(100*time.Millisecond).ShouldNot(BeClosed(), "a prepare that refuses the completion once more")
+		}).Refuse(cephtap.EIO)
+		Expect(mine.CompleteSync(ctx, ver(12), rgwcls.DirEntryMeta{ETag: "12"})).NotTo(Succeed())
+		Eventually(prepared).WithTimeout(soon).Should(BeClosed())
+	}, inTime)
+
+	// The first try of the round's caller is refused, and the others come to wait by
+	// the second.
+	It("is freed of the others' ops by a round whose own caller has gone", func(ctx SpecContext) {
+		adds(late, prepares(ctx, late, "first", rgwcls.OpAdd), 10)
+		mine := prepares(ctx, s, "mine", rgwcls.OpAdd).InPlaceForTest()
+		others := []*driver.IndexOp{prepares(ctx, s, "one", rgwcls.OpAdd), prepares(ctx, s, "two", rgwcls.OpAdd)}
+		ends := c.Record(cephtap.Calls("bucket_complete_op"))
+		c.On(cephtap.Calls("bucket_complete_op")).Before(func(within context.Context, _ cephtap.Op) {
+			prepares(within, late, "another", rgwcls.OpAdd)
+			for _, x := range others {
+				x.Cancel()
+			}
+			Eventually(s.WaitingToSettleForTest).Should(Equal(3))
+		}).Send()
+		gate := c.On(cephtap.Calls("bucket_complete_op")).Hold()
+		DeferCleanup(gate.Open)
+		within, leaves := context.WithCancel(ctx)
+		defer leaves()
+		done := make(chan error, 1)
+		go func() { done <- mine.CompleteSync(within, ver(5), rgwcls.DirEntryMeta{ETag: "older"}) }()
+		held := gate.Next(ctx)
+		leaves()
+		Consistently(done).WithTimeout(100 * time.Millisecond).ShouldNot(Receive())
+		held.Send()
+		var err error
+		Eventually(ctx, done).Should(Receive(&err))
+		Expect(err).NotTo(HaveOccurred())
+		settle(s)
+		Expect(ends.Ops()).To(HaveExactElements(HaveField("Err", HaveOccurred()), HaveField("Err", BeNil())))
+		en, _ := entry()
+		Expect([]any{en.Ver, pending(en)}).To(Equal([]any{ver(10), []string{"another"}}))
+	}, inTime)
+
+	It("takes the newest of the writes in place that wait, and one op for the others", func(ctx SpecContext) {
+		adds(late, prepares(ctx, late, "first", rgwcls.OpAdd), 10)
+		var done sync.WaitGroup
+		completes := func(x *driver.IndexOp, epoch uint64) {
+			done.Go(func() {
+				defer GinkgoRecover()
+				Expect(x.CompleteSync(ctx, ver(epoch), rgwcls.DirEntryMeta{ETag: strconv.FormatUint(epoch, 10)})).To(Succeed())
+			})
+		}
+		oldest, middle, newest := prepares(ctx, s, "11", rgwcls.OpAdd), prepares(ctx, s, "12", rgwcls.OpAdd), prepares(ctx, s, "13", rgwcls.OpAdd)
+		sent := &completeOps{}
+		defer c.After(func(_ context.Context, o cephtap.Op) {
+			if o.Err == nil {
+				sent.record(o.Steps())
+			}
+		}, cephtap.Writes)()
+		c.On(cephtap.Calls("bucket_complete_op")).Before(func(within context.Context, _ cephtap.Op) {
+			prepares(within, late, "another", rgwcls.OpAdd) // refuses the oldest's first try
+			completes(newest.InPlaceForTest(), 13)
+			completes(middle.InPlaceForTest(), 12)
+			Eventually(s.WaitingToSettleForTest).Should(Equal(3))
+		}).Send()
+		completes(oldest.InPlaceForTest(), 11)
+		done.Wait()
+		Expect(sent.all()).To(HaveExactElements(
+			And(HaveField("Op", rgwcls.OpAdd), HaveField("Ver", ver(13))), And(HaveField("Op", rgwcls.OpCancel), HaveField("Ver", ver(13)))))
+		en, _ := entry()
+		Expect([]any{en.Meta.ETag, en.Ver, pending(en)}).To(Equal([]any{"13", ver(13), []string{"another"}}))
+	}, inTime)
 
 	It("takes few ops of many writes canceled at once", func(ctx SpecContext) {
 		adds(late, prepares(ctx, late, "first", rgwcls.OpAdd), 10)
@@ -451,7 +590,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		en, _ := entry()
 		Expect(en.Ver).To(Equal(ver(10)))
 		Expect(en.PendingMap).To(BeEmpty())
-	})
+	}, inTime)
 
 	// The outcome of the reset's prepare is unknown.
 	It("stays as it was under a reset whose prepare landed unheard", func(ctx SpecContext) {
@@ -461,7 +600,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		en, _ := entry()
 		Expect(en.Ver).To(Equal(ver(10)))
 		Expect(en.PendingMap).To(BeEmpty())
-	})
+	}, inTime)
 	It("stays as it was under a reset whose prepare never lands", func(ctx SpecContext) {
 		adds(late, prepares(ctx, late, "first", rgwcls.OpAdd), 10)
 		en, _ := entry()
@@ -469,7 +608,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		Expect(s.ResetCurrentForTest(ctx, rec, key)).To(MatchError(radosclient.ErrTimedOut))
 		after, _ := entry()
 		Expect(after).To(Equal(en))
-	})
+	}, inTime)
 	It("stays as it was under a reset whose prepare lands just before its cancel", func(ctx SpecContext) {
 		adds(late, prepares(ctx, late, "first", rgwcls.OpAdd), 10)
 		held := c.On(cephtap.Calls("bucket_prepare_op")).SendLate()
@@ -478,7 +617,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		en, _ := entry()
 		Expect(en.Ver).To(Equal(ver(10)))
 		Expect(en.PendingMap).To(BeEmpty())
-	})
+	}, inTime)
 })
 
 // bucketStates are the buckets of the specs below, and the version of k that
@@ -588,30 +727,30 @@ var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster,
 				settle(one)
 				leaves()
 			},
-			Entry("and nothing else happens", func(context.Context) {}, func() {
+			Entry("and nothing else happens", inTime, func(context.Context) {}, func() {
 				en, _ := entry()
 				Expect([]any{en.Exists, en.Tag}).To(Equal([]any{true, headTag()}))
 				Expect(en.PendingMap).To(BeEmpty())
 			}),
-			Entry("behind another op's prepare", func(ctx context.Context) {
+			Entry("behind another op's prepare", inTime, func(ctx context.Context) {
 				Expect(two.NewIndexOpForTest(rec, key, "other").Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
 			}, func() {
 				en, _ := entry()
 				Expect([]any{en.Exists, en.Tag}).To(Equal([]any{true, headTag()}))
 				Expect(en.PendingMap).To(HaveLen(1))
 			}),
-			Entry("behind a removal", func(ctx context.Context) { remove(ctx, two) }, func() {
+			Entry("behind a removal", inTime, func(ctx context.Context) { remove(ctx, two) }, func() {
 				_, ok := entry()
 				Expect(ok).To(BeFalse(), "an entry of a version that is gone")
 			}),
-			Entry("behind a removal and a radosgw's cancel", func(ctx context.Context) {
+			Entry("behind a removal and a radosgw's cancel", inTime, func(ctx context.Context) {
 				remove(ctx, two)
 				theirs(ctx)
 			}, func() {
 				_, ok := entry()
 				Expect(ok).To(BeFalse(), "an entry of a version that is gone")
 			}),
-			Entry("behind a newer write", func(ctx context.Context) {
+			Entry("behind a newer write", inTime, func(ctx context.Context) {
 				tag(ctx, two)
 				settle(two)
 			}, func() {
@@ -620,7 +759,7 @@ var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster,
 				Expect(en.Ver.Epoch).To(Equal(c.Object(testDataPool, "", putBucketID+"_"+key.OID()).Version), "the newer write's")
 				Expect(en.PendingMap).To(BeEmpty())
 			}),
-			Entry("behind a newer write and a radosgw's cancel", func(ctx context.Context) {
+			Entry("behind a newer write and a radosgw's cancel", inTime, func(ctx context.Context) {
 				tag(ctx, two)
 				settle(two)
 				theirs(ctx)
@@ -629,7 +768,7 @@ var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster,
 				Expect([]any{en.Exists, en.Tag}).To(Equal([]any{true, headTag()}))
 				Expect(en.PendingMap).To(BeEmpty())
 			}),
-			Entry("behind a radosgw's cancel alone", theirs, func() {
+			Entry("behind a radosgw's cancel alone", inTime, theirs, func() {
 				en, _ := entry()
 				Expect([]any{en.Exists, en.Tag}).To(Equal([]any{true, headTag()}))
 				Expect(en.PendingMap).To(BeEmpty())
@@ -652,7 +791,7 @@ var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster,
 		en, _ = entry()
 		Expect([]any{en.Exists, en.Tag}).To(Equal([]any{true, headTag()}))
 		Expect(en.PendingMap).To(BeEmpty())
-	})
+	}, inTime)
 
 	// The key's OLH head stays where another version is listed, without data.
 	It("is not made again of a null version that a removal took from beside another", func(ctx SpecContext) {
@@ -679,7 +818,7 @@ var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster,
 		Expect(c.Object(testDataPool, "", putBucketID+"_k").Xattrs).NotTo(BeEmpty(), "the key's OLH head")
 		en, ok := entry()
 		Expect(ok).To(BeFalse(), "%v", en)
-	})
+	}, inTime)
 
 	// The write was prepared on the key's plain entry, which the first version's
 	// link then makes the null version's.
@@ -700,12 +839,12 @@ var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster,
 			en, _ := entry()
 			Expect(en.PendingMap).To(BeEmpty())
 		},
-		Entry("and nothing is linked", true, func(context.Context) {}),
-		Entry("and a version is linked", true, func(ctx context.Context) { put(ctx, two, meta.ObjKey{Name: "k", Instance: "v1"}, "v1") }),
-		Entry("and a delete marker is linked", true, func(ctx context.Context) {
+		Entry("and nothing is linked", inTime, true, func(context.Context) {}),
+		Entry("and a version is linked", inTime, true, func(ctx context.Context) { put(ctx, two, meta.ObjKey{Name: "k", Instance: "v1"}, "v1") }),
+		Entry("and a delete marker is linked", inTime, true, func(ctx context.Context) {
 			Expect(two.DeleteObject(ctx, rec, key, op.DeleteParams{Again: permitted})).Error().NotTo(HaveOccurred())
 		}),
-		Entry("and a version is linked, of a key without an object", false, func(ctx context.Context) { put(ctx, two, meta.ObjKey{Name: "k", Instance: "v1"}, "v1") }),
+		Entry("and a version is linked, of a key without an object", inTime, false, func(ctx context.Context) { put(ctx, two, meta.ObjKey{Name: "k", Instance: "v1"}, "v1") }),
 	)
 
 	// A CompleteMultipartUpload sent again, or an abort, ends the index op of the
@@ -730,7 +869,7 @@ var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster,
 		Expect(two.CompleteRecordedEntryForTest(ctx, rec, cur, "recorded")).To(MatchError(op.ErrNoSuchKey))
 		_, ok := entry()
 		Expect(ok).To(BeFalse(), "an entry of a version that is gone")
-	})
+	}, inTime)
 	It("is made of a recorded completion's version that has its head", func(ctx SpecContext) {
 		start(ctx, meta.BucketVersioned, "v1")
 		c.On(cephtap.Calls("bucket_complete_op")).Refuse(cephtap.ETIMEDOUT)
@@ -741,7 +880,7 @@ var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster,
 		Expect(two.CompleteRecordedEntryForTest(ctx, rec, cur, "recorded")).To(Succeed())
 		en, _ := entry()
 		Expect([]any{en.Exists, en.Tag, len(en.PendingMap)}).To(Equal([]any{true, "recorded", 0}))
-	})
+	}, inTime)
 
 	It("loses the op of a canceled write between two tag writes, however many wait", func(ctx SpecContext) {
 		start(ctx, 0, "")
@@ -777,7 +916,7 @@ var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster,
 		done.Wait()
 		settle(one)
 		Expect(sent.all()).To(HaveExactElements(HaveField("Op", rgwcls.OpAdd), HaveField("Tag", "mine"), HaveField("Op", rgwcls.OpAdd)))
-	})
+	}, inTime)
 
 	// listed is k's null version, as the list entries of the shard have it.
 	listed := func() (null []rgwcls.DirEntry) {
@@ -808,7 +947,112 @@ var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster,
 		_, ok = entry()
 		Expect(ok).To(BeFalse())
 		Expect(c.ListEntries(rookIndexPool, "", oid, "k")).To(HaveExactElements(HaveField("Key.Instance", "v1")))
-	})
+	}, inTime)
+
+	// The marker stays listed until a DELETE takes it. A null one's entry goes with
+	// the last of the ops. A named one's stays, without the marker's flags, and
+	// after the DELETE too, but no request has an op on such an entry.
+	DescribeTable("lets a DELETE take a delete marker from the listing when several ops on its entry have been canceled",
+		func(ctx SpecContext, null bool, want types.GomegaMatcher) {
+			start(ctx, meta.BucketVersioned, "")
+			put(ctx, one, meta.ObjKey{Name: "k", Instance: "v1"}, "v1")
+			if null {
+				rec.Info.Flags |= meta.BucketVersionsSuspended
+				put(ctx, one, key, "null")
+			}
+			settle(one)
+			var ops []*driver.IndexOp
+			prepare := func() {
+				for i := range 3 {
+					x := one.NewIndexOpForTest(rec, key, fmt.Sprint("canceled", i))
+					Expect(x.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+					ops = append(ops, x)
+				}
+			}
+			if null {
+				prepare() // the marker's link takes the null version that they are of
+			}
+			Expect(one.DeleteObject(ctx, rec, meta.ObjKey{Name: "k"}, op.DeleteParams{Again: permitted})).Error().NotTo(HaveOccurred())
+			settle(one)
+			marker := c.ListEntries(rookIndexPool, "", oid, "k")[0]
+			Expect(marker.Flags & rgwcls.FlagDeleteMarker).NotTo(BeZero())
+			key.Instance = marker.Key.Instance
+			if !null {
+				prepare()
+			}
+			read := c.On(cephtap.Reads, c.At(rookIndexPool, "", oid)).Hold()
+			DeferCleanup(read.Open)
+			ops[0].Cancel()
+			held := read.Next(ctx)
+			for _, x := range ops[1:] {
+				x.Cancel()
+			}
+			Eventually(one.WaitingToSettleForTest).Should(Equal(len(ops)))
+			held.Send()
+			settle(one)
+			en, ok := c.InstanceEntry(rookIndexPool, "", oid, rgwcls.ObjKey{Name: "k", Instance: key.Instance})
+			Expect([]any{ok, en.Exists, len(en.PendingMap)}).To(want)
+			Expect(c.ListEntries(rookIndexPool, "", oid, "k")).To(HaveLen(2))
+			remove(ctx, one)
+			Expect(c.ListEntries(rookIndexPool, "", oid, "k")).To(HaveExactElements(HaveField("Key.Instance", "v1")))
+			if null {
+				_, ok = c.InstanceEntry(rookIndexPool, "", oid, rgwcls.ObjKey{Name: "k"})
+				Expect(ok).To(BeFalse())
+				put(ctx, one, key, "next")
+				settle(one)
+				Expect(listed()).To(HaveLen(1))
+			}
+		},
+		Entry("a named one, whose entry stays", inTime, false, Equal([]any{true, true, 0})),
+		Entry("a null one, whose entry goes", inTime, true, Equal([]any{false, false, 0})),
+	)
+
+	// The completion that a request awaits gives up, its op still pending. The one
+	// after it does not.
+	It("is a tag write's in the end, though other gateways keep changing it", func(ctx SpecContext) {
+		start(ctx, meta.BucketVersioned|meta.BucketVersionsSuspended, "")
+		put(ctx, two, key, "put")
+		settle(two)
+		prepared := 0
+		c.On(cephtap.Calls("bucket_complete_op")).Times(driver.OLHAttempts).Before(func(within context.Context, _ cephtap.Op) {
+			prepared++
+			Expect(two.NewIndexOpForTest(rec, key, fmt.Sprint("other", prepared)).Prepare(within, rgwcls.OpAdd)).To(Succeed())
+		}).Send()
+		tag(ctx, one)
+		settle(one)
+		en, _ := entry()
+		Expect([]any{en.Exists, en.Tag}).To(Equal([]any{true, headTag()}))
+		Expect(en.PendingMap).To(And(HaveLen(driver.OLHAttempts), HaveEach(HaveField("Tag", HavePrefix("other")))))
+	}, inTime)
+
+	// All three links have read the entry when the first lands, which refuses the
+	// others.
+	It("is linked by one write of the null version at a time, once their links have been refused", func(ctx SpecContext) {
+		start(ctx, meta.BucketVersioned|meta.BucketVersionsSuspended, "")
+		put(ctx, one, meta.ObjKey{Name: "k", Instance: "v1"}, "v1") // has each PUT link the null version
+		settle(one)
+		links := c.On(cephtap.Calls("bucket_link_olh")).Every().Hold()
+		DeferCleanup(links.Open)
+		var done sync.WaitGroup
+		var held []*cephtap.Held
+		for i := range 3 {
+			done.Go(func() {
+				defer GinkgoRecover()
+				put(ctx, one, key, fmt.Sprint("w", i))
+			})
+			held = append(held, links.Next(ctx))
+		}
+		for _, h := range slices.Backward(held) { // the last read the entry as it is now
+			h.Send()
+		}
+		Eventually(links.Held).WithTimeout(soon).Should(HaveLen(1))
+		Consistently(links.Held).WithTimeout(500*time.Millisecond).Should(HaveLen(1), "a link that the one before it will refuse")
+		links.Open()
+		done.Wait()
+		settle(one)
+		en, _ := entry()
+		Expect([]any{en.Exists, en.Tag, len(en.PendingMap)}).To(Equal([]any{true, headTag(), 0}))
+	}, inTime)
 
 	It("does not outlast a null version unlinked as the last op on it is canceled", func(ctx SpecContext) {
 		start(ctx, meta.BucketVersioned, "")
@@ -838,7 +1082,7 @@ var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster,
 		settle(one)
 		en, ok := entry()
 		Expect(ok).To(BeFalse(), "an entry that no listing has: %+v", en)
-	})
+	}, inTime)
 
 	// Each writer of the key waits for the answer to its last before the next one.
 	DescribeTable("takes no more index writes than its writers' own, and holds none of their ops, with many writers at once",
@@ -874,9 +1118,9 @@ var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster,
 			Expect(len(ends.Ops())).To(BeNumerically("<=", writers*times), "the refused ones too")
 			Expect(len(links.Ops())).To(BeNumerically("<=", writers*times), "the refused ones too")
 		},
-		Entry("PUTs, on a bucket never versioned", 0, func(ctx context.Context, tag string) { put(ctx, one, key, tag) }),
-		Entry("PUTs, on a suspended bucket", 2, func(ctx context.Context, tag string) { put(ctx, one, key, tag) }),
-		Entry("tag writes, on a versioned bucket", 1, func(ctx context.Context, _ string) {
+		Entry("PUTs, on a bucket never versioned", SpecTimeout(10*time.Minute), 0, func(ctx context.Context, tag string) { put(ctx, one, key, tag) }),
+		Entry("PUTs, on a suspended bucket", SpecTimeout(10*time.Minute), 2, func(ctx context.Context, tag string) { put(ctx, one, key, tag) }),
+		Entry("tag writes, on a versioned bucket", SpecTimeout(10*time.Minute), 1, func(ctx context.Context, _ string) {
 			st, err := one.StatObject(ctx, rec, named())
 			Expect(err).NotTo(HaveOccurred())
 			err = one.SetObjectAttrs(ctx, st, map[string][]byte{tags.Attr: []byte("t")}, nil)
@@ -908,8 +1152,8 @@ var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster,
 			count("DELETE", func() { remove(ctx, one) })
 			Expect(got).To(Equal(want))
 		},
-		Entry("on a bucket never versioned", 0, map[string]string{"tag": "2 reads, 3 writes", "PUT": "2 reads, 4 writes", "DELETE": "1 reads, 3 writes"}),
-		Entry("on a versioned bucket", 1, map[string]string{"tag": "2 reads, 3 writes", "PUT": "3 reads, 7 writes", "DELETE": "5 reads, 7 writes"}),
-		Entry("on a suspended bucket", 2, map[string]string{"tag": "2 reads, 3 writes", "PUT": "3 reads, 4 writes", "DELETE": "7 reads, 8 writes"}),
+		Entry("on a bucket never versioned", inTime, 0, map[string]string{"tag": "2 reads, 3 writes", "PUT": "2 reads, 4 writes", "DELETE": "1 reads, 3 writes"}),
+		Entry("on a versioned bucket", inTime, 1, map[string]string{"tag": "2 reads, 3 writes", "PUT": "3 reads, 7 writes", "DELETE": "5 reads, 7 writes"}),
+		Entry("on a suspended bucket", inTime, 2, map[string]string{"tag": "2 reads, 3 writes", "PUT": "3 reads, 4 writes", "DELETE": "7 reads, 8 writes"}),
 	)
 })
