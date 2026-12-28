@@ -58,6 +58,12 @@ func (s *Store) SetObjectAttrs(ctx context.Context, st *op.ObjectState, set map[
 	if st.Key.Instance == "null" && st.Manifest == nil {
 		return op.ErrNoSuchKey
 	}
+	// A delete took the null version's data before the read and the head keeps
+	// the key's OLH alone. The completion below would make that version's data
+	// entry, which no clear of the OLH removes.
+	if olhTagged(st) && !storesNull(st) {
+		return op.ErrNoSuchKey
+	}
 	// rmattrs and attrs are std::maps: each name once, in byte order. The
 	// OLH attrs are left as they are on disk: radosgw writes back the ones it
 	// read, under a write tag the OLH protocol's head ops never change, which

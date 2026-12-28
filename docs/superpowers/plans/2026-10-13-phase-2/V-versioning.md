@@ -6767,8 +6767,7 @@ Found on 2026-12-26 by V71's second review, by a run of `make check-schedules` o
 v19.2.7. The seed shows it on both releases. Main has it, without V71: no DELETE is refused in it.
 
 - **Layer:** driver. **Cluster:** yes, both releases.
-- **Files:** not known before the cause is; `internal/driver/schedule_known_integration_test.go`, specs;
-  `docs/differences.md`.
+- **Files:** `internal/driver/attrs.go` (`SetObjectAttrs`), specs; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
 - **The requests,** all by rgw-go, by two gateways, on a suspended bucket and a key that is a plain object: a PUT, two writes
   of the key's tags, a DELETE of `null` and a CompleteMultipartUpload. All five are answered with success. None of them
@@ -6794,12 +6793,21 @@ v19.2.7. The seed shows it on both releases. Main has it, without V71: no DELETE
      old epoch back (`entryWentBackInTwo`). That excuse does not match this seed.
   6. The DELETE clears the key's OLH while the completion runs. It removes the key's head after the second tag write's last
      step and before the completion writes its own.
-- **What is not known:** the cause, and which of the requests it needs; whether it is #80894 again, in an order that the
-  excuse is too narrow for; how often it comes, beyond one in the 800 seeds; whether a PUT or a copy in the completion's
-  place does the same; whether the bucket's stats and quota count 0 bytes too; what ends it; what a radosgw lists there.
-  Nobody has read further than the steps.
+- **The cause,** found on 2026-12-27: V52's state, met by a write of the tags. The DELETE has taken the key's data and is
+  still to clear its OLH. The PutObjectTagging reads the head, finds the OLH's attributes alone and is answered 200. Its
+  index completion makes an entry for the null version's data behind the OLH entry. The clear drops the OLH entry and
+  leaves that one, and the completion, or any write that follows, makes the key's plain entry beside it. It is not
+  #80894. Seed 21369 of the family has the same cause.
+- **Seed 80030** of the family ends in the same listing, 0 bytes and no ETag over 110 bytes of data, with every request
+  answered 200, and has another cause: no write of attributes is in it. A PUT's link is refused, since a DELETE took its data
+  and a replay cleared the key's OLH. The PUT finds no entry and links again. By then a CompleteMultipartUpload has stored
+  its data and prepared its entry, and the link lists that entry before the upload's completion has filled it in. V46's
+  compare of the entry the write found gone (`olhLink.Absent`) refuses that link. V83 brings the spec. In the seed's own
+  order V79 comes first: the DELETE had read the data before the PUT's, so the replay leaves the PUT's data.
 - **Why:** until this lands a client that was answered 200 finds its upload listed as empty and without an ETag. A client that
   compares listings, as a sync does, may take it for another object. The data is whole.
+- **Decision:** `SetObjectAttrs` answers 404 for a head that is an OLH without data, and writes nothing, as V52 decides it
+  for the read before it. The read stays V52's.
 - **Behaviour:**
   1. A write answered 200 is listed with its own size, ETag and time, whichever tag writes and DELETEs overlap it.
   2. A write or a DELETE that nothing races sends the ops it sends today.
@@ -6808,9 +6816,10 @@ v19.2.7. The seed shows it on both releases. Main has it, without V71: no DELETE
     SCHEDULES=20000`). No line of `knownDefects` is widened for it, unless the cause is shown to be #80894's.
   - Once the cause is understood, a plain spec with its steps held, which lists the bucket through both gateways and reads the
     key.
-  - **Break:** the mend taken out.
+  - The order of seed 80030, step by step, for each kind of write that comes after the DELETE.
+  - **Breaks:** the mend taken out; the compare of an entry found gone taken out.
 - **s3-tests (PP-19):** none: the order needs steps held apart.
-- **Exclusions and registry:** none is known yet. If radosgw's class or gateway does it too, the registry gains an entry.
+- **Exclusions and registry:** `docs/differences.md`; `docs/ceph-upstream-bugs.md`, as radosgw's attr write does the same.
 - **PR:** one. **Brief:** about 20 lines.
 
 ### Task V86: a copy of the null version onto itself undoes a DELETE that overlaps it

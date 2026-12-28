@@ -22516,6 +22516,22 @@ does the following.
   ([rgw_rados.cc:5227-5228](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5227-L5228),
   [rgw_rados.cc:5460-5461](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5460-L5461);
   `transitionAttrs`, `internal/driver/lc_transition.go`).
+- **An attr write of an emptied OLH head is 404.** On a bucket whose versioning is
+  suspended, a DELETE of the null version takes its data and later clears the
+  key's OLH. A PutObjectTagging, PutObjectAcl, PutObjectRetention or
+  PutObjectLegalHold that reads the head between the two finds the OLH's attrs
+  alone. radosgw refuses that where the request names `versionId=null`, and
+  otherwise writes the attrs and answers success
+  ([rgw_rados.cc:6805-6808](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6805-L6808),
+  [rgw_rados.cc:7419-7422](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7419-L7422);
+  docs/ceph-upstream-bugs.md, "radosgw's attr write of a head a delete has emptied
+  answers success and leaves an index entry").
+  Its index completion then makes an entry for the null version's data, with 0
+  bytes and no ETag, and the clear leaves that entry behind. The key's next write
+  is a plain object with an entry of its own, so the bucket counts two objects, and
+  a listing can show the write as empty and without an ETag. rgw-go answers
+  404 NoSuchKey in both cases and writes nothing (`SetObjectAttrs`,
+  `internal/driver/attrs.go`).
 - **An attr write leaves the OLH attrs as they are on disk.** radosgw's
   PutObjectTagging, PutObjectAcl, PutObjectRetention and
   PutObjectLegalHold write the object's whole attrset back through

@@ -724,6 +724,7 @@ its checks against the source at a named tag.
 | [radosgw answers 200 to an append it dropped for another write of the object](#radosgw-answers-200-to-an-append-it-dropped-for-another-write-of-the-object) | none | none | ✓ |
 | [radosgw's copy ignores If-Match and If-None-Match on its destination](#radosgws-copy-ignores-if-match-and-if-none-match-on-its-destination) | [#79570](https://tracker.ceph.com/issues/79570) | [ceph/ceph#71588](https://github.com/ceph/ceph/pull/71588) |  |
 | [radosgw's main answers 200 to a copy with If-Match: * whose data it dropped](#radosgws-main-answers-200-to-a-copy-with-if-match--whose-data-it-dropped) | [#80906](https://tracker.ceph.com/issues/80906) | [ceph/ceph#72109](https://github.com/ceph/ceph/pull/72109) |  |
+| [radosgw's attr write of a head a delete has emptied answers success and leaves an index entry](#radosgws-attr-write-of-a-head-a-delete-has-emptied-answers-success-and-leaves-an-index-entry) | pending | pending | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -47014,3 +47015,34 @@ Every new entry adds its row to this table, in document order.
   answers 409 in `Object::Write::_do_write_meta`, which a copy uses too. Neither
   names CopyObject. Searched 2026-12-28.
 - **Found:** by reading, for phase 2 task WP-64, 2026-12-26.
+
+## radosgw's attr write of a head a delete has emptied answers success and leaves an index entry
+
+- **Kind:** defect. By reading for radosgw. The index's half was run on v19.2.7
+  with rgw-go's own ops, which are the ones radosgw sends.
+- **Evidence:** on a bucket whose versioning is suspended, a DELETE of the null
+  version removes the version's data first and the key's OLH head in a later op.
+  Between the two the head has the OLH's attrs alone, and its `olh.info` still names
+  the null version.
+  - `follow_olh` gives that target without a look at the head's data
+    ([rgw_rados.cc:8999-9022](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8999-L9022)),
+    and `get_olh_target_state` returns the head's own state for it
+    ([rgw_rados.cc:6238-6258](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6238-L6258)).
+  - `set_attrs` refuses a head without a manifest only where the request names the
+    instance `null`
+    ([rgw_rados.cc:6805-6808](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6805-L6808),
+    [rgw_rados.cc:7419-7422](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7419-L7422)).
+    So a PutObjectTagging of the key writes the attrs and completes an index entry
+    with size 0 and no ETag.
+  - The OLH entry still stands then, and the class puts the completion's entry
+    behind the version marker. `bucket_clear_olh` removes the OLH entry and the
+    marker, and that entry stays. The key's next write makes a plain entry beside it.
+- **Impact:** PutObjectTagging, PutObjectAcl and the object lock writes answer
+  success for an object that is deleted. After the key's next write the index holds
+  two entries for it, one of 0 bytes, and the bucket's stats count two objects.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** answers 404 NoSuchKey and writes nothing (`SetObjectAttrs`,
+  `internal/driver/attrs.go`; docs/differences.md, "An attr write of an emptied OLH
+  head is 404").
+- **Upstream:** not searched, not filed.
+- **Found:** phase 2 task V83, 2026-12-27, by a random schedule of rgw-go's requests.

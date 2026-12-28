@@ -4,6 +4,7 @@ package driver_test
 
 import (
 	"slices"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -283,4 +284,47 @@ var _ = Describe("a null write whose data a removal has taken links nothing", ce
 			e.until(w2, "completion", beforeCompletion)
 		}),
 	)
+})
+
+// W0's link is refused, for a DELETE took its data, which then clears the key's
+// OLH. W0 finds no entry. By the time it links again W1 has stored a plain object
+// and has only prepared its entry, which holds no size or ETag. W1 links nothing
+// that would mend a listing made from that.
+var _ = Describe("the repeated link of a null write whose data a DELETE took", cephtest.CheckCluster, func() {
+	for kind := range nullWriters {
+		if kind == "PutObject If-None-Match" {
+			continue // no other entry than a PutObject's
+		}
+		It("does not list the entry that a later write has only prepared: "+kind, func() {
+			var w0, w1, d *request
+			st, holds, faults := runOrder(true, func(e lateRemoval) {
+				e.suspended()
+				e.onlyNull()
+				send := nullWriters[kind](e, "W1")
+				e.settled()
+				w0 = e.writes(0, "W0", op.PutParams{})
+				e.past(w0, "completion", beforeCompletion)
+				e.until(w0, "link", beforeLink)
+				d = e.deletes(0, "D", meta.NullInstance)
+				e.until(d, "clear", e.onHead(cephtap.Has[*radosclient.RemoveStep]))
+				e.past(w0, "refused link", beforeLink)
+				e.past(w0, "cancel", e.onHead(func(cephtap.Op) bool { return true }))
+				e.whole(d)
+				e.until(w0, "init", e.onHead(cephtap.Step(func(x *radosclient.SetXattrStep) bool {
+					return strings.HasPrefix(x.Name, meta.AttrOLHPendingPrefix)
+				})))
+				w1 = send()
+				e.until(w1, "completion", beforeCompletion)
+				e.past(w0, "link again", beforeLink)
+				e.whole(w1)
+				e.whole(w0)
+			})
+			Expect(d.Err).NotTo(HaveOccurred())
+			Expect(w1.Err).NotTo(HaveOccurred())
+			Expect(w0.Err).To(Or(Not(HaveOccurred()), MatchError(op.ErrSlowDown)))
+			Expect(faults).To(BeEmpty())
+			Expect(holds).To(Equal("W1"))
+			Expect(listsNull(st)).To(BeTrue(), "the null version is listed")
+		})
+	}
 })
