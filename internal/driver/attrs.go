@@ -81,6 +81,7 @@ func (s *Store) SetObjectAttrs(ctx context.Context, st *op.ObjectState, set map[
 		return nil
 	}
 	x := s.newIndexOp(rec, key, "")
+	x.inPlace = true
 	if err = x.prepare(ctx, rgw.OpAdd); err != nil {
 		return op.FromRADOS(err, op.ScopeObject)
 	}

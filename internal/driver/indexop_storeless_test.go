@@ -114,3 +114,11 @@ func execIn[T any](w written, i int, method string, dec func(*denc.Decoder) T) T
 	Expect(d.Err()).NotTo(HaveOccurred())
 	return v
 }
+
+// settledIn is the completion of w, which compares the entry it is sent on.
+func settledIn(w written) rgwcls.CompleteOp {
+	GinkgoHelper()
+	Expect(len(w.Steps())).To(BeNumerically(">", 2))
+	Expect(w.Steps()[2]).To(BeAssignableToTypeOf(&radosclient.OmapCmpStep{}))
+	return execIn(w, 3, "bucket_complete_op", rgwcls.DecodeCompleteOp)
+}

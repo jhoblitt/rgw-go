@@ -890,10 +890,10 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 				expectOLHWhole()
 			})
 
-			// Another delete's cancel leaves the entry of a write at no version, where
-			// the class takes any completion for newer.
+			// A radosgw's cancel leaves the entry of a write at no version, where the
+			// class takes any completion for newer.
 			for _, versions := range [][]string{{"null"}, {"v1", ""}, {"v1", "null", ""}} {
-				It(fmt.Sprintf("keeps the entry of a write that lands once the data is gone and another delete cancels on, over %q", versions), func(ctx SpecContext) {
+				It(fmt.Sprintf("keeps the entry of a write that lands once the data is gone and a radosgw cancels on, over %q", versions), func(ctx SpecContext) {
 					for _, step := range kNullPutSteps {
 						By("reading the entries before " + string(step))
 						open(ctx, r)
@@ -913,8 +913,7 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 									return
 								}
 								w.mustEnd(ctx)
-								other.Cancel()
-								settle(s)
+								Expect(other.CancelAsRadosgwForTest(ctx)).To(Succeed())
 							})
 						})
 						Expect(del(ctx, "")).To(Succeed())
@@ -1052,12 +1051,14 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 				}
 			}
 
-			// The canceled write is rgw-go's, whose write at null compares the
-			// head's tag. radosgw's compares none, and is never canceled for it.
-			It("ends by a DELETE the refusals that a canceled write at null leaves behind a marker", func(ctx SpecContext) {
+			// Only rgw-go cancels such a write, whose write at null compares the
+			// head's tag, which radosgw's does not. A cancel at -1:0, as radosgw
+			// sends them, takes the marker's entry with it, and rgw-go's leaves it.
+			raceCanceled := func(ctx context.Context, cancel func(ctx context.Context, other *driver.Store, refused *driver.IndexOp)) (nullKey string) {
+				GinkgoHelper()
 				start(ctx, "v1", "null")
 				theirs, other := radosgw(ctx), gateway(ctx)
-				nullKey := rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: meta.NullInstance}, false)
+				nullKey = rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: meta.NullInstance}, false)
 				refused := other.NewIndexOpForTest(rec, meta.ObjKey{Name: "k", Instance: meta.NullInstance}, "another-put")
 				var raced atomic.Bool
 				var w *kBegun
@@ -1067,15 +1068,31 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 					}
 					Expect(refused.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
 					w = theirs.begin(ctx, theirs.aPut(""), kStepComplete)
-					refused.Cancel()
-					settle(other)
+					cancel(ctx, other, refused)
 				})
 				Expect(del(ctx, "")).To(Succeed())
 				Expect(w).NotTo(BeNil())
+				return nullKey
+			}
+			It("ends by a DELETE the refusals that a cancel at null leaves behind a marker", func(ctx SpecContext) {
+				nullKey := raceCanceled(ctx, func(ctx context.Context, _ *driver.Store, refused *driver.IndexOp) {
+					Expect(refused.CancelAsRadosgwForTest(ctx)).To(Succeed())
+				})
 				Expect(c.Object(rookIndexPool, "", shard).Omap).NotTo(HaveKey(nullKey), "the marker's entry")
 				Expect(putAs(ctx, s, "", "new")).To(MatchError(op.ErrNoSuchKey))
 				Expect(putAs(ctx, s, "v2", "new")).To(MatchError(op.ErrNoSuchKey))
 				Expect(del(ctx, "")).To(Succeed())
+				Expect(putAs(ctx, s, "", "new")).To(Succeed())
+				Expect(data(ctx)).To(Equal(string(body("new"))))
+				Expect(putAs(ctx, s, "v2", "newer")).To(Succeed())
+			})
+
+			It("refuses no write behind a marker for a canceled write at null", func(ctx SpecContext) {
+				nullKey := raceCanceled(ctx, func(_ context.Context, other *driver.Store, refused *driver.IndexOp) {
+					refused.Cancel()
+					settle(other)
+				})
+				Expect(c.Object(rookIndexPool, "", shard).Omap).To(HaveKey(nullKey), "the marker's entry")
 				Expect(putAs(ctx, s, "", "new")).To(Succeed())
 				Expect(data(ctx)).To(Equal(string(body("new"))))
 				Expect(putAs(ctx, s, "v2", "newer")).To(Succeed())
@@ -1296,6 +1313,55 @@ var _ = Describe("the removal of the null version of a key with versions, on a b
 				}
 				return p.Refuse(cephtap.EIO).Disarm
 			}
+			// A delete's completion leaves the null data's entry no version below the
+			// one it has while a write is pending on it: an older one would land.
+			entryOfNull := func() rgwcls.DirEntry {
+				GinkgoHelper()
+				en, ok := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k"})
+				Expect(ok).To(BeTrue())
+				return en
+			}
+			lateAt := func(ctx context.Context, x *driver.IndexOp, ver rgwcls.EntryVer) {
+				GinkgoHelper()
+				Expect(x.CompleteSync(ctx, ver, rgwcls.DirEntryMeta{Category: rgwcls.CategoryMain, ETag: "late"})).To(Succeed())
+				en, _ := c.InstanceEntry(rookIndexPool, "", shard, rgwcls.ObjKey{Name: "k"})
+				Expect(en.Exists).To(BeFalse(), "an entry of data that is gone")
+			}
+			It("lets no older write in over the removal of another that it finishes", func(ctx SpecContext) {
+				start(ctx, "v1", "")
+				had := entryOfNull().Ver
+				late := s.NewIndexOpForTest(rec, plainKey, "late")
+				Expect(late.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+				stop := refuses(false)
+				Expect(del(ctx, "")).To(HaveOccurred())
+				stop()
+				Expect(head().Data).To(BeEmpty())
+				Expect(entryOfNull().Exists).To(BeTrue())
+				Expect(del(ctx, "")).To(Succeed())
+				en := entryOfNull()
+				Expect([]any{en.Exists, en.Ver}).To(Equal([]any{false, rgwcls.EntryVer{Pool: had.Pool, Epoch: had.Epoch + 1}}))
+				lateAt(ctx, late, had)
+			})
+			It("lets no older write in over a newer removal that completed first", func(ctx SpecContext) {
+				start(ctx, "v1", "")
+				late, newer := s.NewIndexOpForTest(rec, plainKey, "late"), gateway(ctx)
+				Expect(late.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+				var last rgwcls.EntryVer
+				c.AfterWrite(testDataPool, "", olhHeadOID(plainKey), func() {
+					if len(head().Data) > 0 || last.Epoch > 0 {
+						return
+					}
+					last = rgwcls.EntryVer{Pool: c.PoolID(testDataPool), Epoch: head().Version + 100}
+					x := newer.NewIndexOpForTest(rec, plainKey, "newer")
+					Expect(x.Prepare(ctx, rgwcls.OpDel)).To(Succeed())
+					Expect(x.CompleteDelSyncForTest(ctx, last)).To(Succeed())
+				})
+				Expect(del(ctx, "")).To(Succeed())
+				en := entryOfNull()
+				Expect([]any{en.Exists, en.Ver}).To(Equal([]any{false, last}))
+				lateAt(ctx, late, rgwcls.EntryVer{Pool: last.Pool, Epoch: last.Epoch - 1})
+			})
+
 			for _, versions := range [][]string{{"null"}, {"v1", ""}, {"v1", "null", ""}} {
 				DescribeTable(fmt.Sprintf("cancels its own removal when it gives up with the data gone, over %q", versions),
 					func(ctx SpecContext, meet func() (stop func()), want error) {

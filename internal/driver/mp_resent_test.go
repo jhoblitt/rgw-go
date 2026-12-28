@@ -509,12 +509,13 @@ var _ = Describe("a part sent again", cephtest.CheckCluster, func() {
 			})
 
 			// cost is the RADOS ops, reads and writes, of a request the store
-			// it is given serves.
+			// it is given serves, but for the reads of the index: a cancel makes
+			// one more for each other op that lands on its entry meanwhile.
 			cost := func(ctx context.Context, fn func(*driver.Store) error) [2]int {
 				GinkgoHelper()
 				var reads, writes atomic.Int64
 				s, tap := w.own(ctx, nil)
-				tap.Before(func(context.Context, cephtap.Op) { reads.Add(1) }, cephtap.Reads)
+				tap.Before(func(context.Context, cephtap.Op) { reads.Add(1) }, cephtap.Reads, func(o cephtap.Op) bool { return !strings.HasPrefix(o.OID, ".dir.") })
 				tap.Before(func(context.Context, cephtap.Op) { writes.Add(1) }, cephtap.Writes)
 				Expect(fn(s)).To(Succeed())
 				settle(s)

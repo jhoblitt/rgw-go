@@ -343,9 +343,11 @@ func (s *Store) linkCond(hw *headWrite) olhCondition {
 // though radosgw's processor then deletes the tails the head names
 // (docs/ceph-upstream-bugs.md, "radosgw's versioned PutObject deletes its
 // tails when its link fails"). The head and its tails stay otherwise,
-// whatever is answered. A link the class refuses because a delete took the
-// version after its head write succeeds, the delete owning the tails, as
-// setOLH says for a link with olhLink.WriteTag.
+// whatever is answered. Where a delete took the version before the write's index
+// completion, that completion makes no entry again, nothing is linked, and the
+// answer is NoSuchKey, as for a head found gone (settled). A link the class
+// refuses because a delete took the version after its head write succeeds, the
+// delete owning the tails, as setOLH says for a link with olhLink.WriteTag.
 //
 // The first link of the null version waits for a removal of the null data and
 // gives way to it (linkNull). A named version's first link needs no wait: its
@@ -360,7 +362,7 @@ func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver 
 			s.olhCancelModification(context.WithoutCancel(ctx), s.newOLHIndex(hw.rec, hw.key), in.left, in.opTag)
 		}
 		switch {
-		case outcomeUnknown(err):
+		case errors.Is(err, errVersionTaken), outcomeUnknown(err):
 		case completion:
 			removed = s.removeRefused(ctx, x, hw, ver.Epoch, err)
 		default:
@@ -533,8 +535,9 @@ var errNullLinkGaveWay = fmt.Errorf("%w: a removal of the null version's data is
 // recorded, there being no removal to name, and is cleared by a later write
 // or delete of the key. A conditional write of the null version follows the
 // same rule, its condition checked at its head write and its link carrying
-// none (linkCond). Rounds that keep losing their compare to other writers
-// end at olhAttempts with UnknownError, as a relink's rounds do.
+// none (linkCond). A link that has lost a round goes on when it has its turn
+// among this gateway's (linkTurn). Rounds that keep losing their compare to
+// other writers end at olhAttempts with UnknownError, as a relink's rounds do.
 func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 	rec, key := hw.rec, hw.key
 	what := versionName(rec, key)
@@ -545,6 +548,8 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 		}
 	}
 	var w removalWait
+	var turn *linkTurn
+	defer func() { turn.done() }()
 	for range olhAttempts {
 		entry, err := s.linkEntry(ctx, idx, key, &w)
 		var ru *removalUnderway
@@ -586,6 +591,11 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 			return err
 		}
 		l.Inited = nil
+		if turn != nil {
+			turn.again()
+		} else if turn, err = s.w.completions.linkTurn(ctx, idx.x.waitKey()); err != nil {
+			return fmt.Errorf("linking %s: %w", what, err)
+		}
 	}
 	return fmt.Errorf("%w: linking %s: every one of %d rounds lost to another writer", op.ErrUnknown, what, olhAttempts)
 }
@@ -604,16 +614,13 @@ var errTransitionGaveWay = fmt.Errorf("%w: a delete's removal of the version is 
 // landing between the rewrite's head write and its completion took the head,
 // and the class then applies or cancels that completion as the version the
 // entry carries says. The removal's DEL completion leaves the entry at the
-// removal's version, above the rewrite's, so the completion is a stale one, a
-// cancel, and removes the entry left behind. But a cancel at pool -1 and
-// epoch 0 landing between the two, that of an attribute write that read the
-// head before the removal took it and then found it gone, sets the entry's
-// version back, and the completion then lands as an ADD, making the entry
-// again with no head (docs/ceph-upstream-bugs.md, "cls_rgw complete_op
-// writes a stale epoch back when it cancels"). A transition
-// whose head is gone links nothing, removes the entry its completion made,
-// if it is still that one (dropHeadless), and answers errTransitionGaveWay:
-// radosgw's transition links that entry, lists it and notifies.
+// removal's version, above the rewrite's, so the completion goes as a cancel,
+// which removes the entry left behind, and the transition ends there
+// (settled). A removal that takes the head after the completion landed is this
+// read's to find. A transition whose head is gone links nothing, removes the
+// entry its completion made, if it is still that one (dropHeadless), and
+// answers errTransitionGaveWay: radosgw's transition links that entry, lists it
+// and notifies.
 //
 // Then it links in rounds, each guarded as a relist's link is. A round reads
 // the name's OLH entry and gives way, linking nothing, while the entry's
@@ -727,8 +734,8 @@ func (s *Store) dataGone(ctx context.Context, rec *op.BucketRecord, key meta.Obj
 // dropHeadless removes key's data entry when it is the one a write under tag
 // completed and the version's head is gone: the DEL completion
 // delete_obj_index sends for an object that no longer exists, with no tag,
-// pool -1 and epoch 0 (deleteObjIndex), in an op that compares the entry as
-// read and, when the entry names a list entry, that list entry as absent.
+// but at a version above the entry's (removing), in an op that compares the
+// entry as read and, when the entry names a list entry, that list entry as absent.
 // The class uncounts the entry and takes it out or, while another writer's
 // prepare is pending on it, keeps it as not existing, for that writer's
 // completion or cancel to remove. An op the compares refuse is sent again,
@@ -782,7 +789,7 @@ func (b *bucketOLHIndex) dropHeadless(ctx context.Context, key meta.ObjKey, tag 
 			cmps = append(cmps, rgw.BIEntry{Type: rgw.BIIndexPlain, Idx: rgw.ListIndexKey(en.Key, en.VersionedEpoch)})
 		}
 		x := &indexOp{s: s, rec: rec, obj: meta.Obj{Bucket: rec.Info.Bucket, Key: key}}
-		c := x.completion(rgw.OpDel, rgw.EntryVer{Pool: -1}, rgw.DirEntryMeta{Category: rgw.CategoryNone, Mtime: en.Meta.Mtime})
+		c := removing(x.completion(rgw.OpDel, rgw.EntryVer{Pool: -1}, rgw.DirEntryMeta{Category: rgw.CategoryNone, Mtime: en.Meta.Mtime}), en)
 		err = x.guardedWrite(ctx, func(w *radosclient.WriteOp) {
 			for _, e := range cmps {
 				w.OmapCmp(e.Idx, radosclient.CmpEQ, e.Data)

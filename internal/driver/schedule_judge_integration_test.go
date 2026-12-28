@@ -43,6 +43,7 @@ const (
 	unreadable       = "UNREADABLE"
 	listedTwice      = "LISTED-TWICE"
 	entryOther       = "ENTRY-OF-ANOTHER"
+	entryLowered     = "CANCEL-LOWERED-ENTRY"
 	olhSplit         = "OLH-HEAD-AND-INDEX-DIFFER"
 	strayHead        = "HEAD-WITHOUT-OBJECT"
 	keyServes        = "KEY-SERVES-ANOTHER-VERSION"
@@ -711,11 +712,45 @@ func (e *schedEnv) judge(st *keyState, more verdict) cephsched.Outcome {
 		"%s; %v holds the null version, %d listed", e.answers(), e.holder(st).name(), len(st.listed))
 }
 
+// cancelFaults are the cancels, whatever came of them, that gave an entry of the
+// key a version below its own, or that did not compare the entry and so could
+// have. No defect is known by them: rgw-go's leave an entry its version
+// (docs/differences.md, "A cancel leaves an index entry its version").
+func (e *schedEnv) cancelFaults() (out verdict) {
+	for _, st := range e.calls("bucket_complete_op") {
+		compared := map[string][]byte{}
+		for _, step := range st.Op.Steps() {
+			if c, ok := step.(*radosclient.OmapCmpStep); ok {
+				compared[c.Key] = c.Value
+			}
+			x, ok := step.(*radosclient.ExecStep)
+			if !ok || x.Method != "bucket_complete_op" {
+				continue
+			}
+			o := rgwcls.DecodeCompleteOp(denc.NewDecoder(x.In))
+			if o.Op != rgwcls.OpCancel || o.Key.Name != "k" {
+				continue
+			}
+			en, found := rgwcls.DirEntry{}, false
+			for _, key := range []string{o.Key.Name, rgwcls.InstanceIndexKey(o.Key, false)} {
+				if b := compared[key]; !found && len(b) > 0 && (key != "k" || o.Key.Instance == "") {
+					en = schedDecode("a compared entry", b, rgwcls.DecodeDirEntry)
+					found = en.Flags&rgwcls.FlagVerMarker == 0
+				}
+			}
+			out.add(!found, entryLowered, o.Key.Instance, "%s canceled an op of %s without a compare of its entry", st.Who, shown(o.Key.Instance))
+			out.add(found && (o.Ver.Pool != en.Ver.Pool || o.Ver.Epoch < en.Ver.Epoch), entryLowered, o.Key.Instance,
+				"%s's cancel left the entry of %s a version below its own", st.Who, shown(o.Key.Instance))
+		}
+	}
+	return out
+}
+
 // outcome is what a schedule came to that has the faults, each with the task
 // that known gives it.
 func (e *schedEnv) outcome(faults verdict, known func(f *found) string, line string, args ...any) cephsched.Outcome {
 	out := cephsched.Outcome{Line: fmt.Sprintf(line, args...)}
-	for _, f := range faults {
+	for _, f := range slices.Concat(faults, e.cancelFaults()) {
 		if slices.Contains(e.unjudged, f.Kind) || e.leftByTheDead(&f) {
 			continue
 		}

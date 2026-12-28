@@ -28,6 +28,11 @@ type completion struct {
 	order   *entryOrder
 }
 
+// onEntry reports whether comp is decided on the entry as read (settle).
+func (comp *completion) onEntry() bool {
+	return comp.c.Op == rgw.OpCancel || comp.x.inPlace && comp.c.Op == rgw.OpAdd
+}
+
 // completionID is what makes two completions a reshard refused the same
 // request: the bucket's queue holds one of them (retryQueue).
 type completionID struct {
@@ -59,12 +64,17 @@ type waitKey struct {
 // flight is a send of a completion that later index calls wait for: done
 // closes once it has answered, and then, set before that under the
 // manager's lock, is the retry it handed over to when a reshard refused it.
+// cancel marks one of a cancel, which a completion does not wait for
+// (awaitCompleted).
 type flight struct {
-	done chan struct{}
-	then *flight
+	done   chan struct{}
+	then   *flight
+	cancel bool
 }
 
-func newFlight() *flight { return &flight{done: make(chan struct{})} }
+func newFlight(c rgw.CompleteOp) *flight {
+	return &flight{done: make(chan struct{}), cancel: c.Op == rgw.OpCancel}
+}
 
 // entryKey names an index entry of a bucket, whose key a reshard keeps.
 type entryKey struct {
@@ -90,17 +100,14 @@ const orderMemory = time.Second
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1081-L1095 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1216-L1230 at v20.2.4).
 // So the older of two overlapping writes clears the way for a third older than
-// the first when it completes last, and a cancel does for any at all (tracker
-// #80894).
+// the first when it completes last (tracker #80894). One older than the newest
+// therefore goes as a cancel (leave), which leaves the entry its version
+// (settle).
 //
-// So one older than the newest goes as a cancel, and every cancel one epoch
-// below the newest (leave). No write of the entry has a version between the
-// two, so before the newest the cancel keeps it from nothing, and after it
-// lets nothing older apply.
-//
-// None waits for another. A DEL that lands later than radosgw would send it
-// may land behind a newer write of another gateway, and removes that write's
-// entry if a cancel of any gateway has lowered the entry's version meanwhile.
+// None waits for another, but for those that settle decides on the entry. A DEL
+// that lands later than radosgw would send it may land behind a newer write of
+// another gateway, and removes that write's entry if a radosgw's cancel, or a
+// stale completion, has lowered the entry's version meanwhile.
 type entryOrder struct {
 	newest     rgw.EntryVer // of the completions submitted, cancels aside
 	unanswered int
@@ -138,6 +145,10 @@ type completionManager struct {
 	// or had one within orderMemory, which specs change.
 	orders      map[entryKey]*entryOrder
 	orderMemory time.Duration
+	// turns holds each entry that this gateway has an op to settle on.
+	turns map[entryKey]*entryTurn
+	// links holds the turns of each name's links of its null version (linkTurn).
+	links map[waitKey]*turn
 }
 
 // newCompletionManager returns the manager of s's completions, its context
@@ -148,6 +159,8 @@ func newCompletionManager(ctx context.Context, s *Store) *completionManager {
 		s: s, ctx: mctx, cancel: cancel, wake: make(chan struct{}, 1),
 		retries: map[string]*retryQueue{}, waits: map[waitKey]map[*flight]struct{}{},
 		orders: map[entryKey]*entryOrder{}, orderMemory: orderMemory,
+		turns: map[entryKey]*entryTurn{},
+		links: map[waitKey]*turn{},
 	}
 }
 
@@ -178,7 +191,7 @@ func (m *completionManager) submit(x *indexOp, c rgw.CompleteOp) {
 	m.wg.Add(1)
 	var sent *flight
 	if !x.unraced {
-		sent = newFlight()
+		sent = newFlight(c)
 		m.addWait(comp.k, sent)
 		if !m.s.w.logData {
 			comp.order = m.join(&comp)
@@ -190,8 +203,7 @@ func (m *completionManager) submit(x *indexOp, c rgw.CompleteOp) {
 		x := &comp.x
 		sh, err := x.currentShard(m.ctx)
 		if err == nil {
-			m.leave(&comp)
-			_, err = sh.pool.Write(m.ctx, sh.oid, x.completeOp(comp.c), radosclient.OpFlagNone)
+			err = m.send(&comp, sh, comp.x.obj.Key.Locator())
 		}
 		busy := errors.Is(err, radosclient.ErrBusyResharding)
 		m.mu.Lock()
@@ -216,9 +228,31 @@ func (m *completionManager) submit(x *indexOp, c rgw.CompleteOp) {
 	}()
 }
 
+// send sends comp to sh with locator, as its entry's order has it leave. One
+// whose op is no longer pending on the entry, or whose version a removal took,
+// has ended.
+func (m *completionManager) send(comp *completion, sh indexShard, locator string) error {
+	m.leave(comp)
+	c := comp.c
+	c.Locator = locator
+	if !comp.onEntry() {
+		_, err := sh.pool.Write(m.ctx, sh.oid, comp.x.completeOp(c), radosclient.OpFlagNone)
+		return err
+	}
+	err := comp.x.settle(m.ctx, c, false)
+	for errors.Is(err, radosclient.ErrCanceled) && m.ctx.Err() == nil {
+		err = comp.x.settle(m.ctx, c, false) // no request waits for it: it goes on until it lands
+	}
+	if errors.Is(err, errNotPending) || errors.Is(err, errVersionTaken) {
+		slog.DebugContext(m.ctx, "bucket index completion has nothing to complete",
+			slog.String("bucket", comp.x.obj.Bucket.Name), slog.String("key", c.Key.Name), slog.Int("op", int(c.Op)), slog.Any("reason", err))
+		return nil
+	}
+	return err
+}
+
 // join adds comp, about to be sent, to its entry's order. A cancel of an entry
-// that has none joins none: with no newest to go below, it goes as it is. m.mu
-// is held.
+// that has none joins none, as it is never the newest. m.mu is held.
 func (m *completionManager) join(comp *completion) *entryOrder {
 	k := comp.entry()
 	e := m.orders[k]
@@ -241,18 +275,17 @@ func isOlder(ver, newest rgw.EntryVer) bool {
 	return ver.Pool == newest.Pool && ver.Epoch != 0 && ver.Epoch < newest.Epoch
 }
 
-// leave settles how comp goes (entryOrder), each time it is about to be sent: a
-// newer one may have been submitted since. One turned into a cancel keeps the
+// leave has comp go as a cancel when it is older than its entry's newest
+// (entryOrder). It looks each time comp is about to be sent, since a newer one
+// may have been submitted since. One turned into a cancel keeps the
 // entries its op removes with its own (RemoveObjs): the class removes them for a
 // cancel too, as for a completion it skips, and they are of parts that comp's
 // request has deleted, so no newer completion of the entry wrote them.
 func (m *completionManager) leave(comp *completion) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if e := comp.order; e != nil && (comp.c.Op == rgw.OpCancel || isOlder(comp.c.Ver, e.newest)) {
-		below := e.newest
-		below.Epoch -= min(below.Epoch, 1)
-		comp.c = comp.x.completion(rgw.OpCancel, below, rgw.DirEntryMeta{Category: rgw.CategoryNone})
+	if e := comp.order; e != nil && comp.c.Op != rgw.OpCancel && isOlder(comp.c.Ver, e.newest) {
+		comp.c = comp.x.cancellation()
 	}
 }
 
@@ -300,7 +333,7 @@ func (m *completionManager) enqueue(comp completion) *flight {
 		return f
 	}
 	if !comp.x.unraced {
-		comp.retried = newFlight()
+		comp.retried = newFlight(comp.c)
 		m.addWait(comp.k, comp.retried)
 	}
 	q.push(id, comp)
@@ -368,8 +401,27 @@ func (m *completionManager) answered(k waitKey, f *flight) {
 // completion the manager drops is waited for no longer and leaves its
 // pending op, as radosgw's dropped one does.
 func (m *completionManager) awaitSent(ctx context.Context, k waitKey) error {
+	_, err := m.await(ctx, k, func(*flight) bool { return true })
+	return err
+}
+
+// awaitCompleted is awaitSent for an ADD or DEL about to be sent, which waits for
+// the others and for no cancel. A cancel leaves the entry its version and is
+// sent on the entry as read (settle), so either order leaves the same. The
+// cancels of a key's many losers can take several tries, and a completion that
+// waited for them would come behind a newer one of another gateway, whose
+// version it then lowers (entryOrder): of 1000 runs of 50 writers of one null
+// version through two gateways, 48 so ended with an older write listed, and 1
+// without that wait. waited says that there were any.
+func (m *completionManager) awaitCompleted(ctx context.Context, k waitKey) (waited bool, err error) {
+	return m.await(ctx, k, func(f *flight) bool { return !f.cancel })
+}
+
+// await waits for the flights of k's wait set that picked picks, and reports
+// whether there were any.
+func (m *completionManager) await(ctx context.Context, k waitKey, picked func(*flight) bool) (waited bool, err error) {
 	m.mu.Lock()
-	waits := slices.Collect(maps.Keys(m.waits[k]))
+	waits := slices.DeleteFunc(slices.Collect(maps.Keys(m.waits[k])), func(f *flight) bool { return !picked(f) })
 	if len(waits) > 0 {
 		m.want(k)
 	}
@@ -379,7 +431,7 @@ func (m *completionManager) awaitSent(ctx context.Context, k waitKey) error {
 			select {
 			case <-f.done:
 			case <-ctx.Done():
-				return fmt.Errorf("waiting for the bucket index completions of %s: %w", k.name, ctx.Err())
+				return true, fmt.Errorf("waiting for the bucket index completions of %s: %w", k.name, ctx.Err())
 			}
 			m.mu.Lock()
 			if f = f.then; f != nil {
@@ -388,7 +440,7 @@ func (m *completionManager) awaitSent(ctx context.Context, k waitKey) error {
 			m.mu.Unlock()
 		}
 	}
-	return nil
+	return len(waits) > 0, nil
 }
 
 // awaitBucket is awaitSent for every wait set of bucket, a bucket key, that
@@ -529,11 +581,7 @@ func (m *completionManager) retry(comp *completion) {
 	}
 	x.rec, x.shard = rec, nil
 	err = x.guardReshard(m.ctx, func(sh indexShard) error {
-		m.leave(comp)
-		c := comp.c
-		c.Locator = ""
-		_, werr := sh.pool.Write(m.ctx, sh.oid, x.completeOp(c), radosclient.OpFlagNone)
-		return werr
+		return m.send(comp, sh, "")
 	})
 	if err != nil {
 		slog.ErrorContext(m.ctx, "bucket index completion failed after a reshard; the pending entry is left for listing to reconcile",

@@ -19194,22 +19194,14 @@ does the following.
   Before its rounds the transition reads the version's head again
   (`dataGone`, `internal/driver/put_versioned.go`). A delete's removal that
   takes the head between the rewrite's head write and its index completion
-  leaves that completion stale, a cancel, which removes the entry. But an
-  attribute write that read the head before the removal took it finds the
-  head gone and cancels at pool -1, and the class sets the entry's version
-  back to that. The rewrite's completion, landing after it, then makes the
-  entry again with no head (`docs/ceph-upstream-bugs.md`, "[cls_rgw
-  complete_op writes a stale epoch back when it
-  cancels](ceph-upstream-bugs.md#cls_rgw-complete_op-writes-a-stale-epoch-back-when-it-cancels)").
-  A transition whose head is gone links nothing and gives way. It removes
-  the entry its completion made, as `delete_obj_index` removes the entry of
-  an object that is gone, while that entry is still the one it completed
-  and unlisted, reading it again when another writer's prepare changes it
-  (`dropHeadless`). radosgw's transition links that entry, lists it and
-  notifies. The same cancel before an attribute write's own late
-  completion leaves the version's instance entry with no head, unlisted
-  and counted in the bucket's stats, in rgw-go as in radosgw, whose
-  `set_attrs` cancels at the same version; this is tracked by V26.
+  leaves that completion stale, a cancel, which removes the entry, and the
+  transition gives way ("A cancel leaves an index entry its version"). One
+  whose head is gone though its completion landed links nothing and gives way
+  too. It removes the entry its completion made, as `delete_obj_index` removes
+  the entry of an object that is gone, while that entry is still the one it
+  completed and unlisted, reading it again when another writer's prepare
+  changes it (`dropHeadless`). radosgw's transition links that entry, lists it
+  and notifies.
 
   A window stays between the removal's prepare and its index completion. A
   link landing there finds the instance entry still in place, or, where
@@ -20501,15 +20493,19 @@ does the following.
       of an older version of the key, so two refused guarded deletes of one
       key, lifecycle's expirations among them; the second, a removal of the
       held version whose prepare lands inside the relist and stays past its
-      wait. The older version's relist links its own current at a fresh
-      epoch, and the held version is then listed below it, which stays
-      current over it until the key's next write. With v1, v2 and v3
-      written, v3's delete refused and its relist ended before its link, and
-      a remover of v3 stopped after its prepare, a refused delete of v2
-      within the tag timeout leaves v2 current and v3 in no listing; a
-      lifecycle pass 512 s later cancels the DEL and lists v3 below v2, so
-      the key lists v2, v3 and v1 and reads v2 until its next write. The
-      older version's relist goes on rather than end there, which would
+      wait. That removal can be the one that the older version's delete
+      carries out for the newer's, from the OLH log, though the write tag then
+      refuses it and it cancels its DEL: the schedules of
+      `internal/driver/schedule_refused_integration_test.go` meet it, and tell
+      it by its steps (`linkedBesideStalled`). The older version's relist links
+      its own current at a fresh epoch, and the held version is then listed
+      below it, which stays current over it until the key's next write. With
+      v1, v2 and v3 written, v3's delete refused and its relist ended before
+      its link, and a remover of v3 stopped after its prepare, a refused
+      delete of v2 within the tag timeout leaves v2 current and v3 in no
+      listing; a lifecycle pass 512 s later cancels the DEL and lists v3 below
+      v2, so the key lists v2, v3 and v1 and reads v2 until its next write.
+      The older version's relist goes on rather than end there, which would
       leave it unlisted until a pass even where the remover is live and its
       removal then completes.
     - A newer version whose remover's replay comes after the wait and then
@@ -21881,8 +21877,8 @@ rgw-go does the following.
   completion of an index entry, by the pool and epoch the class compares, until
   a second after the entry's last has answered (`entryOrder`,
   `internal/driver/completion.go`). A completion that is older as it leaves
-  goes as a cancel, and a cancel goes one epoch below the newest, or at
-  radosgw's -1:0 when the gateway remembers none. None waits for another. The
+  goes as a cancel, which leaves the entry its version, as every cancel does
+  (the next entry). No ordinary completion waits for another. The
   completions rgw-go awaits have no part in this: those of a version, those of
   a key's plain or null entry on a bucket that was ever versioned, and the one
   that undoes a multipart completion whose upload another request ended. What
@@ -21891,16 +21887,15 @@ rgw-go does the following.
     sends both, and a listing between the two shows the first. The cancel
     clears its pending op, and removes the entries it names, as the class does
     for a completion it skips.
-  - The cancel of a failed write or delete goes one epoch below the newest
-    completion the gateway remembers of the entry, where radosgw always sends
-    -1:0.
   - Behind radosgw an entry can end wrong in two ways, because every completion
     leaves its own version on it (`docs/ceph-upstream-bugs.md`, "cls_rgw
     complete_op writes a stale epoch back when it cancels"): an older write is
     listed in place of the newer one stored, or an older delete removes the
     entry, and the stored object is neither listed nor counted. The requests
     of one radosgw do this to each other behind a failed write's cancel. Those
-    of one rgw-go do not, but for:
+    of one rgw-go do not, however many fail, but for three completions that land
+    with the newest first and the oldest last, the one between lowering the
+    entry's version. That takes one of:
     - three completions of one entry that change places in the instant between
       leaving and librados, which only writes at the very same time can do
       (`docs/cgo-limitations.md`, "Bucket index completions to one shard can
@@ -21912,8 +21907,9 @@ rgw-go does the following.
     - the awaited completions named above;
     - a zone that logs its bucket index, below.
 
-    With requests through a second gateway, an rgw-go or a radosgw, both can
-    still happen, as between radosgws.
+    With requests through a second rgw-go the same three completions are
+    needed, and any three will do. Beside a radosgw, whose cancels go at -1:0,
+    both can still happen as between radosgws.
   - In a zone that logs its bucket index each completion goes as it is, so
     there an older write can stay listed after two of one key made in turn. The
     class logs no cancel
@@ -21922,6 +21918,103 @@ rgw-go does the following.
     so one in place of a write would hide the write from another zone.
     Multisite, which such a zone is for, is excluded (`docs/exclusions.md`,
     "Multisite").
+- **A cancel leaves an index entry its version.** The class writes the version
+  of every cancel, and of every completion it skips as stale, onto the entry
+  ([cls_rgw.cc:1080-1094](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1080-L1094),
+  [cls_rgw.cc:1215-1229](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1215-L1229)),
+  and applies the next completion that is newer than that. radosgw cancels at
+  pool -1 and epoch 0
+  ([rgw_rados.cc:9749-9759](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L9749-L9759),
+  [rgw_rados.cc:10485-10495](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L10485-L10495)),
+  after which a completion of any age applies (`docs/ceph-upstream-bugs.md`,
+  "[cls_rgw complete_op writes a stale epoch back when it
+  cancels](ceph-upstream-bugs.md#cls_rgw-complete_op-writes-a-stale-epoch-back-when-it-cancels)").
+  rgw-go reads the entry and sends the cancel at the version it has, in an op
+  that compares the entry with the bytes read, and reads again when that is
+  refused (`indexOp.settle`, `internal/driver/entry_turn.go`). An op that is no
+  longer pending needs no cancel, and none is sent. What differs besides:
+  - The cancel of a write or a delete that failed costs one read of the shard
+    more, off the request's path, and one more of each when another op lands on
+    the entry between the two. The cancels of one entry that wait in a gateway
+    go in one op (`entryTurn`): the class's cancel of the first, and behind it
+    the entry's bytes as the class would leave them after all. So many writers
+    of one key cost no more index writes than radosgw's, and fewer as a rule.
+    Once three tries in a row are refused, the gateway holds its own new writes
+    of that key at their prepare until one lands. No ADD and no DEL that a
+    request awaits waits for the cancels (`awaitCompleted`).
+  - The link of a null version compares the entry too, so that each op that
+    lands there refuses the links under way. One that has lost a round goes on
+    in turn with the others of its gateway (`linkTurn`), as all at once they
+    refuse one another, and fail the writes that lose every round.
+
+    That trades time for writes that succeed. Where clients write one key of a
+    suspended bucket all at once, the turns make their PUTs slower on a fast
+    cluster and faster on a slow one. Where a PUT takes 5 ms, 20 clients took
+    2.3 times as long as without turns (0.56 s for 0.24 s), and 200 clients
+    between a third of the time and 2.8 times, by the run and the time added to
+    each op. Where a PUT takes 80 ms, 800 PUTs by 200 clients took 34 to 54 s for
+    over 310 s. None failed, where up to 39 had with UnknownError. One PUT can
+    wait long: the slowest there took 50 s, and 96 s through two gateways, for
+    283 s without turns. Those that wait have no order among them. What bounds
+    the wait is the writers ahead: each link ends within `olhAttempts` rounds,
+    100, and one that makes no progress for a second (`turnWait`) loses its
+    turn. No time limit does, and the client's leaving does not end it, as the
+    data is stored by then. A key that one client writes waits for nothing.
+  - A cancel does not remove the entry of a version with data that a link has
+    listed, whose list entry no delete would find again
+    (`docs/ceph-upstream-bugs.md`, "[radosgw lists an empty null version when a
+    failed null write overlaps a key's first named
+    version](ceph-upstream-bugs.md#radosgw-lists-an-empty-null-version-when-a-failed-null-write-overlaps-a-keys-first-named-version)").
+    The op completes as an ADD, so the version stays listed, is counted, and
+    goes with the next DELETE that names it. A delete marker needs no entry for
+    that. The last canceled op on a null marker's removes the entry, the marker
+    stays listed, and a DELETE that names it takes it. A named marker's entry
+    stays as it was under one canceled op. Several leave it without the marker's
+    flags, and a DELETE then takes the marker from the listing and leaves the
+    entry, but no request has an op on such an entry.
+  - A write that rewrites a version in place, an attribute write, a copy onto
+    itself, a lifecycle transition, or the completion of the entry that a
+    CompleteMultipartUpload recorded, can complete after a removal has taken
+    the version, or after a newer write. radosgw sends its ADD whatever is
+    there, and makes the entry again of a version that has no head: unlisted,
+    counted in the bucket's stats, and listed by a transition's link. rgw-go
+    decides the ADD on the entry it reads, and compares that entry too. The ADD
+    goes as a cancel where the entry has a newer version, and where the head is
+    gone, which it reads when the entry does not tell: one that does not exist
+    at an older version or none, or that a radosgw's cancel has put back.
+  - A copy onto itself or a transition of a version that was removed before its
+    index completion links nothing, and answers NoSuchKey, as over a head that
+    is gone. radosgw links the entry it has made again, and answers success.
+  - Every attribute write costs one read of the shard more. On a bucket never
+    versioned, and for a named version, no request waits for it.
+  - A removal that finishes another's, whose delete or gateway stopped, takes
+    the entry one epoch above its version, or cancels where the entry does not
+    exist, and not at -1:0 (`removing`).
+
+  Runs of 50 writers of one key, on clusters of v19.2.7 and v20.2.4, and after
+  how many an older write was listed at the end:
+
+  | bucket | gateways | 1000 runs, both releases | 700 more, v19.2.7 | 700 more, v20.2.4 | 300 more of each |
+  |---|---|---|---|---|---|
+  | never versioned | 1 | 0 | 0 | 0 | 0 |
+  | never versioned | 2 | 1 | 0 | 1 | 0 |
+  | suspended | 1 | 0 | 2 | 0 | 0 |
+  | suspended | 2 | 1 | 0 | 0 | 0 |
+
+  It was after 4, 6, 11 and 18 of the first 1000 while a cancel went one epoch
+  below the newest completion that its gateway remembered, or at -1:0.
+
+  What is left, through one gateway too, are three completions of an entry that
+  land newest, oldest and middle, whether a request awaits them or not: the
+  class skips the oldest and leaves its version on the entry, over which the
+  middle one is applied (tracker [#80894](https://tracker.ceph.com/issues/80894)).
+  Task V64, on the order of one gateway's completions, tracks it.
+  The listing then shows the middle write, or a removed object where the newest
+  is a delete, until the key's next change.
+
+  A radosgw's cancels and stale completions still lower an entry, and so does an
+  rgw-go's stale completion of a write that made new data or of an unversioned
+  delete, which goes as it is so that no such write costs a read more.
 - **An OLH replay awaits the index completion of each version it
   removes.** radosgw's `apply_olh_log` removes each version its log names
   through the unversioned delete, whose `bucket_complete_op` it sends with

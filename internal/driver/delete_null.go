@@ -629,11 +629,11 @@ func (n *nullRemoval) remark(ctx context.Context, e *nullEntries) error {
 // head, so yield waits for that a little; past the wait the marker stays listed
 // for the next delete of the key.
 //
-// A removal whose entry the write has filed, or prepared, is canceled: a cancel
-// by any other write or delete leaves the entry at no version, where the class
-// takes any completion for newer (indexOp.cancel) and would remove the write's
-// entry. The entries are compared where it completes, since the write may have
-// come after they were read.
+// A removal whose entry the write has filed, or prepared, is canceled: a
+// radosgw's cancel leaves the entry at no version, where the class takes any
+// completion for newer and would remove the write's entry. The entries are
+// compared where it completes, since the write may have come after they were
+// read.
 func (n *nullRemoval) yield(ctx context.Context, e *nullEntries) (bool, error) {
 	for i, d := range n.dels {
 		if d == nil {
@@ -705,7 +705,23 @@ func (n *nullRemoval) complete(w *radosclient.WriteOp, e *nullEntries, i int) {
 	if i == 0 && !e.marked && e.data[0] != nil {
 		c.RemoveObjs = []rgw.ObjKey{{Name: nullDataKey(n.key)}}
 	}
+	if en := e.own(i); en != nil {
+		if d.ver.Pool < 0 {
+			c = removing(c, *en)
+		} else {
+			c = unlowered(c, *en)
+		}
+	}
 	rgw.BucketCompleteOp(w, c, n.s.release)
+}
+
+// own is the entry that the class finds for the version at nullInstances[i], nil
+// for none.
+func (e *nullEntries) own(i int) *rgw.DirEntry {
+	if i == 0 && !e.marked {
+		return e.plain
+	}
+	return e.data[i]
 }
 
 // isMarker reports whether the version at nullInstances[i] is listed as the

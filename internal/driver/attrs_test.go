@@ -110,7 +110,7 @@ var _ = Describe("SetObjectAttrs", cephtest.CheckCluster, func() {
 			Expect(prep.Tag).To(Equal(attrsTag), "one tag for the prepare and the head")
 			en := entry()
 			Expect(c.Writes(rookIndexPool, "", shard)).To(Equal(2), "the prepare and the complete")
-			Expect(execIn(c.LastWrite(rookIndexPool, "", shard), 2, "bucket_complete_op", rgwcls.DecodeCompleteOp).Op).To(Equal(rgwcls.OpAdd))
+			Expect(settledIn(c.LastWrite(rookIndexPool, "", shard)).Op).To(Equal(rgwcls.OpAdd))
 			Expect(en.Tag).To(Equal(attrsTag))
 			Expect(en.Ver).To(Equal(rgwcls.EntryVer{Pool: c.PoolID(testDataPool), Epoch: head.Version}))
 			Expect(en.Meta).To(Equal(rgwcls.DirEntryMeta{
@@ -228,18 +228,19 @@ var _ = Describe("SetObjectAttrs", cephtest.CheckCluster, func() {
 		Expect(entry().Tag).To(Equal(attrsTag))
 	})
 
-	It("cancels with radosgw's -1:0 and reports the race when the tag moved", func(ctx SpecContext) {
+	It("cancels at the entry's version, not radosgw's -1:0, and reports the race when the tag moved", func(ctx SpecContext) {
 		setup(ctx)
-		s.ForgetOrdersForTest()
+		was := entry()
 		c.BeforeWrite(testDataPool, "", headOID, func(o *cephstate.Object) { o.Xattrs["user.rgw.idtag"] = []byte("tx-racer\x00") })
 		err := s.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(attrsOwner, "x"))}, nil)
 		Expect(err).To(MatchError(op.ErrConcurrentModification))
 		settle(s)
 		Expect(c.Writes(rookIndexPool, "", shard)).To(Equal(2), "the prepare and the cancel")
-		cancel := execIn(c.LastWrite(rookIndexPool, "", shard), 2, "bucket_complete_op", rgwcls.DecodeCompleteOp)
+		cancel := settledIn(c.LastWrite(rookIndexPool, "", shard))
 		Expect(cancel.Op).To(Equal(rgwcls.OpCancel))
 		Expect(cancel.Tag).To(Equal(attrsTag))
-		Expect(cancel.Ver).To(Equal(rgwcls.EntryVer{Pool: -1, Epoch: 0}), "index_op.cancel, rgw_rados.cc:6726-6731")
+		Expect(cancel.Ver).To(Equal(was.Ver))
+		Expect(entry()).To(And(HaveField("Ver", was.Ver), HaveField("Tag", "tx-put")))
 		head := c.Object(testDataPool, "", headOID)
 		Expect(head.Xattrs).To(HaveKeyWithValue("user.rgw.acl", encode(acl.DefaultPolicy(attrsOwner, "Alice"))))
 		Expect(head.Mtime).To(Equal(mtime.Local()))
@@ -251,7 +252,7 @@ var _ = Describe("SetObjectAttrs", cephtest.CheckCluster, func() {
 		err := s.SetObjectAttrs(ctx, st, nil, []string{tags.Attr})
 		Expect(err).To(MatchError(op.ErrNoSuchKey))
 		settle(s)
-		Expect(execIn(c.LastWrite(rookIndexPool, "", shard), 2, "bucket_complete_op", rgwcls.DecodeCompleteOp).Op).To(Equal(rgwcls.OpCancel))
+		Expect(settledIn(c.LastWrite(rookIndexPool, "", shard)).Op).To(Equal(rgwcls.OpCancel))
 	})
 
 	It("cancels whatever the failure, unlike a PUT's head write", func(ctx SpecContext) {
@@ -262,7 +263,7 @@ var _ = Describe("SetObjectAttrs", cephtest.CheckCluster, func() {
 			"ENAMETOOLONG past osd_max_attr_name_len, which only rgw_http_swift_errors names (rgw_common.cc:149 at v19.2.6, :151 at v20.2.4)")
 		settle(s)
 		Expect(c.Writes(rookIndexPool, "", shard)).To(Equal(2))
-		Expect(execIn(c.LastWrite(rookIndexPool, "", shard), 2, "bucket_complete_op", rgwcls.DecodeCompleteOp).Op).To(Equal(rgwcls.OpCancel),
+		Expect(settledIn(c.LastWrite(rookIndexPool, "", shard)).Op).To(Equal(rgwcls.OpCancel),
 			"set_attrs cancels on any r < 0 (rgw_rados.cc:6726-6731)")
 	})
 
@@ -274,7 +275,7 @@ var _ = Describe("SetObjectAttrs", cephtest.CheckCluster, func() {
 		Expect(c.Object(testDataPool, "", headOID).Xattrs).To(HaveKey(tags.Attr), "the write was not applied")
 		settle(s)
 		Expect(c.Writes(rookIndexPool, "", shard)).To(Equal(2), "the prepare and the cancel")
-		cancel := execIn(c.LastWrite(rookIndexPool, "", shard), 2, "bucket_complete_op", rgwcls.DecodeCompleteOp)
+		cancel := settledIn(c.LastWrite(rookIndexPool, "", shard))
 		Expect(cancel.Op).To(Equal(rgwcls.OpCancel), "set_attrs cancels on any r < 0, ETIMEDOUT included (rgw_rados.cc:6726-6731)")
 		Expect(cancel.Tag).To(Equal(attrsTag))
 		Expect(entry().PendingMap).To(BeEmpty())

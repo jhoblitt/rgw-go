@@ -31,6 +31,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -1009,23 +1010,19 @@ var _ = Describe("the lifecycle transition", cephtest.CheckCluster, func() {
 				Entry("two replays, on tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, 2),
 			)
 
-			// An attribute write reads v2's head after the rewrite's head write
-			// and prepares; the delete of v2 unlinks it and its replay removes the
-			// head; the attribute write's head write then finds the head gone and
-			// cancels at pool -1 and epoch 0, which the class copies onto v2's
-			// instance entry. The rewrite's completion, landing after that cancel,
-			// is no longer stale and makes the entry again with no head
-			// (docs/ceph-upstream-bugs.md, "cls_rgw complete_op writes a stale
-			// epoch back when it cancels"). The transition reads its
-			// head again before its link, links nothing and notifies nothing, and
-			// removes that entry. In the "refused" entries another writer's prepare
+			// The rewrite completes; the delete of v2 unlinks it, and its replay
+			// removes the head and has yet to complete on the entry. The transition
+			// reads its head again before its link, links nothing and notifies
+			// nothing, and removes the entry, which the replay's completion then
+			// finds not existing. In the "refused" entries another writer's prepare
 			// lands just before that removal, and that writer then cancels, as an
 			// attribute write that read the head before the removal does: the
 			// removal is refused and sent again. In the "listed" entries a link of
-			// v2 lands just after the rewrite's completion, as a retry's would:
-			// the entry is listed, and the transition leaves it with its list entry
-			// rather than leave the list entry naming nothing.
-			DescribeTable("leaves nothing of a version whose index entry an attribute write's cancel set back before the rewrite's completion",
+			// v2 lands after the unlink, as a retry's would, and the replay is a
+			// radosgw's that read the log before it: the entry is listed, and the
+			// transition leaves it with its list entry rather than leave the list
+			// entry naming nothing.
+			DescribeTable("leaves nothing of a version whose head a replay removes just after the rewrite's completion",
 				func(ctx SpecContext, r denc.Release, variant string) {
 					rel = r
 					open(ctx)
@@ -1035,88 +1032,77 @@ var _ = Describe("the lifecycle transition", cephtest.CheckCluster, func() {
 					v2Head := headOID(rec, v2)
 					shard := indexShardOID(rec, "k")
 					v2Key := rgwcls.ObjKey{Name: "k", Instance: v2.Instance}
-					policy := encode(acl.DefaultPolicy(meta.UserOwner(meta.UserID{ID: "carol"}), "Carol"))
+					first, _ := c.InstanceEntry(rookIndexPool, "", shard, v2Key)
+					var completed, prepared atomic.Bool
 					var changer *driver.IndexOp
-					var canceled bool
-					c.AfterWrite(testDataPool, "", v2Head, func() {
+					var done func()
+					c.AfterWrite(rookIndexPool, "", shard, func() {
 						defer GinkgoRecover()
-						c.AfterWrite(testDataPool, "", v2Head, nil)
-						st := stat(ctx, rec, v2)
-						parked, release := make(chan struct{}), make(chan struct{})
-						var writes atomic.Int32
-						c.BeforeWrite(testDataPool, "", v2Head, func(*cephstate.Object) {
-							if writes.Add(1) == 1 {
-								close(parked)
-								<-release
-							}
-						})
-						aw := make(chan error, 1)
-						go func() {
-							defer GinkgoRecover()
-							aw <- s.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrACL: policy}, nil)
-						}()
-						Eventually(parked).WithTimeout(10*time.Second).Should(BeClosed(), "the attribute write, prepared and about to write the head")
+						en, _ := c.InstanceEntry(rookIndexPool, "", shard, v2Key)
+						if !en.Exists || en.Tag == first.Tag || !completed.CompareAndSwap(false, true) {
+							return
+						}
 						Expect(s.DeleteObject(ctx, rec, v2, op.DeleteParams{SkipOLHUpdate: true})).Error().To(Succeed(), "the delete, its replay left")
+						if variant == "listed" {
+							Expect(s.SetOLHForTest(ctx, rec, v2, driver.OLHLink{KeepVersion: true, SkipUpdate: true})).To(Succeed(), "a link of v2")
+							Expect(s.NewIndexOpForTest(rec, v2, "removal").Prepare(ctx, rgwcls.OpDel)).To(Succeed())
+							c.Remove(testDataPool, "", v2Head)
+							return
+						}
+						completes := c.On(func(o cephtap.Op) bool {
+							if o.Kind != cephtap.KindWrite {
+								return false
+							}
+							cp, ok := completionOf(o.Write)
+							return ok && cp.Op == rgwcls.OpDel && cp.Tag != ""
+						}).Hold()
+						DeferCleanup(completes.Open)
 						head, err := s.ReadOLHHeadForTest(ctx, rec, meta.ObjKey{Name: "k"})
 						Expect(err).NotTo(HaveOccurred())
-						Expect(s.UpdateOLHForTest(ctx, rec, head)).To(Succeed(), "the delete's replay, which removes the head")
-						close(release)
-						Eventually(aw).WithTimeout(10*time.Second).Should(Receive(MatchError(op.ErrNoSuchKey)), "the attribute write, which finds the head gone")
-						c.BeforeWrite(testDataPool, "", v2Head, nil)
-						settle(s)
-						en, ok := c.InstanceEntry(rookIndexPool, "", shard, v2Key)
-						Expect(ok).To(BeTrue(), "the entry the removal left, the rewrite's prepare still pending")
-						Expect(en.Exists).To(BeFalse())
-						Expect(en.Ver.Pool).To(BeEquivalentTo(-1), "the cancel's version, which the class copied onto the entry")
-						canceled = true
-						// The hooks run again inside the writes they make, so they fire
-						// once through fired, not a sync.Once, whose Do would wait on
-						// itself.
-						var fired atomic.Bool
-						switch variant {
-						case "refused":
+						replayed := make(chan error, 1)
+						go func() { replayed <- s.UpdateOLHForTest(ctx, rec, head) }()
+						held := completes.Next(ctx)
+						done = func() {
+							held.Send()
+							Eventually(replayed).WithTimeout(10 * time.Second).Should(Receive(Succeed()))
+						}
+						if variant == "refused" {
 							c.BeforeWrite(rookIndexPool, "", shard, func(*cephstate.Object) {
-								en, ok := c.InstanceEntry(rookIndexPool, "", shard, v2Key)
-								if ok && en.Exists && fired.CompareAndSwap(false, true) {
+								if prepared.CompareAndSwap(false, true) {
 									changer = s.NewIndexOpForTest(rec, v2, "changer")
 									Expect(changer.Prepare(ctx, rgwcls.OpAdd)).To(Succeed(), "another writer's prepare, just before the removal of the entry")
-								}
-							})
-						case "listed":
-							c.AfterWrite(rookIndexPool, "", shard, func() {
-								en, ok := c.InstanceEntry(rookIndexPool, "", shard, v2Key)
-								if ok && en.Exists && fired.CompareAndSwap(false, true) {
-									Expect(s.SetOLHForTest(ctx, rec, v2, driver.OLHLink{KeepVersion: true, SkipUpdate: true})).To(Succeed(), "a link of v2")
 								}
 							})
 						}
 					})
 					clk.Advance(lcDay)
 					pass(ctx)
-					c.AfterWrite(testDataPool, "", v2Head, nil)
 					c.BeforeWrite(rookIndexPool, "", shard, nil)
 					c.AfterWrite(rookIndexPool, "", shard, nil)
-					Expect(canceled).To(BeTrue(), "the attribute write canceled between the rewrite's head write and its completion")
+					Expect(completed.Load()).To(BeTrue(), "the rewrite's completion landed")
 					Expect(notes.NotifyCallCount()).To(BeZero(), "no transition notified")
 					Expect(c.Object(testDataPool, "", v2Head)).To(BeNil(), "v2's head")
-					Expect(chainOIDs(allGCEntries(c))).To(ContainElements(poolObjects(ctx, c, coldPool, "")), "the rewrite's tails, which the delete's removal queued")
+					en, ok := c.InstanceEntry(rookIndexPool, "", shard, v2Key)
+					Expect(ok).To(BeTrue(), "v2's instance entry, on which the removal is pending")
 					if variant == "listed" {
-						en, ok := c.InstanceEntry(rookIndexPool, "", shard, v2Key)
-						Expect(ok).To(BeTrue(), "v2's instance entry, under its list entry")
-						Expect(en.Exists).To(BeTrue())
+						Expect(en.Exists).To(BeTrue(), "under its list entry")
 						Expect(c.ListEntries(rookIndexPool, "", shard, "k")).To(ContainElement(HaveField("Key.Instance", v2.Instance)), "v2's list entry, which names its instance entry")
 						return
 					}
+					Expect(en.Exists).To(BeFalse())
+					Expect(en.Ver.Pool).To(Equal(first.Ver.Pool), "above the rewrite's version")
+					Expect(en.Ver.Epoch).To(BeNumerically(">", first.Ver.Epoch+1), "above the rewrite's version")
+					done()
+					Expect(chainOIDs(allGCEntries(c))).To(ContainElements(poolObjects(ctx, c, coldPool, "")), "the rewrite's tails, which the delete's removal queued")
+					Expect(prepared.Load()).To(Equal(variant == "refused"))
 					if changer != nil {
-						en, ok := c.InstanceEntry(rookIndexPool, "", shard, v2Key)
-						Expect(ok).To(BeTrue(), "the entry the second removal left, the other writer's prepare pending")
+						en, ok = c.InstanceEntry(rookIndexPool, "", shard, v2Key)
+						Expect(ok).To(BeTrue(), "the entry the removals left, the other writer's prepare pending")
 						Expect(en.Exists).To(BeFalse())
 						changer.Cancel()
 						settle(s)
-					} else {
-						Expect(variant).To(BeEmpty(), "the other writer prepared")
 					}
-					_, ok := c.InstanceEntry(rookIndexPool, "", shard, v2Key)
+					_, ok = c.InstanceEntry(rookIndexPool, "", shard, v2Key)
 					Expect(ok).To(BeFalse(), "no instance entry of v2 left without its head")
 					for _, en := range c.ListEntries(rookIndexPool, "", shard, "k") {
 						Expect(en.Key.Instance).NotTo(Equal(v2.Instance), "v2's list entry")

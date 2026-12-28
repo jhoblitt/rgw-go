@@ -165,12 +165,12 @@ var _ = Describe("indexOp", cephtest.CheckCluster, func() {
 		Expect(ok).To(BeFalse(), "a never-completed key is removed by the DEL")
 	})
 
-	It("cancels with pool -1 and epoch 0, as cls_obj_complete_cancel does", func(ctx SpecContext) {
+	It("cancels at pool -1 and epoch 0, as cls_obj_complete_cancel does, on the entry its prepare made", func(ctx SpecContext) {
 		x := s.NewIndexOpForTest(rec, key, "tag")
 		Expect(x.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
 		x.Cancel()
 		Eventually(func() int { return c.Writes(rookIndexPool, "", oid) }).WithTimeout(soon).Should(Equal(2))
-		comp := execIn(c.LastWrite(rookIndexPool, "", oid), 2, "bucket_complete_op", rgwcls.DecodeCompleteOp)
+		comp := settledIn(c.LastWrite(rookIndexPool, "", oid))
 		Expect(comp.Op).To(Equal(rgwcls.OpCancel))
 		Expect(comp.Ver).To(Equal(rgwcls.EntryVer{Pool: -1, Epoch: 0}), "rgw_rados.cc:9553-9563 at v19.2.6")
 		Expect(comp.Meta).To(Equal(rgwcls.DirEntryMeta{Category: rgwcls.CategoryNone}))
@@ -179,7 +179,7 @@ var _ = Describe("indexOp", cephtest.CheckCluster, func() {
 		Expect(ok).To(BeFalse(), "cls_rgw.cc:1097-1108: nothing existed and nothing else is pending")
 	})
 
-	It("resets an existing entry's version with its cancel, so a stale completion applies after it (tracker #80894)", func(ctx SpecContext) {
+	It("leaves an existing entry its version with its cancel, so a stale completion does not apply after it (tracker #80894)", func(ctx SpecContext) {
 		first := s.NewIndexOpForTest(rec, key, "tag-1")
 		Expect(first.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
 		lost := s.NewIndexOpForTest(rec, key, "tag-2")
@@ -191,13 +191,15 @@ var _ = Describe("indexOp", cephtest.CheckCluster, func() {
 		settle(s)
 		s.ForgetOrdersForTest()
 		lost.Cancel()
-		Eventually(func() int { return c.Writes(rookIndexPool, "", oid) }).WithTimeout(soon).Should(Equal(5))
+		settle(s)
 		en, _ := c.Entry(rookIndexPool, "", oid, "k")
-		Expect(en.Ver).To(Equal(rgwcls.EntryVer{Pool: -1, Epoch: 0}), "cls_rgw.cc:1094 copies the cancel's version onto the entry")
+		Expect(en.Ver).To(Equal(rgwcls.EntryVer{Pool: 7, Epoch: 10}), "cls_rgw.cc:1094 copies the cancel's version onto the entry")
 		Expect(en.Meta.ETag).To(Equal("ten"))
 		stale.Complete(rgwcls.EntryVer{Pool: 7, Epoch: 5}, rgwcls.DirEntryMeta{Category: rgwcls.CategoryMain, Size: 5, AccountedSize: 5, ETag: "five"})
-		Eventually(func() string { en, _ := c.Entry(rookIndexPool, "", oid, "k"); return en.Meta.ETag }).WithTimeout(soon).Should(Equal("five"),
-			"the pool comparison fails (cls_rgw.cc:1082-1083), so the older completion applies, as it does behind radosgw")
+		settle(s)
+		en, _ = c.Entry(rookIndexPool, "", oid, "k")
+		Expect(en.Meta.ETag).To(Equal("ten"), "behind radosgw's cancel the pool comparison fails (cls_rgw.cc:1082-1083), and the older completion applies")
+		Expect(en.PendingMap).To(BeEmpty())
 	})
 
 	It("returns a missing shard's ErrNotFound after one call when the bucket, read again, names the same shard", func(ctx SpecContext) {

@@ -73,8 +73,8 @@ type Store struct {
 	// versions decodes the version replies of heads, meta objects and gc
 	// shards.
 	versions versionReplies
-	// condSleep, when set, is how a conditional link waits out a backoff
-	// (waitOLHPending); sleepCtx when nil.
+	// condSleep, when set, is how a conditional link (waitOLHPending) and a refused
+	// index op (settle) wait out a backoff; sleepCtx when nil.
 	condSleep func(ctx context.Context, d time.Duration) error
 	// relistTimeout, when positive, caps a relist's retries in place of
 	// relistCap, for specs (refusedRemoval).

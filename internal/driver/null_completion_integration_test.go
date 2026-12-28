@@ -110,11 +110,10 @@ var _ = Describe("a null write between two replays of one removal, on a cluster"
 				Expect(herr).NotTo(HaveOccurred())
 				removedAt := h.Epoch
 				Expect(put("", "written")).To(MatchError(op.ErrSlowDown), "the write waits out the removals and gives way")
-				refused.Cancel()
-				settle(s)
+				Expect(refused.CancelAsRadosgwForTest(ctx)).To(Succeed())
 				en, eerr := entry()
 				Expect(eerr).NotTo(HaveOccurred())
-				Expect(en.Ver).To(Equal(rgwcls.EntryVer{Pool: -1}), "the cancel put the entry's epoch back")
+				Expect(en.Ver).To(Equal(rgwcls.EntryVer{Pool: -1}), "a radosgw's cancel put the entry's epoch back")
 				if uncompared != nil {
 					uncompared.CompleteDel(rgwcls.EntryVer{Pool: old.Ver.Pool, Epoch: removedAt}, time.Now())
 					settle(s)

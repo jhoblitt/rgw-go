@@ -553,8 +553,8 @@ func olhCondBackoff(n int) time.Duration {
 	return d/2 + rand.N(d/2+1) //nolint:gosec // spreads retries; nothing secret
 }
 
-// condBackoff waits d for a conditional link's backoff, through s.condSleep
-// when set.
+// condBackoff waits d for a conditional link's backoff, or for that of an index
+// op whose entry others keep changing (settle), through s.condSleep when set.
 func (s *Store) condBackoff(ctx context.Context, d time.Duration) error {
 	if s.condSleep != nil {
 		return s.condSleep(ctx, d)

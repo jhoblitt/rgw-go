@@ -427,6 +427,32 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 		intact(ctx)
 	})
 
+	for _, r := range releases() {
+		It(fmt.Sprintf("is refused, and links nothing, when a removal took the null version before its index completion, on %s", r), cephtest.On(r), func(ctx SpecContext) {
+			open(ctx, r, overwriteStripe)
+			kinds()[2].seed(ctx)
+			mustPut(ctx, key, "tag-old", "old", "")
+			from := prefetch(ctx)
+			other, err := openOn(ctx, c, nil, driver.Options{Release: &r})
+			Expect(err).NotTo(HaveOccurred())
+			gate := c.On(cephtap.Calls("bucket_complete_op")).Hold()
+			DeferCleanup(gate.Open)
+			links := c.Record(cephtap.Calls("bucket_link_olh"))
+			answered := make(chan error, 1)
+			go func() { answered <- copyFrom(ctx, from) }()
+			held := gate.Next(ctx)
+			Expect(other.DeleteObject(ctx, rec, meta.ObjKey{Name: "k", Instance: meta.NullInstance}, op.DeleteParams{Again: permitted})).Error().NotTo(HaveOccurred())
+			settle(other)
+			held.Send()
+			gate.Open()
+			Eventually(ctx, answered).Should(Receive(&err))
+			Expect(err).To(MatchError(op.ErrNoSuchKey))
+			settle(s)
+			Expect(links.Ops()).To(BeEmpty())
+			intact(ctx)
+		})
+	}
+
 	// ops is the writes and reads of k's head and of its index shard.
 	type ops struct{ headWrites, headReads, indexWrites, indexReads int }
 	eachNamed(sources(), "costs one guarded head write", func(ctx SpecContext, kind bucketKind, src source) {
@@ -436,9 +462,9 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 		settle(s)
 		shard := indexShardOID(rec, "k")
 		got := ops{c.Writes(testDataPool, "", headOID), c.Reads(testDataPool, "", headOID), c.Writes(rookIndexPool, "", shard), c.Reads(rookIndexPool, "", shard)}
-		want := ops{1, 0, 2, 0}
+		want := ops{1, 0, 2, 1} // the completion reads the entry (settle)
 		if kind.olh {
-			want = ops{2, 1, 4, 3}
+			want = ops{2, 1, 4, 4}
 		}
 		if src.name == bigHead {
 			want.headReads++ // the rest of the head, past the prefetched chunk

@@ -21,7 +21,7 @@ import (
 // is refused only when its epoch is not above the entry's
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1080-L1094 at v19.2.7,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1215-L1229 at v20.2.4),
-// and any stale completion or cancel puts the entry's epoch back
+// and any stale completion, or a radosgw's cancel, puts the entry's epoch back
 // (docs/ceph-upstream-bugs.md, "cls_rgw complete_op writes a stale epoch back
 // when it cancels"). So a removal that ended before a null write could take the
 // entry that write made, and leave its data in no listing. A replay's removal
@@ -38,9 +38,8 @@ import (
 // its entry before it writes the head, so a head without data means that every
 // later write changes the entry, which refuses the op, or has its op pending on
 // it. Data on the head is a write's that landed since the removal, or whose
-// entry may be this one, and the DEL is canceled. The cancel carries the
-// entry's own version, not a cancel's usual -1:0, behind which a late
-// completion of any epoch would apply, a radosgw's among them.
+// entry may be this one, and the DEL is canceled, at the entry's own version
+// (canceling).
 //
 // An entry that x's op is no longer pending on was settled by a reader of the
 // version's record (finishNullRemoval, clearStaleRemovals), and nothing is
@@ -80,10 +79,10 @@ func (x *indexOp) completeNullDel(ctx context.Context, ver rgw.EntryVer, removed
 				return fmt.Errorf("reading the head over a changed index entry: %w", herr)
 			}
 			if storesNull(head) {
-				c = x.completion(rgw.OpCancel, en.Ver, rgw.DirEntryMeta{Category: rgw.CategoryNone})
+				c = canceling(c, en)
 			}
 		}
-		if err = x.completeComparing(ctx, []rgw.BIEntry{bi}, c); !errors.Is(err, radosclient.ErrCanceled) {
+		if err = x.completeComparing(ctx, []rgw.BIEntry{bi}, unlowered(c, en)); !errors.Is(err, radosclient.ErrCanceled) {
 			return err
 		}
 	}

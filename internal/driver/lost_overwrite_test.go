@@ -877,12 +877,12 @@ var _ = Describe("an overwrite whose compare is refused", cephtest.CheckCluster,
 				To(BeTrue(), "a writer found another's head in place of the one it had read")
 			Expect(stored(ctx)).To(Equal("health"))
 
-			// Which writer's completion the entry keeps is not decided: behind a
-			// loser's cancel the class applies one at any epoch (tracker #80894; the
-			// next spec forces it). The gateway sends an older one as a cancel
-			// (entryOrder), but three completions can change places before they
-			// reach librados. So the entry may hold another writer's tag and mtime
-			// than the head's, and all the rest is the same whichever it is.
+			// Which writer's completion the entry keeps is not decided: a completion
+			// that the class skips leaves its version on the entry, and one between it
+			// and the newest then applies (tracker #80894). The gateway sends an older
+			// one as a cancel (entryOrder), but three completions can change places
+			// before they reach librados. So the entry may hold another writer's tag
+			// and mtime than the head's, and all the rest is the same whichever it is.
 			st, e := stat(ctx), entry()
 			Expect(e.PendingMap).To(BeEmpty(), "ops pending on k's entry")
 			Expect([]any{e.Exists, e.Meta.ETag, e.Meta.AccountedSize}).To(Equal([]any{true, st.ETag, st.Size}), "k's entry describes its head")
@@ -908,12 +908,11 @@ var _ = Describe("an overwrite whose compare is refused", cephtest.CheckCluster,
 		return gate.Next(ctx).Send
 	}
 	// One gateway answers a write and is slow to complete it. Through another
-	// a second write follows, and a third loses to that one, whose cancel takes
-	// the entry's version back. The class then applies the first's completion
-	// over the second's (tracker #80894), and only another change of the key
-	// puts the entry right.
+	// a second write follows, and a third loses to that one. Its cancel leaves the
+	// entry the second's version, where a radosgw's takes it back and the class
+	// then applies the first's completion over the second's (tracker #80894).
 	for _, r := range releases() {
-		It(fmt.Sprintf("is listed as the write before it when that one's completion lands behind the cancel of a loser on a third gateway, on %s", r), cephtest.On(r), func(ctx SpecContext) {
+		It(fmt.Sprintf("is listed as itself when the completion of the write before it lands behind the cancel of a loser on a third gateway, on %s", r), cephtest.On(r), func(ctx SpecContext) {
 			open(ctx, r)
 			mustPut(ctx, key, "tag-old", "old")
 			slow, release := s, holdFirst(ctx)
@@ -922,17 +921,19 @@ var _ = Describe("an overwrite whose compare is refused", cephtest.CheckCluster,
 			second := s
 			open(ctx, r)
 			third := s
+			var completed rgwcls.EntryVer
 			atHeadWrite(2, func() {
 				s = second
 				Expect(put(ctx, key, "tag-second", "the second one", op.PutParams{})).To(Succeed())
 				settle(second)
 				s = third
 				Eventually(func() string { return entry().Tag }).WithTimeout(5*time.Second).Should(Equal("tag-second"), "the second write is completed before the loser cancels")
+				completed = entry().Ver
 			})
 			Expect(put(ctx, key, "tag-loser", "a loser", op.PutParams{})).To(Succeed(), "radosgw answers a write that lost 200")
 			settle(s)
 			Expect(stored(ctx)).To(Equal("the second one"))
-			Expect(entry().Ver).To(Equal(rgwcls.EntryVer{Pool: -1, Epoch: 0}), "the cancel's version")
+			Expect(entry().Ver).To(Equal(completed), "as the second write left it")
 
 			release()
 			settle(slow)
@@ -947,20 +948,13 @@ var _ = Describe("an overwrite whose compare is refused", cephtest.CheckCluster,
 			}
 			st := stat(ctx)
 			Expect(stored(ctx)).To(Equal("the second one"), "a read follows the head")
-			for range 2 {
-				Expect(listed()).To(Equal([]any{md5hex("the first"), uint64(len("the first"))}), "a listing repairs only an entry with an op pending")
-			}
-			Expect(entry().Meta.Mtime).To(BeTemporally("<", st.Mtime))
+			Expect(listed()).To(Equal([]any{st.ETag, st.Size}))
+			Expect(entry().Tag).To(Equal("tag-second"))
 			Expect(entry().PendingMap).To(BeEmpty())
-
-			Expect(setAttr(tags.Attr, "new-tags")(ctx)).To(Succeed())
-			settle(s)
-			Expect(listed()).To(Equal([]any{st.ETag, st.Size}), "the next change of the key completes with the head as it is")
 			intact(ctx)
 		})
 	}
-	// The gateway of the second write knows it when the loser is one of its own,
-	// and its cancel then leaves the entry one epoch below the second's.
+	// The same with the loser a request of the second write's gateway.
 	for _, r := range releases() {
 		It(fmt.Sprintf("is listed as itself when the completion of the write before it, on another gateway, lands behind its own loser's cancel, on %s", r), cephtest.On(r), func(ctx SpecContext) {
 			open(ctx, r)
@@ -977,8 +971,7 @@ var _ = Describe("an overwrite whose compare is refused", cephtest.CheckCluster,
 			Expect(put(ctx, key, "tag-loser", "a loser", op.PutParams{})).To(Succeed(), "radosgw answers a write that lost 200")
 			settle(s)
 			Expect(stored(ctx)).To(Equal("the second one"))
-			completed.Epoch--
-			Expect(entry().Ver).To(Equal(completed), "the cancel's version")
+			Expect(entry().Ver).To(Equal(completed), "as the second write left it")
 
 			release()
 			settle(slow)

@@ -213,6 +213,9 @@ func schedMust(what string, err error) {
 	}
 }
 
+// gatewayName is who gateway i's own work is in a schedule.
+func gatewayName(i int) string { return fmt.Sprint("gateway", i) }
+
 // open stores the bucket and opens the gateways. An object of theirs has 64
 // bytes in its head and as many in each tail.
 func (l *schedLane) open(s *cephsched.Sched, gateways int) *schedEnv {
@@ -233,7 +236,7 @@ func (l *schedLane) open(s *cephsched.Sched, gateways int) *schedEnv {
 	kv["rgw_multipart_min_part_size"] = "1"
 	for i := range gateways {
 		// Its completions are its own in the schedule, not its requests'.
-		ctx := cephsched.Named(context.Background(), fmt.Sprint("gateway", i))
+		ctx := cephsched.Named(context.Background(), gatewayName(i))
 		st, err := driver.Open(ctx, l.site.Tap, conf(kv), driver.Options{Release: &release})
 		schedMust("opening a gateway", err)
 		s.Close(func() {

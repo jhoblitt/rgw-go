@@ -425,6 +425,10 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 				panic(errors.New("the write's answer was not lost"))
 			}
 		}, nil),
+		Entry("a cancel that left an entry no version", entryLowered, func(e *schedEnv) { e.cancels(rgwcls.EntryVer{Pool: -1}, true) }, nil),
+		Entry("a cancel at the version that an entry had, and may have no more", entryLowered, func(e *schedEnv) {
+			e.cancels(e.state("v1").entries[rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, false)].Ver, false)
+		}, nil),
 		Entry("an entry that is of another write than the head", entryOther, nil, now(func(e *schedEnv, st *keyState) {
 			key := rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, false)
 			en := st.entries[key]
@@ -458,7 +462,7 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 			Expect(report.Known()).To(BeEmpty(), "%v", report)
 			Expect(report.Kinds()).To(Equal(map[string]int{kind: 1}), "%v", report)
 		},
-		Entry("V60", "V60", entryOther, func(e *schedEnv) { e.goesBack("g00", "g00", "g00") }, otherETag),
+		Entry("tracker 80894, an entry of one gateway's awaited completions", "#80894", entryOther, func(e *schedEnv) { e.goesBack("g00", "g00", "g00") }, otherETag),
 		Entry("V64", "V64", entryOther, func(e *schedEnv) {
 			e.goesBack("g00", "g00", "g00")
 			e.rec.Info.Flags &^= meta.BucketVersioned | meta.BucketVersionsSuspended
@@ -472,6 +476,14 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 			e.bare = true
 			e.sends(schedData, e.headOID(""), rewrite(), "T", func(w *radosclient.WriteOp) { w.SetXattr(tags.Attr, []byte("tagged")) })
 		}, func(e *schedEnv, _ *keyState) { e.takeOff(schedData, e.headOID("v1")) }),
+		Entry("V52, a transition", "V52", storedNoEntry, func(e *schedEnv) {
+			manifest := e.state("v1").versions[""].attrs[meta.AttrManifest]
+			schedMust("removing the null version", e.remove(context.Background(), 0, meta.NullInstance))
+			e.bare = true
+			e.sends(schedData, e.headOID(""), rewrite(), "T", func(w *radosclient.WriteOp) { w.SetXattr(meta.AttrManifest, manifest) })
+		}, func(e *schedEnv, _ *keyState) {
+			e.dropEntries(rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "v1"}, false))
+		}),
 	)
 
 	// A replay made by hand, G, takes the data of the write W for a removal of
@@ -808,6 +820,21 @@ func (e *schedEnv) goesBack(newest, oldest, old string) {
 		})
 	}
 	e.sends(schedIndex, schedShard(e.rec), &request{}, "C", ops...)
+}
+
+// cancels prepares an op on the null version's entry and cancels it at ver, with
+// the entry compared or not.
+func (e *schedEnv) cancels(ver rgwcls.EntryVer, compares bool) {
+	null, r := rgwcls.ObjKey{Name: "k"}, cephlink.Release()
+	key := rgwcls.InstanceIndexKey(null, false)
+	e.sends(schedIndex, schedShard(e.rec), &request{}, "C", func(w *radosclient.WriteOp) {
+		rgwcls.BucketPrepareOp(w, rgwcls.PrepareOp{Op: rgwcls.OpAdd, Key: null, Tag: "t"}, r)
+	}, func(w *radosclient.WriteOp) {
+		if compares {
+			w.OmapCmp(key, radosclient.CmpEQ, encodeAt(e.state("v1").entries[key], r))
+		}
+		rgwcls.BucketCompleteOp(w, rgwcls.CompleteOp{Op: rgwcls.OpCancel, Key: null, Tag: "t", Ver: ver}, r)
+	})
 }
 
 // otherETag gives v1's entry the ETag of other data.

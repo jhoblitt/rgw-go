@@ -116,6 +116,8 @@ type contested struct {
 	markers []*deletion
 	// newer are the versions of the writers.
 	newer []string
+	// all are the gateways in the order they were opened in.
+	all []*driver.Store
 }
 
 func versionOf(digit byte) string {

@@ -278,11 +278,11 @@ var _ = Describe("PutObject", cephtest.CheckCluster, func() {
 		Expect(c.Object(testDataPool, "", headOID).Data).To(Equal([]byte("new")))
 	})
 
-	It("answers success and cancels with radosgw's -1:0 when another writer replaced the head", func(ctx SpecContext) {
+	It("answers success and cancels at the entry's version, not radosgw's -1:0, when another writer replaced the head", func(ctx SpecContext) {
 		_, err := s.PutObject(ctx, rec, key, strings.NewReader("first"), op.PutParams{Attrs: attrs, Size: 5, Tag: "tx-1"})
 		Expect(err).NotTo(HaveOccurred())
 		settle(s)
-		s.ForgetOrdersForTest()
+		first := entry()
 		s.SetRandForTest(fixedRand(secondPrefix))
 		writes := 0
 		c.BeforeWrite(testDataPool, "", headOID, func(o *cephstate.Object) {
@@ -302,13 +302,13 @@ var _ = Describe("PutObject", cephtest.CheckCluster, func() {
 		Expect(c.Object(testDataPool, "", tailOID(secondPrefix, 1))).To(BeNil(), "our tail was deleted, as ~RadosWriter deletes what a canceled write wrote")
 		settle(s)
 		Expect(c.Writes(rookIndexPool, "", shard)).To(Equal(4), "prepare and complete of the first PUT, prepare and cancel of the second")
-		cancel := execIn(c.LastWrite(rookIndexPool, "", shard), 2, "bucket_complete_op", rgwcls.DecodeCompleteOp)
+		cancel := settledIn(c.LastWrite(rookIndexPool, "", shard))
 		Expect(cancel.Op).To(Equal(rgwcls.OpCancel))
 		Expect(cancel.Tag).To(Equal("tx-2"))
-		Expect(cancel.Ver).To(Equal(rgwcls.EntryVer{Pool: -1, Epoch: 0}), "cls_obj_complete_cancel, rgw_rados.cc:9553-9563")
+		Expect(cancel.Ver).To(Equal(first.Ver), "the entry's, where cls_obj_complete_cancel sends -1:0, rgw_rados.cc:9553-9563")
 		en := entry()
 		Expect(en.Tag).To(Equal("tx-1"), "the first PUT's entry stands")
-		Expect(en.Ver).To(Equal(rgwcls.EntryVer{Pool: -1, Epoch: 0}), "the class copies the cancel's version onto the entry, tracker #80894")
+		Expect(en.Ver).To(Equal(first.Ver), "the class copies the cancel's version onto the entry, tracker #80894")
 		Expect(driver.CachedBucketStatsForTest(s, rec)).To(Equal(op.Stats{Size: 5, SizeRounded: 4096, NumObjects: 1}), "a canceled write leaves the quota cache alone")
 	})
 

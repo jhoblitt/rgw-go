@@ -338,11 +338,11 @@ benchmark was re-run.
   the head.
   The completions of two writes of one key, the second begun after the first
   was answered, can land the wrong way round too. The class skips the older,
-  unless a cancel landed between them (`docs/ceph-upstream-bugs.md`,
-  "cls_rgw complete_op writes a stale epoch back when it cancels"): then the
-  listing keeps the older write's ETag, size and mtime until the key's next
-  change. So the gateway remembers an entry's newest unawaited completion, and
-  sends an older one as a cancel just below it (`entryOrder`,
+  unless a radosgw's cancel or a completion older still landed between them
+  (`docs/ceph-upstream-bugs.md`, "cls_rgw complete_op writes a stale epoch back
+  when it cancels"): then the listing keeps the older write's ETag, size and
+  mtime until the key's next change. So the gateway remembers an entry's newest
+  unawaited completion, and sends an older one as a cancel (`entryOrder`,
   `internal/driver/completion.go`), which leaves the end wrong only when three
   change places on their way to librados. In a spec of 50 writers of one key,
   41 of 10974 runs ended so without this and 8 of 10535 with it, and under the

@@ -213,9 +213,9 @@ var _ = Describe("DeleteObject", cephtest.CheckCluster, func() {
 		Expect(driver.CachedBucketStatsForTest(s, rec).NumObjects).To(BeZero())
 	})
 
-	It("cancels with radosgw's -1:0 and reports the race when another write replaced the data underneath", func(ctx SpecContext) {
+	It("cancels at the entry's version, not radosgw's -1:0, and reports the race when another write replaced the data underneath", func(ctx SpecContext) {
 		setup(ctx)
-		s.ForgetOrdersForTest()
+		was, _ := c.Entry(rookIndexPool, "", shard, "k")
 		c.BeforeWrite(testDataPool, "", headOID, func(o *cephstate.Object) {
 			o.Xattrs[meta.AttrIDTag], o.Xattrs[meta.AttrETag], o.Mtime = []byte("tx-racer\x00"), []byte("racer"), mtime.Add(time.Second)
 		})
@@ -223,10 +223,10 @@ var _ = Describe("DeleteObject", cephtest.CheckCluster, func() {
 		Expect(err).To(MatchError(op.ErrConcurrentModification), "ECANCELED; the op answers 204 (rgw_op.cc:5302-5304)")
 		writes := indexWrites()
 		Expect(writes).To(HaveLen(2), "the prepare and the cancel")
-		cancel := execIn(writes[1], 2, "bucket_complete_op", rgwcls.DecodeCompleteOp)
+		cancel := settledIn(writes[1])
 		Expect(cancel.Op).To(Equal(rgwcls.OpCancel))
 		Expect(cancel.Tag).To(Equal(deleteTag))
-		Expect(cancel.Ver).To(Equal(rgwcls.EntryVer{Pool: -1, Epoch: 0}), "index_op.cancel, rgw_rados.cc:5968-5972")
+		Expect(cancel.Ver).To(Equal(was.Ver))
 		Expect(c.Object(testDataPool, "", headOID)).NotTo(BeNil(), "the racer's object stands")
 		Expect(gcEntries()).To(BeEmpty())
 		Expect(driver.CachedBucketStatsForTest(s, rec).NumObjects).To(BeEquivalentTo(1), "the quota cache is left alone")
@@ -243,7 +243,7 @@ var _ = Describe("DeleteObject", cephtest.CheckCluster, func() {
 		Expect(c.Object(testDataPool, "", headOID).Data).To(Equal([]byte("replacement")))
 		writes := indexWrites()
 		Expect(writes).To(HaveLen(2))
-		Expect(execIn(writes[1], 2, "bucket_complete_op", rgwcls.DecodeCompleteOp).Op).To(Equal(rgwcls.OpCancel))
+		Expect(settledIn(writes[1]).Op).To(Equal(rgwcls.OpCancel))
 		Expect(gcEntries()).To(BeEmpty(), "the tails the delete read are not queued")
 	})
 
@@ -300,7 +300,7 @@ var _ = Describe("DeleteObject", cephtest.CheckCluster, func() {
 		_, err := s.DeleteObject(ctx, rec, key, op.DeleteParams{Again: permitted, UnmodifiedSince: mtime})
 		Expect(err).To(MatchError(op.ErrPreconditionFailed), "after obj_check_mtime's ECANCELED")
 		Expect(c.Object(testDataPool, "", headOID)).NotTo(BeNil())
-		Expect(execIn(indexWrites()[1], 2, "bucket_complete_op", rgwcls.DecodeCompleteOp).Op).To(Equal(rgwcls.OpCancel))
+		Expect(settledIn(indexWrites()[1]).Op).To(Equal(rgwcls.OpCancel))
 	})
 
 	DescribeTable("refuses a delete whose conditions fail before touching the index",
@@ -417,7 +417,7 @@ var _ = Describe("DeleteObject", cephtest.CheckCluster, func() {
 				Expect(err).NotTo(MatchError(op.ErrInvalidRange), "not FromRADOS's answer for ERANGE")
 				writes := indexWrites()
 				Expect(writes).To(HaveLen(2), "the prepare and the cancel")
-				Expect(execIn(writes[1], 2, "bucket_complete_op", rgwcls.DecodeCompleteOp).Op).To(Equal(rgwcls.OpCancel))
+				Expect(settledIn(writes[1]).Op).To(Equal(rgwcls.OpCancel))
 				Expect(c.Object(testDataPool, "", headOID)).NotTo(BeNil())
 				_, ok := c.Entry(rookIndexPool, "", shard, "k")
 				Expect(ok).To(BeTrue(), "the index entry stays")
