@@ -8,6 +8,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
+	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephsched"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
@@ -109,6 +111,100 @@ var _ = Describe("a write whose completion comes late", cephtest.CheckCluster, f
 			whole(e, newer)
 		}),
 	)
+
+	// headAgain is a PUT of the null version up to its head write over the head
+	// that is there: the first tries to create one.
+	headAgain := func(e *contested, r *request) {
+		comes(e, r, "")
+		schedReached(e.Let(r.Actor), r.Name+"'s first head write")
+		comes(e, r, "")
+	}
+	// ofNull runs order on a key with a null version, and then compares the
+	// entry of that version with its head: one write's, whichever is last.
+	ofNull := func(order func(e *contested)) {
+		GinkgoHelper()
+		report := runSchedules("late null", 0, 1, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
+			e := &contested{schedEnv: l.open(s, 2), holds: map[string][]*request{}, writes: map[string]*request{}}
+			e.all = e.gateways
+			order(e)
+			s.Rest()
+			e.settled()
+			e.rest(3)
+			st := e.state("v1")
+			en, v := st.entries["k"], st.versions[""]
+			if en.Flags&rgwcls.FlagVerMarker != 0 {
+				en = st.entries[rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k"}, false)]
+			}
+			var more verdict
+			more.add(v == nil || string(v.attrs[meta.AttrIDTag]) != en.Tag+"\x00", entryOther, "", "the null version's entry is of the write %q", en.Tag)
+			return e.judge(st, more)
+		})
+		Expect(report.Kinds()).To(BeEmpty(), "%v", report)
+		Expect(report.Known()).To(BeEmpty(), "%v", report)
+	}
+
+	// The slow request goes through the first gateway, and the others through the
+	// one that others names.
+	for others, through := range []string{"through one gateway", "through two gateways"} {
+		for _, before := range []bool{false, true} {
+			what := through
+			if before {
+				what += ", where it completes before the loser's cancel"
+			}
+			// A is slow to complete, B replaces it, and C loses to B and cancels.
+			It("leaves the PUT that replaced it listed on a suspended bucket, "+what, func() {
+				ofNull(func(e *contested) {
+					e.suspended()
+					a := e.schedEnv.writes(0, "A", op.PutParams{})
+					headAgain(e, a)
+					schedReached(e.Let(a.Actor), "A's head")
+					c := e.schedEnv.writes(others, "C", op.PutParams{})
+					headAgain(e, c)
+					whole(e, e.schedEnv.writes(others, "B", op.PutParams{}))
+					if before {
+						whole(e, a)
+					}
+					whole(e, c)
+					for e.Let(&cephsched.Actor{Name: gatewayName(others)}) {
+					}
+					whole(e, a)
+				})
+			})
+			It("leaves the tag write after it listed on a null version under versioning, "+what, func() {
+				ofNull(func(e *contested) {
+					e.old()
+					e.rec.Info.Flags |= meta.BucketVersioned
+					e.storeRecord()
+					a := e.tagsKey(0, "A").request
+					lands(e, a, "")
+					c := e.tagsKey(others, "C").request
+					comes(e, c, "")
+					whole(e, e.tagsKey(others, "B").request)
+					if before {
+						whole(e, a)
+					}
+					whole(e, c)
+					for e.Let(&cephsched.Actor{Name: gatewayName(others)}) {
+					}
+					whole(e, a)
+				})
+			})
+		}
+		It("leaves the PUT after a DELETE of the null version listed, "+through, func() {
+			ofNull(func(e *contested) {
+				e.suspended()
+				d := e.deletesNull(0, "D")
+				schedReached(e.Until(d.Actor, cephsched.Sends(cephtap.Calls("bucket_complete_op"))), "the DELETE's completion")
+				c := e.schedEnv.writes(others, "C", op.PutParams{})
+				comes(e, c, "")
+				whole(e, e.schedEnv.writes(others, "B", op.PutParams{}))
+				whole(e, c)
+				for e.Let(&cephsched.Actor{Name: gatewayName(others)}) {
+				}
+				whole(e, d)
+			})
+		})
+	}
 
 	// The DELETE takes the data of a PUT that is about to link its version. A tag
 	// write that reads the head it leaves prepares an entry where there is none, and

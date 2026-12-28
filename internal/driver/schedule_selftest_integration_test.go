@@ -462,7 +462,7 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 			Expect(report.Known()).To(BeEmpty(), "%v", report)
 			Expect(report.Kinds()).To(Equal(map[string]int{kind: 1}), "%v", report)
 		},
-		Entry("V60", "V60", entryOther, func(e *schedEnv) { e.goesBack("g00", "g00", "g00") }, otherETag),
+		Entry("tracker 80894, an entry of one gateway's awaited completions", "#80894", entryOther, func(e *schedEnv) { e.goesBack("g00", "g00", "g00") }, otherETag),
 		Entry("V64", "V64", entryOther, func(e *schedEnv) {
 			e.goesBack("g00", "g00", "g00")
 			e.rec.Info.Flags &^= meta.BucketVersioned | meta.BucketVersionsSuspended

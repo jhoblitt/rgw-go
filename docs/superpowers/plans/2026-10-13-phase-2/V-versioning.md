@@ -5215,6 +5215,9 @@ V54's third review found it and forced it on both releases, on the emulator (202
   completion older than its entry's newest goes as a cancel", and from the #80894 entry.
 - **First step, once V26 is in:** run the schedule. C's cancel then leaves B's version, so the class skips A's
   completion. If nothing is left but what a skipped completion lowers, the task ends with its specs.
+  **Done:** the schedule leaves the newer write listed, through one gateway and through two. Three awaited
+  completions that land newest, oldest, middle still leave the middle one listed (tracker #80894), as on main.
+  Behaviours 1 and 2 were not built, and wait on V64.
 - V26 mends the order above for two gateways as well. **PR:** one. **Brief:** about 25 lines.
 
 ### Task V61: a write begun before versioning leaves the null version's list entry pending

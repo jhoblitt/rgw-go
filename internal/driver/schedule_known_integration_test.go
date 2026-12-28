@@ -353,12 +353,13 @@ var knownDefects = []defect{
 	// "A lifecycle transition makes no version current over a newer one".
 	{"documented", []string{wrongAnswer}, (*schedEnv).leftReplaced},
 	{"WP-60", []string{heldMoved, uploadStuck}, (*schedEnv).olhOverCompletion},
-	{"V60", []string{entryOther}, (*schedEnv).entryWentBackAwaited},
 	{"V64", []string{entryOther, listedNoData, storedNotListed, storedNoEntry}, (*schedEnv).entryWentBackInOne},
 	{"V79", []string{writeLost}, (*schedEnv).takenAgain},
-	// The class's own, which writes that two gateways send cannot avoid:
+	// The class's own, which writes that two gateways send, or that one awaits
+	// on a bucket ever versioned, cannot avoid:
 	// https://tracker.ceph.com/issues/80894.
 	{"#80894", wentBackKinds, (*schedEnv).entryWentBackInTwo},
+	{"#80894", []string{entryOther}, (*schedEnv).entryWentBackAwaited},
 }
 
 // known is the task that mends the defect f comes from, "" when none is known.
