@@ -1,6 +1,8 @@
 package radosclient
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
@@ -101,7 +103,9 @@ func mix(a0, b0, c0 uint32) (a, b, c uint32) {
 // and oid, or of oid alone in the default namespace
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/osd/osd_types.cc#L1785-L1796 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/osd/osd_types.cc#L1794-L1805 at v20.2.4).
-// An object with a locator is placed by the locator's hash instead.
+// An object with a locator is placed by the locator's hash in the name's place
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/osd/OSDMap.cc#L2685-L2695,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/osd/OSDMap.cc#L2711-L2721).
 func PlacementHash(ns, oid string) uint32 {
 	if ns == "" {
 		return RJenkins([]byte(oid))
@@ -109,38 +113,84 @@ func PlacementHash(ns, oid string) uint32 {
 	return RJenkins([]byte(ns + "\x1f" + oid))
 }
 
-// listTokenPrefix versions the token form.
-const listTokenPrefix = "1:"
+// The versions of the token form: the name of an object without a locator, and
+// an object with one.
+const (
+	listTokenName    = "1:"
+	listTokenLocated = "2:"
+)
 
-// EncodeListToken is the token that resumes a listing after lastOID:
-// unpadded base64url of "1:" and the name.
-func EncodeListToken(lastOID string) string {
-	return base64.RawURLEncoding.EncodeToString([]byte(listTokenPrefix + lastOID))
+// EncodeListToken is the token that resumes a listing after the object oid
+// under locator, "" for none: unpadded base64url of "1:" and the name, or of
+// "2:", the locator's length as a uvarint, the locator and the name.
+func EncodeListToken(oid, locator string) string {
+	raw := []byte(listTokenName)
+	if locator != "" {
+		raw = binary.AppendUvarint([]byte(listTokenLocated), uint64(len(locator)))
+		raw = append(raw, locator...)
+	}
+	return base64.RawURLEncoding.EncodeToString(append(raw, oid...))
 }
 
-// DecodeListToken returns the name EncodeListToken put in token. Any other
-// token, one naming no object among them, is ErrBadOp: no listing delivers
-// an object without a name.
-func DecodeListToken(token string) (lastOID string, err error) {
+// DecodeListToken returns the name and the locator EncodeListToken put in
+// token. Any other token, one naming no object among them, is ErrBadOp: no
+// listing delivers an object without a name.
+func DecodeListToken(token string) (oid, locator string, err error) {
 	raw, err := base64.RawURLEncoding.DecodeString(token)
 	if err == nil {
 		var ok bool
-		if lastOID, ok = strings.CutPrefix(string(raw), listTokenPrefix); ok && lastOID != "" {
-			return lastOID, nil
+		if oid, ok = strings.CutPrefix(string(raw), listTokenName); !ok {
+			oid, locator, ok = cutLocated(raw)
+		}
+		if ok && oid != "" {
+			return oid, locator, nil
 		}
 	}
-	return "", fmt.Errorf("radosclient: list token %q: %w", token, ErrBadOp)
+	return "", "", fmt.Errorf("radosclient: list token %q: %w", token, ErrBadOp)
 }
 
-// ListAfter reports whether the object hashing to h and named oid comes
-// after the resume point (lastHash, lastOID) in hobject order, the order a
-// listing of one namespace without locators follows: by the bit-reversed
-// hash, then by name (cmp,
+// cutLocated splits a decoded token of an object with a locator. ok is false
+// for one whose length EncodeListToken does not write: none, 0, more than what
+// follows it, or one in more bytes than it takes.
+func cutLocated(raw []byte) (oid, locator string, ok bool) {
+	raw, ok = bytes.CutPrefix(raw, []byte(listTokenLocated))
+	if !ok {
+		return "", "", false
+	}
+	n, size := binary.Uvarint(raw)
+	if size <= 0 || n == 0 || size != len(binary.AppendUvarint(nil, n)) {
+		return "", "", false
+	}
+	rest := string(raw[size:])
+	if n > uint64(len(rest)) {
+		return "", "", false
+	}
+	return rest[n:], rest[:n], true
+}
+
+// ListPos is an object's place in a listing of one namespace, which is in
+// hobject order: by the bit-reversed hash, then by the locator, the name
+// standing in for one that is not set, then by name (cmp,
 // https://github.com/ceph/ceph/blob/v19.2.6/src/common/hobject.cc#L335-L370 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/common/hobject.cc#L331-L366 at v20.2.4).
-func ListAfter(h uint32, oid string, lastHash uint32, lastOID string) bool {
-	if h != lastHash {
-		return bits.Reverse32(h) > bits.Reverse32(lastHash)
-	}
-	return oid > lastOID
+type ListPos struct {
+	Hash uint32
+	Key  string // hobject_t::get_effective_key
+	OID  string
+}
+
+// NewListPos is the place in namespace ns of the object oid under locator, ""
+// for none.
+func NewListPos(ns, oid, locator string) ListPos {
+	key := cmp.Or(locator, oid)
+	return ListPos{Hash: PlacementHash(ns, key), Key: key, OID: oid}
+}
+
+// After reports whether p comes after q.
+func (p ListPos) After(q ListPos) bool {
+	return cmp.Or(
+		cmp.Compare(bits.Reverse32(p.Hash), bits.Reverse32(q.Hash)),
+		cmp.Compare(p.Key, q.Key),
+		cmp.Compare(p.OID, q.OID),
+	) > 0
 }

@@ -366,6 +366,7 @@ func (s serveSettings) run(ctx context.Context, early cephconf.EarlyArgs) (err e
 		},
 		serviceMap: sm,
 		run:        store.Run,
+		endWaits:   store.EndWaits,
 		logAttrs:   []slog.Attr{slog.String("zone", zone.Name), slog.String("release", store.Release().String())},
 	}.start(ctx)
 }
@@ -407,6 +408,8 @@ type startup struct {
 	serviceMap     serviceMap
 	// run is the store's background workers.
 	run func(context.Context) error
+	// endWaits is the store's, for the end of the drain (endingWaits).
+	endWaits func()
 	// logAttrs go on the serving line.
 	logAttrs []slog.Attr
 }
@@ -429,7 +432,7 @@ func (st startup) start(ctx context.Context) error {
 	registered := st.serviceMap.register(ctx)
 
 	g, gctx := errgroup.WithContext(ctx)
-	serveAndRun(gctx, g, st.frontend.Serve, st.run)
+	serveAndRun(gctx, g, endingWaits(st.frontend.Serve, frontend.DrainTimeout, st.endWaits), st.run)
 	if metricsLn != nil {
 		// The server it composes is a spec's to read, not serve's.
 		serveMetrics(gctx, g, metricsLn, st.registry)
@@ -577,6 +580,17 @@ func serveAndRun(gctx context.Context, g *errgroup.Group, serve, run func(contex
 		return serve(gctx)
 	})
 	g.Go(func() error { return run(runCtx) })
+}
+
+// endingWaits is serve, with end called as soon as serve has had drain to stop
+// in, or has returned. A drain that expires ends its requests' contexts, but
+// serve waits for their handlers, and the store's workers for serve.
+func endingWaits(serve func(context.Context) error, drain time.Duration, end func()) func(context.Context) error {
+	return func(ctx context.Context) error {
+		defer end()
+		defer context.AfterFunc(ctx, func() { time.AfterFunc(drain, end) })()
+		return serve(ctx)
+	}
 }
 
 // errNoStats is a RADOS client without the stats the rgw_go_rados_* metrics

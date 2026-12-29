@@ -20,9 +20,11 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/admin"
+	"github.com/jhoblitt/rgw-go/internal/cls/version"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/radosclient"
 	"github.com/jhoblitt/rgw-go/internal/s3"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
@@ -300,12 +302,12 @@ var _ = Describe("admin metadata routes", cephtest.CheckCluster, func() {
 	)
 	It("puts the GET document back, reporting the version read", func() {
 		old := userVersion("admin")
-		rec := serve(http.MethodPut, "/admin/metadata/user?key=admin", strings.NewReader(string(putDoc("user", "admin", 1))), -1, "admin")
+		rec := serve(http.MethodPut, "/admin/metadata/user?key=admin", strings.NewReader(string(putDoc("user", "admin", 7))), -1, "admin")
 		Expect(rec.Code).To(Equal(204), rec.Body.String())
 		Expect(wireHeader(rec.Header(), "RGWX_UPDATE_STATUS")).To(Equal([]string{"applied"}))
 		Expect(wireHeader(rec.Header(), "RGWX_UPDATE_VERSION")).To(Equal([]string{"ver:1,tag:" + old.Tag}))
 		Expect(rec.Body.String()).To(BeEmpty())
-		Expect(userVersion("admin")).To(Equal(meta.ObjVersion{Ver: 2, Tag: old.Tag}))
+		Expect(userVersion("admin")).To(Equal(meta.ObjVersion{Ver: 2, Tag: old.Tag}), "one above it, whatever the document's is")
 
 		doc := putDoc("user", "admin", 0)
 		res := fx.requestBody(http.MethodPut, "/admin/metadata/user?key=admin&update-type=update-by-version", "admin", strings.NewReader(string(doc)))
@@ -315,10 +317,10 @@ var _ = Describe("admin metadata routes", cephtest.CheckCluster, func() {
 	})
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
 		It("reports a stored version tag's control bytes as spaces on "+rel.String()+", which radosgw sends as they are", cephtest.On(rel), func() {
-			ctx := context.Background()
-			rec, err := fx.store.GetUser(ctx, meta.UserID{ID: "admin"})
-			Expect(err).NotTo(HaveOccurred())
-			Expect(fx.store.PutUser(ctx, rec, op.PutUserOptions{WriteVersion: meta.ObjVersion{Ver: 1, Tag: "t\x00a\x01g"}})).To(Succeed())
+			pool, ns, oid := fx.store.User(meta.UserID{ID: "admin"})
+			fx.store.Site.Apply(pool, ns, oid, func(w *radosclient.WriteOp, r denc.Release) {
+				version.Set(w, version.ObjVersion{Ver: 1, Tag: "t\x00a\x01g"}, r)
+			})
 			doc := putDoc("user", "admin", 1)
 			res := serve(http.MethodPut, "/admin/metadata/user?key=admin", strings.NewReader(string(doc)), int64(len(doc)), "admin")
 			Expect(res.Code).To(Equal(204), res.Body.String())

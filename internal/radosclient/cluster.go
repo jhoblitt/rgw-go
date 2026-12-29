@@ -123,13 +123,11 @@ type Pool interface {
 	// elsewhere, so there it resumes at an unrelated position rather than
 	// failing.
 	//
-	// A token resumes after the last object delivered, placed by
-	// PlacementHash of its name and compared in ListAfter's order. Both
-	// match RADOS only for objects without a locator, as in the users.uid
-	// namespace and the domain root: pg_pool_t::hash_key hashes a locator
-	// when one is set, and hobject order compares it before the name. A
-	// namespace with locators would need the token to carry the last
-	// object's locator, hashed in place of its name and compared before it.
+	// A token resumes after the last object delivered, whether it is still
+	// there or not. It carries that object's locator beside its name, since
+	// RADOS places the object by its locator and orders it by that before the
+	// name (ListPos). So a listing by pages of any size ends and delivers each
+	// object once, whatever locators the namespace's objects have.
 	ListObjectsFrom(ctx context.Context, token string, limit int, fn func(oid, locator string) error) (next string, more bool, err error)
 	// Watch registers fn for notifications on oid until the returned Watch is closed.
 	Watch(ctx context.Context, oid string, fn func(notifyID, notifierID uint64, payload []byte)) (Watch, error)

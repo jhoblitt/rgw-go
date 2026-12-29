@@ -1,6 +1,7 @@
 package radosclient_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"math/bits"
@@ -31,11 +32,14 @@ var uidListing = []string{
 	"bob", "carol", "user-155108", "user-327421", "erin",
 }
 
-// groupSource lists oids, which are in RADOS's order, and seeks as
+// listed is an object of a listing, and its locator, "" for none.
+type listed struct{ oid, locator string }
+
+// groupSource lists objs, which are in RADOS's order, and seeks as
 // librados does on a fresh listing: to the start of the placement group
 // holding the hash, in a pool of pgNum groups, a power of two.
 type groupSource struct {
-	oids  []string
+	objs  []listed
 	pgNum uint32
 	err   error // what Err reports once the listing ends
 	pos   int
@@ -44,7 +48,47 @@ type groupSource struct {
 }
 
 func newGroupSource(pgNum uint32, oids ...string) *groupSource {
-	return &groupSource{oids: oids, pgNum: pgNum}
+	src := &groupSource{pgNum: pgNum}
+	for _, oid := range oids {
+		src.objs = append(src.objs, listed{oid: oid})
+	}
+	return src
+}
+
+// placedBy is what RADOS hashes o by, and orders it by before its name.
+func (o listed) placedBy() string {
+	if o.locator != "" {
+		return o.locator
+	}
+	return o.oid
+}
+
+// located is uidListing and objects under locators beside it, in RADOS's order.
+func located() []listed {
+	objs := []listed{
+		{"after", "alice"},
+		{"Before", "alice"}, // the locator a name, the name on either side of it
+		{"x1", "one"},
+		{"x2", "one"},
+		{"x3", "one"},
+		{"bob", "two"},
+		{"bob", "dave"}, // a name three times
+		{"y1", "user-318489"},
+		{"y2", "user-326802"}, // of one hash, the locators' order
+		{"z", "bytes\x00\xff"},
+		{"last", "erin"},
+	}
+	for _, oid := range uidListing {
+		objs = append(objs, listed{oid: oid})
+	}
+	slices.SortFunc(objs, func(a, b listed) int {
+		return cmp.Or(
+			cmp.Compare(bits.Reverse32(radosclient.PlacementHash(uidNS, a.placedBy())), bits.Reverse32(radosclient.PlacementHash(uidNS, b.placedBy()))),
+			cmp.Compare(a.placedBy(), b.placedBy()),
+			cmp.Compare(a.oid, b.oid),
+		)
+	})
+	return objs
 }
 
 func (s *groupSource) Seek(h uint32) {
@@ -52,22 +96,22 @@ func (s *groupSource) Seek(h uint32) {
 	// A group is the hashes sharing its low bits, one run in bit-reversed
 	// order that starts at the reversed group number.
 	start := bits.Reverse32(h & (s.pgNum - 1))
-	s.pos = slices.IndexFunc(s.oids, func(oid string) bool {
-		return bits.Reverse32(radosclient.PlacementHash(uidNS, oid)) >= start
+	s.pos = slices.IndexFunc(s.objs, func(o listed) bool {
+		return bits.Reverse32(radosclient.PlacementHash(uidNS, o.placedBy())) >= start
 	})
 	if s.pos < 0 {
-		s.pos = len(s.oids)
+		s.pos = len(s.objs)
 	}
 }
 
 func (s *groupSource) Next() (oid, locator string, ok bool) {
-	if s.pos == len(s.oids) {
+	if s.pos == len(s.objs) {
 		return "", "", false
 	}
-	oid = s.oids[s.pos]
+	o := s.objs[s.pos]
 	s.pos++
-	s.read = append(s.read, oid)
-	return oid, "", true
+	s.read = append(s.read, o.oid)
+	return o.oid, o.locator, true
 }
 
 func (s *groupSource) Err() error { return s.err }
@@ -85,7 +129,7 @@ func page(ctx context.Context, src radosclient.ListSource, token string, limit i
 }
 
 // tokenAfter is the token a page ending at oid hands out.
-func tokenAfter(oid string) string { return radosclient.EncodeListToken(oid) }
+func tokenAfter(oid string) string { return radosclient.EncodeListToken(oid, "") }
 
 var _ = Describe("ListPage", func() {
 	It("lists the same-hash pairs of the fixture under one hash", func() {
@@ -159,6 +203,61 @@ var _ = Describe("ListPage", func() {
 		without := slices.DeleteFunc(slices.Clone(uidListing), func(oid string) bool { return oid == "alice.buckets" })
 		oids, _, _ := page(ctx, newGroupSource(4, without...), tokenAfter("alice.buckets"), 0)
 		Expect(oids).To(Equal(uidListing[3:]))
+	})
+
+	Describe("over objects under locators", func() {
+		pageOf := func(ctx context.Context, src radosclient.ListSource, token string, limit int) (objs []listed, next string, more bool) {
+			GinkgoHelper()
+			next, more, err := radosclient.ListPage(ctx, src, uidNS, token, limit, func(oid, locator string) error {
+				objs = append(objs, listed{oid, locator})
+				return nil
+			})
+			Expect(err).NotTo(HaveOccurred())
+			return objs, next, more
+		}
+
+		It("has locators that hash on either side of their names", func() {
+			sides := map[bool]int{}
+			for _, o := range located() {
+				if o.locator != "" {
+					sides[bits.Reverse32(radosclient.PlacementHash(uidNS, o.locator)) > bits.Reverse32(radosclient.PlacementHash(uidNS, o.oid))]++
+				}
+			}
+			Expect(sides).To(HaveLen(2))
+		})
+
+		It("pages into the full listing at every limit, wherever in a group the seek lands", func(ctx SpecContext) {
+			all := located()
+			for _, pgNum := range []uint32{1, 2, 4, 8, 32} {
+				for limit := 1; limit <= len(all)+1; limit++ {
+					var paged []listed
+					token, more := "", true
+					for pages := 0; more; pages++ {
+						Expect(pages).To(BeNumerically("<", (len(all)+limit-1)/limit), "pg_num %d, limit %d ends with its last object", pgNum, limit)
+						var objs []listed
+						objs, token, more = pageOf(ctx, &groupSource{objs: all, pgNum: pgNum}, token, limit)
+						paged = append(paged, objs...)
+					}
+					Expect(paged).To(Equal(all), "pg_num %d, limit %d", pgNum, limit)
+				}
+			}
+		})
+
+		It("resumes after each object once it is removed, at the one that followed it", func(ctx SpecContext) {
+			all := located()
+			for i := range all[:len(all)-1] {
+				_, token, more := pageOf(ctx, &groupSource{objs: all, pgNum: 4}, "", i+1)
+				Expect(more).To(BeTrue())
+				rest, _, _ := pageOf(ctx, &groupSource{objs: slices.Delete(slices.Clone(all), i, i+1), pgNum: 4}, token, 0)
+				Expect(rest).To(Equal(all[i+1:]), "after %v", all[i])
+			}
+		})
+
+		It("seeks to the locator's hash", func(ctx SpecContext) {
+			src := &groupSource{objs: located(), pgNum: 4}
+			pageOf(ctx, src, radosclient.EncodeListToken("x1", "alice.buckets"), 1)
+			Expect(src.seeks).To(Equal([]uint32{0xc3c53af8}), "rjenkins of users.uid, 0x1f and alice.buckets")
+		})
 	})
 
 	DescribeTable("lists everything after the token when limit is not positive",

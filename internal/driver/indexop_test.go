@@ -288,36 +288,63 @@ var _ = Describe("indexOp", cephtest.CheckCluster, func() {
 		})
 
 		DescribeTable("reads a reshard status as busy or finished as each release does",
-			func(ctx SpecContext, status uint8, busy bool, answer types.GomegaMatcher) {
+			func(ctx SpecContext, status uint8, polls, refused int, answer types.GomegaMatcher) {
 				s.SetReshardWaitForTest(0)
 				refuseGuardOnce(c, oid, status)
-				next := nextGeneration(c, rec)
-				nextOID := indexShardOID(next, "k")
-				Expect(nextOID).NotTo(Equal(oid))
-
-				err := s.NewIndexOpForTest(rec, key, "tag").Prepare(ctx, rgwcls.OpAdd)
-				Expect(err).To(answer)
-				if busy {
-					Expect(c.Reads(rookIndexPool, "", oid)).To(BeNumerically(">=", 10), "a whole wait of polls")
-					Expect(c.Writes(rookIndexPool, "", nextOID)).To(BeZero())
-					return
-				}
-				Expect(c.Reads(rookIndexPool, "", oid)).To(Equal(1), "one poll")
-				Expect(c.Writes(rookIndexPool, "", oid)).To(Equal(2+1), "the reshard's two writes and the refused prepare")
-				Expect(c.Writes(rookIndexPool, "", nextOID)).To(Equal(1), "the prepare the refreshed instance's shard took")
-				_, ok := c.Entry(rookIndexPool, "", nextOID, "k")
-				Expect(ok).To(BeTrue())
+				Expect(s.NewIndexOpForTest(rec, key, "tag").Prepare(ctx, rgwcls.OpAdd)).To(answer)
+				Expect(c.Reads(rookIndexPool, "", oid)).To(Equal(polls))
+				Expect(c.Writes(rookIndexPool, "", oid)).To(Equal(2+refused), "the reshard's two writes and the prepares")
 			},
-			Entry("Squid, in progress", cephtest.On(denc.Squid), rgwcls.ReshardInProgress, true, MatchError(radosclient.ErrBusyResharding)),
-			Entry("Squid, done: resharding_in_progress() is false", cephtest.On(denc.Squid), rgwcls.ReshardDone, false, Succeed()),
-			Entry("Squid, in log record: resharding_in_progress() is false", cephtest.On(denc.Squid), rgwcls.ReshardInLogRecord, false, Succeed()),
-			Entry("Tentacle, in progress", cephtest.On(denc.Tentacle), rgwcls.ReshardInProgress, true, MatchError(radosclient.ErrBusyResharding)),
+			Entry("Squid, in progress", cephtest.On(denc.Squid), rgwcls.ReshardInProgress, 10*10, 10, MatchError(radosclient.ErrBusyResharding)),
+			Entry("Squid, done: resharding_in_progress() is false", cephtest.On(denc.Squid), rgwcls.ReshardDone, 10, 10, MatchError(radosclient.ErrBusyResharding)),
+			Entry("Squid, in log record: resharding_in_progress() is false", cephtest.On(denc.Squid), rgwcls.ReshardInLogRecord, 10, 10, MatchError(radosclient.ErrBusyResharding)),
+			Entry("Tentacle, in progress", cephtest.On(denc.Tentacle), rgwcls.ReshardInProgress, 10*10, 10, MatchError(radosclient.ErrBusyResharding)),
 			// Tentacle's class refuses under neither status, so the shard takes
 			// the prepare sent after the wait
 			// (https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L906-L921).
-			Entry("Tentacle, done: resharding() is true", cephtest.On(denc.Tentacle), rgwcls.ReshardDone, true, Succeed()),
-			Entry("Tentacle, in log record: resharding() is true", cephtest.On(denc.Tentacle), rgwcls.ReshardInLogRecord, true, Succeed()),
+			Entry("Tentacle, done: resharding() is true", cephtest.On(denc.Tentacle), rgwcls.ReshardDone, 10, 2, Succeed()),
+			Entry("Tentacle, in log record: resharding() is true", cephtest.On(denc.Tentacle), rgwcls.ReshardInLogRecord, 10, 2, Succeed()),
 		)
+
+		DescribeTable("goes to the shard the stored instance names after one read of the status, whatever it is",
+			func(ctx SpecContext, status uint8) {
+				s.SetReshardWaitForTest(time.Hour)
+				refuseGuardOnce(c, oid, status)
+				nextOID := indexShardOID(nextGeneration(c, rec), "k")
+				Expect(nextOID).NotTo(Equal(oid))
+
+				bound, cancel := context.WithTimeout(ctx, 20*time.Second)
+				defer cancel()
+				Expect(s.NewIndexOpForTest(rec, key, "tag").Prepare(bound, rgwcls.OpAdd)).To(Succeed(), "no pause")
+				Expect(c.Reads(rookIndexPool, "", oid)).To(Equal(1), "one poll")
+				Expect(c.Writes(rookIndexPool, "", oid)).To(Equal(2+1), "the reshard's two writes and the refused prepare")
+				Expect(c.Writes(rookIndexPool, "", nextOID)).To(Equal(1), "the prepare the refreshed instance's shard took")
+				Expect(c.Reads(rookMetaPool, rookRoot, rec.Info.Bucket.InstanceOID())).To(Equal(1), "one read of the instance")
+				_, ok := c.Entry(rookIndexPool, "", nextOID, "k")
+				Expect(ok).To(BeTrue())
+			},
+			Entry("in progress", rgwcls.ReshardInProgress), Entry("done", rgwcls.ReshardDone), Entry("in log record", rgwcls.ReshardInLogRecord),
+			Entry("none", rgwcls.ReshardNone),
+		)
+
+		It("starts the count of its calls over on a shard that the bucket, read again while the old one reads as busy, names", func(ctx SpecContext) {
+			s.SetReshardWaitForTest(0)
+			setReshardStatus(ctx, c, oid, rgwcls.ReshardInProgress)
+			// The bucket is resharded in the last of the rounds.
+			instOID, reads := rec.Info.Bucket.InstanceOID(), 0
+			next := resharded(rec)
+			nextOID := indexShardOID(next, "k")
+			c.BeforeRead(rookMetaPool, rookRoot, instOID, func() {
+				if reads++; reads == 10*10 {
+					nextGeneration(c, rec)
+					setReshardStatus(ctx, c, nextOID, rgwcls.ReshardInProgress)
+				}
+			})
+			err := s.NewIndexOpForTest(rec, key, "tag").Prepare(ctx, rgwcls.OpAdd)
+			Expect(err).To(MatchError(radosclient.ErrBusyResharding))
+			Expect(c.Writes(rookIndexPool, "", oid)).To(Equal(1 + 10))
+			Expect(c.Reads(rookIndexPool, "", nextOID)).To(Equal(9*10), "nine calls of ten polls")
+		})
 
 		It("ends in ErrBusyResharding when a shard whose status reads as finished keeps refusing the guard", cephtest.On(denc.Squid), func(ctx SpecContext) {
 			s.SetReshardWaitForTest(0)

@@ -91,16 +91,46 @@ review and verified against the tree.
   it on the next access, whichever op the record carries, because
   radosgw applies an `UPDATE_OBJ` payload unchecked
   (`docs/ceph-upstream-bugs.md`, "radosgw caches any control-pool
-  UPDATE_OBJ notify payload unchecked"). One exception stands until plan
-  task F71: a read of the entry already under way when the notify is
-  handled still puts the record it fetched into the cache, and so does one
-  under way when the cache comes on. rgw-go then serves that record until
-  the next notify for it, or until it expires after
-  `rgw_cache_expiry_interval`, 900 s by default. radosgw does the same
+  UPDATE_OBJ notify payload unchecked"). A read or a write of the record
+  already under way when the notify is handled, or when the cache comes on
+  or goes off, answers its own request and stays out of the cache. The
+  gateway's own write counts as a notify does, so this holds when its
+  notify fails too. Of two versions of one record, the entry holds neither
+  once the lower is put after the higher, since either may be the later one:
+  a metadata put of radosgw's lowers a record's version, though none of
+  rgw-go's does ("The metadata sections write only what keeps a user or
+  bucket whole"). radosgw caches the lower at v19.2.7 and v20.2.4. v20.2.5 and v20.2.6 keep the
+  higher, and with it the old record after a metadata put that lowered the
+  version (`docs/ceph-upstream-bugs.md`, "radosgw v20.2.5 and v20.2.6 serve
+  the old record after a metadata put that lowers its version"). radosgw caches
+  what a read that a notify crossed fetched, and serves it
+  until the next notify for the record or until it expires after
+  `rgw_cache_expiry_interval`, 900 s by default
   (`docs/ceph-upstream-bugs.md`, "radosgw caches a record that a read
   fetched before its invalidation"). rgw-go sends `UPDATE_OBJ` with the
   written record after its own writes, so that a coexisting radosgw need
-  not re-read. A control watch that cannot be registered, at startup or
+  not re-read. The notify of a write or a removal follows it whatever
+  became of the request: one whose client has left waits for RADOS's answer all
+  the same, as radosgw's does, and keeps its place under
+  `rgw_max_concurrent_requests` until its notify is done. radosgw waits without
+  a bound. rgw-go waits 30 s after the client left, or until the 20 s in which
+  a stopping gateway drains are over, and then gives the change up as one
+  answered with a timeout. A write of a user's record is the exception: rgw-go
+  waits for it until RADOS answers, whether the client left or the gateway
+  stops, as radosgw does. What the wait costs is places: while changes that
+  RADOS does not answer hold all of them, every other request, a read among
+  them, gets 503 SlowDown before anything is written. With writes of bucket
+  records stalled, that lasts up to 30 s after the last of their clients left.
+  radosgw, by reading, holds the places of the same requests without that bound,
+  until RADOS answers. A change answered with a timeout may
+  have been applied, so rgw-go drops its own entry and sends
+  `INVALIDATE_OBJ` for it too, where radosgw sends nothing, and keeps even
+  its own entry after a removal (`docs/ceph-upstream-bugs.md`, "radosgw tells
+  no gateway of a metadata change that timed out"). One that RADOS applies
+  later still, after rgw-go gave it up or after the timeout, can be missed by
+  a gateway that reads the record in between, until the entry expires. A
+  gateway killed before its notify is sent leaves the others the same old
+  record, as a killed radosgw does. A control watch that cannot be registered, at startup or
   after it is lost, is retried after a pause that doubles from 1 s to
   30 s, for ever, with the cache disabled meanwhile. radosgw instead
   fails to start when a first registration fails (`init_watch`,
@@ -2441,8 +2471,20 @@ review and verified against the tree.
     wins. On Tentacle radosgw writes a bucket instance unguarded
     (docs/ceph-upstream-bugs.md, "radosgw's bucket instance metadata put
     overwrites unguarded on Tentacle"). A put over an object that carries
-    no version answers 500 InternalError. The version written is the
-    document's when it has a tag, as radosgw's tracker writes it.
+    no version answers 500 InternalError.
+  - Every put, the `otp` section's too, raises the version of the record it
+    finds, by one under the same tag, or gives a new record, and an otp
+    object, which it writes anew, a fresh tag. radosgw at v19.2.7 and v20.2.4
+    writes the document's `ver` when it has a tag
+    ([rgw_metadata.cc:521-533](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_metadata.cc#L521-L533),
+    [rgw_metadata.cc:316-328](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_metadata.cc#L316-L328)).
+    That takes a record back to a version it had, so a write that read it then
+    succeeds and undoes the put (docs/ceph-upstream-bugs.md, "radosgw's metadata
+    put sets the record's version back"). rgw-go does as
+    [ceph/ceph#71779](https://github.com/ceph/ceph/pull/71779) does
+    ([rgw_metadata.cc:318-329](https://github.com/ceph/ceph/blob/a9e3451f5882d4d3f2aa6373297235c6c9f96d83/src/rgw/rgw_metadata.cc#L318-L329)),
+    but for `update-type=update-by-version`, which compares the document's
+    `ver` still, as v19.2.7's does.
   - A key holding a NUL byte, on every get, put and remove, and a document
     naming one in a bucket id, marker, owner, explicit placement pool, attr
     name, user id, email, account id or access or Swift key id answer 400
@@ -2652,8 +2694,9 @@ review and verified against the tree.
   marker is a librados object cursor, and radosgw parses any marker it is
   given as one (`rgw_list_pool`, [rgw_tools.cc:354-358](https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_tools.cc#L354-L358);
   v20.2.4 [:370-374](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_tools.cc#L370-L374)).
-  rgw-go's marker names the last key it returned and resumes after that
-  key's placement hash, because the cursor go-ceph exposes marks the next
+  rgw-go's marker holds the name of the page's last object, and its locator
+  when it is stored under one, and resumes after that object's place in the
+  order RADOS lists by, because the cursor go-ceph exposes marks the next
   batch rather than the last key, and rgw-go answers 400 InvalidArgument
   for a radosgw marker. go-ceph's rgw/admin package, Rook's client, sends
   no marker: its `GetUsers` asks for the unpaged list. A client that pages
@@ -22512,6 +22555,17 @@ following.
   paged across a reshard skips and repeats entries as radosgw's does
   (`docs/ceph-upstream-bugs.md`, "radosgw's unordered listing skips and
   repeats entries across a reshard").
+- **A listing's repair of the index stops at a reshard on Squid too.** A
+  Tentacle radosgw sends the changes a listing suggests to an index shard
+  behind a check that the shard exists and that its bucket is not being
+  resharded
+  ([rgw_rados.cc:10819-10832](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L10819-L10832)).
+  A Squid radosgw sends them without it
+  ([rgw_rados.cc:10095-10098](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10095-L10098)),
+  so a change can miss the shard's copy (`docs/ceph-upstream-bugs.md`, "Squid
+  does not guard listing-time index suggestions against resharding"). rgw-go
+  checks on both releases. The listing's answer is the same, and a refused
+  change is suggested again by a later listing.
 - **A system user's listing carries no sync fields.** For a system user's
   request radosgw adds `RgwxTag` to each entry, `VersionedEpoch` and
   `RgwxMtime` to each version, reads `objs-container` and the

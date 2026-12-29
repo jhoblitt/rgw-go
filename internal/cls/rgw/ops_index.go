@@ -40,7 +40,8 @@ func DecodeGuardOp(d *denc.Decoder) GuardOp {
 // it before dir_suggest_changes, in both listing paths
 // (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L10823,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L11061);
-// Squid sends that unguarded. It guards no other index method.
+// Squid sends that unguarded, where rgw-go guards it. It guards no other index
+// method.
 func GuardBucketResharding(op radosclient.Execer, r denc.Release) {
 	op.Exec(Class, methodGuardBucketResharding, clsutil.Encode(GuardOp{RetErr: -ErrBusyResharding}, r))
 }

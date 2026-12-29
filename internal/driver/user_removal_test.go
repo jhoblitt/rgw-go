@@ -1066,7 +1066,7 @@ var _ = Describe("taking a user's keys away", cephtest.CheckCluster, func() {
 					defer leave()
 					if cutOff {
 						c.On(cephtap.Writes, c.At(rookMetaPool, keysNS, "AKONE")).After(func(context.Context, cephtap.Op) { leave() }).LoseReply()
-						Expect(change(client)).To(MatchError(context.Canceled))
+						Expect(change(client)).To(MatchError(op.ErrRequestTimedOut))
 					} else {
 						Expect(change(client)).To(Succeed())
 					}

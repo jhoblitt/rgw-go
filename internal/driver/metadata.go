@@ -29,8 +29,8 @@ type metadataSection interface {
 	// object was read at. A missing entry is op.ErrNoSuchKey.
 	get(ctx context.Context, s *Store, key string) (op.MetadataEntry, error)
 	// put writes e.Data, decoded as the section's document, as the entry key
-	// names, its version e.Version when that has a tag and its mtime
-	// e.Mtime. opts.IfVersion is the version the op's get read: a section
+	// names, at mtime e.Mtime and a version of the store's own (writeVersion),
+	// whatever e.Version is. opts.IfVersion is the version the op's get read: a section
 	// that reads its object first, as put_pre does, refuses another with
 	// op.ErrConcurrentModification and writes under the version read, or
 	// exclusively when it read none. Each refusal comes before anything is
@@ -142,20 +142,20 @@ func guardVersion(what string, exists bool, read meta.ObjVersion, opts op.PutMet
 	return nil
 }
 
-// writeVersion is the tracker a put writes under: the version read, or
-// none for an exclusive create, and e's version as the write version when
-// it has a tag, else an increment of the version read, or a fresh one.
-func writeVersion(read meta.ObjVersion, exists bool, e op.MetadataEntry) *objv {
-	v := &objv{}
-	if exists {
-		v.read = read
-	} else {
-		v.write = newWriteVersion()
+// writeVersion is the tracker a put writes under: the version read, which the
+// write raises by one, or a fresh one for an exclusive create. A document's own
+// version is never written, as at main since the merge of
+// https://github.com/ceph/ceph/pull/71779
+// (https://github.com/ceph/ceph/blob/a9e3451f5882d4d3f2aa6373297235c6c9f96d83/src/rgw/rgw_metadata.cc#L318-L329).
+// Written, it would take the record back to a version it had: a write guarded by
+// what was read at that version would then succeed, and undo the put
+// (docs/ceph-upstream-bugs.md, "radosgw's metadata put sets the record's version
+// back").
+func writeVersion(read meta.ObjVersion, exists bool) *objv {
+	if !exists {
+		return &objv{write: newWriteVersion()}
 	}
-	if e.Version.Tag != "" {
-		v.write = e.Version
-	}
-	return v
+	return &objv{read: read}
 }
 
 // busyBucket is ErrRenamePending for a bucket a live rename record marks,

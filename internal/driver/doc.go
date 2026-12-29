@@ -34,10 +34,9 @@
 //     again with a growing pause, for ever, the cache off meanwhile
 //     ("radosgw aborts the process after 100 failed control-watch
 //     re-registrations").
-//   - A listing's index suggestions are sent as the cluster's radosgw
-//     sends them: unguarded on Squid, behind the reshard guard on Tentacle
-//     ("Squid does not guard listing-time index suggestions against
-//     resharding").
+//   - A listing's index suggestions are sent behind the reshard guard on
+//     both releases, as a Tentacle radosgw sends them ("Squid does not guard
+//     listing-time index suggestions against resharding").
 //   - User stats are kept exact: bucket links, unlinks and the stats syncs
 //     go through cls_user as radosgw's do, so radosgw-admin user stats and
 //     both gateways' quota checks read the same totals.

@@ -17,23 +17,24 @@ type ListSource interface {
 }
 
 // ListPage is Pool.ListObjectsFrom over src, a listing of namespace ns. For
-// a token it seeks src to the placement hash of the object the token names
-// and skips what hobject order puts at or before that object. It delivers
+// a token it seeks src to the placement hash of the object the token names,
+// its locator's when it has one, and skips what hobject order puts at or before
+// that object, whether it is still there or not. It delivers
 // at most limit objects when limit > 0, and reads one more to tell whether
 // anything follows.
 func ListPage(ctx context.Context, src ListSource, ns, token string, limit int, fn func(oid, locator string) error) (next string, more bool, err error) {
-	var lastOID string
-	var lastHash uint32
+	var last ListPos
 	resuming := token != ""
 	if resuming {
-		if lastOID, err = DecodeListToken(token); err != nil {
-			return "", false, err
+		oid, locator, tokenErr := DecodeListToken(token)
+		if tokenErr != nil {
+			return "", false, tokenErr
 		}
-		lastHash = PlacementHash(ns, lastOID)
-		src.Seek(lastHash)
+		last = NewListPos(ns, oid, locator)
+		src.Seek(last.Hash)
 	}
 	n := 0
-	var delivered string
+	var delivered, deliveredLocator string
 	for {
 		oid, locator, ok := src.Next()
 		if !ok {
@@ -43,7 +44,7 @@ func ListPage(ctx context.Context, src ListSource, ns, token string, limit int, 
 			return "", false, ctxErr
 		}
 		if resuming {
-			if !ListAfter(PlacementHash(ns, oid), oid, lastHash, lastOID) {
+			if !NewListPos(ns, oid, locator).After(last) {
 				continue
 			}
 			// The listing is in hobject order, so nothing after this entry
@@ -51,12 +52,12 @@ func ListPage(ctx context.Context, src ListSource, ns, token string, limit int, 
 			resuming = false
 		}
 		if limit > 0 && n == limit {
-			return EncodeListToken(delivered), true, nil
+			return EncodeListToken(delivered, deliveredLocator), true, nil
 		}
 		if fnErr := fn(oid, locator); fnErr != nil {
 			return "", false, fnErr
 		}
-		delivered = oid
+		delivered, deliveredLocator = oid, locator
 		n++
 	}
 }

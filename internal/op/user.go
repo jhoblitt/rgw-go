@@ -32,13 +32,6 @@ type PutUserOptions struct {
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L269-L276 at v19.2.6,
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L286-L293 at v20.2.4).
 	Mtime time.Time
-	// WriteVersion, when its Tag is not empty, is the version written in
-	// place of the one PutUser computes, as a tracker's write version is
-	// (PutOperation::prepare,
-	// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L234-L241 at v19.2.6,
-	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L213-L220 at v20.2.4):
-	// a metadata put's document version.
-	WriteVersion meta.ObjVersion
 	// SharedEmail lets the user take an email another user's index names,
 	// as radosgw lets it when rgw_user_unique_email is false: the index is
 	// then written over after the user, as radosgw writes it. An email an

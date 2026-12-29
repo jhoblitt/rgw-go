@@ -28,6 +28,7 @@ var (
 	ServeMetrics    = serveMetrics
 	MaxMetricsBody  = maxMetricsBody
 	ServeAndRun     = serveAndRun
+	EndingWaits     = endingWaits
 	WatchRADOS      = watchRADOS
 	WatchStore      = watchStore
 	ErrNoStats      = errNoStats
@@ -160,5 +161,5 @@ type Frontend interface {
 // drops privileges with drop, registers as m says, then serves fe and runs
 // run until ctx ends, with no metrics listener.
 func StartGateway(ctx context.Context, fe Frontend, drop func() error, run func(context.Context) error, m ServiceMap) error {
-	return startup{frontend: fe, registry: metrics.New(), dropPrivileges: drop, serviceMap: m.serviceMap(), run: run}.start(ctx)
+	return startup{frontend: fe, registry: metrics.New(), dropPrivileges: drop, serviceMap: m.serviceMap(), run: run, endWaits: func() {}}.start(ctx)
 }

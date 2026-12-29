@@ -1182,11 +1182,11 @@ func pageFrom(ctx context.Context, p radosclient.Pool, token string, limit, boun
 // RADOS lists them.
 func hobjectOrder(ns string) func(a, b string) int {
 	return func(a, b string) int {
-		ha, hb := radosclient.PlacementHash(ns, a), radosclient.PlacementHash(ns, b)
+		pa, pb := radosclient.NewListPos(ns, a, ""), radosclient.NewListPos(ns, b, "")
 		switch {
-		case radosclient.ListAfter(ha, a, hb, b):
+		case pa.After(pb):
 			return 1
-		case radosclient.ListAfter(hb, b, ha, a):
+		case pb.After(pa):
 			return -1
 		}
 		return 0

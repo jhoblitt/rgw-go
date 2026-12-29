@@ -945,10 +945,11 @@ func parseIndexKey(k string) (name, ns string) {
 // suggest sends each shard's suggestions as one dir_suggest_changes write,
 // blindly, as radosgw sends them with aio_operate
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L9898-L9912),
-// guarded against resharding on Tentacle as v20.2.4 guards them
-// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L10819-L10832;
-// docs/ceph-upstream-bugs.md, "Squid does not guard listing-time index
-// suggestions against resharding"). Each write runs on its own goroutine,
+// guarded against resharding as v20.2.4 guards them
+// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L10819-L10832),
+// on Squid too, whose radosgw does not (docs/ceph-upstream-bugs.md, "Squid does
+// not guard listing-time index suggestions against resharding"): a change to a
+// shard being copied would miss the copy. Each write runs on its own goroutine,
 // past the request's end and for at most suggestTimeout, at most
 // rgw_bucket_index_max_aio of them at a time. radosgw never waits for a
 // suggestion ("we don't care if we lose suggested updates"), so neither does
@@ -987,10 +988,8 @@ func (s *Store) suggest(ctx context.Context, pool radosclient.Pool, updates map[
 
 func (s *Store) sendSuggestions(ctx context.Context, pool radosclient.Pool, oid string, changes []suggestion) error {
 	w := radosclient.NewWriteOp()
-	if s.release >= denc.Tentacle {
-		w.AssertExists()
-		rgwcls.GuardBucketResharding(w, s.release)
-	}
+	w.AssertExists()
+	rgwcls.GuardBucketResharding(w, s.release)
 	sent := make([]rgwcls.Suggestion, len(changes))
 	for i := range changes {
 		sent[i] = changes[i].change

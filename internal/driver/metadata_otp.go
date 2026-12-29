@@ -102,8 +102,7 @@ func (s *Store) readOTP(ctx context.Context, key string) (op.OTPDocument, meta.O
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_cls.cc#L188-L216 at v19.2.7 and v20.2.4),
 // once op.DecodeOTPDocument has taken the document. It is one write op: a
 // remove allowed to fail and a non-exclusive create; prepare_mfa_write's
-// version, e's when its tag is set and otherwise a fresh one, with the
-// mtime e names
+// version, always a fresh one (writeVersion says why), with the mtime e names
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_cls.cc#L65-L87 at v19.2.7 and v20.2.4);
 // otp_set with the devices; then the header, holding exactly the
 // document's ids.
@@ -137,10 +136,7 @@ func (s *Store) putOTP(ctx context.Context, key string, e op.MetadataEntry) erro
 	w.Remove()
 	w.SetStepFlags(radosclient.StepFlagFailOK)
 	w.Create(false)
-	v := &objv{write: e.Version}
-	if e.Version.Tag == "" {
-		v.write = newWriteVersion()
-	}
+	v := &objv{write: newWriteVersion()}
 	v.prepareWrite(w, s.release)
 	w.SetMtime(e.Mtime)
 	otp.Set(w, doc.Devices, s.release)

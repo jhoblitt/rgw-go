@@ -85,7 +85,7 @@ var _ = Describe("sysobjs", cephtest.CheckCluster, func() {
 			Eventually(done).WithTimeout(soon).Should(Receive())
 		})
 		Eventually(func() bool { return cacheEnabled(cache) }).WithTimeout(soon).WithPolling(time.Millisecond).Should(BeTrue())
-		s = &sysobjs{pools: pools, cache: cache, notify: n, release: cephlink.Release(), now: func() time.Time { return now }}
+		s = &sysobjs{pools: pools, cache: cache, notify: n, release: cephlink.Release(), now: func() time.Time { return now }, lateWait: lateChange}
 	})
 
 	It("writes exclusively with a fresh version, caches the record, distributes it, and drops it on its own notify", func(ctx SpecContext) {
@@ -147,7 +147,7 @@ var _ = Describe("sysobjs", cephtest.CheckCluster, func() {
 
 	It("fails an exclusive write of an existing object with EEXIST and invalidates the entry", func(ctx SpecContext) {
 		c.Put("zone.rgw.meta", "root", "plain", []byte("old"))
-		cache.put(name, cacheInfo{flags: meta.CacheFlagData, data: []byte("old")})
+		cache.store(name, cacheInfo{flags: meta.CacheFlagData, data: []byte("old")})
 		_, err := s.write(ctx, obj, []byte("new"), nil, true, now, &objv{write: newWriteVersion()})
 		Expect(err).To(MatchError(radosclient.ErrExists))
 		Expect(c.Object("zone.rgw.meta", "root", "plain").Data).To(Equal([]byte("old")))
@@ -225,7 +225,7 @@ var _ = Describe("sysobjs", cephtest.CheckCluster, func() {
 			changeCtx, cancel := context.WithCancel(ctx)
 			c.On(cephtap.Writes, c.At("zone.rgw.meta", "root", "plain")).
 				After(func(context.Context, cephtap.Op) { cancel() }).LoseReply()
-			Expect(change(changeCtx, kind)).To(MatchError(context.Canceled))
+			Expect(change(changeCtx, kind)).To(MatchError(radosclient.ErrTimedOut))
 			Expect(c.Notifies(control, "", oid)).To(HaveLen(before + 1))
 			last := lastNotify(c, oid)
 			Expect(last.Op).To(Equal(meta.CacheInvalidateObj))
@@ -288,7 +288,7 @@ var _ = Describe("sysobjs", cephtest.CheckCluster, func() {
 		Expect(err).To(MatchError(errCacheMiss), "nothing cached")
 
 		for _, status := range []int32{0, -int32(syscall.ENOENT)} {
-			cache.put(name, cacheInfo{status: status, flags: meta.CacheFlagData, data: []byte("other")})
+			cache.store(name, cacheInfo{status: status, flags: meta.CacheFlagData, data: []byte("other")})
 			res, err = s.read(ctx, obj, past)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(res.data).To(Equal([]byte("stored")), "whatever the cache holds")

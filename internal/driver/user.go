@@ -282,9 +282,8 @@ func (s *Store) PutUser(ctx context.Context, rec *op.UserRecord, opts op.PutUser
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L234-L241;
 	// v20.2.4
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L213-L220):
-	// a write version given with a tag is written; otherwise a read version
-	// with a tag moves on by one under it, and without one the write version
-	// is fresh. A read version of 0 is not checked (version_for_check,
+	// a read version with a tag moves on by one under it, and without one the
+	// write version is fresh. A read version of 0 is not checked (version_for_check,
 	// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_common.h#L950-L955;
 	// v20.2.4
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.h#L974-L979).
@@ -294,9 +293,6 @@ func (s *Store) PutUser(ctx context.Context, rec *op.UserRecord, opts op.PutUser
 		if v.read.Tag != "" {
 			v.write = meta.ObjVersion{Ver: v.read.Ver + 1, Tag: v.read.Tag}
 		}
-	}
-	if opts.WriteVersion.Tag != "" {
-		v.write = opts.WriteVersion
 	}
 	// A user's write abandoned to a client that leaves may land all the same,
 	// and what follows it has to follow: a gained key without its index does not

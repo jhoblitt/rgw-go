@@ -3,6 +3,7 @@ package cli_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -51,5 +52,39 @@ var _ = Describe("ServeAndRun", func() {
 		done := make(chan error, 1)
 		go func() { done <- g.Wait() }()
 		Eventually(done).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).Should(Receive(MatchError(errWorker)))
+	})
+})
+
+var _ = Describe("EndingWaits", func() {
+	const soon = 5 * time.Second
+	start := func(drain time.Duration, serve func(context.Context) error) (stop func(), ended chan struct{}, returned chan error) {
+		sctx, cancel := context.WithCancel(context.Background())
+		DeferCleanup(cancel)
+		ended, returned = make(chan struct{}), make(chan error, 1)
+		once := sync.OnceFunc(func() { close(ended) })
+		go func() { returned <- cli.EndingWaits(serve, drain, once)(sctx) }()
+		return cancel, ended, returned
+	}
+
+	It("ends the store's waits once the drain's time is over, while the frontend waits for a handler", func() {
+		finish := make(chan struct{})
+		stop, ended, returned := start(300*time.Millisecond, func(context.Context) error {
+			<-finish
+			return nil
+		})
+		stop()
+		Consistently(ended).WithTimeout(100 * time.Millisecond).WithPolling(10 * time.Millisecond).ShouldNot(BeClosed())
+		Eventually(ended).WithTimeout(soon).WithPolling(10 * time.Millisecond).Should(BeClosed())
+		Expect(returned).NotTo(Receive())
+		close(finish)
+		Eventually(returned).WithTimeout(soon).WithPolling(10 * time.Millisecond).Should(Receive(Succeed()))
+	})
+
+	It("ends them as soon as the frontend has drained", func() {
+		stop, ended, returned := start(time.Hour, func(ctx context.Context) error { <-ctx.Done(); return nil })
+		Consistently(ended).WithTimeout(50 * time.Millisecond).WithPolling(10 * time.Millisecond).ShouldNot(BeClosed())
+		stop()
+		Eventually(returned).WithTimeout(soon).WithPolling(10 * time.Millisecond).Should(Receive(Succeed()))
+		Expect(ended).To(BeClosed())
 	})
 })
