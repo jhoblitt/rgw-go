@@ -721,6 +721,8 @@ its checks against the source at a named tag.
 | [radosgw appends onto an object whose data a copy or lifecycle rewrote](#radosgw-appends-onto-an-object-whose-data-a-copy-or-lifecycle-rewrote) | [#83163](https://tracker.ceph.com/issues/83163) | [ceph/ceph#73881](https://github.com/ceph/ceph/pull/73881) |  |
 | [radosgw's copy of a restored object passes for one in the cloud](#radosgws-copy-of-a-restored-object-passes-for-one-in-the-cloud) | [#83199](https://tracker.ceph.com/issues/83199) | [ceph/ceph#73913](https://github.com/ceph/ceph/pull/73913) |  |
 | [radosgw answers 200 to an append it dropped for another write of the object](#radosgw-answers-200-to-an-append-it-dropped-for-another-write-of-the-object) | none | none | ✓ |
+| [radosgw's copy ignores If-Match and If-None-Match on its destination](#radosgws-copy-ignores-if-match-and-if-none-match-on-its-destination) | [#79570](https://tracker.ceph.com/issues/79570) | [ceph/ceph#71588](https://github.com/ceph/ceph/pull/71588) |  |
+| [radosgw's main answers 200 to a copy with If-Match: * whose data it dropped](#radosgws-main-answers-200-to-a-copy-with-if-match--whose-data-it-dropped) | [#80906](https://tracker.ceph.com/issues/80906) | [ceph/ceph#72109](https://github.com/ceph/ceph/pull/72109) |  |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -46949,3 +46951,46 @@ Every new entry adds its row to this table, in document order.
   the cause for other writes; its fix, [ceph/ceph#74317](https://github.com/ceph/ceph/pull/74317),
   is open and says that an append is not sent again. We have filed nothing.
 - **Found:** the review of phase 2 task WP-61, 2026-12-29.
+
+## radosgw's copy ignores If-Match and If-None-Match on its destination
+
+- **Kind:** defect: a client that copies on the condition of replacing nothing
+  loses the object it replaces. Fixed at main e8604705a49, in no release.
+- **Evidence:** `RGWCopyObj_ObjStore_S3::get_params` reads the four
+  `x-amz-copy-source-if-*` headers and neither `If-Match` nor `If-None-Match`
+  ([rgw_rest_s3.cc:3541-3544](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3541-L3544), [rgw_rest_s3.cc:3791-3794](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3791-L3794)).
+- **Impact:** a CopyObject with `If-None-Match: *`, or with an `If-Match` that
+  names another ETag, answers 200 and replaces the destination.
+- **Releases:** v19.2.7 and v20.2.4. Main reads both ([rgw_rest_s3.cc:4107-4108](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/rgw/rgw_rest_s3.cc#L4107-L4108)) and
+  judges them where a PUT's are judged ([rgw_rados.cc:3476-3493](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/rgw/driver/rados/rgw_rados.cc#L3476-L3493)).
+- **rgw-go:** ignored them too; honours them since phase 2 task WP-64
+  (docs/differences.md, "A copy honors If-Match and If-None-Match on its
+  destination").
+- **Upstream:** [#79570](https://tracker.ceph.com/issues/79570), [ceph/ceph#71588](https://github.com/ceph/ceph/pull/71588), merged 2026-11-13
+  (88973ff2933); the backport to umbrella, [ceph/ceph#75868](https://github.com/ceph/ceph/pull/75868), is open.
+- **Found:** upstream's, by a comparison of rgw-go with Ceph's merged fixes,
+  2026-12-25.
+
+## radosgw's main answers 200 to a copy with If-Match: * whose data it dropped
+
+- **Kind:** defect, a loss of acknowledged data. Only at main e8604705a49; not
+  reproduced: read.
+- **Evidence:** `Object::Write::_do_write_meta` takes a head write refused
+  because another write replaced the head, ECANCELED, for a success under
+  `If-Match: *` ([rgw_rados.cc:3779-3788](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/rgw/driver/rados/rgw_rados.cc#L3779-L3788)). Since [ceph/ceph#71588](https://github.com/ceph/ceph/pull/71588) a CopyObject's
+  condition on its destination goes that way, as a PutObject's does at v19.2.7
+  and v20.2.4 ([rgw_rados.cc:3426-3435](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3426-L3435), [rgw_rados.cc:3547-3556](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3547-L3556)).
+- **Impact:** the copy answers 200 with its ETag, and the destination holds the
+  other write's data. A client that takes the copy for done, and then deletes
+  the source, has lost it.
+- **Releases:** none: only main e8604705a49 reads the header on a copy.
+- **rgw-go:** answers 409 ConditionalRequestConflict to the copy, as Amazon S3
+  documents, and leaves no reference to the source's data (docs/differences.md,
+  "A copy honors If-Match and If-None-Match on its destination"). Its PutObject
+  keeps radosgw's answer.
+- **Upstream:** the cause is [#80906](https://tracker.ceph.com/issues/80906),
+  reported 2026-09-26 for a PutObject and reproduced there at main 44d50f6abb9; its fix,
+  [ceph/ceph#72109](https://github.com/ceph/ceph/pull/72109), is open and
+  answers 409 in `Object::Write::_do_write_meta`, which a copy uses too. Neither
+  names CopyObject. Searched 2026-12-28.
+- **Found:** by reading, for phase 2 task WP-64, 2026-12-26.

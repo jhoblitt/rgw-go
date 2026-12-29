@@ -53,6 +53,10 @@ type CopyObject struct {
 	IfMatch, IfNoneMatch *string
 	IfModifiedSince      *string
 	IfUnmodifiedSince    *string
+	// DestIfMatch and DestIfNoneMatch are the If-Match and If-None-Match
+	// headers' values, conditions on the destination (DestConditions), nil
+	// when absent.
+	DestIfMatch, DestIfNoneMatch *string
 	// AskedEncryption is each encryption name the copy takes from its request
 	// with its value, which Execute gives EncryptionDefaults, nil for a copy
 	// that the bucket's default alone decides. Params fills it.
@@ -87,6 +91,10 @@ type CopyObject struct {
 
 	srcRec *BucketRecord
 	src    *ObjectState
+	// dest is the destination's current version, read only for a copy with a
+	// condition on it, and destHeld what those held on in the first round.
+	dest     *ObjectState
+	destHeld string
 }
 
 var _ Op = (*CopyObject)(nil)
@@ -222,6 +230,9 @@ func (o *CopyObject) authorize(ctx context.Context, r *Request, again bool) erro
 	if requestErr != nil {
 		return requestErr
 	}
+	if err := o.verifyDestRead(ctx, r); err != nil {
+		return err
+	}
 	return verifyWriteHeaders(ctx, r, o.ReplaceTags || keepsTags, acl.PermFor(policy.S3PutObjectTagging))
 }
 
@@ -270,6 +281,55 @@ func storedTags(st *ObjectState) (set tags.Set, has bool, err error) {
 		return tags.Set{}, true, fmt.Errorf("%w: decoding the tags of %.256s: %w", ErrUnknown, st.Key.Name, err)
 	}
 	return set, has, nil
+}
+
+// verifyDestRead authorizes an If-Match on the destination, whose answer tells
+// of the ETag there, as a read of it: Amazon S3 asks for s3:GetObject there
+// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html).
+// If-None-Match: * asks for none.
+func (o *CopyObject) verifyDestRead(ctx context.Context, r *Request) error {
+	if o.DestIfMatch == nil {
+		return nil
+	}
+	if err := o.readDest(ctx, r); err != nil {
+		return err
+	}
+	return VerifyObjectPermissionIn(ctx, r, policy.S3GetObject, acl.PermFor(policy.S3GetObject), r.BucketRec, o.dest)
+}
+
+// readDest reads the destination's current version, once a round.
+func (o *CopyObject) readDest(ctx context.Context, r *Request) error {
+	if o.dest != nil {
+		return nil
+	}
+	key := r.Object
+	key.Instance = ""
+	st, err := r.Env.Objects.StatObject(ctx, r.BucketRec, key)
+	if err != nil {
+		return err
+	}
+	o.dest = st
+	return nil
+}
+
+// destConditions are the copy's conditions on its destination, checked in
+// its round try. A round after the first copies what another request put there
+// since the conditions held.
+func (o *CopyObject) destConditions(ctx context.Context, r *Request, try int) (DestConditions, error) {
+	c := DestConditions{IfMatch: storeCondition(o.DestIfMatch), IfNoneMatch: storeCondition(o.DestIfNoneMatch)}
+	if !c.Set() {
+		return c, nil
+	}
+	if err := o.readDest(ctx, r); err != nil {
+		return c, err
+	}
+	if try > 0 {
+		c.Held = o.destHeld
+		return c, c.Recheck(o.dest)
+	}
+	c = c.Holding(o.dest)
+	o.destHeld = c.Held
+	return c, c.Check(o.dest)
 }
 
 // adminPasses reports whether err is a refusal that Run lets r's admin
@@ -346,6 +406,7 @@ func (o *CopyObject) verifySource(ctx context.Context, r *Request) error {
 // now makes the copy no less legal.
 func (o *CopyObject) beginAgain(ctx context.Context, r *Request) error {
 	o.src.ReleaseHead()
+	o.dest = nil
 	if err := o.readSource(ctx, r); err != nil {
 		return err
 	}
@@ -422,13 +483,19 @@ func (o *CopyObject) checkStorageClass(r *Request) error {
 // then is InternalError, as on Ceph main
 // (https://github.com/ceph/ceph/blob/77766ca18e761406f0bf9996231e148a877ce522/src/rgw/driver/rados/rgw_rados.cc#L5616-L5636).
 // Each round makes every check of the request again (beginAgain, copyOnce), where
-// Ceph's checks the source's conditions alone.
+// Ceph's checks the source's conditions alone. With a condition on the
+// destination the last is ConditionalRequestConflict.
 func (o *CopyObject) Execute(ctx context.Context, r *Request) error {
+	if err := checkDestIfNoneMatch(o.DestIfNoneMatch); err != nil {
+		return err
+	}
 	for try := 0; ; try++ {
 		err := o.copyOnce(ctx, r, try)
 		switch {
 		case !errors.Is(err, ErrCopySourceChanged):
 			return err
+		case try == copyRetries && (o.DestIfMatch != nil || o.DestIfNoneMatch != nil):
+			return fmt.Errorf("%w: copying %s onto itself: %v", ErrConditionalRequestConflict, o.SrcKey.Name, err) //nolint:errorlint // the cause must not answer for the copy
 		case try == copyRetries:
 			return fmt.Errorf("%w: copying %s onto itself: %v", ErrInternalError, o.SrcKey.Name, err) //nolint:errorlint // the cause must not answer for the copy
 		}
@@ -493,6 +560,10 @@ func (o *CopyObject) copyOnce(ctx context.Context, r *Request, try int) error {
 	if err := enc.Refusal(r, o.Secure); err != nil {
 		return err
 	}
+	dest, err := o.destConditions(ctx, r, try)
+	if err != nil {
+		return err
+	}
 	release := r.Env.Zone.Release()
 	attrs := maps.Clone(o.Attrs)
 	if attrs == nil {
@@ -514,7 +585,7 @@ func (o *CopyObject) copyOnce(ctx context.Context, r *Request, try int) error {
 	}
 	res, err := r.Env.Objects.CopyObject(ctx, o.src, r.BucketRec, key, CopyParams{
 		Attrs: attrs, ReplaceAttrs: o.Replace, ReplaceTags: o.ReplaceTags, StorageClass: o.StorageClass,
-		IfMatch: storeCondition(o.IfMatch), IfNoneMatch: storeCondition(o.IfNoneMatch), Tag: tag,
+		IfMatch: storeCondition(o.IfMatch), IfNoneMatch: storeCondition(o.IfNoneMatch), Dest: dest, Tag: tag,
 		Overwrite: overwriteCheck(r),
 	})
 	if err != nil {

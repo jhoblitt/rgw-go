@@ -103,7 +103,7 @@ func (s *Store) TransitionVersionForTest(ctx context.Context, rec *op.BucketReco
 	if err != nil {
 		return err
 	}
-	if _, err = s.copyData(ctx, st, rec, key, class, attrs, st.Mtime, epoch, tag, true, nil); err != nil {
+	if _, err = s.copyData(ctx, st, rec, key, class, attrs, st.Mtime, epoch, tag, true, nil, op.DestConditions{}); err != nil {
 		return err
 	}
 	return b.keepCurrent(ctx, rec, key)

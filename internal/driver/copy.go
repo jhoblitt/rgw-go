@@ -77,7 +77,25 @@ var (
 // tails, or landed, and it also drops them when its head write loses a race,
 // which radosgw answers as success without dropping them (docs/differences.md,
 // "Object write differences").
+//
+// With conditions on the destination (op.CopyParams.Dest) a copy that another
+// writer came before is judged on the version current since
+// (DestConditions.Lost), where a PutObject answers as radosgw does.
 func (s *Store) CopyObject(ctx context.Context, src *op.ObjectState, dst *op.BucketRecord, dstKey meta.ObjKey, p op.CopyParams) (*op.PutResult, error) {
+	res, err := s.copyObject(ctx, src, dst, dstKey, p)
+	if !p.Dest.Set() || !errors.Is(err, errDestChanged) && !errors.Is(err, errCondVoid) {
+		return res, err
+	}
+	cur, rerr := s.StatObject(ctx, dst, olhHeadKey(dstKey))
+	if rerr != nil {
+		return nil, fmt.Errorf("%w: %v; reading what is there since: %v", op.ErrConditionalRequestConflict, err, rerr) //nolint:errorlint // neither may answer for the copy
+	}
+	return nil, fmt.Errorf("%w: %v", p.Dest.Lost(cur), err) //nolint:errorlint // the answer is Lost's
+}
+
+// copyObject is CopyObject but for the answer to a condition on the
+// destination that another writer came before.
+func (s *Store) copyObject(ctx context.Context, src *op.ObjectState, dst *op.BucketRecord, dstKey meta.ObjKey, p op.CopyParams) (*op.PutResult, error) {
 	if !src.Exists {
 		return nil, fmt.Errorf("copy source %s: %w", objName(src), op.ErrNoSuchKey)
 	}
@@ -150,7 +168,7 @@ func (s *Store) CopyObject(ctx context.Context, src *op.ObjectState, dst *op.Buc
 	if copyData {
 		delete(attrs, meta.AttrTailTag)
 		delete(attrs, meta.AttrAppendPartNum)
-		return s.copyData(ctx, src, dst, dstKey, p.StorageClass, attrs, p.Mtime, 0, nil, false, p.Overwrite)
+		return s.copyData(ctx, src, dst, dstKey, p.StorageClass, attrs, p.Mtime, 0, nil, false, p.Overwrite, p.Dest)
 	}
 	if appendable {
 		// The copy keeps the manifest that the next append goes on from, which
@@ -161,7 +179,7 @@ func (s *Store) CopyObject(ctx context.Context, src *op.ObjectState, dst *op.Buc
 	if tag == "" {
 		tag = s.w.randTag()
 	}
-	return s.shareTails(ctx, src, dst, dstKey, attrs, tag, p.Mtime, copyFirst, p.Overwrite)
+	return s.shareTails(ctx, src, dst, dstKey, attrs, tag, p.Mtime, copyFirst, p.Overwrite, p.Dest)
 }
 
 // copyAttrs is copy_obj's attr rewrite
@@ -289,7 +307,7 @@ func (s *Store) copyAttrs(src *op.ObjectState, req map[string][]byte, replace, r
 // copy runs to its end whether or not its client stays. radosgw's runs to
 // its end from the start (docs/differences.md, "A client that went away gets
 // nothing more").
-func (s *Store) shareTails(ctx context.Context, src *op.ObjectState, dst *op.BucketRecord, dstKey meta.ObjKey, attrs map[string][]byte, tag string, mtime time.Time, copyFirst bool, overwrite op.OverwriteCheck) (*op.PutResult, error) {
+func (s *Store) shareTails(ctx context.Context, src *op.ObjectState, dst *op.BucketRecord, dstKey meta.ObjKey, attrs map[string][]byte, tag string, mtime time.Time, copyFirst bool, overwrite op.OverwriteCheck, dest op.DestConditions) (*op.PutResult, error) {
 	itself := ontoItself(src, dst, dstKey)
 	// The head's bytes the prefetch lacks are the copy's memory budget hold,
 	// its first draw.
@@ -333,6 +351,7 @@ func (s *Store) shareTails(ctx context.Context, src *op.ObjectState, dst *op.Buc
 		create: true, modifyTail: !itself, keepTail: itself, size: src.Size, accountedSize: accounted,
 		olhEpoch: new(uint64(0)), overwrite: overwrite,
 	}
+	hw.onDest(dest)
 	if itself {
 		// The head keeps src's tails, which hold no reference of the copy's,
 		// so it may land only on the head src was read from. radosgw's
@@ -652,12 +671,12 @@ func (s *Store) unrefTails(refs []objRef, tag string) {
 // sides: the read window and the destination's head and compressor. The
 // read side then draws nothing, so its results, which wait in the pipe for
 // the write side's pieces, never hold a share those pieces wait for.
-func (s *Store) copyData(ctx context.Context, src *op.ObjectState, dst *op.BucketRecord, dstKey meta.ObjKey, storageClass string, attrs map[string][]byte, mtime time.Time, epoch uint64, olhTag []byte, raw bool, overwrite op.OverwriteCheck) (*op.PutResult, error) {
+func (s *Store) copyData(ctx context.Context, src *op.ObjectState, dst *op.BucketRecord, dstKey meta.ObjKey, storageClass string, attrs map[string][]byte, mtime time.Time, epoch uint64, olhTag []byte, raw bool, overwrite op.OverwriteCheck, dest op.DestConditions) (*op.PutResult, error) {
 	l, err := s.planPut(ctx, dst, dstKey, storageClass)
 	if err != nil {
 		return nil, err
 	}
-	w := streamWrite{tag: s.w.randTag(), attrs: attrs, size: int64(src.Size), mtime: mtime, olhEpoch: &epoch, overwrite: overwrite} //nolint:gosec // an object size is far below 2^63
+	w := streamWrite{tag: s.w.randTag(), attrs: attrs, size: int64(src.Size), mtime: mtime, olhEpoch: &epoch, overwrite: overwrite, dest: dest} //nolint:gosec // an object size is far below 2^63
 	if raw {
 		w.expect, w.keepLock, w.olhTag = src, true, olhTag
 	} else {

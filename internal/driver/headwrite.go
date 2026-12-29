@@ -54,6 +54,9 @@ type headWrite struct {
 	rmAttrs              []string
 	mtime                time.Time // zero means now
 	ifMatch, ifNoneMatch string
+	// dest is a copy's conditions, which ifMatch and ifNoneMatch then repeat
+	// for the guards they decide (onDest, check).
+	dest                 op.DestConditions
 	create               bool // PUT_OBJ_CREATE: reset the object
 	modifyTail, keepTail bool
 	size, accountedSize  uint64
@@ -196,29 +199,13 @@ func rgwBlStr(b []byte) string { return strings.TrimRight(string(b), "\x00") }
 // which both releases apply to a PutObject alike. A
 // CompleteMultipartUpload's conditions reach it on Squid too, where v19.2.7
 // reads none (docs/differences.md, "Write conditions are Tentacle's on Squid
-// too"). A condition is unquoted with rgw_string_unquote and matches when it
-// begins with the stored ETag, compared over the ETag's length
-// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7299,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7321 at v20.2.4).
-// If-Match on a missing object is NoSuchKey; If-None-Match with an ETag
-// passes an object that has none.
+// too"). An ETag in either matches as op.CheckIfMatch says; If-None-Match with
+// one passes an object that has none.
 func (s *Store) checkPreconditions(st *op.ObjectState, ifMatch, ifNoneMatch string) error {
-	etag, hasETag := st.Attrs[meta.AttrETag]
-	if ifMatch != "" {
-		switch {
-		case ifMatch == "*":
-			if !st.Exists {
-				return op.ErrNoSuchKey
-			}
-		case !hasETag:
-			if !st.Exists {
-				return op.ErrNoSuchKey
-			}
-			return op.ErrPreconditionFailed
-		case !strings.HasPrefix(op.Unquote(ifMatch), string(etag)):
-			return op.ErrPreconditionFailed
-		}
+	if err := op.CheckIfMatch(ifMatch, st); err != nil {
+		return err
 	}
+	etag, hasETag := st.Attrs[meta.AttrETag]
 	if ifNoneMatch != "" {
 		switch {
 		case ifNoneMatch == "*":
@@ -231,6 +218,25 @@ func (s *Store) checkPreconditions(st *op.ObjectState, ifMatch, ifNoneMatch stri
 	}
 	return nil
 }
+
+// onDest makes c, a copy's conditions on its destination, hw's.
+func (hw *headWrite) onDest(c op.DestConditions) {
+	if c.Set() {
+		hw.dest, hw.ifMatch, hw.ifNoneMatch = c, c.IfMatch, c.IfNoneMatch
+	}
+}
+
+// check judges hw's conditions on cur, the version current on its key.
+func (s *Store) check(hw *headWrite, cur *op.ObjectState) error {
+	if hw.dest.Set() {
+		return hw.dest.Recheck(cur)
+	}
+	return s.checkPreconditions(cur, hw.ifMatch, hw.ifNoneMatch)
+}
+
+// errDestChanged ends a copy with a condition on its destination whose head
+// write another writer came before. CopyObject answers for it.
+var errDestChanged = errors.New("driver: the copy's destination changed after its condition held")
 
 // writeMeta is RGWRados::Object::Write::write_meta
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L3419-L3440;
@@ -300,7 +306,7 @@ func (s *Store) writeMeta(ctx context.Context, hw *headWrite, x *indexOp) (headR
 	}
 	if hw.expect != nil {
 		x.inPlace = true
-		res, err := s.doWriteMeta(ctx, hw, x, hw.expect, hw.expect, mtime, false, s.unguardedNullInit(hw, hw.expect))
+		res, err := s.expectedWrite(ctx, hw, x, mtime)
 		refused, ok := errors.AsType[*headRefused](err)
 		if !ok {
 			return res, err
@@ -359,6 +365,16 @@ func (s *Store) writeMeta(ctx context.Context, hw *headWrite, x *indexOp) (headR
 			return s.cancelWrite(hw, x, refused.err)
 		}
 	}
+}
+
+// expectedWrite is the one pass of a write held to the head it expects. The
+// version a copy onto the null version judges its conditions on is whatever is
+// current on the key.
+func (s *Store) expectedWrite(ctx context.Context, hw *headWrite, x *indexOp, mtime time.Time) (headResult, error) {
+	if nullCondWrite(hw, hw.expect) {
+		return s.writeNullVersion(ctx, hw, x, copyOLHHead(hw.expect), mtime)
+	}
+	return s.doWriteMeta(ctx, hw, x, hw.expect, hw.expect, mtime, false, s.unguardedNullInit(hw, hw.expect))
 }
 
 // guardedWrite is one guarded pass of writeMeta over st, the head as read.
@@ -834,27 +850,15 @@ func (s *Store) headWriteRef(ctx context.Context, hw *headWrite) (objRef, error)
 // the init the head write carries on the OLH head st ahead of that guard and of an
 // expected head's (nullInit).
 func (s *Store) guardHead(w *radosclient.WriteOp, hw *headWrite, st, cur *op.ObjectState, in *nullInit) error {
-	if err := s.checkPreconditions(cur, hw.ifMatch, hw.ifNoneMatch); err != nil {
+	if err := s.check(hw, cur); err != nil {
 		return err
 	}
 	if in != nil {
 		in.addGuards(w, st, s.release)
 	}
 	if hw.expect != nil {
-		// The expected head is always compared: on its write tag, or, for a
-		// head whose tag radosgw would fake, on the tag's absence, which every
-		// write since ends, an attribute write too, and on what an OLH head
-		// whose data a delete removed has not: its stored manifest, which names
-		// the tails the write keeps, or without one its ETag.
-		if tag := st.Attrs[meta.AttrIDTag]; len(tag) > 0 {
-			w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, tag)
-			return nil
-		}
-		w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, nil)
-		if m := st.Attrs[meta.AttrManifest]; len(m) > 0 {
-			w.CmpXattr(meta.AttrManifest, radosclient.CmpEQ, m)
-		} else {
-			w.CmpXattr(meta.AttrETag, radosclient.CmpEQ, st.Attrs[meta.AttrETag])
+		for _, name := range tellingAttrs(hw.expect) {
+			w.CmpXattr(name, radosclient.CmpEQ, hw.expect.Attrs[name])
 		}
 		return nil
 	}
@@ -868,6 +872,29 @@ func (s *Store) guardHead(w *radosclient.WriteOp, hw *headWrite, st, cur *op.Obj
 // as read, in place: a version named by an instance has a head of its own.
 func replacesHead(hw *headWrite, st *op.ObjectState) bool {
 	return holdsData(st) && hw.create && !hw.nonAtomic && hw.key.Instance == ""
+}
+
+// tellingAttrs names the attrs that a write held to head compares: the write
+// tag, or, for a head whose tag radosgw would fake, the tag's absence, which
+// every write since ends, an attribute write too, and what an OLH head whose
+// data a delete removed has not: its stored manifest, which names the tails the
+// write keeps, or without one its ETag.
+func tellingAttrs(head *op.ObjectState) []string {
+	switch {
+	case len(head.Attrs[meta.AttrIDTag]) > 0:
+		return []string{meta.AttrIDTag}
+	case len(head.Attrs[meta.AttrManifest]) > 0:
+		return []string{meta.AttrIDTag, meta.AttrManifest}
+	}
+	return []string{meta.AttrIDTag, meta.AttrETag}
+}
+
+// isExpected reports whether head, as read since, still is expect, by what
+// guardHead compares.
+func isExpected(head, expect *op.ObjectState) bool {
+	return !slices.ContainsFunc(tellingAttrs(expect), func(name string) bool {
+		return !bytes.Equal(head.Attrs[name], expect.Attrs[name])
+	})
 }
 
 // tagGuarded reports whether hw's head write over st compares the head's
@@ -996,8 +1023,12 @@ func (s *Store) cancelWrite(hw *headWrite, x *indexOp, err error) (headResult, e
 		}
 		return res, answer
 	}
+	raced := errors.Is(err, radosclient.ErrCanceled) || errors.Is(err, radosclient.ErrNotFound) || errors.Is(err, radosclient.ErrExists)
+	if hw.dest.Set() && raced {
+		return res, fmt.Errorf("%w: %w", errDestChanged, op.FromRADOS(err, op.ScopeObject))
+	}
 	if hw.ifMatch == "" && hw.ifNoneMatch == "" {
-		if errors.Is(err, radosclient.ErrCanceled) || errors.Is(err, radosclient.ErrNotFound) || errors.Is(err, radosclient.ErrExists) {
+		if raced {
 			return res, nil
 		}
 		return res, op.FromRADOS(err, op.ScopeObject)

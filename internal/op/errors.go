@@ -181,6 +181,17 @@ var ErrNoSuchReplication = &Error{
 	Message: "The replication configuration was not found", Errno: int(syscall.ENOENT),
 }
 
+// ErrConditionalRequestConflict is Amazon S3's answer to a conditional write
+// that another request's change of the key came between
+// (https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.99.0/service/s3/api_op_CopyObject.go#L523-L549),
+// here a CopyObject's (DestConditions). No radosgw has the error, so Errors
+// leaves it out, and its errno is that of ErrConcurrentModification.
+var ErrConditionalRequestConflict = &Error{
+	Code: "ConditionalRequestConflict", Status: 409,
+	Message: "The conditional request cannot succeed due to a conflicting operation against this resource.",
+	Errno:   int(syscall.ECANCELED),
+}
+
 // ErrCompletionInProgress is the answer to a CompleteMultipartUpload whose
 // RGWCompleteMultipart lock cannot be taken, because another completion holds
 // it or because the upload's meta object is gone and no earlier completion

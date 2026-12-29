@@ -225,6 +225,28 @@ func checkETags(st *ObjectState, ifMatch, ifNoneMatch *string) error {
 	return nil
 }
 
+// CheckIfMatch judges the If-Match of a write, as storeCondition gives it, on
+// st, as check_preconditions does
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6673-L6693 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7287-L7307 at v20.2.4):
+// unquoted with rgw_string_unquote, it matches when it begins with the stored
+// ETag, compared over the ETag's length, so of a list the first ETag alone
+// counts. On a missing object it is NoSuchKey.
+func CheckIfMatch(ifMatch string, st *ObjectState) error {
+	etag, hasETag := st.Attrs[meta.AttrETag]
+	switch {
+	case ifMatch == "":
+		return nil
+	case !st.Exists && (ifMatch == "*" || !hasETag):
+		return ErrNoSuchKey
+	case ifMatch == "*":
+		return nil
+	case !hasETag || !strings.HasPrefix(Unquote(ifMatch), string(etag)):
+		return ErrPreconditionFailed
+	}
+	return nil
+}
+
 // Unquote is rgw_string_unquote
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_common.cc#L518-L533 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L531-L546 at v20.2.4):

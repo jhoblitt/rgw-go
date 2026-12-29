@@ -18423,6 +18423,67 @@ does the following.
   An object that a radosgw or an earlier rgw-go copied or moved keeps what it
   has. To mend one, copy it through rgw-go to another key, and use or copy back
   that one; until then, append neither to it nor to its source.
+- **A copy honors If-Match and If-None-Match on its destination.** The two
+  headers of a CopyObject, beside the `x-amz-copy-source-if-*` ones on its
+  source, are conditions on the version current at the destination, and a copy
+  they refuse leaves nothing behind (`op.DestConditions`,
+  `internal/op/destconds.go`). Neither v19.2.7 nor v20.2.4 reads them
+  ([rgw_rest_s3.cc:3541-3544](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3541-L3544), [rgw_rest_s3.cc:3791-3794](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3791-L3794)), so there a copy with
+  `If-None-Match: *` replaces the object and answers 200. rgw-go answers as
+  Amazon S3 documents, on both releases:
+
+  | Destination | `If-Match` | `If-None-Match: *` |
+  |---|---|---|
+  | holds the ETag named, or any for `*` | copies | 412 PreconditionFailed |
+  | holds another | 412 PreconditionFailed | 412 PreconditionFailed |
+  | has no object, or a delete marker | 404 NoSuchKey | copies |
+  | was given other data during the copy | 409 ConditionalRequestConflict | 412 PreconditionFailed |
+  | was deleted during the copy | 404 NoSuchKey | |
+
+  An ETag in `If-Match` matches as PutObject's does (`op.CheckIfMatch`), quoted
+  or not: of a list the first ETag alone counts, and a weak one matches nothing.
+  Any other `If-None-Match` than `*`, an ETag, a list or no value, is
+  501 NotImplemented to a requester who may make the copy, before the source's
+  conditions are judged. Amazon S3's documentation of the header, as its SDK
+  carries it, says that it "expects the '*' (asterisk) character"
+  ([api_op_CopyObject.go:538-549](https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.99.0/service/s3/api_op_CopyObject.go#L538-L549)),
+  and AWS's own evaluation suite for emulators expects that error for an ETag
+  ([check_copy_object_under_if_none_match_policy.py:89-92](https://github.com/aws/aws-emulator-evaluation-suite/blob/f50b34c641b6/behavioral/s3/check_copy_object_under_if_none_match_policy.py#L89-L92)).
+
+  A failing condition on the source is answered before one on the destination. A change of the
+  destination's metadata alone is no conflict. A copy of an object onto itself
+  that begins again (entry "A copy onto itself is guarded on the head it read")
+  is held to what its conditions held on at first, and is
+  409 ConditionalRequestConflict, not 500, when each of its rounds is lost.
+
+  Ceph's main reads both headers since 2026-11-13
+  ([rgw_rest_s3.cc:4107-4108](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/rgw/rgw_rest_s3.cc#L4107-L4108)), and rgw-go differs from it in three things, each Amazon
+  S3's answer:
+  - Main has no ConditionalRequestConflict. A copy that lost a race under an
+    ETag gives the store's own error, and one under `If-Match: *` is answered
+    200 with its data dropped ([rgw_rados.cc:3779-3800](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/rgw/driver/rados/rgw_rados.cc#L3779-L3800)).
+  - `If-None-Match` with an ETag is judged on main, 412 where the destination
+    has that ETag ([rgw_rados.cc:8068-8085](https://github.com/ceph/ceph/blob/e8604705a49fbd2e6559dfd9eef948e7eee22d1f/src/rgw/driver/rados/rgw_rados.cc#L8068-L8085)).
+    Of a list the first counts alone there, so a copy replaces the object that a
+    later one names.
+  - `If-Match`, whose answer tells of the destination's ETag, needs
+    `s3:GetObject` on the destination beside `s3:PutObject`, and is
+    403 AccessDenied without it before the condition is judged. Main asks for
+    none at main e8604705a49.
+
+  What rgw-go does not take as Amazon S3 does:
+  - `If-Match: *` holds on any object. The documentation of the header asks for
+    an ETag
+    ([api_op_CopyObject.go:525-536](https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.99.0/service/s3/api_op_CopyObject.go#L525-L536)).
+  - UploadPartCopy takes neither header: rgw-go ignores both and copies the
+    part. Amazon S3's SDK gives the operation conditions on its source alone; a
+    condition on what the upload replaces is its CompleteMultipartUpload's.
+  - The policy condition keys `s3:if-match` and `s3:if-none-match`, with which
+    a bucket's policy can demand a conditional write, are unknown to rgw-go as
+    they are to radosgw, for a copy and for any other write.
+
+  The conditions of PutObject and CompleteMultipartUpload keep radosgw's
+  answers (`docs/ceph-upstream-bugs.md`, "[radosgw's copy ignores If-Match and If-None-Match on its destination](ceph-upstream-bugs.md#radosgws-copy-ignores-if-match-and-if-none-match-on-its-destination)").
 - **A copy keeps its tail references when its head write timed out.** A
   copy that shares its source's tails takes a refcount reference on each
   under its tag before it writes its head, as radosgw's `copy_obj` does.
@@ -18448,8 +18509,8 @@ does the following.
   `docs/ceph-upstream-bugs.md`, "[radosgw's copy keeps its tail references
   when its head write loses a
   race](ceph-upstream-bugs.md#radosgws-copy-keeps-its-tail-references-when-its-head-write-loses-a-race)").
-  rgw-go also answers success (a copy onto itself excepted) and drops
-  them, as `done_ret` would and as the upstream fix in review,
+  rgw-go also answers success (a copy onto itself, and one with a condition on
+  its destination, excepted) and drops them, as `done_ret` would and as the upstream fix in review,
   [ceph/ceph#72098](https://github.com/ceph/ceph/pull/72098), does.
 - **An overwrite is not lost to a change that leaves the old object's
   data.** An unconditional PutObject, CopyObject or CompleteMultipartUpload

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -418,6 +419,25 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 		}
 		settle(s)
 		intact(ctx)
+	})
+	each(untagged(), "leaves the data that replaced it without a write tag either", func(ctx SpecContext, _ bucketKind, _ source) {
+		from := prefetch(ctx)
+		mustPut(ctx, key, "tag-new", newBody, "")
+		settle(s)
+		c.Edit(testDataPool, "", headOID, func(o *cephstate.Object) {
+			delete(o.Xattrs, meta.AttrIDTag)
+			delete(o.Xattrs, meta.AttrTailTag)
+		})
+		Expect(copyFrom(ctx, from)).To(MatchError(op.ErrConcurrentModification), "the copy")
+		settle(s)
+		Expect(stored(ctx)).To(Equal(abbreviated(newBody)))
+		attrs := maps.Clone(from.Attrs)
+		delete(attrs, meta.AttrIDTag)
+		delete(attrs, meta.AttrTailTag)
+		_, err := s.CopyDataForTest(ctx, from, rec, key, "", attrs, true)
+		Expect(err).To(MatchError(op.ErrConcurrentModification), "a lifecycle transition")
+		settle(s)
+		Expect(stored(ctx)).To(Equal(abbreviated(newBody)))
 	})
 	each(untagged(), "lands undisturbed", func(ctx SpecContext, _ bucketKind, src source) {
 		Expect(copyFrom(ctx, prefetch(ctx))).To(Succeed())

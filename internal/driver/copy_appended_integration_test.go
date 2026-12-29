@@ -139,6 +139,50 @@ var _ = Describe("an object a radosgw appended to", cephtest.CheckCluster, func(
 		Entry("with its own metadata", false),
 	)
 
+	// From the second append on, radosgw stores the ETag with a NUL at its end,
+	// which the head's read drops.
+	DescribeTable("meets an If-Match with its ETag", func(ctx SpecContext, appends int, nul bool) {
+		part := []byte("abcde")
+		for key, write := range map[string]func(etag string) error{
+			"by-radosgw": func(etag string) error {
+				_, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("plain"), Key: aws.String("by-radosgw"), Body: strings.NewReader("new"), IfMatch: &etag})
+				return err
+			},
+			"by-put": func(etag string) error {
+				_, err := f.s.PutObject(ctx, f.rec, meta.ObjKey{Name: "by-put"}, strings.NewReader("new"), op.PutParams{Size: 3, IfMatch: etag, Attrs: attrsWithACL(attrsOwner)})
+				return err
+			},
+			"by-copy": func(etag string) error {
+				st, err := f.s.StatObject(ctx, f.rec, meta.ObjKey{Name: "by-copy"})
+				Expect(err).NotTo(HaveOccurred())
+				dest := op.DestConditions{IfMatch: etag}.Holding(st)
+				Expect(dest.Check(st)).To(Succeed())
+				src, err := f.s.PrefetchObject(ctx, f.rec, f.key)
+				Expect(err).NotTo(HaveOccurred())
+				defer src.ReleaseHead()
+				_, err = f.s.CopyObject(ctx, src, f.rec, meta.ObjKey{Name: "by-copy"}, op.CopyParams{Attrs: attrsWithACL(attrsOwner), Dest: dest})
+				return err
+			},
+		} {
+			for i := range appends {
+				Expect(appendTo(ctx, gw, "plain", key, i*len(part), part)).To(BeEmpty())
+			}
+			stored := f.c.Object(testDataPool, "", f.rec.Info.Bucket.Marker+"_"+key).Xattrs[meta.AttrETag]
+			Expect(bytes.HasSuffix(stored, []byte{0})).To(Equal(nul), "the stored ETag %q", stored)
+			head, err := client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String("plain"), Key: aws.String(key)})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(write(aws.ToString(head.ETag))).To(Succeed(), key)
+			settle(f.s)
+			st, err := f.s.StatObject(ctx, f.rec, meta.ObjKey{Name: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(`"`+st.ETag+`"`).NotTo(Equal(aws.ToString(head.ETag)), "%s wrote over it", key)
+		}
+	},
+		Entry("after one append", 1, false),
+		Entry("after two", 2, true),
+		Entry("after three", 3, true),
+	)
+
 	DescribeTable("is an ordinary object once its data was moved", func(ctx SpecContext, move func(ctx context.Context)) {
 		move(ctx)
 		Expect(f.listed()).To(Equal([]any{rgwcls.CategoryMain, "COLD"}))

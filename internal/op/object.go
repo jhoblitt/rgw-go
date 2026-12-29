@@ -376,6 +376,10 @@ type CopyParams struct {
 	// not check them again. "" is unset, and a header present with an empty
 	// value arrives as a single NUL (storeCondition).
 	IfMatch, IfNoneMatch string
+	// Dest is the copy's conditions on dstKey's current version, which the op
+	// has checked once (DestConditions.Holding). The copy's head write lands only while they hold, and
+	// an error of theirs leaves nothing of the copy.
+	Dest DestConditions
 	// Tag is the write tag: radosgw passes the request id
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5672 at v19.2.6,
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6246 at v20.2.4),
