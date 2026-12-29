@@ -1,0 +1,1 @@
+{"v":3,"task":"WP-67","kind":"removed","actor":"phase2-controller","reason":"folded into WP-63 (the body of an upload: PutObject and UploadPart), which changes the same PutObject path; the owner asked on 2026-12-26 for a more aggressive coalescence","parent":"5a9e1f7ae1ef343723b580f473b0a386ef91be4c"}
