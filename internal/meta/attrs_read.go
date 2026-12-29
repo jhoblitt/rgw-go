@@ -17,6 +17,9 @@ const (
 	AttrRestoreStatus         = AttrPrefix + "restore-status"          // v20.2.4 only
 	AttrRestoreType           = AttrPrefix + "restore-type"            // v20.2.4 only
 	AttrRestoreExpiryDate     = AttrPrefix + "restore-expiry-date"     // v20.2.4 only
+	AttrRestoreTime           = AttrPrefix + "restored-at"             // v20.2.4 only
+	AttrRestoreVersionedEpoch = AttrPrefix + "restore-versioned-epoch" // v20.2.4 only
+	AttrTransitionTime        = AttrPrefix + "transition-at"           // v20.2.4 only
 	AttrCloudTierStorageClass = AttrPrefix + "cloudtier_storage_class" // v20.2.4 only
 	AttrCacheControl          = AttrPrefix + "cache_control"
 	AttrContentDisp           = AttrPrefix + "content_disposition"
@@ -26,6 +29,12 @@ const (
 	AttrXRobotsTag            = AttrPrefix + "x-robots-tag"
 	AttrWebsiteRedirect       = AttrPrefix + "x-amz-website-redirect-location"
 	AttrCksum                 = AttrPrefix + "cksum" // v20.2.4 only
+	// AttrSharedManifest and AttrBlake3 are radosgw's deduplication's: the hash
+	// of the manifest an object shares, and of the object's data. The second is
+	// later than v20.2.4
+	// (https://github.com/ceph/ceph/blob/02a60f496743753f6b863fbfe34682f80eec399c/src/rgw/rgw_common.h#L92).
+	AttrSharedManifest = AttrPrefix + "shared_manifest" // v20.2.4 only
+	AttrBlake3         = AttrPrefix + "blake3"
 )
 
 // RestoreStatus is rgw::sal::RGWRestoreStatus (v20.2.4 rgw_sal.h), which

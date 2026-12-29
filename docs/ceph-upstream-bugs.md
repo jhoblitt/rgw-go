@@ -717,6 +717,10 @@ its checks against the source at a named tag.
 | [radosgw's metadata writes list an object in a cloud as an ordinary one](#radosgws-metadata-writes-list-an-object-in-a-cloud-as-an-ordinary-one) | [#83177](https://tracker.ceph.com/issues/83177) | [ceph/ceph#73896](https://github.com/ceph/ceph/pull/73896), [ceph/ceph#71573](https://github.com/ceph/ceph/pull/71573) |  |
 | [radosgw's lifecycle trusts the entry of an object that just went to a cloud](#radosgws-lifecycle-trusts-the-entry-of-an-object-that-just-went-to-a-cloud) | [#84403](https://tracker.ceph.com/issues/84403) | [ceph/ceph#75254](https://github.com/ceph/ceph/pull/75254) |  |
 | [radosgw copies a range of an object in a cloud as an empty part](#radosgw-copies-a-range-of-an-object-in-a-cloud-as-an-empty-part) | [#83193](https://tracker.ceph.com/issues/83193) | [ceph/ceph#73907](https://github.com/ceph/ceph/pull/73907) |  |
+| [radosgw's copy of an appendable object appends under the source's prefix](#radosgws-copy-of-an-appendable-object-appends-under-the-sources-prefix) | [#81312](https://tracker.ceph.com/issues/81312) | [ceph/ceph#72314](https://github.com/ceph/ceph/pull/72314) |  |
+| [radosgw appends onto an object whose data a copy or lifecycle rewrote](#radosgw-appends-onto-an-object-whose-data-a-copy-or-lifecycle-rewrote) | [#83163](https://tracker.ceph.com/issues/83163) | [ceph/ceph#73881](https://github.com/ceph/ceph/pull/73881) |  |
+| [radosgw's copy of a restored object passes for one in the cloud](#radosgws-copy-of-a-restored-object-passes-for-one-in-the-cloud) | [#83199](https://tracker.ceph.com/issues/83199) | [ceph/ceph#73913](https://github.com/ceph/ceph/pull/73913) |  |
+| [radosgw answers 200 to an append it dropped for another write of the object](#radosgw-answers-200-to-an-append-it-dropped-for-another-write-of-the-object) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -46822,3 +46826,126 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#73907](https://github.com/ceph/ceph/pull/73907), merged
   2026-12-24.
 - **Found:** upstream's, met by phase 2 task F90, 2026-12-28.
+
+## radosgw's copy of an appendable object appends under the source's prefix
+
+- **Kind:** defect, a loss of data. Fixed at main e8604705a49, in no Squid or Tentacle tag.
+  Not reproduced between two radosgw objects: read. A copy that rgw-go made the
+  same way was appended to by v19.2.7's and v20.2.4's radosgw, 2026-12-28, which
+  took the append.
+- **Evidence:** `copy_obj` shares the source's tails wherever it can, whatever
+  the source ([rgw_rados.cc:4879-4893](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L4879-L4893), [rgw_rados.cc:5103-5126](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5103-L5126)), so the copy has the
+  source's manifest, its prefix included, and its
+  `user.rgw.append_part_num`. `AppendObjectProcessor::prepare` names the data
+  of the next part by that prefix and the number after that attribute
+  ([rgw_putobj_processor.cc:651-684](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_putobj_processor.cc#L651-L684), [rgw_putobj_processor.cc:690-723](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_putobj_processor.cc#L690-L723)).
+- **Impact:** an append to the copy and one to the source write objects of one
+  name. One of the two then ends in the other's bytes, or its append fails, and
+  a delete of either can take data that the other names. A source without a
+  tail tag has a like fault: its tails have no owner that the reference count
+  can name.
+- **Releases:** v19.2.7 and v20.2.4. In v21.2.1 a copy to another key of an object with the
+  attribute, or without a tail tag, copies the data
+  ([rgw_rados.cc:5426-5430](https://github.com/ceph/ceph/blob/02a60f496743753f6b863fbfe34682f80eec399c/src/rgw/driver/rados/rgw_rados.cc#L5426-L5430)), and a shared
+  tail's reference names the source's tag
+  ([rgw_rados.cc:5491-5496](https://github.com/ceph/ceph/blob/02a60f496743753f6b863fbfe34682f80eec399c/src/rgw/driver/rados/rgw_rados.cc#L5491-L5496)).
+- **rgw-go:** had the fault as a port of `copy_obj`; copies the data since
+  phase 2 task WP-61 (docs/differences.md, "A copy of an object a radosgw
+  appends to is an ordinary object, with data of its own").
+- **Upstream:** [#81312](https://tracker.ceph.com/issues/81312), [ceph/ceph#72314](https://github.com/ceph/ceph/pull/72314), in v21.2.1 and
+  later, on the squid branch since 2026-11-10 and on tentacle's since
+  2026-12-15.
+- **Found:** upstream's, by a comparison of rgw-go with Ceph's merged fixes,
+  2026-12-25.
+
+## radosgw appends onto an object whose data a copy or lifecycle rewrote
+
+- **Kind:** defect, a loss of data. Fixed at main e8604705a49, in no release. Not
+  reproduced on an object that radosgw itself rewrote: read.
+- **Evidence:** a copy that streams its data and a lifecycle transition write a
+  new object with the source's attributes, of which they drop two or three
+  tags, and `user.rgw.append_part_num` is not among them ([rgw_rados.cc:4944](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L4944) and
+  [rgw_rados.cc:5228](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5228); [rgw_rados.cc:5172](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5172) and [rgw_rados.cc:5461](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5461)). The object's manifest is that
+  of a whole object, whose first bytes are in its head.
+  `AppendObjectProcessor::prepare` takes the attribute for all it needs to know
+  ([rgw_putobj_processor.cc:651-655](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_putobj_processor.cc#L651-L655), [rgw_putobj_processor.cc:690-694](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_putobj_processor.cc#L690-L694)), and the append writes a new, empty head
+  over the old one.
+- **Impact:** the append is answered 200 and removes the data the head held. A
+  GET is then 404 while the object is still listed.
+- **Releases:** v19.2.7 and v20.2.4. On main every write of a whole object drops
+  the attribute
+  ([rgw_putobj_processor.cc:427-429](https://github.com/ceph/ceph/blob/1d01305de27352e8eaf1dcb8937041f016baaedf/src/rgw/driver/rados/rgw_putobj_processor.cc#L427-L429)) and an append to an
+  object with such a manifest is refused
+  ([rgw_putobj_processor.cc:708-715](https://github.com/ceph/ceph/blob/1d01305de27352e8eaf1dcb8937041f016baaedf/src/rgw/driver/rados/rgw_putobj_processor.cc#L708-L715)).
+- **rgw-go:** kept the attribute the same way; drops it since phase 2 task
+  WP-61 (docs/differences.md, "A copy of an object a radosgw appends to is an
+  ordinary object, with data of its own").
+- **Upstream:** [#83163](https://tracker.ceph.com/issues/83163), [ceph/ceph#73881](https://github.com/ceph/ceph/pull/73881), merged
+  2026-12-23, its backports open.
+- **Found:** upstream's, by a comparison of rgw-go with Ceph's merged fixes,
+  2026-12-25.
+
+## radosgw's copy of a restored object passes for one in the cloud
+
+- **Kind:** defect, a loss of data. Fixed at main e8604705a49, in no release. Not reproduced
+  on a radosgw: read.
+- **Evidence:** at v20.2.4 a restore from a cloud tier writes its state into the
+  object's attributes, and for a temporary one leaves the tier in the manifest
+  ([rgw_rados.cc:5625-5695](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5625-L5695)). `copy_obj` drops none of these attributes and shares the
+  tails of such an object as of any other ([rgw_rados.cc:5103-5126](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5103-L5126)).
+- **Impact:** the copy is an object restored for a time whose own data no cloud
+  holds. Its GET can be 404, its expiry removes the data, and a restore of it
+  can lose what it has.
+- **Releases:** v20.2.4; v19.2.7 has no restore. On main the copy carries none of
+  the transition's and the restore's attributes
+  ([rgw_rados.cc:5360-5367](https://github.com/ceph/ceph/blob/b5895e1efe61891197c423ef212f7ae2e0c9b79b/src/rgw/driver/rados/rgw_rados.cc#L5360-L5367)) and copies the data
+  of an object restored for a time
+  ([rgw_rados.cc:5457-5461](https://github.com/ceph/ceph/blob/b5895e1efe61891197c423ef212f7ae2e0c9b79b/src/rgw/driver/rados/rgw_rados.cc#L5457-L5461)).
+- **rgw-go:** the same since phase 2 task WP-61, on both releases
+  (docs/differences.md, "A copy of an object a radosgw appends to is an ordinary
+  object, with data of its own").
+- **Upstream:** [#83199](https://tracker.ceph.com/issues/83199), [ceph/ceph#73913](https://github.com/ceph/ceph/pull/73913), merged
+  2026-12-23, its backports open.
+- **Found:** upstream's, by a comparison of rgw-go with Ceph's merged fixes,
+  2026-12-25.
+
+## radosgw answers 200 to an append it dropped for another write of the object
+
+- **Kind:** defect, a loss of acknowledged data. Reproduced on v19.2.7 and v20.2.4,
+  radosgw alone, 2026-12-29. The cause is that of "[radosgw answers 200 to an overwrite it dropped for an attribute write of the old object](#radosgw-answers-200-to-an-overwrite-it-dropped-for-an-attribute-write-of-the-old-object)",
+  and the open fix for it leaves appends out.
+- **Evidence:** an append writes its data, then the head with the longer manifest,
+  held to the `user.rgw.idtag` it read. Where another write gave the head a new
+  tag since, `_do_write_meta` takes the ECANCELED for a lost race and returns 0
+  with `meta.canceled` set
+  ([rgw_rados.cc:3401-3435](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L3401-L3435),
+  [rgw_rados.cc:3522-3556](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L3522-L3556)).
+  `AppendObjectProcessor::complete` hands that on as a success and leaves its data
+  to be removed
+  ([rgw_putobj_processor.cc:777-797](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_putobj_processor.cc#L777-L797),
+  [rgw_putobj_processor.cc:823-843](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_putobj_processor.cc#L823-L843)).
+  An overwrite that lost to a later one was replaced by it. An append was not: the
+  object goes on without its bytes.
+  - Run on both releases: an object of the 5 bytes `first`, an append of
+    `|second` at position 5 held before its head's write, one other request, and
+    the append let go.
+
+    | Request in between | Its answer | The append's | GET |
+    | --- | --- | --- | --- |
+    | none | | 200 | `first\|second` |
+    | CopyObject onto itself, metadata replaced | 200 | 200 | `first` |
+    | PutObjectTagging | 200 | 200 | `first` |
+- **Impact:** a client that appends, to a log for one, is told that its data is
+  stored and it is not. Its next append at the position the answer gave is
+  refused with PositionNotEqualToLength. Anyone who may tag the object can
+  cause it.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** serves no append (docs/differences.md, "Appends and a PUT that names a
+  copy source but is no copy are not served"). A copy or a tag it writes to the
+  object between a radosgw's read and its head write loses the append the same
+  way.
+- **Upstream:** no report found for an append, in the tracker and among the pull
+  requests, 2026-12-29. [#83523](https://tracker.ceph.com/issues/83523) reports
+  the cause for other writes; its fix, [ceph/ceph#74317](https://github.com/ceph/ceph/pull/74317),
+  is open and says that an append is not sent again. We have filed nothing.
+- **Found:** the review of phase 2 task WP-61, 2026-12-29.

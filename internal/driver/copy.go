@@ -136,9 +136,26 @@ func (s *Store) CopyObject(ctx context.Context, src *op.ObjectState, dst *op.Buc
 			copyFirst = true
 		}
 	}
+	// A temporary restore leaves the cloud's tier in the manifest, which the
+	// copy of the data goes without
+	// (https://github.com/ceph/ceph/blob/b5895e1efe61891197c423ef212f7ae2e0c9b79b/src/rgw/driver/rados/rgw_rados.cc#L5457-L5461).
+	copyData = copyData || m.InS3Tier()
+	// A copy that shares the tails of an object a radosgw appends to has that
+	// object's prefix, under which an append to either writes; tails without a
+	// tag have no owner to name to the refcount class
+	// (https://github.com/ceph/ceph/blob/02a60f496743753f6b863fbfe34682f80eec399c/src/rgw/driver/rados/rgw_rados.cc#L5426-L5430).
+	_, appendable := src.Attrs[meta.AttrAppendPartNum]
+	itself := ontoItself(src, dst, dstKey)
+	copyData = copyData || !itself && (appendable || len(src.Attrs[meta.AttrTailTag]) == 0)
 	if copyData {
 		delete(attrs, meta.AttrTailTag)
+		delete(attrs, meta.AttrAppendPartNum)
 		return s.copyData(ctx, src, dst, dstKey, p.StorageClass, attrs, p.Mtime, 0, nil, false, p.Overwrite)
+	}
+	if appendable {
+		// The copy keeps the manifest that the next append goes on from, which
+		// radosgw's copy with REPLACE leaves without its attr.
+		attrs[meta.AttrAppendPartNum] = src.Attrs[meta.AttrAppendPartNum]
 	}
 	tag := p.Tag
 	if tag == "" {
@@ -221,6 +238,16 @@ func (s *Store) copyAttrs(src *op.ObjectState, req map[string][]byte, replace, r
 	delete(srcAttrs, meta.AttrReplicationTrace)
 	delete(srcAttrs, meta.AttrReplicatedAt)
 	delete(srcAttrs, meta.AttrReplicationStatus)
+	// The copy was never in a cloud, nor was it deduplicated
+	// (https://github.com/ceph/ceph/blob/b5895e1efe61891197c423ef212f7ae2e0c9b79b/src/rgw/driver/rados/rgw_rados.cc#L5360-L5367,
+	// https://github.com/ceph/ceph/blob/15a0e8f172406eca23100b72f2fc6955c94cd14b/src/rgw/driver/rados/rgw_rados.cc#L5305-L5308).
+	for _, n := range []string{
+		meta.AttrTransitionTime, meta.AttrCloudTierStorageClass,
+		meta.AttrRestoreStatus, meta.AttrRestoreType, meta.AttrRestoreTime, meta.AttrRestoreExpiryDate, meta.AttrRestoreVersionedEpoch,
+		meta.AttrSharedManifest, meta.AttrBlake3,
+	} {
+		delete(srcAttrs, n)
+	}
 	attrs := srcAttrs
 	if replace {
 		attrs = maps.Clone(req)
@@ -427,15 +454,15 @@ func (s *Store) copyLimit() int64 {
 
 // refTails is copy_obj's refcount loop
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L4906-L4952):
-// refcount get(tag + NUL, implicit) on every stripe of src's manifest from
-// obj_begin, the first skipped when the head's bytes are copied,
+// refcount get(tag + NUL, implicit, src's tail tag) on every stripe of src's
+// manifest from obj_begin, the first skipped when the head's bytes are copied,
 // rgw_max_copy_obj_concurrent_io at a time. Each get runs under the driver's
 // lifetime context, so whether it took its reference is known; the client
 // leaving stops further gets. On a failure the references taken are dropped
 // again and the first error returned.
 func (s *Store) refTails(ctx context.Context, src *op.ObjectState, skipFirst bool, tag string) ([]objRef, error) {
 	none := func(error) bool { return false }
-	refs, err := s.onTails(ctx, src, skipFirst, none, func(ref objRef) error { return s.takeRef(ref, tag+"\x00") })
+	refs, err := s.onTails(ctx, src, skipFirst, none, func(ref objRef) error { return s.takeRef(ref, tag+"\x00", rawTag(src, meta.AttrTailTag)) })
 	if err != nil {
 		s.unrefTails(refs, tag)
 		return nil, err
@@ -444,10 +471,10 @@ func (s *Store) refTails(ctx context.Context, src *op.ObjectState, skipFirst boo
 }
 
 // takeRef takes the reference tag on ref, beside the implicit one of an object
-// without references.
-func (s *Store) takeRef(ref objRef, tag string) error {
+// without references, whose holder's tail tag is srcTag, "" where none is known.
+func (s *Store) takeRef(ref objRef, tag, srcTag string) error {
 	w := radosclient.NewWriteOp()
-	refcount.Get(w, tag, true, s.release)
+	refcount.Get(w, tag, true, srcTag, s.release)
 	_, err := ref.pool.Write(s.w.completions.ctx, ref.oid, w, radosclient.OpFlagNone)
 	return err
 }

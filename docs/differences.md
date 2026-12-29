@@ -18387,6 +18387,42 @@ does the following.
     upload stays listed until that
     version is overwritten or deleted, which queues its tails, the parts,
     after which an abort succeeds.
+- **A copy of an object a radosgw appends to is an ordinary object, with data of
+  its own.** rgw-go serves no AppendObject, but a radosgw on the same zone does,
+  and an append adds its part under the prefix in the object's manifest, with
+  the number after the one in `user.rgw.append_part_num`. rgw-go, on both
+  releases, therefore:
+  - copies the data, and shares none, when a copy to another key has a source
+    with that attribute or without a tail tag, whatever its size. radosgw
+    shares the tails, so the copy has the source's prefix and next number.
+  - writes a copy that streams its data, and an object that lifecycle moves,
+    without the attribute. radosgw keeps it, over a manifest that no append can
+    extend.
+  - keeps the attribute, with the manifest it belongs to, through a copy of the
+    object onto itself that keeps its data, with `REPLACE` too, where radosgw's
+    copy with `REPLACE` leaves the object one that nothing can be appended to.
+
+  What a client meets: a copy of an appendable object, and one that lifecycle
+  moved, is a normal object. A HEAD says so, by `x-rgw-object-type`, and an
+  append to it through a radosgw is 409 ObjectNotAppendable. An append to the
+  source is taken as before.
+
+  A copy also carries none of the attributes of a transition to a cloud, of a
+  restore or of radosgw's deduplication, and has its own data where the source
+  is restored for a time; a lifecycle transition drops the deduplication's two.
+  A reference on a shared tail names the source's tail tag, which the classes of
+  v19.2.7 and v20.2.4 skip and a later one records. radosgw does none of this at
+  either tag, and does at main e8604705a49 (`docs/ceph-upstream-bugs.md`, "[radosgw's
+  copy of an appendable object appends under the source's
+  prefix](ceph-upstream-bugs.md#radosgws-copy-of-an-appendable-object-appends-under-the-sources-prefix)",
+  "[radosgw appends onto an object whose data a copy or lifecycle
+  rewrote](ceph-upstream-bugs.md#radosgw-appends-onto-an-object-whose-data-a-copy-or-lifecycle-rewrote)"
+  and "[radosgw's copy of a restored object passes for one in the
+  cloud](ceph-upstream-bugs.md#radosgws-copy-of-a-restored-object-passes-for-one-in-the-cloud)").
+
+  An object that a radosgw or an earlier rgw-go copied or moved keeps what it
+  has. To mend one, copy it through rgw-go to another key, and use or copy back
+  that one; until then, append neither to it nor to its source.
 - **A copy keeps its tail references when its head write timed out.** A
   copy that shares its source's tails takes a refcount reference on each
   under its tag before it writes its head, as radosgw's `copy_obj` does.

@@ -525,7 +525,7 @@ func (s *Store) ownParts(ctx context.Context, up *op.Upload, m *meta.Manifest, t
 				return nil
 			}
 		}
-		return s.takeRef(ref, own)
+		return s.takeRef(ref, own, "")
 	})
 	if err != nil || first.gone {
 		return first.gone, err
@@ -537,7 +537,7 @@ func (s *Store) ownParts(ctx context.Context, up *op.Upload, m *meta.Manifest, t
 	}); werr != nil {
 		return false, werr
 	}
-	take := s.takeRef
+	take := func(ref objRef, own string) error { return s.takeRef(ref, own, "") }
 	if gone = len(given) < others; gone {
 		take = func(_ objRef, own string) error { return s.takeRefMarked(first, own) }
 	}

@@ -51,19 +51,41 @@ func stringSet(xs []string) []string {
 }
 
 // GetOp is cls_refcount_get_op, the "get" request. ImplicitRef makes an
-// object without a refcount xattr count as held by the wildcard tag "".
+// object without a refcount xattr count as held by the wildcard tag "". SrcTag
+// is the tag that the delete of the wildcard's holder will put, which a class
+// that knows it records, so that no other put drops the wildcard.
 type GetOp struct {
 	Tag         string
 	ImplicitRef bool
+	SrcTag      string
 }
 
-// Encode mirrors cls_refcount_get_op::encode, ENCODE_START(1, 1).
-func (o GetOp) Encode(e *denc.Encoder, _ denc.Release) { encodeTagOp(e, o.Tag, o.ImplicitRef) }
+// Encode is cls_refcount_get_op::encode, ENCODE_START(1, 1) on both releases,
+// or with a SrcTag the later version of it, ENCODE_START(2, 1)
+// (https://github.com/ceph/ceph/blob/02a60f496743753f6b863fbfe34682f80eec399c/src/cls/refcount/cls_refcount_ops.h#L18-L24),
+// whose field a class of either release skips.
+func (o GetOp) Encode(e *denc.Encoder, _ denc.Release) {
+	if o.SrcTag == "" {
+		encodeTagOp(e, o.Tag, o.ImplicitRef)
+		return
+	}
+	f := e.BeginStruct(2, 1)
+	e.String(o.Tag)
+	e.Bool(o.ImplicitRef)
+	e.String(o.SrcTag)
+	e.EndStruct(f)
+}
 
-// DecodeGetOp mirrors cls_refcount_get_op::decode, DECODE_START(1).
+// DecodeGetOp is cls_refcount_get_op::decode, DECODE_START(2) since SrcTag
+// (https://github.com/ceph/ceph/blob/02a60f496743753f6b863fbfe34682f80eec399c/src/cls/refcount/cls_refcount_ops.h#L26-L33).
 func DecodeGetOp(d *denc.Decoder) GetOp {
-	tag, implicit := decodeTagOp(d)
-	return GetOp{Tag: tag, ImplicitRef: implicit}
+	h := d.BeginStruct(2)
+	o := GetOp{Tag: d.String(), ImplicitRef: d.Bool()}
+	if h.Version >= 2 {
+		o.SrcTag = d.String()
+	}
+	d.EndStruct(h)
+	return o
 }
 
 // PutOp is cls_refcount_put_op, the "put" request, the same shape as GetOp.

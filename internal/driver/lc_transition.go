@@ -383,11 +383,19 @@ func (s *Store) keepCurrent(ctx context.Context, rec *op.BucketRecord, key meta.
 //   - without a composite checksum, which the rewritten object, without
 //     parts, would misreport as its whole body's, as a streamed copy drops it
 //     (compositeChecksum), where radosgw keeps it (docs/differences.md, "A
-//     copy that streams its data drops a composite checksum").
+//     copy that streams its data drops a composite checksum");
+//   - without the append attr, as no append can go on from the manifest the
+//     rewrite gives the object
+//     (https://github.com/ceph/ceph/blob/1d01305de27352e8eaf1dcb8937041f016baaedf/src/rgw/driver/rados/rgw_putobj_processor.cc#L427-L429),
+//     and without the deduplication's, which described the one it had
+//     (https://github.com/ceph/ceph/blob/15a0e8f172406eca23100b72f2fc6955c94cd14b/src/rgw/driver/rados/rgw_rados.cc#L5704-L5707).
 func transitionAttrs(st *op.ObjectState) (map[string][]byte, error) {
 	attrs := maps.Clone(st.Attrs)
 	delete(attrs, meta.AttrIDTag)
 	delete(attrs, meta.AttrTailTag)
+	delete(attrs, meta.AttrAppendPartNum)
+	delete(attrs, meta.AttrSharedManifest)
+	delete(attrs, meta.AttrBlake3)
 	maps.DeleteFunc(attrs, func(name string, _ []byte) bool { return strings.HasPrefix(name, meta.AttrOLHPrefix) })
 	if err := cryptPartLengths(attrs); err != nil {
 		return nil, fmt.Errorf("the part lengths of %s: %w", objName(st), err)

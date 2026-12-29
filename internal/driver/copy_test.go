@@ -132,8 +132,8 @@ var _ = Describe("CopyObject", cephtest.CheckCluster, func() {
 		for _, t := range []string{tail1, tail2} {
 			w := c.LastWrite(testDataPool, "", t)
 			Expect(w.Steps()).To(HaveLen(1))
-			Expect(execIn(w, 0, "get", refcount.DecodeGetOp)).To(Equal(refcount.GetOp{Tag: "tx-copy\x00", ImplicitRef: true}),
-				"rgw_rados.cc:4919-4922: the tag NUL-terminated, implicit")
+			Expect(execIn(w, 0, "get", refcount.DecodeGetOp)).To(Equal(refcount.GetOp{Tag: "tx-copy\x00", ImplicitRef: true, SrcTag: "tx-src\x00"}),
+				"rgw_rados.cc:4919-4922: the tag NUL-terminated, implicit, and the source's tail tag")
 			rc := refsOf(c, testDataPool, t)
 			Expect(rc.Refs).To(HaveKey(""), "the wildcard for the tail's writer")
 			Expect(rc.Refs).To(HaveKey("tx-copy\x00"))
