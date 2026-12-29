@@ -1,0 +1,1 @@
+{"v":3,"task":"V91","kind":"removed","actor":"phase2-controller","reason":"folded into V64 (the order and the turn of one entry completions), which is being built in the same code; the owner asked on 2026-12-26 for a more aggressive coalescence","parent":"25c2430f57bed7d96c78436fb47b905d61e27dd6"}
