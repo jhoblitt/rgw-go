@@ -173,6 +173,13 @@ func (o *DeleteObjects) VerifyPermission(ctx context.Context, r *Request) error 
 // of a name an earlier delete of which passed its key's checks, is followed
 // by the name's own (updateSkipped). Any other bucket's keys go in the
 // request's order.
+//
+// One name's deletes run one after another, where radosgw's run side by side
+// (docs/differences.md, "DeleteObjects deletes the versions of one key one at
+// a time"). A delete that names a version is held to that version's write tag,
+// so it skips no update, and deletes that update one OLH at once replay each
+// other's log entries: each would cost some seven times its requests at 16 in
+// flight.
 func (o *DeleteObjects) Execute(ctx context.Context, r *Request) error {
 	objects, err := o.checkRequest(r)
 	if err != nil {
@@ -249,7 +256,11 @@ func (o *DeleteObjects) deleteKeys(ctx context.Context, r *Request, objects []De
 		}
 		report(res)
 	}
-	o.deleteAll(ctx, r, rest, skip)
+	forEach(ctx, o.maxAIO(r), rest, func(group []DeleteObjectsEntry) {
+		for _, e := range group {
+			skip(e)
+		}
+	})
 	uctx, stop := o.updateContext(ctx)
 	defer stop()
 	o.deleteAll(ctx, r, last, func(e DeleteObjectsEntry) {
@@ -335,23 +346,29 @@ func (p *carriedPanic) rethrow() {
 	}
 }
 
-// deleteAll runs del on each of entries, at most maxAIO at once, and returns
-// once every one has returned, or panics then if one did. r is the request as
-// Execute copied it before the keys, which every key reads and none writes.
+// deleteAll runs del on each of entries, at most maxAIO at once, as forEach
+// does. r is the request as Execute copied it before the keys, which every key
+// reads and none writes.
 func (o *DeleteObjects) deleteAll(ctx context.Context, r *Request, entries []DeleteObjectsEntry, del func(DeleteObjectsEntry)) {
+	forEach(ctx, o.maxAIO(r), entries, del)
+}
+
+// forEach runs fn on each of items, at most limit at once, and returns once
+// every one has returned, or panics then if one did.
+func forEach[T any](ctx context.Context, limit int, items []T, fn func(T)) {
 	var (
 		g        errgroup.Group
 		panicked carriedPanic
 	)
-	g.SetLimit(o.maxAIO(r))
-	for _, e := range entries {
+	g.SetLimit(limit)
+	for _, item := range items {
 		g.Go(func() error {
 			defer panicked.catch(ctx)
-			del(e)
+			fn(item)
 			return nil
 		})
 	}
-	_ = g.Wait() //nolint:errcheck // no key returns one
+	_ = g.Wait() //nolint:errcheck // no item returns one
 	panicked.rethrow()
 }
 
@@ -400,16 +417,18 @@ func (o *DeleteObjects) updateContext(ctx context.Context) (uctx context.Context
 
 // groupByName is handle_versioned_objects' grouping: entries by their key's
 // name, the names in the byte order of the std::map that holds them and each
-// name's entries in the request's order; rest holds every entry of a name
-// but its last, and last the last of each name.
-func groupByName(entries []DeleteObjectsEntry) (rest, last []DeleteObjectsEntry) {
+// name's entries in the request's order; rest holds, for each name with more
+// than one, every entry but its last, and last the last of each name.
+func groupByName(entries []DeleteObjectsEntry) (rest [][]DeleteObjectsEntry, last []DeleteObjectsEntry) {
 	byName := map[string][]DeleteObjectsEntry{}
 	for _, e := range entries {
 		byName[e.Key.Name] = append(byName[e.Key.Name], e)
 	}
 	for _, name := range slices.Sorted(maps.Keys(byName)) {
 		group := byName[name]
-		rest = append(rest, group[:len(group)-1]...)
+		if len(group) > 1 {
+			rest = append(rest, group[:len(group)-1])
+		}
 		last = append(last, group[len(group)-1])
 	}
 	return rest, last

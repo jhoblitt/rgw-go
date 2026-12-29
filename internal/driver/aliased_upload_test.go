@@ -505,7 +505,7 @@ var _ = Describe("a key with a version whose id holds an underscore", cephtest.C
 					s.SetRandForTest(fixedRand(secondPrefix))
 					Expect(put(ctx, meta.ObjKey{Name: "k", Instance: writableInstance}, body, op.PutParams{})).To(Succeed())
 					v := keep(ctx, s, rec)
-					Expect(s.DeleteObject(ctx, rec, meta.ObjKey{Name: "k", Instance: writableInstance}, op.DeleteParams{SkipOLHUpdate: true})).Error().To(Succeed())
+					Expect(s.DeleteObject(ctx, rec, meta.ObjKey{Name: "k", Instance: writableInstance}, op.DeleteParams{SkipOLHUpdate: true, LockDecided: true})).Error().To(Succeed())
 					settle(s)
 					aliasVersions(c)
 

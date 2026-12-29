@@ -70,6 +70,15 @@ var _ = Describe("a later round of a delete", cephtest.CheckCluster, func() {
 			d.put(ctx, "", "")
 		}, "", "", true},
 		null,
+		{"a named version", func(ctx context.Context) {
+			d.enable(ctx)
+			d.put(ctx, "v1", "")
+		}, "v1", "v1", false},
+		{"a null version by its id", null.seed, meta.NullInstance, "", false},
+		{"a null version that a delete marker with no condition replaces on a suspended bucket", func(ctx context.Context) {
+			d.suspend(ctx)
+			d.put(ctx, "", "")
+		}, "", "", false},
 		{"a null version on a bucket with object lock", func(ctx context.Context) { lockable(ctx, "") }, meta.NullInstance, "", false},
 		{"a named version on a bucket with object lock", func(ctx context.Context) { lockable(ctx, "v1") }, "v1", "v1", false},
 	}
@@ -261,7 +270,7 @@ var _ = Describe("a later round of a delete", cephtest.CheckCluster, func() {
 		})
 	}
 
-	for _, sh := range []shape{null, shapes[4], shapes[5]} {
+	for _, sh := range []shape{null, shapes[4], shapes[5], shapes[7], shapes[8]} {
 		It("asks for the MFA code that the bucket has asked for since: "+sh.name, func(ctx SpecContext) {
 			sh.seed(ctx)
 			before(sh, func() {
@@ -285,7 +294,7 @@ var _ = Describe("a later round of a delete", cephtest.CheckCluster, func() {
 		})
 	}
 
-	for _, sh := range shapes[4:] {
+	for _, sh := range shapes[7:] {
 		for _, multi := range []bool{false, true} {
 			name := sh.name + ", through DeleteObject"
 			if multi {

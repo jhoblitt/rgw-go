@@ -478,7 +478,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 					_, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(rec.Info.Bucket.Name), Key: aws.String("k")})
 					GinkgoWriter.Println("radosgw's GET of k after the unlink:", err)
 				})).Send()
-				_, err := del(ctx, "v1", op.DeleteParams{Expect: expect})
+				_, err := del(ctx, "v1", op.DeleteParams{Expect: expect, LockDecided: true})
 				settle(s)
 				Expect(versionHead("v1")).NotTo(BeNil(), "v1, written since it was judged")
 				concurrent(err)
@@ -962,7 +962,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 				expect := head(ctx, target)
 				at(calls("bucket_unlink_instance"), 1, func() { attrWrite(ctx, target) })
 				at(calls("bucket_trim_olh_log"), 1, func() {
-					_, err := del(ctx, removed, op.DeleteParams{SkipOLHUpdate: true})
+					_, err := del(ctx, removed, op.DeleteParams{SkipOLHUpdate: true, LockDecided: true})
 					Expect(err).NotTo(HaveOccurred(), "the delete of %s", removed)
 					e, ok := c.OLHEntry(rookIndexPool, "", shard, "k")
 					Expect(ok).To(BeTrue())
@@ -1274,7 +1274,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 				off := objectlock.EncodeLegalHold(meta.ObjectLegalHold{Status: "OFF"})
 				Expect(s.SetObjectAttrs(ctx, head(ctx, "v2"), map[string][]byte{meta.AttrObjectLegalHold: off}, nil)).To(Succeed())
 				settle(s)
-				_, err = del(ctx, "v2", op.DeleteParams{})
+				_, err = del(ctx, "v2", op.DeleteParams{LockDecided: true})
 				Expect(err).NotTo(HaveOccurred())
 				settle(s)
 				Expect(versionHead("v2")).To(BeNil())
@@ -2270,7 +2270,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 					put(ctx, "v2")
 					put(ctx, "v3")
 				}
-				Expect(del(ctx, first, op.DeleteParams{SkipOLHUpdate: true})).Error().To(Succeed(), "first's removal logged, its replay left")
+				Expect(del(ctx, first, op.DeleteParams{SkipOLHUpdate: true, LockDecided: true})).Error().To(Succeed(), "first's removal logged, its replay left")
 				expect := head(ctx, x)
 				changer := s.NewIndexOpForTest(rec, version(first), "changer")
 				inBackoff, trimmed, parked2, go2 := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -2357,7 +2357,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 					defer GinkgoRecover()
 					c.AfterWrite(testDataPool, "", v2Head, nil)
 					written := c.Object(testDataPool, "", v2Head).Version
-					Expect(del(ctx, "v2", op.DeleteParams{SkipOLHUpdate: true})).Error().To(Succeed(), "the delete, its replay left")
+					Expect(del(ctx, "v2", op.DeleteParams{SkipOLHUpdate: true, LockDecided: true})).Error().To(Succeed(), "the delete, its replay left")
 					// The first replay to reach the head's removal waits there
 					// until the second has removed the head and completed.
 					parked, release := make(chan struct{}), make(chan struct{})
@@ -2451,7 +2451,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 			put(ctx, "v1")
 			put(ctx, "v2")
 			put(ctx, "v3")
-			Expect(del(ctx, "v2", op.DeleteParams{SkipOLHUpdate: true})).Error().To(Succeed(), "v2's removal logged, its replay left")
+			Expect(del(ctx, "v2", op.DeleteParams{SkipOLHUpdate: true, LockDecided: true})).Error().To(Succeed(), "v2's removal logged, its replay left")
 			var sleeps atomic.Int32
 			driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error {
 				sleeps.Add(1)
@@ -2510,7 +2510,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 					xs = append(xs, x)
 				}
 				put(ctx, "vtop")
-				Expect(del(ctx, xs[0], op.DeleteParams{SkipOLHUpdate: true})).Error().To(Succeed(), "the first removal logged, its replay left")
+				Expect(del(ctx, xs[0], op.DeleteParams{SkipOLHUpdate: true, LockDecided: true})).Error().To(Succeed(), "the first removal logged, its replay left")
 				var other atomic.Bool
 				next := 0
 				driver.SetCondSleepForTest(s, func(context.Context, time.Duration) error {
@@ -2518,7 +2518,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 					defer other.Store(false)
 					Expect(s.UpdateOLHForTest(ctx, rec, head(ctx, ""))).To(Succeed(), "another replay, which carries out %s's removal and trims it", xs[next])
 					if next++; next < len(xs) {
-						Expect(del(ctx, xs[next], op.DeleteParams{SkipOLHUpdate: true})).Error().To(Succeed(), "the next removal logged")
+						Expect(del(ctx, xs[next], op.DeleteParams{SkipOLHUpdate: true, LockDecided: true})).Error().To(Succeed(), "the next removal logged")
 					}
 					return nil
 				})
@@ -3195,7 +3195,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 			at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
 			at(calls("bucket_trim_olh_log"), 1, func() {
 				atOLHRead(func() {
-					Expect(del(ctx, "v2", op.DeleteParams{SkipOLHUpdate: true})).To(Equal(&op.DeleteObjectResult{VersionID: "v2"}))
+					Expect(del(ctx, "v2", op.DeleteParams{SkipOLHUpdate: true, LockDecided: true})).To(Equal(&op.DeleteObjectResult{VersionID: "v2"}))
 				})
 			})
 			_, err := del(ctx, "", op.DeleteParams{Expect: expect})
@@ -3376,7 +3376,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 			expect := head(ctx, "")
 			at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
 			before(calls("bucket_link_olh"), 1, func() {
-				Expect(del(ctx, "v2", op.DeleteParams{SkipOLHUpdate: true})).To(Equal(&op.DeleteObjectResult{VersionID: "v2"}))
+				Expect(del(ctx, "v2", op.DeleteParams{SkipOLHUpdate: true, LockDecided: true})).To(Equal(&op.DeleteObjectResult{VersionID: "v2"}))
 			})
 			_, err := del(ctx, "", op.DeleteParams{Expect: expect})
 			concurrent(err)
@@ -3640,10 +3640,9 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 		// The null data a refused null delete kept below its marker gets a
 		// legal hold once versioning is enabled again: first, while the marker
 		// is current, or after the delete's init. A delete naming null without
-		// Expect, as a request holding a bucket record read before object lock
-		// was turned on sends it, takes the marker. The class logs no removal
-		// for a marker's unlink, so no check after the replay removes the data
-		// below, whichever replay applies the unlink first.
+		// Expect, whose caller decided the lock, takes the marker. The class logs
+		// no removal for a marker's unlink, so no check after the replay removes
+		// the data below, whichever replay applies the unlink first.
 		DescribeTable("a delete naming null without Expect takes the null marker alone, whatever lock holds the null data below",
 			func(ctx SpecContext, r denc.Release, older bool, lock string, race bool) {
 				open(ctx, r)
@@ -3662,7 +3661,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 						}
 					})
 				}
-				Expect(del(ctx, "null", op.DeleteParams{})).To(Equal(&op.DeleteObjectResult{VersionID: "null", DeleteMarker: true}))
+				Expect(del(ctx, "null", op.DeleteParams{LockDecided: true})).To(Equal(&op.DeleteObjectResult{VersionID: "null", DeleteMarker: true}))
 				settle(s)
 				Expect(nullMarker()).To(BeFalse(), "the marker taken")
 				Expect(olhHead()).NotTo(BeNil(), "the OLH head")
@@ -4250,7 +4249,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 					_, err2 = del(ctx, "v2", op.DeleteParams{Expect: e2})
 					holdWrite(ctx, "v3")
 				})
-				_, err := del(ctx, "v3", op.DeleteParams{})
+				_, err := del(ctx, "v3", op.DeleteParams{LockDecided: true})
 				Expect(err).NotTo(HaveOccurred(), "the delete of v3 with no Expect")
 				concurrent(err2)
 				settle(s)
@@ -4449,7 +4448,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 						holdWrite(ctx, "v3")
 					})
 					driver.SetRelistBackstopForTest(s, time.Nanosecond)
-					_, errW = del(ctx, "v3", op.DeleteParams{Expect: e3})
+					_, errW = del(ctx, "v3", op.DeleteParams{Expect: e3, LockDecided: true})
 					driver.SetRelistBackstopForTest(s, 0)
 					settle(s)
 					rm, ok := s.UnlistedRemovalsForTest(ctx, rec, version("v3"))
@@ -4460,7 +4459,7 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 					_, err2 = del(ctx, "v2", op.DeleteParams{Expect: e2})
 					Expect(listed()).To(Equal([]string{"v2", "v1"}), "v3, its removal pending, left unlisted")
 				})
-				_, err := del(ctx, "v3", op.DeleteParams{})
+				_, err := del(ctx, "v3", op.DeleteParams{LockDecided: true})
 				Expect(err).NotTo(HaveOccurred(), "the delete of v3 with no Expect")
 				concurrent(errW)
 				concurrent(err2)

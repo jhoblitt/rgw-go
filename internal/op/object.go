@@ -173,7 +173,16 @@ type PutParams struct {
 	// anything is written, so no store records a type a v20.2.4 radosgw
 	// cannot read.
 	Checksum *ChecksumRequest
+	// Overwrite decides whether the write may replace a version under a lock.
+	Overwrite OverwriteCheck
 }
+
+// OverwriteCheck is asked before a write replaces st, the version its key's
+// head holds as the store just read it, which carries a retention or a legal
+// hold; the lock goes with the data. The write lands only on that head, or asks
+// again. An error is the write's answer, with nothing written. Without a check
+// such a write is ErrLockUnchecked.
+type OverwriteCheck func(ctx context.Context, st *ObjectState) error
 
 // PutResult describes the object a write produced.
 type PutResult struct {
@@ -312,6 +321,16 @@ type DeleteParams struct {
 	// nothing from a policy or a lock: the tags and the lock of such a version went
 	// with its head. No part of a request sets the field.
 	Unjudged bool
+	// LockDecided is that the caller has decided whether an object lock keeps the
+	// version, whatever the bucket's record says: it ignores object lock, as an
+	// admin removal does, or it read a record without object lock after the
+	// version that the removal is held to. Without it, a delete under a record
+	// without object lock is ErrLockUnchecked, with nothing written, where the
+	// version it would remove for good carries a retention or a legal hold as the
+	// store reads it, and its removal is held to that read, so that a lock written
+	// since refuses it too. A record with object lock is its caller's word that
+	// it checked the lock.
+	LockDecided bool
 }
 
 // DeleteObjectResult is Delete::delete_obj's result: the version a versioned
@@ -350,6 +369,8 @@ type CopyParams struct {
 	// "_" and 31 random characters. A copy that streams the data ignores it
 	// and draws a random tag, as copy_obj_data does.
 	Tag string
+	// Overwrite is PutParams.Overwrite, a copy onto itself included.
+	Overwrite OverwriteCheck
 }
 
 // ObjectStore reads and writes objects.
@@ -392,7 +413,9 @@ type ObjectStore interface {
 	// On any other bucket a key with versions, which another gateway can
 	// leave there, loses its null version alone, and none is a success; one
 	// whose stored record turns out to be versioned is ErrVersioningSet, with
-	// nothing written. The result is nil with an error.
+	// nothing written. One under a record without object lock that would remove a
+	// version with a lock is ErrLockUnchecked, unless DeleteParams.LockDecided. The
+	// result is nil with an error.
 	DeleteObject(ctx context.Context, rec *BucketRecord, key meta.ObjKey, p DeleteParams) (*DeleteObjectResult, error)
 	// UpdateOLH replays the pending OLH log of key's name, its instance
 	// ignored: the update a versioned delete given DeleteParams.SkipOLHUpdate

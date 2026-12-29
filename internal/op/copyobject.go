@@ -446,6 +446,7 @@ func (o *CopyObject) copyOnce(ctx context.Context, r *Request, try int) error {
 	res, err := r.Env.Objects.CopyObject(ctx, o.src, r.BucketRec, key, CopyParams{
 		Attrs: attrs, ReplaceAttrs: o.Replace, ReplaceTags: o.ReplaceTags, StorageClass: o.StorageClass,
 		IfMatch: storeCondition(o.IfMatch), IfNoneMatch: storeCondition(o.IfNoneMatch), Tag: tag,
+		Overwrite: overwriteCheck(r),
 	})
 	if err != nil {
 		return err

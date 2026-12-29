@@ -854,7 +854,7 @@ var _ = Describe("the lifecycle transition", cephtest.CheckCluster, func() {
 					Expect(oldTails).NotTo(BeEmpty(), "v2 has tails")
 					unlink := func(ctx context.Context) {
 						defer GinkgoRecover()
-						Expect(s.DeleteObject(ctx, rec, v2, op.DeleteParams{SkipOLHUpdate: true})).Error().To(Succeed(), "the delete of v2, its replay left")
+						Expect(s.DeleteObject(ctx, rec, v2, op.DeleteParams{SkipOLHUpdate: true, LockDecided: true})).Error().To(Succeed(), "the delete of v2, its replay left")
 					}
 					switch which {
 					case "the transition's read":
@@ -962,7 +962,7 @@ var _ = Describe("the lifecycle transition", cephtest.CheckCluster, func() {
 						if replays == 1 {
 							Expect(s.DeleteObject(ctx, rec, v2, op.DeleteParams{})).Error().To(Succeed())
 						} else {
-							Expect(s.DeleteObject(ctx, rec, v2, op.DeleteParams{SkipOLHUpdate: true})).Error().To(Succeed(), "the delete, its replay left")
+							Expect(s.DeleteObject(ctx, rec, v2, op.DeleteParams{SkipOLHUpdate: true, LockDecided: true})).Error().To(Succeed(), "the delete, its replay left")
 							// The first replay to reach the head's removal waits there
 							// until the second has removed the head and completed.
 							parked, release := make(chan struct{}), make(chan struct{})
@@ -1042,7 +1042,7 @@ var _ = Describe("the lifecycle transition", cephtest.CheckCluster, func() {
 						if !en.Exists || en.Tag == first.Tag || !completed.CompareAndSwap(false, true) {
 							return
 						}
-						Expect(s.DeleteObject(ctx, rec, v2, op.DeleteParams{SkipOLHUpdate: true})).Error().To(Succeed(), "the delete, its replay left")
+						Expect(s.DeleteObject(ctx, rec, v2, op.DeleteParams{SkipOLHUpdate: true, LockDecided: true})).Error().To(Succeed(), "the delete, its replay left")
 						if variant == "listed" {
 							Expect(s.SetOLHForTest(ctx, rec, v2, driver.OLHLink{KeepVersion: true, SkipUpdate: true})).To(Succeed(), "a link of v2")
 							Expect(s.NewIndexOpForTest(rec, v2, "removal").Prepare(ctx, rgwcls.OpDel)).To(Succeed())
@@ -1132,7 +1132,7 @@ var _ = Describe("the lifecycle transition", cephtest.CheckCluster, func() {
 					olhHead, v2Head := headOID(rec, meta.ObjKey{Name: "k"}), headOID(rec, v2)
 					dropped := func(ctx context.Context) {
 						defer GinkgoRecover()
-						Expect(s.DeleteObject(ctx, rec, v2, op.DeleteParams{SkipOLHUpdate: true})).Error().To(Succeed())
+						Expect(s.DeleteObject(ctx, rec, v2, op.DeleteParams{SkipOLHUpdate: true, LockDecided: true})).Error().To(Succeed())
 						Expect(s.SetOLHForTest(ctx, rec, v2, driver.OLHLink{KeepVersion: true, SkipUpdate: true})).To(Succeed(), "a link of v2, as a completion's retry sends")
 					}
 					want := []string{"COLD*", ""}
@@ -1183,7 +1183,7 @@ var _ = Describe("the lifecycle transition", cephtest.CheckCluster, func() {
 					var deletePending []string
 					atReread("k", func(ctx context.Context) {
 						before := pendingAttrs(rec, "k")
-						Expect(s.DeleteObject(ctx, rec, meta.ObjKey{Name: "k", Instance: meta.NullInstance}, op.DeleteParams{SkipOLHUpdate: true})).Error().To(Succeed(), "the delete of the null version, its replay left")
+						Expect(s.DeleteObject(ctx, rec, meta.ObjKey{Name: "k", Instance: meta.NullInstance}, op.DeleteParams{SkipOLHUpdate: true, LockDecided: true})).Error().To(Succeed(), "the delete of the null version, its replay left")
 						for _, a := range pendingAttrs(rec, "k") {
 							if !slices.Contains(before, a) {
 								deletePending = append(deletePending, a)
@@ -1316,4 +1316,25 @@ var _ = Describe("the lifecycle transition", cephtest.CheckCluster, func() {
 			}
 		})
 	})
+})
+
+// A transition reads the key's OLH entry and then the version's. Where the
+// second is past the first, it begins another round if the OLH entry has moved,
+// one that is gone too: a radosgw takes it beside the transition's pending
+// attribute.
+var _ = Describe("a transition's second look at the key's OLH entry", cephtest.CheckCluster, func() {
+	DescribeTable("says whether it moved",
+		func(ctx SpecContext, between func(ctx context.Context, d *taggedDeletes), moved bool) {
+			d := newTaggedDeletes(ctx, cephlink.Release())
+			d.enable(ctx)
+			d.put(ctx, "v1", "")
+			settle(d.s)
+			Expect(d.s.OLHMovedForTest(ctx, d.rec, versionOfK("v1"), func() { between(ctx, d) })).To(Equal(moved))
+		},
+		Entry("the entry as it was: no", func(context.Context, *taggedDeletes) {}, false),
+		Entry("another version put: yes", func(ctx context.Context, d *taggedDeletes) { d.put(ctx, "v2", "") }, true),
+		Entry("the entry taken: yes", func(ctx context.Context, d *taggedDeletes) {
+			Expect(d.s.ClearOLHIndexForTest(ctx, d.rec, versionOfK("v1"))).To(Succeed())
+		}, true),
+	)
 })

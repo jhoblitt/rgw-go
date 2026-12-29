@@ -6138,7 +6138,9 @@ the skew is not needed. Main has it.
 - **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
 - **The order,** on a suspended bucket, on a key with a named version v1, every step rgw-go's:
   1. A DELETE of the null version, D, prepares its DEL and stalls before it removes the head, until the record of step 2
-     has settled (512 s, `unlistedSettle`).
+     has settled (512 s, `unlistedSettle`). Since V28, D is a delete whose lock is decided (`DeleteParams.LockDecided`): an
+     admin removal, or an S3 delete judged again. A first S3 delete under a record without object lock is held to the
+     write tag that it read, so at step 5 it lists the null version again instead, and the order does not reach the fault.
   2. The null PUT that D was sent to remove waits for that DEL, gives way, answers 503 and records the null version with
      D's DEL. A GET's replay removes its data and trims the log.
   3. A lifecycle pass, or a bucket delete, reads the head without data and claims the record.

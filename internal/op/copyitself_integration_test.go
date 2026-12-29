@@ -453,6 +453,18 @@ var _ = Describe("a CopyObject of a key onto itself whose source changes while i
 			return sink.body.String(), st
 		}
 		const versioned, locked = meta.BucketVersioned, meta.BucketVersioned | meta.BucketObjLockEnabled
+		// The store refuses the later round's head write too (checkOverwrite).
+		// This is the check before it, beginAgain's, which asks the store for no
+		// copy.
+		It("asks the store for no second copy over a legal hold put on it", func(ctx SpecContext) {
+			setsFlags(ctx, locked|meta.BucketVersionsSuspended)
+			f.putAttrs(ctx, "k", "hello", nil)
+			copies := &copyTags{ObjectStore: f.store}
+			f.env.Objects = copies
+			err := loses(ctx, itself(""), f.req(http.MethodPut, "plain", "k"), 1, func(ctx context.Context, _ int) { holds(ctx) })
+			Expect(op.AsError(err)).To(MatchError(op.ErrAccessDenied))
+			Expect(copies.tags).To(HaveLen(1), "copies asked of the store")
+		})
 		for _, instance := range []string{"", meta.NullInstance} {
 			DescribeTable(fmt.Sprintf("leaves it, the source's instance %q", instance),
 				func(ctx SpecContext, flags uint32, win func(ctx context.Context), want error) {

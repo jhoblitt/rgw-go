@@ -694,16 +694,16 @@ var _ = Describe("DeleteObjects", cephtest.CheckCluster, func() {
 			Entry("versioning enabled", uint32(meta.BucketVersioned)),
 			Entry("versioning suspended, which bucket->versioned() counts", uint32(meta.BucketVersioned|meta.BucketVersionsSuspended)),
 		)
-		It("starts no name's last delete until every other delete has returned, deleting in parallel within each group", func(ctx SpecContext) {
+		It("starts no name's last delete until every other delete has returned, deleting names in parallel and each one's versions in turn", func(ctx SpecContext) {
 			f.conf["rgw_multi_obj_del_max_aio"] = "4"
-			es := keys("k", "k", "k", "k", "k", "j", "j", "j", "j", "i")
+			es := keys("k", "k", "k", "k", "j", "j", "j", "j", "i", "i", "i", "i")
 			rest := len(es) - 3
-			// The first delete stays in flight until the rest of its group have
-			// returned and no last one has come.
+			// The first delete stays in flight until the other names' have
+			// returned, and neither its own name's next nor a last one has come.
 			w.beforeRemoval = onCall(0, func(context.Context) {
 				defer GinkgoRecover()
-				Eventually(w.removed).WithTimeout(10 * time.Second).Should(HaveLen(rest - 1))
-				Consistently(w.started).WithTimeout(50 * time.Millisecond).Should(HaveLen(rest))
+				Eventually(w.removed).WithTimeout(10 * time.Second).Should(HaveLen(6))
+				Consistently(w.started).WithTimeout(50 * time.Millisecond).Should(HaveLen(7))
 			})
 			Expect(op.Run(ctx, m.op(es, nil), f.multiReq("x"))).To(Succeed())
 			Expect(w.removed()).To(HaveLen(len(es)))

@@ -653,7 +653,9 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 		Entry("an older one that is current", olderCurrent, "12", "", func(ctx context.Context, e *contested) error {
 			return e.gateways[0].SetOLHForTest(ctx, e.rec, schedKey("v1"), driver.OLHLink{KeepVersion: true})
 		}),
-		Entry("a held one that is gone", heldGone, "12", "H2", func(ctx context.Context, e *contested) error { return e.remove(ctx, 0, "v2") }),
+		Entry("a held one that is gone", heldGone, "12", "H2", func(ctx context.Context, e *contested) error {
+			return e.removeAs(ctx, 0, "v2", op.DeleteParams{LockDecided: true})
+		}),
 		Entry("one that is gone though no delete took it", refusedRemoved, "12", "", func(ctx context.Context, e *contested) error { return e.remove(ctx, 0, "v2") }),
 		Entry("one that is there though its delete was answered 204", deleteKept, "12", "P2", func(ctx context.Context, e *contested) error {
 			return e.put(ctx, 0, "v2", schedBody("v2"), op.PutParams{})

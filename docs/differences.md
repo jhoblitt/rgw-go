@@ -99,7 +99,15 @@ review and verified against the tree.
   once the lower is put after the higher, since either may be the later one:
   a metadata put of radosgw's lowers a record's version, though none of
   rgw-go's does ("The metadata sections write only what keeps a user or
-  bucket whole"). radosgw caches the lower at v19.2.7 and v20.2.4. v20.2.5 and v20.2.6 keep the
+  bucket whole"). When an entry goes for any reason, that one, its eviction or
+  its expiry included, what is under way for the record stays out of the cache
+  too, so no older version of one tag follows a newer into it; it costs the next
+  request for the record one read. One order is left (plan task F108): a read that
+  fetched a record before it was removed, and is put after a read that found it
+  gone, is kept over the newer absence. So a removed user is served until the
+  notify is handled, or until the entry expires when the notify is lost. The same
+  goes for a record made again under another tag, for one read without its
+  version, and for an old absence over a creation. radosgw caches the lower at v19.2.7 and v20.2.4. v20.2.5 and v20.2.6 keep the
   higher, and with it the old record after a metadata put that lowered the
   version (`docs/ceph-upstream-bugs.md`, "radosgw v20.2.5 and v20.2.6 serve
   the old record after a metadata put that lowers its version"). radosgw caches
@@ -2270,7 +2278,9 @@ review and verified against the tree.
   retention and legal hold notwithstanding, as radosgw's do. rgw-go
   keeps radosgw's behaviour because Rook deletes a bucket through the
   purge, and a refusal would leave an object-lock bucket that Rook can
-  never delete (the owner, 2026-10-13). Each route needs the
+  never delete (the owner, 2026-10-13). They still do where the store refuses
+  another delete over a lock that the bucket's record says nothing of ("A delete
+  decides object lock on the bucket's current record"). Each route needs the
   `buckets=write` or `users=write` cap.
 - **A purging removal removes a versioned bucket's null version, where
   radosgw writes a delete marker.** `DELETE /admin/bucket` with
@@ -14106,6 +14116,143 @@ does the following.
   delete reads the key again and checks what it finds. A delete on a bucket
   whose flags lack `BUCKET_VERSIONED` does the same for an object written
   after the read found none, where radosgw removes it with no read at all.
+- **A delete decides object lock on the bucket's current record.** Both
+  gateways decide whether a delete checks a lock on the bucket's record as the
+  request loaded it, and that record can predate the enable of object lock: a
+  request holds the one it began with, and a gateway that missed the change's
+  notify the one in its cache, until `rgw_cache_expiry_interval` passes.
+  radosgw then removes a version under a legal hold or a retention
+  (`docs/ceph-upstream-bugs.md`, "[radosgw decides a delete's object-lock check
+  on bucket info loaded before object lock was
+  enabled](ceph-upstream-bugs.md#radosgw-decides-a-deletes-object-lock-check-on-bucket-info-loaded-before-object-lock-was-enabled)").
+  rgw-go's store refuses a delete under a record without object lock when the
+  version that it would remove for good carries either attribute, whatever the
+  attribute says, with nothing written (`errLockUnchecked`,
+  `internal/driver/delete.go`). The delete then reads the bucket's record past
+  the cache and begins again (`deleteUnderLock`, `internal/op/objectlock.go`):
+  - where that record has object lock, the lock is checked as for any delete,
+    the governance bypass included, and one that holds is 403 AccessDenied;
+  - where it writes a delete marker for a delete naming no version, the marker
+    is written and the version kept;
+  - where it has no object lock, no check protects the attributes, and the
+    version is removed, as radosgw removes it.
+
+  A gateway whose cached record that read finds out of date drops it, so its
+  next request has the current one.
+
+  The removal is held to the write tag of the head so read, and runs in the
+  delete's own replay of the key's log, so a lock written after the read
+  refuses it too, a GOVERNANCE retention included, which another request's
+  replay would not keep. The admin removals and lifecycle decide object lock
+  themselves and say so (`DeleteParams.LockDecided`): the first ignore it
+  ("Admin removals ignore object lock"), and lifecycle reads the record past the
+  cache, after the object ("Every permanent removal by lifecycle runs the
+  object-lock check"). On a bucket without object lock, a delete of a version by
+  an id other than `null` reads the version's head for this, 6 reads where it
+  made 5 on a cluster of each release, and no delete reads the bucket's record
+  again unless the version carries a lock or its removal was refused.
+- **DeleteObjects deletes the versions of one key one at a time.** radosgw runs
+  the deletes of one request side by side, up to `rgw_multi_obj_del_max_aio` of
+  them, those of one key too, and leaves the update of the key's OLH to the last
+  ([rgw_op.cc:6924-6979](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6924-L6979),
+  [rgw_op.cc:7857-7892](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7857-L7892)).
+  rgw-go runs the deletes of different keys side by side, and those of one key
+  in the request's order (`deleteKeys`, `internal/op/deleteobjects.go`). Its
+  delete of a version is held to that version's write tag, in its own update of
+  the OLH ("A delete decides object lock on the bucket's current record"), and
+  updates that run at once carry out each other's removals, each at the cost of
+  them all. One at a time a delete makes 6 reads and 7 writes, or 8 and 7 on a
+  bucket with object lock, however many the request names.
+
+  Without object lock a delete made 4 reads and 5 writes before both rules: the
+  last one carried out every removal, and none looked at a lock. The two reads
+  more are of the version's head, for its lock and its write tag, and of the
+  key's log; the two writes more are the update of the OLH head and the trim of
+  the log. They buy the refusal of a removal whose version was locked meanwhile,
+  which only the delete that holds the tag can make. The read of the head has to
+  stay: once the removal is logged, another request's replay can carry it out,
+  and a replay keeps a version under a legal hold or a COMPLIANCE retention, but
+  not one under a GOVERNANCE retention, as the log does not say whether the
+  delete was given a bypass. DeleteObjects makes the two reads and two writes
+  more for each version of a key without object lock; a DeleteObject of one
+  version makes one read more, that of the head. For 100 versions of one key
+  in one request, reads and writes on v19.2.7:
+
+  | | before | now |
+  |---|---|---|
+  | without object lock | 403 and 503 | 602 and 701 |
+  | with object lock, three runs before | 5,900 to 7,249 and 1,600 to 1,922 | 802 and 701 |
+
+  The price is time: a request that names many versions of one key takes longer
+  than radosgw's. The versions of one key in one request, each run once in
+  process on 2026-12-27, radosgw's requests being reads and writes together:
+
+  | | v19.2.7, rgw-go | v19.2.7, radosgw | v20.2.4, rgw-go | v20.2.4, radosgw |
+  |---|---|---|---|---|
+  | 32, reads and writes | 194 and 225 | 312 | 194 and 225 | 311 |
+  | 100 | 602 and 701 | 923 | 602 and 701 | 923 |
+  | 1,000 | 6002 and 7001 | 9024 | 6002 and 7001 | 9023 |
+  | 32, ms | 809 | 199 | 306 | 115 |
+  | 100, ms | 3024 | 590 | 932 | 321 |
+  | 1,000, ms | 26729 | 7654 | 7580 | 5377 |
+- **A write replaces no version under an object lock.** A write that names no
+  version replaces the null version in place, and its lock with it, while the
+  bucket's versioning is not enabled, or was not when the request's record was
+  read. radosgw checks no lock there (`docs/ceph-upstream-bugs.md`, "[radosgw's
+  writes naming no version replace an object under object lock when the bucket's
+  versioning is not
+  enabled](ceph-upstream-bugs.md#radosgws-writes-naming-no-version-replace-an-object-under-object-lock-when-the-buckets-versioning-is-not-enabled)"
+  and "[radosgw decides a write's version on bucket info loaded before versioning
+  and object lock were
+  enabled](ceph-upstream-bugs.md#radosgw-decides-a-writes-version-on-bucket-info-loaded-before-versioning-and-object-lock-were-enabled)").
+  rgw-go's head write asks before it replaces a head that carries a retention or
+  a legal hold (`checkOverwrite`, `internal/driver/headwrite.go`), for PutObject,
+  POST object, CopyObject, onto itself too, and CompleteMultipartUpload
+  (`overwriteCheck`, `internal/op/objectlock.go`):
+  - under a record with object lock, a legal hold or a retention that has not
+    ended refuses the write with 403 AccessDenied, as it refuses a delete. A
+    write names no governance bypass, so a GOVERNANCE retention refuses it too;
+  - under a record without it, the bucket's record is read past the cache. When
+    versioning is enabled there, the write answers 503 SlowDown, and the next
+    attempt writes a version of its own. When only object lock is, the lock
+    decides as above. When neither is, no check protects the attributes, and the
+    write replaces the version, as radosgw's does.
+
+  A refused write replaces nothing and leaves nothing, and a completion keeps
+  its upload. The write lands only on the head so checked: a lock written after
+  the read refuses it, and the head is read and checked again, but for the one
+  state that the next paragraph names. For that, the head
+  write compares `user.rgw.idtag` with what was read of it, or its absence, where
+  radosgw compares nothing: over data without the attribute, and for
+  `If-None-Match: *` over a null version behind a delete marker. Every attribute
+  write gives the head a new one. A lifecycle transition stores
+  the version it read with its lock and is not asked. A write over a version
+  without a lock makes the requests it made before, and one over a version with a
+  lock reads the bucket's record once more, under a record without object lock.
+
+  One state is left. In a bucket with versioning suspended, the head of a key
+  with an OLH holds neither null data nor a write tag after a DELETE that names
+  no version, or one of `null`. A write that has read such a head compares no
+  write tag in its head write. When another write stores the null version before
+  that, and the version is then locked, the first replaces it, its lock with it,
+  and answers 200. That holds for PutObject, CopyObject and
+  CompleteMultipartUpload, and for a write with `If-None-Match: *` over a null
+  delete marker. Phase 2 task V69 closes it.
+- **A delete under a record older than MFA delete asks for no code (known
+  gap).** A delete that names a version asks for the owner's code when the
+  bucket's record, as the request loaded it, has MFA delete, as radosgw's does
+  ([rgw_op.cc:5158-5163](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5158-L5163),
+  [rgw_op.cc:5548-5553](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5548-L5553)).
+  Under a record from before MFA delete was enabled, either gateway removes the
+  version with no code, and so does a delete naming none that takes a plain
+  object for one of a bucket never versioned. A client meets it with a delete
+  under way while MFA delete is enabled, or at a gateway that missed the
+  change's notify, until its cached record expires
+  (`rgw_cache_expiry_interval`, 900 s by default). A lock is stored with the version,
+  whose head the delete reads anyway; nothing on the version tells of MFA
+  delete, so closing the gap takes a read of the bucket's record past the cache
+  for every such delete. A delete that begins again for another reason does ask
+  ("A delete that begins again is judged again").
 - **DeleteObjects leaves a key's skipped updates to its last delete.** On
   a bucket whose versioning was ever enabled, DeleteObjects groups its keys
   by name, skips the OLH update of every delete of a name but its last, and
@@ -14115,7 +14262,10 @@ does the following.
   [rgw_op.cc:7857-7892](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7857-L7892);
   `groupByName`, `internal/op/deleteobjects.go`). The last delete's update
   replays the others, so the key ends as one update a delete would leave
-  it. A last delete that makes no update, one the permission refuses, one
+  it. A delete held to what it read of its version makes its own update all the
+  same: on a bucket with object lock, or of a version by its id on one without
+  ("A delete decides object lock on the bucket's current record"). So the skip
+  is left to the deletes that write a delete marker or remove one. A last delete that makes no update, one the permission refuses, one
   whose condition fails or one naming a version that does not exist, is
   followed by the name's own update when an earlier delete of the name
   passed its key's checks, so no version the request reported deleted
@@ -17923,18 +18073,9 @@ does the following.
     overwrite's own too, it takes the other write for the winner and answers
     200, as radosgw does, so that many writers of one content send their heads
     no more often than writers of different ones.
-  - An object locked since the write first read it is not written over: a write
-    on a bucket record from before versioning and object lock were enabled, or
-    on a suspended bucket's, replaces the null version in place, and would take
-    a legal hold or a retention put there meanwhile with the data. The write
-    answers 403 AccessDenied, as a delete the lock refuses does, or, when its
-    bucket record has no object lock, 503 SlowDown, and the next attempt reads
-    the current record. It names no governance bypass, so a GOVERNANCE
-    retention refuses it too. radosgw's compare refuses such a write as well,
-    and answers 200 with its data dropped. A lock already there at the write's
-    first read stops neither gateway. Nor does one set meanwhile on a head
-    without `user.rgw.idtag`: neither gateway compares anything over such a
-    head, so the write takes the lock with the data and answers 200.
+  - An object locked since the write first read it is not written over ("A write
+    replaces no version under an object lock"). radosgw's compare refuses such
+    a write as well, and answers 200 with its data dropped.
   - A head removed since the read, or left an OLH head without data, holds no
     other write's data either, so the overwrite lands, where radosgw answers
     200 with nothing stored. A delete that did it overlapped the write, so a
@@ -19222,7 +19363,10 @@ does the following.
     no later link of its data drops, and compares that entry in its link (`linkTransition`,
     `internal/driver/put_versioned.go`; `keepCurrent`,
     `internal/driver/lc_transition.go`). A delete's unlink that lands after
-    the read refuses the link, and the next round gives way. A transition
+    the read refuses the link, and the next round gives way. The
+    transition's link has 100 rounds (`olhAttempts`): one that loses them all
+    to other writers ends with UnknownError, which no client sees, and
+    lifecycle decides the version again at its next pass. A transition
     that gives way ends as one whose link a delete refused: no `keepCurrent`
     and no notification. The delete's replay removes the rewritten head and
     hands its tails to the garbage collector. Without these guards the
@@ -20626,8 +20770,9 @@ does the following.
     would put null data under a GOVERNANCE retention, which the clear cannot
     judge, in reach of a delete that judged nothing; every writer that
     reaches such a record is pinned by a spec
-    (`internal/driver/delete_lock_op_test.go`), and plan task V28 owns the
-    stale bucket record whose delete skips the check. Nothing that lands
+    (`internal/driver/delete_lock_op_test.go`), and a delete under a bucket
+    record without object lock is refused over a lock on that head ("A delete
+    decides object lock on the bucket's current record"). Nothing that lands
     between the check and the unlink lets the clear take locked data after a
     check that read the record as existing: another delete or a null write
     takes the marker's entries, which refuses the removal held to the
@@ -20730,10 +20875,9 @@ does the following.
     and so does null data under a GOVERNANCE retention, which a delete with
     the bypass passes and a replay cannot tell from one without it (entry "A
     replay keeps another writer's version whose object lock holds"). A
-    removal that checks no lock clears such GOVERNANCE data too, and the
-    delete whose bucket record predates object lock is one; plan task V28
-    owns that removal, which makes the delete decide object lock on the
-    bucket's current state. The two reads of whether the head holds null
+    removal that checks no lock, an admin's, clears such GOVERNANCE data too. A
+    delete whose bucket record predates object lock is refused over it instead
+    ("A delete decides object lock on the bucket's current record"). The two reads of whether the head holds null
     data differ by design: a removal held to no version judges it by the
     head's manifest, as the reads of the version do, and the clear by its
     manifest or its ETag, the wider of the two, so that it keeps more. The

@@ -860,7 +860,7 @@ var _ = Describe("admin bucket ops", cephtest.CheckCluster, func() {
 					if key.Instance == "" {
 						key.Instance = meta.NullInstance
 					}
-					_, err := store.DeleteObject(ctx, rec, key, op.DeleteParams{})
+					_, err := store.DeleteObject(ctx, rec, key, op.DeleteParams{LockDecided: true})
 					Expect(err).NotTo(HaveOccurred())
 				}
 				store.Settle(rec)

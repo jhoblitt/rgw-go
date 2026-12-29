@@ -386,7 +386,7 @@ var _ = Describe("a delete over the RADOS store under a policy naming a tag", ce
 				It("naming the null version, removes the null delete marker over null data whose replay has not run", func(ctx SpecContext) {
 					nullOnTop(ctx, true, tagOpen, "")
 					d.policy(ctx, denyProtected)
-					Expect(d.s.DeleteObject(ctx, d.rec, versionOfK(""), op.DeleteParams{SkipOLHUpdate: true})).Error().NotTo(HaveOccurred())
+					Expect(d.s.DeleteObject(ctx, d.rec, versionOfK(""), op.DeleteParams{SkipOLHUpdate: true, LockDecided: true})).Error().NotTo(HaveOccurred())
 					settle(d.s)
 					Expect(d.listed()).To(Equal([]string{"null marker, current", "v1"}))
 					Expect(d.exists(ctx, meta.NullInstance)).To(BeTrue(), "the head holds the data still, which the check reads")
@@ -599,7 +599,7 @@ func deleteCosts(d func() *taggedDeletes) []TableEntry {
 		}, "", "head reads 5, head writes 3, index 20", "head reads 8, head writes 3, index 20"),
 		Entry("the current version on an enabled bucket", below(enabled), "", "head reads 1, head writes 2, index 3", "head reads 3, head writes 2, index 3"),
 		Entry("the null version named on an enabled bucket", below(enabled), meta.NullInstance, "head reads 2, head writes 3, index 11", "head reads 5, head writes 3, index 11"),
-		Entry("a version named on an enabled bucket", below(enabled), "v1", "head reads 2, head writes 3, index 7", "head reads 5, head writes 3, index 7"),
+		Entry("a version named on an enabled bucket", below(enabled), "v1", "head reads 3, head writes 3, index 7", "head reads 5, head writes 3, index 7"),
 		Entry("the null version below another on a suspended bucket", below(suspended), "", "head reads 2, head writes 3, index 8", "head reads 6, head writes 3, index 8"),
 		Entry("the null version current on a suspended bucket", func(ctx context.Context) {
 			d().enable(ctx)
@@ -619,6 +619,6 @@ func deleteCosts(d func() *taggedDeletes) []TableEntry {
 			d().suspend(ctx)
 		}, "", "head reads 1, head writes 2, index 3", "head reads 6, head writes 2, index 6"),
 		Entry("the null version named on a suspended bucket", below(suspended), meta.NullInstance, "head reads 2, head writes 3, index 11", "head reads 5, head writes 3, index 11"),
-		Entry("a version named on a suspended bucket", below(suspended), "v1", "head reads 2, head writes 3, index 7", "head reads 5, head writes 3, index 7"),
+		Entry("a version named on a suspended bucket", below(suspended), "v1", "head reads 3, head writes 3, index 7", "head reads 5, head writes 3, index 7"),
 	}
 }

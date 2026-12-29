@@ -166,7 +166,7 @@ func (b *lcBucket) transition(ctx context.Context, rec *op.BucketRecord, rule *l
 		// e.Mtime is what the rules age the version by (age).
 		mtime = e.Indexed.Mtime
 	}
-	_, err = s.copyData(ctx, st, cur, dst, d.StorageClass, wattrs, mtime, epoch, olhTag, true)
+	_, err = s.copyData(ctx, st, cur, dst, d.StorageClass, wattrs, mtime, epoch, olhTag, true, nil)
 	switch {
 	case errors.Is(err, errNoOLHEntry), errors.Is(err, errOLHEntryBehind):
 		b.leaveKey(ctx, dst, err)

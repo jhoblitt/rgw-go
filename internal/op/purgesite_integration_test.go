@@ -108,6 +108,16 @@ func (x *purgeSite) flags(ctx context.Context, flags uint32) {
 	x.rec = editBucket(ctx, x.store, func(rec *op.BucketRecord) { rec.Info.Flags = flags })
 }
 
+// hold puts the version key of plain under a legal hold.
+func (x *purgeSite) hold(ctx context.Context, key meta.ObjKey) {
+	GinkgoHelper()
+	st, err := x.store.StatObject(ctx, x.rec, key)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(st.Exists).To(BeTrue())
+	Expect(x.store.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrObjectLegalHold: legalHoldBytes("ON")}, nil)).To(Succeed())
+	x.store.Settle(x.rec)
+}
+
 // fillNames stores keys, which are of different names, in plain.
 func (x *purgeSite) fillNames(ctx context.Context, keys []meta.ObjKey) {
 	GinkgoHelper()

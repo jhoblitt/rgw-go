@@ -62,6 +62,9 @@ type Upload struct {
 	// HeadACL is the encoded ACL Complete stores on the object in place of the
 	// upload's own, request-scoped as WriteTag is; nil keeps the upload's.
 	HeadACL []byte
+	// Overwrite is Complete's PutParams.Overwrite, request-scoped as WriteTag
+	// is.
+	Overwrite OverwriteCheck
 }
 
 // UploadParams shapes CreateUpload.

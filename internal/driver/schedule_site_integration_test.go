@@ -302,7 +302,12 @@ func (e *schedEnv) put(ctx context.Context, gateway int, instance, data string, 
 }
 
 func (e *schedEnv) remove(ctx context.Context, gateway int, instance string) error {
-	_, err := e.gateways[gateway].DeleteObject(ctx, e.rec, schedKey(instance), op.DeleteParams{Again: permitted})
+	return e.removeAs(ctx, gateway, instance, op.DeleteParams{Again: permitted})
+}
+
+// removeAs is remove with a delete's own params.
+func (e *schedEnv) removeAs(ctx context.Context, gateway int, instance string, p op.DeleteParams) error {
+	_, err := e.gateways[gateway].DeleteObject(ctx, e.rec, schedKey(instance), p)
 	return err
 }
 
@@ -345,10 +350,15 @@ func (e *schedEnv) writes(gateway int, name string, p op.PutParams) *request {
 // deletes has a DELETE of k's instance in the schedule, which removes the null
 // version.
 func (e *schedEnv) deletes(gateway int, name, instance string) *request {
+	return e.deletesAs(gateway, name, instance, op.DeleteParams{Again: permitted})
+}
+
+// deletesAs is deletes with a delete's own params.
+func (e *schedEnv) deletesAs(gateway int, name, instance string, p op.DeleteParams) *request {
 	r := &request{removes: true, marks: instance == "" && e.rec.Info.Versioned()}
 	// The client is answered 204 to the first two (answered204).
 	r.may = []error{op.ErrNoSuchKey, op.ErrConcurrentModification, op.ErrSlowDown}
-	r.Actor = e.Go(name, func(ctx context.Context) error { return e.remove(ctx, gateway, instance) })
+	r.Actor = e.Go(name, func(ctx context.Context) error { return e.removeAs(ctx, gateway, instance, p) })
 	e.requests = append(e.requests, r)
 	return r
 }

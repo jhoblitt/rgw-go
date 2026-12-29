@@ -114,7 +114,7 @@ func (s *Store) deleteUnversioned(ctx context.Context, rec *op.BucketRecord, key
 		if rec, err = s.judgeRound(ctx, rec, key, p, now, derr); err != nil {
 			return nil, err
 		}
-		st = now
+		st, p.LockDecided = now, true
 	}
 	return nil, errDeleteRounds(rec, key)
 }
@@ -172,8 +172,40 @@ func errDeleteRounds(rec *op.BucketRecord, key meta.ObjKey) error {
 	return fmt.Errorf("%w: deleting %s: other requests changed it under every one of %d rounds", op.ErrSlowDown, versionName(rec, key), olhAttempts)
 }
 
+// lockUnchecked reports whether a delete of rec's bucket with p was sent
+// without a check of the object lock of the version it removes: rec has no
+// object lock, and it may be older than the lock, a cached record whose notify
+// was lost or the one a request loaded before (op.DeleteParams.LockDecided).
+func lockUnchecked(rec *op.BucketRecord, p op.DeleteParams) bool {
+	return !rec.Info.ObjLockEnabled() && !p.LockDecided
+}
+
+// errLockUnchecked refuses the delete of what st, a head as read, holds of key
+// when it carries a retention or a legal hold, whatever they say: what they
+// keep is for the check on the bucket's current record to say.
+func errLockUnchecked(rec *op.BucketRecord, key meta.ObjKey, st *op.ObjectState) error {
+	if !carriesLock(st) {
+		return nil
+	}
+	return fmt.Errorf("deleting %s: %w", versionName(rec, key), op.ErrLockUnchecked)
+}
+
+// carriesLock reports whether st, a head as read, has a retention or a legal
+// hold attribute, whatever it says.
+func carriesLock(st *op.ObjectState) bool {
+	_, retained := st.Attrs[meta.AttrObjectRetention]
+	_, held := st.Attrs[meta.AttrObjectLegalHold]
+	return retained || held
+}
+
 // deleteHead is one round of deleteUnversioned on st, key's head as read.
 func (s *Store) deleteHead(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, st *op.ObjectState, p op.DeleteParams) (*op.DeleteObjectResult, error) {
+	unchecked := lockUnchecked(rec, p)
+	if unchecked {
+		if err := errLockUnchecked(rec, key, st); err != nil {
+			return nil, err
+		}
+	}
 	if isOLHHead(st) {
 		return s.deleteUnderOLH(ctx, rec, key, st, p)
 	}
@@ -194,9 +226,14 @@ func (s *Store) deleteHead(ctx context.Context, rec *op.BucketRecord, key meta.O
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L6493-L6513,
 	// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L6555-L6558);
 	// a head without a tag, or with the one get_obj_state_impl fakes for a
-	// head with a manifest, is not guarded.
-	if st.WriteTag != "" {
+	// head with a manifest, is not guarded. A lock written since gives such a
+	// head a tag, as every attr write does, so a delete whose lock check is
+	// this read's compares the tag's absence.
+	switch {
+	case st.WriteTag != "":
 		w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, st.Attrs[meta.AttrIDTag])
+	case unchecked:
+		w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, nil)
 	}
 	if err := s.removeHead(ctx, rec, key, "", st, w, true); err != nil {
 		return nil, err

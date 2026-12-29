@@ -1097,7 +1097,7 @@ func (s *Store) CopyDataForTest(ctx context.Context, src *op.ObjectState, dst *o
 	if raw {
 		mtime = src.Mtime
 	}
-	return s.copyData(ctx, src, dst, dstKey, storageClass, attrs, mtime, 0, nil, raw)
+	return s.copyData(ctx, src, dst, dstKey, storageClass, attrs, mtime, 0, nil, raw, nil)
 }
 
 // HealOLHForTest is healOLH as a read that found nothing runs it: whether
@@ -1105,6 +1105,18 @@ func (s *Store) CopyDataForTest(ctx context.Context, src *op.ObjectState, dst *o
 func (s *Store) HealOLHForTest(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) (lost, healed bool) {
 	l := s.healOLH(ctx, s.newOLHIndex(rec, key), &op.ObjectState{Bucket: rec, Key: key}, "", "")
 	return l.lost, l.healed
+}
+
+// OLHMovedForTest is olhMoved of the OLH entry of key's name, as read before
+// between runs.
+func (s *Store) OLHMovedForTest(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, between func()) (bool, error) {
+	idx := s.newOLHIndex(rec, key)
+	_, was, err := idx.getOLHBI(ctx, &op.ObjectState{Bucket: rec, Key: olhHeadKey(key)})
+	if err != nil {
+		return false, err
+	}
+	between()
+	return idx.olhMoved(ctx, was)
 }
 
 // ClearOLHIndexForTest is the index half of radosgw's clear_olh of key's

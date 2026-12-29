@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -351,6 +352,47 @@ var _ = Describe("a completion that stalled past its lock", cephtest.CheckCluste
 						}
 						Expect(bad).To(BeEmpty())
 					})
+				}
+				if kind.instance == "" && kind.flags == 0 {
+					// The retention came with the object, so it refuses no completion
+					// of the object's upload.
+					for _, same := range []bool{true, false} {
+						It(fmt.Sprintf("is judged by its upload, and not by the bucket's default retention, over a radosgw's completion, of the same parts %t", same), func(ctx SpecContext) {
+							w := stalledWorld(ctx, rel, kind)
+							if !same { // two parts, the first in both completions
+								w.parts = []op.CompletePart{{Number: 1, ETag: w.put(ctx, w.up, 1, 5<<20)}, {Number: 2, ETag: w.put(ctx, w.up, 2, 100)}}
+							}
+							parts := w.parts
+							w.rec.Info.Flags |= meta.BucketObjLockEnabled
+							w.rec.Info.SetObjectLock(meta.ObjectLock{Enabled: true, Rule: &meta.ObjectLockRule{DefaultRetention: meta.DefaultRetention{Mode: "COMPLIANCE", Days: 1}}})
+							Expect(w.s.PutBucketInfo(ctx, w.rec)).To(Succeed())
+							s, tap := w.gateway(ctx)
+							driver.SetClock(s, func(now time.Time) func() time.Time { return func() time.Time { return now } }(w.clock.Now()))
+							completed, radosgw := false, error(nil)
+							beforeOp(tap, func(_ int64, steps []radosclient.Step) {
+								if create, ok := steps[0].(*radosclient.CreateStep); !ok || !create.Exclusive || completed {
+									return
+								}
+								completed = true
+								driver.WaitQuotaRefreshesForTest(s)
+								w.passes(lapsed)
+								if !same {
+									parts = []op.CompletePart{w.parts[0], {Number: 2, ETag: w.put(ctx, w.up, 2, 200)}}
+								}
+								g := w.radosgw(ctx)
+								_, radosgw = g.completes(ctx, w.up, parts...)
+								g.dies(ctx)
+							})
+							_, err := s.Complete(ctx, w.completion(kind, ""), w.parts)
+							settle(s)
+							Expect(completed).To(BeTrue())
+							Expect(radosgw).NotTo(HaveOccurred())
+							Expect(errors.Is(err, op.ErrLockUnchecked)).To(BeFalse(), "it answered %v", err)
+							st, serr := w.s.StatObject(ctx, w.rec, meta.ObjKey{Name: "k"})
+							Expect(serr).NotTo(HaveOccurred())
+							Expect(st.Attrs).To(HaveKey(meta.AttrObjectRetention), "the radosgw's object")
+						})
+					}
 				}
 				if kind.instance == "" {
 					It("leaves a head an abort kept for the next write to free", func(ctx SpecContext) {

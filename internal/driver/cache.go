@@ -102,7 +102,7 @@ type objectCache struct {
 // recordOps are the reads and writes of one record that are under way.
 type recordOps struct {
 	n     int    // how many
-	drops uint64 // the invalidations of the record since the first of them
+	drops uint64 // the invalidations of the record, and of its entry the erasures, since the first of them
 }
 
 // cacheOp is a read or a write of a record under way, which the cache knows of
@@ -177,7 +177,7 @@ func (c *objectCache) get(name string, mask uint32) (cacheInfo, error) {
 	case e == nil:
 		return cacheInfo{}, errCacheMiss
 	case expired:
-		c.erase(e)
+		c.erase(name)
 		return cacheInfo{}, errCacheMiss
 	case promote:
 		c.touch(e)
@@ -222,14 +222,13 @@ func (c *objectCache) end(o *cacheOp) {
 }
 
 // current reports whether the record of o was not invalidated since o began,
-// and the cache was on all the while: one that went off has come on since, or
-// is off. c.mu is held.
+// nor its entry erased, and the cache was on all the while: one that went off
+// has come on since, or is off. c.mu is held.
 func (c *objectCache) current(o *cacheOp) bool {
 	return c.enabled && o.starts == c.starts && o.drops == o.ops.drops
 }
 
-// keep puts what the read o returned, unless the record was invalidated since
-// o began or the cache was off meanwhile.
+// keep puts what the read o returned, while o is current.
 func (c *objectCache) keep(o *cacheOp, info cacheInfo) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -245,13 +244,12 @@ func (c *objectCache) keep(o *cacheOp, info cacheInfo) {
 func (c *objectCache) wrote(o *cacheOp, info cacheInfo) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	current := c.current(o)
-	c.invalidated(o.name)
-	if current {
-		c.put(o.name, info)
-	} else if e := c.entries[o.name]; e != nil {
-		c.erase(e)
+	if !c.current(o) {
+		c.erase(o.name)
+		return
 	}
+	c.invalidated(o.name)
+	c.put(o.name, info)
 }
 
 // put is ObjectCache::put
@@ -274,7 +272,7 @@ func (c *objectCache) put(name string, info cacheInfo) {
 		c.entries[name] = e
 	}
 	if e.info.flags&info.flags&meta.CacheFlagObjVersion != 0 && e.info.version.Tag == info.version.Tag && e.info.version.Ver > info.version.Ver {
-		c.erase(e)
+		c.erase(name)
 		return
 	}
 	e.added = c.now()
@@ -322,7 +320,7 @@ func (c *objectCache) put(name string, info cacheInfo) {
 // leaves the cache one entry past its limit.
 func (c *objectCache) touch(e *cacheEntry) {
 	for c.lru.len > c.limit && c.lru.head != e {
-		c.erase(c.lru.head)
+		c.erase(c.lru.head.name)
 	}
 	c.lru.remove(e)
 	c.lru.pushBack(e)
@@ -330,10 +328,17 @@ func (c *objectCache) touch(e *cacheEntry) {
 	e.promoted = c.counter
 }
 
-// erase removes e from the cache.
-func (c *objectCache) erase(e *cacheEntry) {
-	c.lru.remove(e)
-	delete(c.entries, e.name)
+// erase removes name's entry, if there is one, and keeps out what the reads
+// and writes of the record that are under way hold: put tells an older record
+// by the entry, so with the entry gone, whatever took it, one that was sent
+// before the entry's own read would be stored and served after it. c.mu is
+// held.
+func (c *objectCache) erase(name string) {
+	c.invalidated(name)
+	if e := c.entries[name]; e != nil {
+		c.lru.remove(e)
+		delete(c.entries, name)
+	}
 }
 
 // invalidateRemove is ObjectCache::invalidate_remove
@@ -344,13 +349,9 @@ func (c *objectCache) erase(e *cacheEntry) {
 func (c *objectCache) invalidateRemove(name string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.invalidated(name)
-	e := c.entries[name]
-	if e == nil {
-		return false
-	}
-	c.erase(e)
-	return true
+	had := c.entries[name] != nil
+	c.erase(name)
+	return had
 }
 
 // invalidated notes an invalidation of name's record for the reads and writes
@@ -359,6 +360,22 @@ func (c *objectCache) invalidated(name string) {
 	if ops := c.underWay[name]; ops != nil {
 		ops.drops++
 	}
+}
+
+// dropOther removes name's entry unless it is of version v, as read from RADOS:
+// a notify that never came leaves such an entry. Taking an entry that a later
+// write has put since that read costs a read, where putting what the read found
+// in its place would undo it. Without an entry of v nothing says that a read
+// under way holds v rather than what the missed notify was for, so none of
+// them is put, whether or not there was an entry to remove.
+func (c *objectCache) dropOther(name string, v meta.ObjVersion) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entries[name]
+	if e != nil && e.info.flags&meta.CacheFlagObjVersion != 0 && e.info.version == v {
+		return
+	}
+	c.erase(name)
 }
 
 // setEnabled is ObjectCache::set_enabled

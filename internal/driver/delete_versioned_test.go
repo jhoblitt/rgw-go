@@ -578,7 +578,7 @@ var _ = Describe("DeleteObject on a versioned bucket", cephtest.CheckCluster, fu
 		It("leaves the pending attr, the log and the version's head for the next update with SkipOLHUpdate", func(ctx SpecContext) {
 			put(ctx, "v1")
 			put(ctx, "v2")
-			mustDel(ctx, "v1", op.DeleteParams{SkipOLHUpdate: true})
+			mustDel(ctx, "v1", op.DeleteParams{SkipOLHUpdate: true, LockDecided: true})
 			Expect(pending()).To(HaveLen(1))
 			Expect(olhLog()).NotTo(BeEmpty())
 			Expect(versionHead("v1")).NotTo(BeNil(), "the replay that removes it has not run")

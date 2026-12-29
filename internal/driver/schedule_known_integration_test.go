@@ -122,6 +122,51 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 			whole(e, e.writes(0, "W", op.PutParams{}))
 			whole(e, d)
 		}),
+		Entry("nothing, where a write is linked between a transition's reads of the key's two entries", map[string]int{}, func(e *schedEnv) {
+			e.suspended()
+			e.settled()
+			t, d := e.transitions(0, "T"), e.deletes(0, "D", meta.NullInstance)
+			schedReached(e.Until(t.Actor, cephsched.Sends(cephtap.Writes, e.on(schedData, e.headOID("")))), "the transition's head")
+			past(e, d, "bucket_unlink_instance")
+			past(e, t, "obj_remove")
+			past(e, d, "bucket_trim_olh_log") // its removal refused, and v1 current
+			past(e, t, "bucket_complete_op")
+			past(e, t, "bi_get")
+			whole(e, e.writes(0, "W", op.PutParams{}))
+			whole(e, t)
+			whole(e, d)
+		}),
+		Entry("nothing, where a refused DELETE comes to a plain object written since the key's OLH was cleared", map[string]int{}, func(e *schedEnv) {
+			e.suspended()
+			e.onlyNull()
+			e.settled()
+			d := e.deletes(0, "D", meta.NullInstance)
+			past(e, d, "bucket_read_olh_log")
+			schedReached(e.Past(d.Actor, cephsched.Sends(cephtap.Reads, e.on(schedData, e.headOID("")))), "the DELETE's read of the head")
+			whole(e, e.gets(0, "G")) // removes the data and clears the OLH
+			whole(e, e.writes(0, "W0", op.PutParams{}))
+			e.settled()
+			w1 := e.writes(0, "W1", op.PutParams{})
+			past(e, w1, "obj_remove")
+			whole(e, d)
+			whole(e, w1)
+		}),
+		Entry("nothing, where a refused delete marker comes to a plain object written since the key's OLH was cleared", map[string]int{}, func(e *schedEnv) {
+			e.suspended()
+			e.onlyNull()
+			e.settled()
+			d := e.deletes(0, "D", "")
+			past(e, d, "bucket_read_olh_log")
+			schedReached(e.Past(d.Actor, cephsched.Sends(cephtap.Reads, e.on(schedData, e.headOID("")))), "the DELETE's read of the head")
+			whole(e, e.gets(0, "G"))                       // removes the data
+			whole(e, e.deletes(0, "N", meta.NullInstance)) // the marker, and with it the OLH
+			whole(e, e.writes(0, "W0", op.PutParams{}))
+			e.settled()
+			w1 := e.writes(0, "W1", op.PutParams{})
+			past(e, w1, "obj_remove")
+			whole(e, d)
+			whole(e, w1)
+		}),
 		Entry("nothing, where a DELETE is refused for a tag write and begins again", map[string]int{}, func(e *schedEnv) {
 			refusedFor(e, func() *request { return e.tagsKey(0, "O").request })
 		}),
@@ -131,7 +176,7 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 		Entry("nothing, where a DELETE is refused for a transition and begins again", map[string]int{}, func(e *schedEnv) {
 			refusedFor(e, func() *request { return e.transitions(0, "O") })
 		}),
-		Entry("a transition leaves the null version that a write has replaced and links between its reads", map[string]int{"documented " + wrongAnswer: 1}, func(e *schedEnv) {
+		Entry("nothing, where the write that replaced a transition's null version links between the transition's reads", map[string]int{}, func(e *schedEnv) {
 			e.suspended()
 			e.settled()
 			t := e.transitions(0, "T")
@@ -147,7 +192,9 @@ var _ = Describe("a defect of the requests for one key", cephtest.CheckCluster, 
 		Entry("a pass removes the record that a write answered 503 counts on", map[string]int{"V76 " + refusedNotListed: 1}, func(e *schedEnv) {
 			e.suspended()
 			s := &stopped{schedEnv: e}
-			d := s.stops(func() *request { return e.writes(0, "W", op.PutParams{}) })
+			// A delete that has yet to decide the lock lists X again when it is
+			// refused.
+			d := s.stopsAs(func() *request { return e.writes(0, "W", op.PutParams{}) }, op.DeleteParams{LockDecided: true, Again: permitted})
 			whole(e, e.gets(0, "G")) // carries the removal out
 			aged()
 			p := s.passes("P", false)
@@ -350,8 +397,6 @@ var knownDefects = []defect{
 	// owns the null key".
 	{"documented", []string{olderCurrent}, (*schedEnv).linkedBeforeRefusal},
 	{"documented", []string{olderCurrent}, (*schedEnv).linkedBesideStalled},
-	// "A lifecycle transition makes no version current over a newer one".
-	{"documented", []string{wrongAnswer}, (*schedEnv).leftReplaced},
 	{"WP-60", []string{heldMoved, uploadStuck}, (*schedEnv).olhOverCompletion},
 	{"V64", []string{entryOther, listedNoData, storedNotListed, storedNoEntry}, (*schedEnv).entryWentBackInOne},
 	{"V79", []string{writeLost}, (*schedEnv).takenAgain},
@@ -579,18 +624,6 @@ func (e *schedEnv) refusedForDelete(f *found) bool {
 	}
 	i := slices.IndexFunc(head, func(h headStep) bool { return h.stores && h.Who == r.Name })
 	return i >= 0 && slices.ContainsFunc(head[i+1:], func(h headStep) bool { return h.takes && h.At < r.Ended })
-}
-
-// leftReplaced: a transition linked nothing, since the version it was to link was
-// later than the one that the key's OLH entry named when it read that. Another
-// write had replaced the data that the transition stored, and links the version.
-func (e *schedEnv) leftReplaced(f *found) bool {
-	r, head := e.request(f.about), e.headSteps()
-	if !errors.Is(r.Err, driver.ErrOLHEntryBehind) {
-		return false
-	}
-	i := slices.IndexFunc(head, func(h headStep) bool { return h.stores && h.Who == r.Name })
-	return i >= 0 && slices.ContainsFunc(head[i+1:], func(h headStep) bool { return h.stores && h.At < r.Ended && h.Who != r.Name })
 }
 
 // indexStep is a prepare or a completion of the null version's entry, or a clear

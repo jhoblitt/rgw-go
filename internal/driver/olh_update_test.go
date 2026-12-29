@@ -93,7 +93,7 @@ var _ = Describe("UpdateOLH", cephtest.CheckCluster, func() {
 	}
 	skipDelete := func(ctx context.Context, instance string) {
 		GinkgoHelper()
-		_, err := s.DeleteObject(ctx, rec, meta.ObjKey{Name: "k", Instance: instance}, op.DeleteParams{SkipOLHUpdate: true})
+		_, err := s.DeleteObject(ctx, rec, meta.ObjKey{Name: "k", Instance: instance}, op.DeleteParams{SkipOLHUpdate: true, LockDecided: true})
 		Expect(err).NotTo(HaveOccurred())
 		settle(s)
 	}

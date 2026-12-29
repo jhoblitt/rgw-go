@@ -325,6 +325,27 @@ var _ = Describe("the lifecycle pass on a bucket another gateway changes", cepht
 		Entry("on a noncurrent version", uint32(meta.BucketVersioned), lifecycle.Rule{NoncurExpiration: lifecycle.Expiration{Days: "1"}}, 2, 3),
 	)
 
+	DescribeTable("expires what carries a retention on a bucket without object lock, where no check protects it",
+		func(ctx SpecContext, flags uint32, rule lifecycle.Rule, puts int, want ...string) {
+			open(ctx, 1)
+			rule.ID, rule.Status = "rule", "Enabled"
+			rec := create(ctx, flags, rule)
+			for range puts {
+				put(ctx, rec, "k", map[string][]byte{meta.AttrObjectRetention: encode(meta.ObjectRetention{Mode: "COMPLIANCE", RetainUntil: clk.Now().Add(30 * lcDay)})})
+			}
+			clk.Advance(lcDay)
+			pass(ctx)
+			left := held(ctx)
+			Expect(left).To(HaveLen(len(want)))
+			for i, w := range want {
+				Expect(left[i]).To(ContainSubstring(w))
+			}
+		},
+		Entry("a current object", uint32(0), lifecycle.Rule{Expiration: lifecycle.Expiration{Days: "1"}}, 1),
+		Entry("the null version of a suspended bucket", uint32(meta.BucketVersioned|meta.BucketVersionsSuspended), lifecycle.Rule{Expiration: lifecycle.Expiration{Days: "1"}}, 1, "marker=true"),
+		Entry("a noncurrent version", uint32(meta.BucketVersioned), lifecycle.Rule{NoncurExpiration: lifecycle.Expiration{Days: "1"}}, 2, "marker=false"),
+	)
+
 	It("keeps retained null data, writing no null delete marker over it, on a bucket whose object lock another gateway enabled, nothing of which it has handled", func(ctx SpecContext) {
 		open(ctx, 1)
 		rec := create(ctx, meta.BucketVersioned|meta.BucketVersionsSuspended, expireRule("expire", ""))

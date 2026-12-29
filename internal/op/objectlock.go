@@ -66,7 +66,9 @@ const removalRetries = 3
 // does not (guardRemoval). A removal refused so, ConcurrentModification, left
 // the version as it was, and so did a delete the store answers ErrVersioningSet,
 // whose bucket's versioning, MFA delete or object lock is not as the request
-// loaded it. Either begins a later round, up to removalRetries of them. Past them
+// loaded it, and one it answers ErrLockUnchecked, whose version carries a lock
+// that the request's record, older than it perhaps, says nothing of. Each begins
+// a later round, up to removalRetries of them. Past them
 // the delete is SlowDown, with nothing removed (docs/differences.md,
 // "DeleteObjects checks s3:BypassGovernanceRetention for each key, on the key's
 // ARN"). A delete held to no state has its later rounds in the store, which has
@@ -78,7 +80,8 @@ const removalRetries = 3
 // the delete's conditions. It is held to the version read, and the record is the
 // newer of the two: whatever forbade the delete when the version came to be as
 // it is, refuses it (docs/differences.md, "A delete that begins again is judged
-// again").
+// again"). So where that record has no object lock, no check protects a lock the
+// version carries, and the round removes it (DeleteParams.LockDecided).
 //
 // r is left as it is, since other keys of a DeleteObjects read it.
 func deleteUnderLock(ctx context.Context, r *Request, key meta.ObjKey, p DeleteParams, bypass bool, check *deleteCheck, stored *storedBucket) (*DeleteObjectResult, error) {
@@ -133,11 +136,11 @@ func deleteUnderLock(ctx context.Context, r *Request, key meta.ObjKey, p DeleteP
 		}
 		q, guarded := p, false
 		if st != nil {
-			q, guarded = guardRemoval(cur.BucketRec, p, st)
+			q, guarded = guardRemoval(cur.BucketRec, p, st, try > 0)
 		}
 		res, err := r.Env.Objects.DeleteObject(ctx, cur.BucketRec, key, q)
 		switch {
-		case errors.Is(err, ErrVersioningSet):
+		case errors.Is(err, ErrVersioningSet), errors.Is(err, ErrLockUnchecked):
 			var rerr error
 			if cur, rerr = stored.read(ctx, r); rerr != nil {
 				return nil, rerr
@@ -333,8 +336,9 @@ func bypassAllowed(ctx context.Context, r *Request, target meta.ObjKey, st *Obje
 // version written where the read found none, a null version above all,
 // refuses the removal as one changed since would. On any other bucket the
 // RADOS version of a state that exists is its AssertEpoch, and a state that
-// does not exist its Expect.
-func guardRemoval(rec *BucketRecord, p DeleteParams, st *ObjectState) (DeleteParams, bool) {
+// does not exist its Expect. decided says that the lock of st was checked on
+// the bucket's stored record, which only a removal held to st may rest on.
+func guardRemoval(rec *BucketRecord, p DeleteParams, st *ObjectState, decided bool) (DeleteParams, bool) {
 	switch {
 	case rec.Info.Versioned() || !st.Exists:
 		p.Expect = st
@@ -343,6 +347,7 @@ func guardRemoval(rec *BucketRecord, p DeleteParams, st *ObjectState) (DeletePar
 	default:
 		return p, false
 	}
+	p.LockDecided = decided
 	return p, true
 }
 
@@ -386,4 +391,32 @@ func versionName(rec *BucketRecord, key meta.ObjKey) string {
 		return fmt.Sprintf("%s/%s", rec.Info.Bucket.Name, key.Name)
 	}
 	return fmt.Sprintf("%s/%s version %q", rec.Info.Bucket.Name, key.Name, key.Instance)
+}
+
+// overwriteCheck is the OverwriteCheck of r, a write naming no version: the
+// lock decides as it does for a delete naming no version, with no governance
+// bypass, which no write asks for. radosgw's writes read no lock.
+//
+// A record without object lock may be older than the lock, so the bucket's
+// record is then read past the cache. When its versioning is enabled the
+// version is not r's to replace: the answer is ErrSlowDown, and the client's
+// next attempt writes a version of its own. When it has no object lock either,
+// nothing protects the attributes and the write goes on, as radosgw's does.
+func overwriteCheck(r *Request) OverwriteCheck {
+	return func(ctx context.Context, st *ObjectState) error {
+		cur := r
+		if !r.BucketRec.Info.ObjLockEnabled() {
+			var err error
+			if cur, err = new(storedBucket).read(ctx, r); err != nil {
+				return err
+			}
+			switch info := &cur.BucketRec.Info; {
+			case info.VersioningEnabled():
+				return fmt.Errorf("%w: versioning was enabled since the write's bucket was read, and the version it would replace is locked", ErrSlowDown)
+			case !info.ObjLockEnabled():
+				return nil
+			}
+		}
+		return verifyDeleteLock(ctx, cur, st.Key, st, false)
+	}
 }

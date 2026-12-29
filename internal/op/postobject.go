@@ -560,6 +560,7 @@ func (o *PostObject) Execute(ctx context.Context, r *Request) error {
 	key := writeKey(r)
 	res, err := r.Env.Objects.PutObject(ctx, r.BucketRec, key, body, PutParams{
 		Attrs: attrs, Size: -1, MaxSize: r.ContentLength, StorageClass: r.PostForm.StorageClass, Tag: r.ID, ContentMD5: sum, Checksum: ck,
+		Overwrite: overwriteCheck(r),
 	})
 	if err != nil {
 		return err

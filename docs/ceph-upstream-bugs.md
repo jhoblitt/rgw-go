@@ -3402,7 +3402,8 @@ Every new entry adds its row to this table, in document order.
   invalidated, or when the cache comes on or goes off, answers its own request and is not
   kept. A put of an older version of the entry's tag drops the entry, where upstream's fix
   keeps it ("radosgw v20.2.5 and v20.2.6 serve the old record after a metadata put that lowers
-  its version" says why). Before the task the late put was always kept, since rgw-go drops the
+  its version" says why), and since plan task F107 whatever else of the record is under way when
+  its entry goes is not kept either. Before task F71 the late put was always kept, since rgw-go drops the
   entry a notify names. `internal/driver/cache_underway_integration_test.go` holds a read on its
   way back from RADOS for each case, on clusters of v19.2.7 and v20.2.4. rgw-go cannot mend
   the cache of a radosgw beside it.
@@ -41671,11 +41672,11 @@ Every new entry adds its row to this table, in document order.
     pass acts on the bucket record it loaded at its
     start](#radosgws-lifecycle-pass-acts-on-the-bucket-record-it-loaded-at-its-start)").
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** the same exposure. A delete's lock check, and the `Expect`
-  that holds its removal to the state checked, are decided on the
-  request's bucket record (`lockTarget`, internal/op/objectlock.go:147-157),
-  so a request holding a record read before object lock was enabled checks
-  no lock. Tracked by plan task V28.
+- **rgw-go:** not exposed. Its store refuses a delete under a record without
+  object lock when the version to remove carries a retention or a legal hold,
+  and the delete is decided again on the bucket's record read past the cache
+  (`docs/differences.md`, "A delete decides object lock on the bucket's current
+  record"). Until phase 2 task V28 it had the same exposure.
 - **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task V24's adversarial review, re-run 1, 2026-11-20,
   reading both tags; derived from the source, not reproduced.
@@ -43452,15 +43453,13 @@ Every new entry adds its row to this table, in document order.
   and lifecycle's
   "[radosgw's lifecycle current expiration removes an object under object lock](#radosgws-lifecycle-current-expiration-removes-an-object-under-object-lock)".
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it. `op.VersionForWrite` gives a write no
-  instance unless the request's bucket record has versioning enabled
-  (`internal/op/version.go`), the head write's reset keeps the OLH's attrs
-  alone (`doWriteMeta`, `internal/driver/headwrite.go`; `headKeptAttrs`,
-  `internal/driver/delete.go`), and the lock check is the deletes' and
-  lifecycle's (`deleteUnderLock`, `internal/op/objectlock.go`;
-  `lcLockCheck`, `internal/driver/lc_actions.go`), so PutObject,
-  CopyObject and CompleteMultipartUpload check none. A numbered plan task
-  will change it.
+- **rgw-go:** affected in one state only. The head write asks before it replaces
+  a version with a lock, and the lock refuses the write with 403 AccessDenied
+  (`docs/differences.md`, "A write replaces no version under an object lock").
+  One state is left, for PutObject, CopyObject, CompleteMultipartUpload and a
+  write with `If-None-Match: *` over a null delete marker: one that read the
+  key's OLH head while it held neither null data nor a write tag replaces a null
+  version that was stored and locked since. Phase 2 task V69 closes it.
 - **Upstream:** known upstream before this entry through a private report,
   which this registry does not link. No public tracker issue or pull
   request is cited.
@@ -43501,11 +43500,14 @@ Every new entry adds its row to this table, in document order.
     "[radosgw's writes naming no version replace an object under object lock when the bucket's versioning is not enabled](#radosgws-writes-naming-no-version-replace-an-object-under-object-lock-when-the-buckets-versioning-is-not-enabled)"
     shows.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** the same exposure. `op.VersionForWrite` decides on the
-  bucket record its op loaded when the request began
-  (`internal/op/version.go`), and the store's write is given that record.
-  Plan task V28 tracks the deletes' side of a stale record; a numbered plan
-  task will cover the writes.
+- **rgw-go:** exposed in one state only. A write that would replace a version
+  with a lock under a record without object lock reads the bucket's record past
+  the cache, and answers 503 SlowDown when versioning is enabled there
+  (`docs/differences.md`, "A write replaces no version under an object lock").
+  One state is left, for PutObject, CopyObject, CompleteMultipartUpload and a
+  write with `If-None-Match: *` over a null delete marker: one that read the
+  key's OLH head while it held neither null data nor a write tag replaces a null
+  version that was stored and locked since. Phase 2 task V69 closes it.
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of versioning and lifecycle,
   2026-11-21; seen on rgw-go over that stand-in at both releases, with a write

@@ -21,9 +21,6 @@ var ErrRemovalRelisted = errRemovalRelisted
 // ErrTransitionGaveWay is errTransitionGaveWay for the external specs.
 var ErrTransitionGaveWay = errTransitionGaveWay
 
-// ErrOLHEntryBehind is errOLHEntryBehind for the external specs.
-var ErrOLHEntryBehind = errOLHEntryBehind
-
 // OLHCondGuard is olhCondGuard with its fields exported for the specs.
 type OLHCondGuard struct {
 	Info      []byte

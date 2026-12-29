@@ -171,6 +171,63 @@ var _ = Describe("what the metadata cache keeps of the operations under way", fu
 		}
 	})
 
+	// Two reads are sent before the record's version 1557 lands, one after it.
+	// Its invalidation comes last of all.
+	for what, erase := range map[string]func(older *cacheOp){
+		"the first older one takes it": func(older *cacheOp) { c.keep(older, versioned("tag", 1556)) },
+		"the cache evicts it": func(*cacheOp) {
+			c.limit = 1
+			c.store(other, unversioned(1))
+			c.store(other+"2", unversioned(1))
+		},
+		"it expires": func(*cacheOp) {
+			c.expiry = time.Minute
+			c.now = func() time.Time { return time.Now().Add(time.Hour) }
+			Expect(c.get(name, 0)).Error().To(MatchError(errCacheMiss))
+		},
+	} {
+		It("holds no older version of a record once it held the newer, when "+what, func() {
+			first, second, third := c.begin(name), c.begin(name), c.begin(name)
+			c.keep(third, versioned("tag", 1557))
+			c.end(third)
+			Expect(held()).To(Equal("1557"))
+			erase(first)
+			c.end(first)
+			Expect(held()).To(BeEmpty())
+			c.keep(second, versioned("tag", 1556))
+			c.end(second)
+			Expect(held()).To(BeEmpty())
+			c.store(name, versioned("tag", 1557))
+			Expect(held()).To(Equal("1557"), "a read sent afterwards")
+		})
+	}
+
+	It("holds no older version of a record once an own write that a notify crossed took the newer", func() {
+		write := c.begin(name)
+		c.invalidateRemove(name)
+		older, newer := c.begin(name), c.begin(name)
+		c.keep(newer, versioned("tag", 1557))
+		c.end(newer)
+		Expect(held()).To(Equal("1557"))
+		c.wrote(write, versioned("tag", 1555))
+		c.end(write)
+		Expect(held()).To(BeEmpty())
+		c.keep(older, versioned("tag", 1556))
+		c.end(older)
+		Expect(held()).To(BeEmpty())
+	})
+
+	It("lets an entry's eviction keep no other record's read out", func() {
+		c.limit = 1
+		c.store(name, unversioned(1))
+		c.store(other, unversioned(1))
+		o := c.begin(other + "2")
+		c.keep(o, unversioned(2))
+		c.end(o)
+		Expect(held()).To(BeEmpty(), "evicted")
+		Expect(c.entries).To(HaveKey(other + "2"))
+	})
+
 	It("replaces a record by one of the same version, of another tag or without a version", func() {
 		c.store(name, versioned("a", 2))
 		same := versioned("a", 2)
