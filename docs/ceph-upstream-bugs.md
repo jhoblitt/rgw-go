@@ -647,7 +647,7 @@ its checks against the source at a named tag.
 | [radosgw retires a part's earlier uploads by the stripes of its last one](#radosgw-retires-a-parts-earlier-uploads-by-the-stripes-of-its-last-one) | [#85486](https://tracker.ceph.com/issues/85486) | [ceph/ceph#75779](https://github.com/ceph/ceph/pull/75779) | ✓ |
 | [radosgw's refused completion leaves a part that can never be sent again](#radosgws-refused-completion-leaves-a-part-that-can-never-be-sent-again) | [#80923](https://tracker.ceph.com/issues/80923) | [ceph/ceph#72116](https://github.com/ceph/ceph/pull/72116) |  |
 | [radosgw's completion queues a part's earlier uploads by the size of its last, however many there are](#radosgws-completion-queues-a-parts-earlier-uploads-by-the-size-of-its-last-however-many-there-are) | pending | pending | ✓ |
-| [radosgw writes a bucket tag's key as a member name, unescaped, in the admin bucket stats](#radosgw-writes-a-bucket-tags-key-as-a-member-name-unescaped-in-the-admin-bucket-stats) | pending | pending | ✓ |
+| [radosgw writes a bucket tag's key as a member name, unescaped, in the admin bucket stats](#radosgw-writes-a-bucket-tags-key-as-a-member-name-unescaped-in-the-admin-bucket-stats) | [#85755](https://tracker.ceph.com/issues/85755) | [ceph/ceph#76046](https://github.com/ceph/ceph/pull/76046) | ✓ |
 | [radosgw's admin JSON copies a string that is not UTF-8](#radosgws-admin-json-copies-a-string-that-is-not-utf-8) | none | none | ✓ |
 | [radosgw's list_parts reads an upload's whole part omap for every page once its part numbers have a gap](#radosgws-list_parts-reads-an-uploads-whole-part-omap-for-every-page-once-its-part-numbers-have-a-gap) | pending | pending | ✓ |
 | [radosgw's CompleteMultipartUpload loses a part after a gap in the part numbers when the first part was sent again](#radosgws-completemultipartupload-loses-a-part-after-a-gap-in-the-part-numbers-when-the-first-part-was-sent-again) | [#11622](https://tracker.ceph.com/issues/11622) (Resolved; this case remains) | none; [ceph/ceph#4675](https://github.com/ceph/ceph/pull/4675) fixed #11622 and leaves this case | ✓ |
@@ -42869,7 +42869,10 @@ Every new entry adds its row to this table, in document order.
   radosgw-admin CLI"), and rgw-go stores the configuration it reads in
   radosgw's form, so by the source it prints a rule set through rgw-go the
   same way.
-- **Upstream:** pending.
+- **Upstream:** [#85755](https://tracker.ceph.com/issues/85755);
+  [ceph/ceph#76046](https://github.com/ceph/ceph/pull/76046), open and a draft
+  on 2026-12-28. It escapes every JSON member, XML element and HTML name the
+  formatters write, not a tag's key alone.
 - **Found:** the adversarial sweep of multipart and the admin API,
   2026-11-21; seen on rgw-go's admin handler on both releases, and derived
   from the source for radosgw. Reproduced on radosgw by phase-2 task F39.
@@ -45930,11 +45933,13 @@ Every new entry adds its row to this table, in document order.
 
 ## An OSD takes no more writes once a listing misses BlueStore's wakeup
 
-- **Kind:** defect; unfixed at v19.2.7, v20.2.4, v20.2.6 and v21.1.2, fixed
-  on Ceph's main at
+- **Kind:** defect of availability, not a security entry unless it is shown
+  reachable on a production cluster's shape; unfixed at v19.2.7, v19.2.8,
+  v20.2.4, v20.2.6, v21.1.2 and v21.2.2, fixed on Ceph's main at
   [13bf60bce51](https://github.com/ceph/ceph/commit/13bf60bce515484d130d723085e9377a6c1caf6e).
+  Unreproduced: met on running clusters, with no reproducer.
 - **Evidence:**
-  - Seen once, on 2026-12-25, on a v20.2.4 cluster of one OSD that specs
+  - Seen first on 2026-12-25, on a v20.2.4 cluster of one OSD that specs
     share: it stopped taking writes, those of new clients included, and
     stayed so for over 15 minutes, until the cluster was replaced.
     `ceph status` said that the OSD was up and every PG active+clean, and
@@ -45959,18 +45964,59 @@ Every new entry adds its row to this table, in document order.
     an x86 processor has to keep that order: the writer may see no waiter
     while the waiter sees the old state. The fix's author found no sequence
     either.
-- **Releases:** the code is the same at v19.2.7, where it has not been seen.
+  - A shared v19.2.7 cluster of one OSD, on a device of the hdd class, stopped
+    twice on 2026-12-28, at 07:57:12 and 16:45:32 UTC. The OSD's pod stayed
+    Running, its admin socket answered and its `status` said active, while
+    client ops stopped advancing. The monitor logged "osd.0 marked down after
+    no beacon for 904.401341 seconds".
+  - At the second of these stops 256 ops were in flight, 8 at the flag point
+    "started" and 248 "queued for pg", all initiated within a minute of
+    16:45:32. All five `tp_osd_tp` threads slept in `futex_do_wait`.
+  - One op worker, made to abort with a SIGABRT, left its stack in
+    `ceph crash info`. It waited in `PG::lock`, called through
+    `PrimaryLogPG::BlessedContext::finish` and `Context::complete` from
+    `OSD::ShardedOpWQ::handle_oncommits`, which runs the store's commit
+    callbacks
+    ([OSD.h:1793-1797](https://github.com/ceph/ceph/blob/v19.2.7/src/osd/OSD.h#L1793-L1797)).
+    The three frames between `PG::lock` and `OSD::ShardedOpWQ::_process` were
+    resolved from the binary's symbols.
+  - By reading that stop's captures against the source, not by a run: a write
+    started on PG 1464.2 at 16:45:32.532766, and a `pgnls` on the same PG 106
+    microseconds later. The `pgnls` never ended, and the PG's next op never
+    started. By the perf counters BlueStore had committed every transaction; 8
+    deferred ones were never cleaned up, and 16 finished ones sat behind them.
+  - Inferred from that: the `pgnls` worker sleeps in `Collection::flush`
+    ([BlueStore.h:2208-2222](https://github.com/ceph/ceph/blob/v19.2.7/src/os/bluestore/BlueStore.h#L2208-L2222))
+    with the PG's lock held, and the callback thread and the other workers wait
+    for that PG.
+  - By reading, no beacon goes out because the thread that reports to the
+    manager locks every PG while it holds a lock the OSD's tick needs. The OSD
+    does not abort itself, because that timeout is checked when a peer pings,
+    and a lone OSD has no peer.
+  - An OSD of a shared v20.2.4 cluster also stopped on 2026-12-27, at about
+    13:12 UTC. Nothing was captured, so that it was this defect is inferred.
+- **Trigger:** by that reading, a listing of a PG that meets a write just
+  submitted on the same PG. It is not tied to the removal of a pool.
+- **Impact:** a lone OSD of the hdd class has one op shard
+  ([osd.yaml.in:956-960](https://github.com/ceph/ceph/blob/v19.2.7/src/common/options/osd.yaml.in#L956-L960))
+  and stays stuck until it is restarted. With several op shards, as the ssd
+  class has or `osd_op_num_shards` sets, or with peer OSDs, it should recover,
+  or abort after 150 s: from the source, untested.
+- **Releases:** seen on v19.2.7 and v20.2.4. On 2026-12-28 the fix was in no
+  release and on no stable branch; v19.2.8, v20.2.6 and v21.2.2 lack it.
 - **rgw-go:** has no part in it, and nothing works around it: a request that
-  needs the OSD waits for it, as radosgw's does. A test cluster that hangs so
-  is replaced.
+  needs the OSD waits for it, as radosgw's does. The test clusters have one OSD
+  each, CI's too, so a CI job can hang the same way. The change to the cluster
+  harness is a plan task's.
 - **Upstream:** [#72031](https://tracker.ceph.com/issues/72031);
   [ceph/ceph#70847](https://github.com/ceph/ceph/pull/70847), merged into
   main at
   [13bf60bce51](https://github.com/ceph/ceph/commit/13bf60bce515484d130d723085e9377a6c1caf6e)
   on 2026-12-09. A comment of 2026-12-26 on the issue reports the sighting on
   v20.2.4 above, with the OSD's thread dump attached, and asks for a backport
-  to tentacle; the issue names none.
-- **Found:** the cluster runs of T-12, 2026-12-25.
+  to tentacle; the issue's Backport field was empty on 2026-12-28.
+- **Found:** the cluster runs of T-12, 2026-12-25; seen again on the shared
+  clusters, 2026-12-27 and 2026-12-28.
 
 ## radosgw reads the body of a request as the next request unless its Transfer-Encoding holds chunked once, and last
 
