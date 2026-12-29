@@ -1,0 +1,1 @@
+{"v":5,"task":"WP-66","kind":"prioritized","actor":"phase2-controller","reason":"correction: the change to 30 just before this was my mistake: I took WP-66 for a free id and wrote another defect priority on it; WP-66 is the empty-last-part task folded into WP-35 and stays at 50, as set on 2026-12-26","parent":"96c2f84109efb4e3f1e0443e6369e030f4ebace9","priority":50}
