@@ -1,0 +1,1 @@
+{"v":3,"task":"T-20","kind":"removed","actor":"phase2-controller","reason":"folded into T-15 (test tooling), beside T-19; the owner asked on 2026-12-26 for a more aggressive coalescence","parent":"12c5d2ccd9bceefb283f567bf00378237eef4ad8"}
