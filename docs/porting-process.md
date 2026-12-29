@@ -1495,3 +1495,98 @@ for something it did not cause.
 - **Improvement:** the briefs now warn of it.
 - **Candidate mend,** not decided: the fixture, or a wrapper around the command, refuses a run without them.
 - **Candidate home:** the cluster fixture; the review brief.
+
+## PP-80: A task replaced a shared cluster twice, and a third replacement has no owner
+
+- **Severity:** Major. **Status:** mended in the briefs; open in the tool.
+- **Observed,** on 2026-12-27:
+  - A task ran `make cluster-shared` at 02:32 MST to attach to the Tentacle shared cluster. The tool replaced the
+    cluster, because it was idle and over a day old.
+  - The same task replaced it again at 06:21, after its own pause-and-kill run on it overlapped the OSD's stop.
+  - The Squid shared cluster was made again at 11:53, by a run that no task has claimed.
+  - The rule against replacing a shared cluster stood in one group's brief alone.
+- **Cost:** every other task's runs on Tentacle were cut twice.
+- **Improvement:** the rule is now in both standing briefs.
+- **Left:** the tool must attach or fail, and replace a cluster only when told to by name. That is a plan task's.
+- **Candidate home:** `hack/checkcluster`; the standing briefs.
+
+## PP-81: The shared clusters' OSD stops were taken for the tasks' fault for a day
+
+- **Severity:** Major. **Status:** mended by a watch and a written capture order; the cause is upstream's.
+- **Observed,** on 2026-12-27 and 2026-12-28:
+  - The cause is a defect of Ceph's, "An OSD takes no more writes once a listing misses BlueStore's wakeup" in
+    `docs/ceph-upstream-bugs.md`. That entry had been there since 2026-12-25, with its upstream fix. Neither the task
+    nor the controller looked for it, and the controller twice reported the cause as unknown.
+  - At the first stop a task replaced the cluster, and nothing was captured.
+  - At the second the controller's capture was cut. Its note said that the OSD "held no operation", when the OSD's perf
+    counters showed 256 client messages held.
+  - Only the third capture showed the stuck ops.
+- **Cost:** a day in which the fault was looked for in the tasks, and two stops without a whole capture.
+- **Improvement:** a watch restarts a stuck OSD and keeps its state, and the order of a capture is written down.
+- **Left:** the fix is in no Ceph release, so the test clusters can still stop this way.
+- **Candidate home:** the cluster harness; the controller's tools.
+
+## PP-82: The controller's watchdog restarted two healthy OSDs
+
+- **Severity:** Major. **Status:** closed by the watchdog's new test.
+- **Observed,** on 2026-12-28:
+  - The watchdog was started without a trial against a healthy cluster. It believed a single answer, and an op age of
+    4294967295 s, which is the OSD's unsigned wrap of a slightly negative age.
+  - It aborted the Tentacle shared cluster's OSD at 10:05 MST and the Squid one's at 10:07.
+- **Cost:** each OSD was away for about 90 s.
+- **Improvement:** the watchdog now acts only on the same 20 operations in two answers 30 s apart, each between two
+  minutes and a day old. Before it ran again, that test was tried against the real hang's capture, both false ones and
+  both live clusters.
+- **Lesson:** a tool that acts on a shared cluster is tried against the healthy case first.
+- **Candidate home:** the controller's tools.
+
+## PP-83: Finished tasks' scratch took the home disk down to 23 GB free
+
+- **Severity:** Major. **Status:** mended in the briefs and by a sweep.
+- **Observed:**
+  - 95 GB of the home disk was the tasks' scratch: test binaries, copies of the tree, clones and logs that finished
+    tasks had left. One closed task alone had left 29 GB.
+  - Nothing told a task to clean up. The only guard watched the Go build cache, which held 19 GB.
+- **Cost:** a sweep, which removed 40 GB of finished tasks' leftovers.
+- **Improvement:** the briefs now ask that binaries, clones, copies and logs over 20 MB are deleted before a task is
+  handed back.
+- **Left:** no guard watches the scratch itself.
+- **Candidate home:** the standing briefs; the guard on the build cache (PP-59).
+
+## PP-84: A bundle delivered one of its two members, and nothing said so until the second review
+
+- **Severity:** Major. **Status:** closed for V60; open in the briefs.
+- **Observed:**
+  - V60 was folded into V26. The pull request #992 built V26's cancel floor, and not V60's Behaviours 1 and 2.
+  - Its description and the board both said "V26 with V60", until the reviewer's second round asked who owned what was
+    left.
+- **Cost:** two behaviours were counted as delivered, and were not, until that second round.
+- **Improvement:** V60 was restored and folded into V64, and V26's acceptance records the limit.
+- **Left,** a rule to keep: a bundle's hand-back says, member by member, what was built. A member that is not built
+  leaves the bundle before review.
+- **Candidate home:** the standing briefs; the review brief's questions.
+
+## PP-85: Two open pull requests merged cleanly as text and did not build together
+
+- **Severity:** Minor. **Status:** open.
+- **Observed:** #994 and #998 merge without a conflict, and the result does not build: one changes the signature of an
+  internal function that the other calls. A reviewer found it by trying the merge. CI checks each branch against main
+  alone.
+- **Cost:** none on main: both were still open on 2026-12-28.
+- **Improvement:** none yet, beyond telling the second one's author.
+- **Candidate mend,** not decided: a check of the open pull requests against each other, for the phase's process review.
+- **Candidate home:** the gate; the end-of-phase process review.
+
+## PP-86: Phase 2 does not converge by count
+
+- **Severity:** Major. **Status:** mended by the coalescence of 2026-12-26; open for the phase's process review.
+- **Observed:**
+  - From 2026-12-22 to 2026-12-26, 151 tasks were added, 82 were accepted and 27 were removed.
+  - Reviews of a fix keep finding older defects beside it, and by rule each is numbered (PP-12).
+- **Cost:** 42 more tasks at the end of those days than at their start.
+- **Decided** by the owner on 2026-12-26: aggressive coalescence. 107 unstarted tasks became 24 bundles of one pull
+  request each.
+- **Considered and dropped:** a cap on review rounds, once the distribution was shown. Of 162 changes, with about 310
+  rounds in all, 75 took one round, 50 two, 17 three, 15 four, 3 five and 2 six.
+- **Left:** the rule that numbers each older defect stands.
+- **Candidate home:** the end-of-phase process review; the plan's index.
