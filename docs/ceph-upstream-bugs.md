@@ -3402,7 +3402,8 @@ Every new entry adds its row to this table, in document order.
   invalidated, or when the cache comes on or goes off, answers its own request and is not
   kept. A put of an older version of the entry's tag drops the entry, where upstream's fix
   keeps it ("radosgw v20.2.5 and v20.2.6 serve the old record after a metadata put that lowers
-  its version" says why). Before the task the late put was always kept, since rgw-go drops the
+  its version" says why), and since plan task F107 whatever else of the record is under way when
+  its entry goes is not kept either. Before task F71 the late put was always kept, since rgw-go drops the
   entry a notify names. `internal/driver/cache_underway_integration_test.go` holds a read on its
   way back from RADOS for each case, on clusters of v19.2.7 and v20.2.4. rgw-go cannot mend
   the cache of a radosgw beside it.

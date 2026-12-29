@@ -3579,6 +3579,40 @@ Squid, with the order forced; not run on a cluster.
   invalidation" says so. rgw-go cannot mend the cache of a radosgw beside it.
 - The specs on a cluster are a file of their own. **PR:** one. **Brief:** about 25 lines.
 
+### Task F107: driver, an entry that goes takes with it what is under way for its record
+
+Found on 2026-12-29, when F71's random-order spec failed once in CI. Reproduced on the cache alone: 72 of 4,000 runs
+under `-race` failed.
+
+- **Layer:** driver. **Cluster:** no: the order is the cache's own.
+- **Files:** `erase` and its callers (`internal/driver/cache.go`), their specs; `docs/differences.md`;
+  `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, as F71's. Adversarial review applies (PP-14).
+- **Why.** F71 compares the version of a put with the entry's, so it compares nothing once the entry is gone.
+  1. Two reads fetch version 1556. Version 1557 lands, its notify still to come. A third read fetches 1557 and is
+     kept.
+  2. The first read is put. It is older, so the entry goes.
+  3. The second is put. There is no entry, so 1556 is stored, and served until 1557's notify is handled, or until
+     the entry expires when the writer died before it sent one.
+
+  A client can see a suspension or a Deny in effect and then not. An eviction or an expiry between 1 and 3 does the
+  same, and so does V28's drop of an entry that a read past the cache found old.
+- **Behaviour:**
+  1. When an entry goes, whatever took it, no read or write of its record that is under way is kept.
+  2. The loss of the whole cache with a watch keeps F71's rule, which counts for every read under way.
+  3. Cost: a hit does what it did. The next request for the record sends one read when the only ones that could have
+     filled the entry were under way as it went. No other record's read is kept out.
+- **Seam:** the one function that removes an entry notes it, so no caller can leave it out.
+- **Specs of the cache alone:** the order above, with the older put, an eviction and an expiry in step 2; an eviction
+  that keeps no other record's read out; F71's random order, 4,000 runs under `-race`; the benchmarks of a hit and a
+  miss before and after.
+- **Deliberate breaks:** the entry removed without the note; the note made only by an older put, and only by an
+  eviction.
+- **s3-tests (PP-19):** none: the state needs reads held on their way back from RADOS.
+- **Exclusions and registry:** `docs/differences.md`, "Metadata cache invalidation, both directions", and the rgw-go
+  line of the registry's "radosgw caches a record that a read fetched before its invalidation".
+- **PR:** one, with V28. **Brief:** about 15 lines.
+
 ### Task F72: driver, a bucket creation that fails leaves no index shard behind
 
 **With what was F68's first pull request** (the owner, 2026-12-25), in one pull request. Commits: the create that

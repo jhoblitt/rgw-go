@@ -99,7 +99,10 @@ review and verified against the tree.
   once the lower is put after the higher, since either may be the later one:
   a metadata put of radosgw's lowers a record's version, though none of
   rgw-go's does ("The metadata sections write only what keeps a user or
-  bucket whole"). radosgw caches the lower at v19.2.7 and v20.2.4. v20.2.5 and v20.2.6 keep the
+  bucket whole"). When an entry goes for any reason, that one, its eviction or
+  its expiry included, what is under way for the record stays out of the cache
+  too, so no older version follows a newer into it; it costs the next request
+  for the record one read. radosgw caches the lower at v19.2.7 and v20.2.4. v20.2.5 and v20.2.6 keep the
   higher, and with it the old record after a metadata put that lowered the
   version (`docs/ceph-upstream-bugs.md`, "radosgw v20.2.5 and v20.2.6 serve
   the old record after a metadata put that lowers its version"). radosgw caches
