@@ -101,8 +101,13 @@ review and verified against the tree.
   rgw-go's does ("The metadata sections write only what keeps a user or
   bucket whole"). When an entry goes for any reason, that one, its eviction or
   its expiry included, what is under way for the record stays out of the cache
-  too, so no older version follows a newer into it; it costs the next request
-  for the record one read. radosgw caches the lower at v19.2.7 and v20.2.4. v20.2.5 and v20.2.6 keep the
+  too, so no older version of one tag follows a newer into it; it costs the next
+  request for the record one read. One order is left (plan task F108): a read that
+  fetched a record before it was removed, and is put after a read that found it
+  gone, is kept over the newer absence. So a removed user is served until the
+  notify is handled, or until the entry expires when the notify is lost. The same
+  goes for a record made again under another tag, for one read without its
+  version, and for an old absence over a creation. radosgw caches the lower at v19.2.7 and v20.2.4. v20.2.5 and v20.2.6 keep the
   higher, and with it the old record after a metadata put that lowered the
   version (`docs/ceph-upstream-bugs.md`, "radosgw v20.2.5 and v20.2.6 serve
   the old record after a metadata put that lowers its version"). radosgw caches

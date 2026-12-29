@@ -246,6 +246,14 @@ var _ = Describe("objectCache", func() {
 			c.dropOther(name, read)
 			Expect(has()).To(BeFalse())
 		})
+		// One of a higher version of the tag goes too, though it need not: it is
+		// the later one, or a metadata put has lowered the version, and dropping
+		// it costs a read.
+		It("drops an entry of the same version number under another tag", func() {
+			c.store(name, cacheInfo{flags: meta.CacheFlagData | meta.CacheFlagObjVersion, data: []byte("d"), version: meta.ObjVersion{Ver: read.Ver, Tag: "u"}})
+			c.dropOther(name, read)
+			Expect(has()).To(BeFalse(), "the record was made again")
+		})
 		It("drops an entry that does not say its version, whatever the version read", func() {
 			c.store(name, cacheInfo{flags: meta.CacheFlagData, data: []byte("d")})
 			c.dropOther(name, meta.ObjVersion{})

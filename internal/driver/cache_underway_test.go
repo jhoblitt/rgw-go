@@ -202,6 +202,21 @@ var _ = Describe("what the metadata cache keeps of the operations under way", fu
 		})
 	}
 
+	It("holds no older version of a record once an own write that a notify crossed took the newer", func() {
+		write := c.begin(name)
+		c.invalidateRemove(name)
+		older, newer := c.begin(name), c.begin(name)
+		c.keep(newer, versioned("tag", 1557))
+		c.end(newer)
+		Expect(held()).To(Equal("1557"))
+		c.wrote(write, versioned("tag", 1555))
+		c.end(write)
+		Expect(held()).To(BeEmpty())
+		c.keep(older, versioned("tag", 1556))
+		c.end(older)
+		Expect(held()).To(BeEmpty())
+	})
+
 	It("lets an entry's eviction keep no other record's read out", func() {
 		c.limit = 1
 		c.store(name, unversioned(1))
