@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/policy"
 	"github.com/jhoblitt/rgw-go/internal/tags"
@@ -470,7 +469,7 @@ func (o *CopyObject) copyOnce(ctx context.Context, r *Request, try int) error {
 	if perr != nil {
 		return perr
 	}
-	if err := o.checkCloudTier(r); err != nil {
+	if err := cloudRefusal(o.src); err != nil {
 		return err
 	}
 	if !r.Identity.System {
@@ -529,24 +528,3 @@ func (o *CopyObject) copyOnce(ctx context.Context, r *Request, try int) error {
 
 // Complete does nothing: the handler logs usage once the response is written.
 func (o *CopyObject) Complete(context.Context, *Request) {}
-
-// checkCloudTier is execute's refusal of a source transitioned to a cloud
-// tier: on Squid one whose manifest names cloud-s3
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5604-L5623 at v19.2.6),
-// on Tentacle one whose manifest names either S3 tier type and whose size
-// is zero, which a restored object's is not
-// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6170-L6190 at v20.2.4).
-func (o *CopyObject) checkCloudTier(r *Request) error {
-	m := o.src.Manifest
-	if m == nil {
-		return nil
-	}
-	if r.Env.Zone.Release() < denc.Tentacle {
-		if m.TierType != meta.TierTypeCloudS3 {
-			return nil
-		}
-	} else if !isS3Tier(m.TierType) || o.src.Size != 0 {
-		return nil
-	}
-	return ErrInvalidObjectState.WithMessage("This object was transitioned to cloud-s3")
-}

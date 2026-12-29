@@ -49,6 +49,13 @@ func isSupportedTierType(t string) bool {
 	return t == TierTypeCloudS3 || t == TierTypeCloudS3Glacier
 }
 
+// InS3Tier reports whether m names an S3 cloud tier, as v20.2.4's
+// is_tier_type_s3 does for its manifests
+// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.h#L474-L478 at v20.2.4).
+// Squid's radosgw knows cloud-s3 alone, but reads the manifests of a zone a
+// Tentacle one may have written to.
+func (m *Manifest) InS3Tier() bool { return m != nil && isSupportedTierType(m.TierType) }
+
 // MarshalJSON is Dump at Tentacle, the form v20.2.4's radosgw-admin object
 // stat prints, written as JSONFormatter writes it.
 func (m Manifest) MarshalJSON() ([]byte, error) {

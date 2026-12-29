@@ -124,6 +124,21 @@ func (st *ObjectState) OrigSize() uint64 {
 	return st.Size
 }
 
+// InCloud reports whether the object's data is in a cloud, where a radosgw's
+// lifecycle moved it, and not in the cluster. A temporary restore brings the
+// data back and leaves the manifest's tier, so the size tells the two apart, as
+// it does for radosgw's CopyObject
+// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6170-L6190 at v20.2.4).
+func (st *ObjectState) InCloud() bool { return st.Manifest.InS3Tier() && st.Size == 0 }
+
+// cloudRefusal is the answer to a read of src's data that finds it in a cloud.
+func cloudRefusal(src *ObjectState) error {
+	if !src.InCloud() {
+		return nil
+	}
+	return ErrInvalidObjectState.WithMessage("This object was transitioned to cloud-s3")
+}
+
 // ByteRange is a resolved range: Length bytes from Offset.
 type ByteRange struct {
 	Offset, Length uint64

@@ -17,7 +17,6 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/authz"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -450,8 +449,8 @@ var _ = Describe("UploadPart", cephtest.CheckCluster, func() {
 			Expect(op.Run(ctx, f.copyPartOf("2~nope", 1, "src", "bytes=99999-99999"), f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrNoSuchUpload))
 		})
 		DescribeTable("refuses a source transitioned to a cloud tier, with a range or not",
-			func(ctx SpecContext, tier, rng string, refused bool) {
-				f.put(ctx, "src", []byte("0123456789"))
+			func(ctx SpecContext, tier, body, rng string, refused bool) {
+				f.put(ctx, "src", []byte(body))
 				f.tiered("src", tier)
 				err := op.Run(ctx, f.copyPartOf(id, 1, "src", rng), f.req(http.MethodPut, "plain", "k"))
 				if !refused {
@@ -462,12 +461,14 @@ var _ = Describe("UploadPart", cephtest.CheckCluster, func() {
 				Expect(messageOf(err)).To(Equal("This object was transitioned to cloud-s3"))
 				Expect(f.parts(ctx, "k", id)).To(BeEmpty())
 			},
-			Entry("cloud-s3 on Squid", cephtest.On(denc.Squid), meta.TierTypeCloudS3, "", true),
-			Entry("cloud-s3 on Squid with a range, which radosgw does not check", cephtest.On(denc.Squid), meta.TierTypeCloudS3, "bytes=0-1", true),
-			Entry("cloud-s3-glacier on Squid, which Squid does not know", cephtest.On(denc.Squid), meta.TierTypeCloudS3Glacier, "", false),
-			Entry("cloud-s3-glacier on Tentacle", cephtest.On(denc.Tentacle), meta.TierTypeCloudS3Glacier, "", true),
-			Entry("cloud-s3 on Tentacle, whatever its size", cephtest.On(denc.Tentacle), meta.TierTypeCloudS3, "", true),
-			Entry("no tier", "", "", false),
+			Entry("cloud-s3", meta.TierTypeCloudS3, "", "", true),
+			Entry("cloud-s3 with a range, which radosgw does not check", meta.TierTypeCloudS3, "", "bytes=0-1", true),
+			Entry("cloud-s3-glacier", meta.TierTypeCloudS3Glacier, "", "", true),
+			Entry("cloud-s3-glacier with a range", meta.TierTypeCloudS3Glacier, "", "bytes=0-1", true),
+			Entry("cloud-s3, restored for a time", meta.TierTypeCloudS3, "0123456789", "", false),
+			Entry("cloud-s3, restored for a time, with a range", meta.TierTypeCloudS3, "0123456789", "bytes=0-1", false),
+			Entry("cloud-s3-glacier, restored for a time", meta.TierTypeCloudS3Glacier, "0123456789", "", false),
+			Entry("no tier", "", "0123456789", "", false),
 		)
 		DescribeTable("checks the x-amz-copy-source-if-* conditions against the state it copies, which radosgw ignores",
 			func(ctx SpecContext, set func(o *op.UploadPart), want error) {

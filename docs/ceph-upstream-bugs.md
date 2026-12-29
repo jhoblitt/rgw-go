@@ -714,6 +714,9 @@ its checks against the source at a named tag.
 | [radosgw refuses to complete a compressed upload whose last part is empty](#radosgw-refuses-to-complete-a-compressed-upload-whose-last-part-is-empty) | none | none | ✓ |
 | [radosgw forgets an empty last part of a completed upload](#radosgw-forgets-an-empty-last-part-of-a-completed-upload) | none | none | ✓ |
 | [radosgw's CopyObject evaluates s3:x-amz-copy-source as the request spells it](#radosgws-copyobject-evaluates-s3x-amz-copy-source-as-the-request-spells-it) | none | none |  |
+| [radosgw's metadata writes list an object in a cloud as an ordinary one](#radosgws-metadata-writes-list-an-object-in-a-cloud-as-an-ordinary-one) | [#83177](https://tracker.ceph.com/issues/83177) | [ceph/ceph#73896](https://github.com/ceph/ceph/pull/73896), [ceph/ceph#71573](https://github.com/ceph/ceph/pull/71573) |  |
+| [radosgw's lifecycle trusts the entry of an object that just went to a cloud](#radosgws-lifecycle-trusts-the-entry-of-an-object-that-just-went-to-a-cloud) | [#84403](https://tracker.ceph.com/issues/84403) | [ceph/ceph#75254](https://github.com/ceph/ceph/pull/75254) |  |
+| [radosgw copies a range of an object in a cloud as an empty part](#radosgw-copies-a-range-of-an-object-in-a-cloud-as-an-empty-part) | [#83193](https://tracker.ceph.com/issues/83193) | [ceph/ceph#73907](https://github.com/ceph/ceph/pull/73907) |  |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -46732,3 +46735,90 @@ Every new entry adds its row to this table, in document order.
   for `copy-source`, and with `policy`, and of ceph/ceph's pull requests for
   `x-amz-copy-source policy`. We have filed nothing.
 - **Found:** the sweep of authorization, 2026-11-21; plan task S26.
+
+## radosgw's metadata writes list an object in a cloud as an ordinary one
+
+- **Kind:** defect; a client that holds only the right to tag an object can so
+  have it lost. Fixed at main e8604705a49, in no release. Reproduced on
+  v19.2.7 and v20.2.4, radosgw alone, 2026-12-29.
+- **Evidence:** a lifecycle transition to a cloud tier with `retain_head_object`
+  leaves an empty head, whose manifest names the tier, and lists it as
+  CloudTiered. The index entry is all that a later transition looks at
+  ([rgw_lc.cc:1473-1477](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L1473-L1477),
+  [rgw_lc.cc:1476-1480](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L1476-L1480)).
+  - `RGWRados::set_attrs`, which PutObjectTagging, PutObjectAcl,
+    PutObjectRetention and PutObjectLegalHold end in, lists every object as an
+    ordinary one at v19.2.7 ([rgw_rados.cc:6909-6911](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6909-L6911)). At v20.2.4 it goes by the restore's attrs,
+    but only by those the request itself sets, which these requests do not
+    ([rgw_rados.cc:7524-7557](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7524-L7557)).
+  - `check_disk_state`, a listing's repair of an entry left pending, lists every
+    object as an ordinary one on both ([rgw_rados.cc:10639](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L10639), [rgw_rados.cc:11367](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L11367)). This one is read, not run.
+  - Run on a disposable site of each release: `radosgw-admin lc process` moved an
+    object to a cloud-s3 tier that retains the head, another bucket of the
+    gateway being the cloud, and listed it as CloudTiered; a PutObjectTagging
+    turned the entry into an ordinary one of the tier's class; the rule was
+    changed to one to a local class, COLD, and `lc process` run again. The entry
+    is then one of COLD, the head names no tier and has size 0, and a GET answers
+    200 with 0 bytes.
+- **Impact:** a later rule that moves objects inside the cluster then writes an
+  empty object over the head. A GET answers 200 with no data, and nothing names
+  the data in the cloud any more, which stays there.
+- **Releases:** v19.2.7 and v20.2.4. On main `set_attrs` reads the manifest, then
+  the restore's attrs, stored ones included
+  ([rgw_rados.cc:8253-8303](https://github.com/ceph/ceph/blob/c9e83d0445b04c3ddf9f271c273f108499b99455/src/rgw/driver/rados/rgw_rados.cc#L8253-L8303)),
+  and `check_disk_state` the manifest.
+- **rgw-go:** had both faults, and has neither (`entryCategory`,
+  `internal/driver/attrs.go`), on both releases (docs/differences.md, "An object
+  in a cloud keeps its entry's category").
+- **Upstream:** [#83177](https://tracker.ceph.com/issues/83177) and
+  [ceph/ceph#73896](https://github.com/ceph/ceph/pull/73896), merged 2026-12-24,
+  for `set_attrs`; [ceph/ceph#71573](https://github.com/ceph/ceph/pull/71573),
+  merged 2026-09-16, for `check_disk_state`.
+- **Found:** upstream's, met by phase 2 task F90, 2026-12-28.
+
+## radosgw's lifecycle trusts the entry of an object that just went to a cloud
+
+- **Kind:** defect, a loss of data. Fixed at main e8604705a49, in no release. Not
+  reproduced on a radosgw: read.
+- **Evidence:** lifecycle runs every rule that shares a prefix over one listed
+  entry, and a transition decides whether an object is in a cloud by that entry
+  alone ([rgw_lc.cc:1473-1477](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_lc.cc#L1473-L1477), [rgw_lc.cc:1476-1480](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L1476-L1480)). Where a
+  first rule has moved the object to a cloud tier with `retain_head_object`, the
+  entry as listed still calls it an ordinary one, and a second rule moves the
+  empty head to its own storage class.
+- **Impact:** as for "[radosgw's metadata writes list an object in a cloud as an ordinary one](#radosgws-metadata-writes-list-an-object-in-a-cloud-as-an-ordinary-one)": the object reads
+  as empty, and nothing names its data in the cloud.
+- **Releases:** v19.2.7 and v20.2.4. Main reads the manifest of the head it
+  loaded, and leaves an empty one, or one with a `delete_at`, that names an S3
+  tier
+  ([rgw_lc.cc:1600-1616](https://github.com/ceph/ceph/blob/eb60062d1dba8f92e67c7a13d1d1037073603530/src/rgw/rgw_lc.cc#L1600-L1616)).
+- **rgw-go:** decides by the head it read (`lcBucket.transition`,
+  `internal/driver/lc_transition.go`), so an entry that a radosgw or an older
+  rgw-go wrote wrongly does no harm. It takes no bucket whose rules move
+  objects to a cloud, so the two rules never meet in it.
+- **Upstream:** [#84403](https://tracker.ceph.com/issues/84403),
+  [ceph/ceph#75254](https://github.com/ceph/ceph/pull/75254), merged
+  2026-12-23.
+- **Found:** upstream's, met by phase 2 task F90, 2026-12-28.
+
+## radosgw copies a range of an object in a cloud as an empty part
+
+- **Kind:** defect. Fixed at main e8604705a49, in no release. Not reproduced on a radosgw:
+  read.
+- **Evidence:** `RGWPutObj::execute` looks at the copy source's manifest only in
+  a request without `x-amz-copy-source-range`
+  ([rgw_op.cc:4297-4326](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4297-L4326), [rgw_op.cc:4510-4538](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4510-L4538)). With a range it
+  reads the empty head that a transition to a cloud tier left. Without one it
+  refuses, at v20.2.4, an object restored for a time too, which has its data.
+- **Impact:** UploadPartCopy answers 200 for a part without data, and the
+  completed object lacks those bytes.
+- **Releases:** v19.2.7 and v20.2.4. Main makes the check for every copy source
+  and refuses only an empty one
+  ([rgw_op.cc:5050-5078](https://github.com/ceph/ceph/blob/67386b38d9720a41263b737443f1db1cecf5fe7d/src/rgw/rgw_op.cc#L5050-L5078)).
+- **rgw-go:** refuses a source without its data, with a range or not, and takes
+  a restored one, on both releases (docs/differences.md, "A copy's source is
+  refused for a cloud tier only while its data is there").
+- **Upstream:** [#83193](https://tracker.ceph.com/issues/83193),
+  [ceph/ceph#73907](https://github.com/ceph/ceph/pull/73907), merged
+  2026-12-24.
+- **Found:** upstream's, met by phase 2 task F90, 2026-12-28.

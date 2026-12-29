@@ -277,7 +277,7 @@ var _ = Describe("a CopyObject of a key onto itself whose source changes while i
 			Expect(f.stat(ctx, "k").Attrs).NotTo(HaveKey(newMeta))
 		})
 		It("by the cloud tier it went to", func(ctx SpecContext) {
-			f.putAttrs(ctx, "k", "", nil) // Tentacle tells such an object by its size, 0
+			f.putAttrs(ctx, "k", "", nil) // the data is in the cloud where the size is 0
 			err := loses(ctx, itself(""), f.req(http.MethodPut, "plain", "k"), 1, func(ctx context.Context, _ int) {
 				f.tiered("k", meta.TierTypeCloudS3)
 				tagsRound(ctx, 1)

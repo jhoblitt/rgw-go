@@ -786,7 +786,7 @@ func (s *Store) checkDiskState(ctx context.Context, rec *op.BucketRecord, pool r
 	}
 	m.ETag = blStr(st.Attrs[meta.AttrETag])
 	m.ContentType = blStr(st.Attrs[meta.AttrContentType])
-	m.StorageClass = blStr(st.Attrs[meta.AttrStorageClass])
+	m.Category, m.StorageClass = s.entryCategory(st.Manifest, func(name string) []byte { return st.Attrs[name] })
 	owner := aclOwner(ctx, st.Attrs[meta.AttrACL], rec, key)
 	m.Owner, m.OwnerDisplayName = owner.ID, owner.DisplayName
 	_, m.AppendableValue = st.Attrs[meta.AttrAppendPartNum]
@@ -796,7 +796,6 @@ func (s *Store) checkDiskState(ctx context.Context, rec *op.BucketRecord, pool r
 				slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name), slog.Any("error", err))
 		}
 	}
-	m.Category = rgwcls.CategoryMain
 	if pool, ok := s.dataPool(rec.Info.PlacementRule, rec.Info.Bucket); ok && pool.Name != "" {
 		if h, err := s.pools.get(ctx, pool); err == nil {
 			ent.Ver = rgwcls.EntryVer{Pool: h.ID(), Epoch: st.Epoch}

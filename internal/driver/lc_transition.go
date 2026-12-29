@@ -99,6 +99,12 @@ func (b *lcBucket) transition(ctx context.Context, rec *op.BucketRecord, rule *l
 		slog.WarnContext(ctx, "lifecycle could not read an object due for transition again; it stays", append(attrs, slog.Any("error", err))...)
 		return
 	}
+	if st.Manifest.InS3Tier() {
+		// The entry of an object in a cloud, or restored from one for a time,
+		// can call it an ordinary one (entryCategory).
+		slog.DebugContext(ctx, "lifecycle leaves an object already tiered to a cloud, which its entry does not say", attrs...)
+		return
+	}
 	same, err := b.transitionListed(ctx, rec, &e, st)
 	if err != nil {
 		slog.WarnContext(ctx, "lifecycle could not read an object due for transition again; it stays", append(attrs, slog.Any("error", err))...)

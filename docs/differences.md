@@ -17341,11 +17341,20 @@ does the following.
   entries `set_attrs` and the listing's reconciliation write, which
   `internal/driver/mp_upload_test.go` pins on both releases, but ListParts
   does not render that owner. No S3 op writes such an ACL.
-- **UploadPartCopy refuses a cloud-tiered source with a range too.**
-  radosgw refuses a source transitioned to a cloud tier with 403
-  InvalidObjectState only for a copy without `x-amz-copy-source-range`
-  (`rgw_op.cc:4297-4326` at v19.2.6, `:4510-4538` at v20.2.4), and reads a
-  ranged copy's source without that check. rgw-go refuses both.
+- **A copy's source is refused for a cloud tier only while its data is there.**
+  CopyObject and UploadPartCopy, with `x-amz-copy-source-range` or without,
+  answer 403 InvalidObjectState to a source whose manifest names a cloud tier,
+  cloud-s3 or cloud-s3-glacier, and whose size is 0, on both releases, and copy
+  one that is restored for a time (`ObjectState.InCloud`,
+  `internal/op/object.go`). radosgw checks no ranged UploadPartCopy, which then
+  stores an empty part; refuses the restored source of an UploadPartCopy without
+  a range; and at v19.2.7 knows cloud-s3 alone and refuses it whatever its size
+  ([rgw_op.cc:4297-4326](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L4297-L4326), [rgw_op.cc:5607-5623](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5607-L5623),
+  [rgw_op.cc:4510-4538](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4510-L4538), [rgw_op.cc:6170-6190](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6170-L6190);
+  `docs/ceph-upstream-bugs.md`, "[radosgw copies a range of an object in a cloud as an empty part](ceph-upstream-bugs.md#radosgw-copies-a-range-of-an-object-in-a-cloud-as-an-empty-part)").
+  On Squid a GetObject goes by the same rule: it refuses an empty
+  cloud-s3-glacier head, which v19.2.7 serves as an empty object, and serves
+  the data of a cloud-s3 one that was restored, which v19.2.7 refuses.
 - **The multipart ops after UploadPart check no storage class.** radosgw
   reads `x-amz-storage-class` for every S3 request
   (`rgw_rest_s3.cc:5043-5046` at v19.2.6, `:5603-5606` at v20.2.4) and,
@@ -23761,6 +23770,20 @@ the correct S3 result, in RADOS state radosgw reads as its own.
   bucket whole, its other rules included (`lcPass.refusal`,
   `internal/driver/lc_bucket.go`). In a zone of rgw-go gateways alone none
   of that bucket's rules run.
+- **An object in a cloud keeps its entry's category.** An object a radosgw's
+  lifecycle moved to a cloud tier stays listed as CloudTiered when a request
+  changes its tags, ACL, retention or legal hold, and when a listing repairs
+  its entry (`entryCategory`, `internal/driver/attrs.go`): its manifest decides,
+  then, on Tentacle, the state of a restore, from the request's attrs or else
+  the stored ones, by which an object restored for a time is listed in the
+  cloud's storage class. radosgw lists it as an ordinary object, at v20.2.4
+  unless the write itself sets the restore's attrs. The next change of an
+  attribute mends an entry written so. Lifecycle also leaves an object whose
+  head names a cloud tier where it is, whatever its entry says
+  (`lcBucket.transition`, `internal/driver/lc_transition.go`), where radosgw's
+  goes by the entry and writes an empty object over the head
+  (`docs/ceph-upstream-bugs.md`, "[radosgw's metadata writes list an object in a cloud as an ordinary one](ceph-upstream-bugs.md#radosgws-metadata-writes-list-an-object-in-a-cloud-as-an-ordinary-one)"
+  and "[radosgw's lifecycle trusts the entry of an object that just went to a cloud](ceph-upstream-bugs.md#radosgws-lifecycle-trusts-the-entry-of-an-object-that-just-went-to-a-cloud)").
 - **A lifecycle transition lands only on the version it read.** radosgw's
   transition rewrites the object `transition_obj` read through
   `copy_obj_data`, and since v19.2.7 and v20.2.1 its head write compares

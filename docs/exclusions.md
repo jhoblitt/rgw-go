@@ -239,6 +239,11 @@ cluster are not excluded.
 
 Still required: an object whose manifest says its data lives in a cloud
 tier must be reported as such and never served as if it were local.
+Its bucket index entry must keep the CloudTiered category, and a restored
+copy's the cloud's storage class, through every change of its attributes and
+every repair of the entry, and lifecycle must leave it where it is whatever its
+entry says: the head is all that names the data in the cloud
+(docs/differences.md, "An object in a cloud keeps its entry's category").
 
 rgw-go does so as radosgw does: a cloud-tiered object answers 403
 InvalidObjectState on GET, with the headers alone on HEAD, and on Tentacle
