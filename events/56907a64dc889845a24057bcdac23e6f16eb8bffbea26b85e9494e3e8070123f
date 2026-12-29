@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"undepended","actor":"phase2-controller","reason":"F107 is folded into V28, which the gate already waits for","dependencies":["F107"],"parent":"1cf21acab81248ad7547cca169d3d51ed6495077"}
