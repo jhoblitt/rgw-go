@@ -59,6 +59,11 @@ var _ = Describe("the completions of a key that are sent in another order than i
 	}
 	whole := func(e *contested, r *request) { e.Until(r.Actor, never) }
 	put := func(e *contested, g int, name string) *request { return e.schedEnv.writes(g, name, op.PutParams{}) }
+	// waits has r come to its completion, which it awaits.
+	waits := func(e *contested, r *request) *request {
+		schedReached(e.Until(r.Actor, completion), r.Name+"'s completion")
+		return r
+	}
 	run := func(gateways int, order func(e *contested)) {
 		GinkgoHelper()
 		report := runSchedules("order", 0, 1, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
@@ -104,6 +109,30 @@ var _ = Describe("the completions of a key that are sent in another order than i
 			sends(e, 0, del)
 			sends(e, 0, add)
 			sends(e, 0, add)
+		}),
+	)
+
+	DescribeTable("leave the newest write listed, or nothing after a DELETE, on a suspended bucket,", run,
+		Entry("two PUTs behind a PUT, one gateway", 1, func(e *contested) {
+			e.suspended()
+			a, b := waits(e, put(e, 0, "A")), waits(e, put(e, 0, "B"))
+			whole(e, put(e, 0, "N"))
+			whole(e, a)
+			whole(e, b)
+		}),
+		Entry("two PUTs behind a DELETE of the null version of a key with an OLH, one gateway", 1, func(e *contested) {
+			e.keyOf("suspended")
+			a, b := waits(e, put(e, 0, "A")), waits(e, put(e, 0, "B"))
+			whole(e, e.deletesNull(0, "D"))
+			whole(e, a)
+			whole(e, b)
+		}),
+		Entry("two PUTs behind a DELETE of the null version of a key without one, one gateway", 1, func(e *contested) {
+			e.keyOf("suspended plain")
+			a, b := waits(e, put(e, 0, "A")), waits(e, put(e, 0, "B"))
+			whole(e, e.deletesNull(0, "D"))
+			whole(e, a)
+			whole(e, b)
 		}),
 	)
 })

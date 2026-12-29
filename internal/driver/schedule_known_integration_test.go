@@ -400,11 +400,9 @@ var knownDefects = []defect{
 	{"documented", []string{olderCurrent}, (*schedEnv).linkedBesideStalled},
 	{"WP-60", []string{heldMoved, uploadStuck}, (*schedEnv).olhOverCompletion},
 	{"V79", []string{writeLost}, (*schedEnv).takenAgain},
-	// The class's own, which writes that two gateways send, or that one awaits
-	// on a bucket ever versioned, cannot avoid:
+	// The class's own, which writes that two gateways send cannot always avoid:
 	// https://tracker.ceph.com/issues/80894.
 	{"#80894", wentBackKinds, (*schedEnv).entryWentBackInTwo},
-	{"#80894", []string{entryOther}, (*schedEnv).entryWentBackAwaited},
 }
 
 // known is the task that mends the defect f comes from, "" when none is known.
@@ -1121,11 +1119,6 @@ func (e *schedEnv) wentBack() (old, newest, lowered indexStep, ok bool) {
 		return listed.old, listed.newest, listed.lowered, true
 	}
 	return old, newest, lowered, ok
-}
-
-func (e *schedEnv) entryWentBackAwaited(f *found) bool {
-	inOne, ok := e.wentBackInOne()
-	return ok && f.ofNull() && inOne && e.rec.Info.Versioned()
 }
 
 // gatewayOf is the gateway that sent the step, which the write tags that it makes

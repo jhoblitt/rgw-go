@@ -99,8 +99,11 @@ func (x *indexOp) stored(ctx context.Context, keys []string, header bool) (vals 
 // settleSync is settle on the reshard-guarded path, behind the completions
 // submitted for x's name before it, as sendSync sends its own.
 func (x *indexOp) settleSync(ctx context.Context, c rgw.CompleteOp, landing bool) error {
+	m := x.s.w.completions
+	var comp *completion
+	defer func() { m.answeredAwaited(comp) }()
 	return x.guardReshard(ctx, func(indexShard) error {
-		switch waited, err := x.s.w.completions.awaitCompleted(ctx, x.waitKey()); {
+		switch waited, err := m.awaitCompleted(ctx, x.waitKey()); {
 		case err != nil:
 			return err
 		case waited:
@@ -109,6 +112,9 @@ func (x *indexOp) settleSync(ctx context.Context, c rgw.CompleteOp, landing bool
 			if err := x.s.condBackoff(ctx, 0); err != nil {
 				return err
 			}
+		}
+		if comp == nil {
+			comp = m.awaited(x, c)
 		}
 		return x.settle(ctx, c, landing)
 	})

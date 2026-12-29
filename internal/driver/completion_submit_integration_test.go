@@ -12,6 +12,7 @@ import (
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/driver"
 	"github.com/jhoblitt/rgw-go/internal/meta"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -93,4 +94,41 @@ var _ = Describe("an index completion on its way to librados", cephtest.CheckClu
 		Eventually(stopped).WithTimeout(soon).Should(Receive(BeNil()))
 		Expect(st.PendingCompletionsForTest()).To(BeZero())
 	})
+
+	DescribeTable("is judged against one that a request awaited", func(ctx SpecContext, mod rgwcls.ModifyOp, end func(ctx context.Context, x *driver.IndexOp, ver rgwcls.EntryVer) error) {
+		c := newIndexSite(ctx)
+		rec := testBucket("zone-ceph-objectstore.4156.1", 11)
+		seedShards(c, rec)
+		seedRecordInstance(c, rec)
+		st, err := openOn(ctx, c, nil, driver.Options{})
+		Expect(err).NotTo(HaveOccurred())
+		ver := func(epoch uint64) rgwcls.EntryVer { return rgwcls.EntryVer{Pool: 7, Epoch: epoch} }
+		prepared := func(tag string, mod rgwcls.ModifyOp) *driver.IndexOp {
+			GinkgoHelper()
+			x := st.NewIndexOpForTest(rec, meta.ObjKey{Name: "k"}, tag)
+			Expect(x.Prepare(ctx, mod)).To(Succeed())
+			return x
+		}
+		data := rgwcls.DirEntryMeta{Category: rgwcls.CategoryMain}
+		Expect(prepared("first", rgwcls.OpAdd).CompleteSync(ctx, ver(1), data)).To(Succeed())
+		older, awaited := prepared("older", rgwcls.OpAdd), prepared("awaited", mod)
+		Expect(end(ctx, awaited, ver(3))).To(Succeed())
+		log := c.Record(cephtap.Calls("bucket_complete_op"))
+		older.Complete(ver(2), data)
+		settle(st)
+		Expect(log.Ops()).To(HaveLen(1))
+		sent, ok := completionOf(log.Ops()[0].Write)
+		Expect(ok).To(BeTrue())
+		Expect(sent.Op).To(Equal(rgwcls.OpCancel))
+	},
+		Entry("a new write's", rgwcls.OpAdd, func(ctx context.Context, x *driver.IndexOp, ver rgwcls.EntryVer) error {
+			return x.CompleteSync(ctx, ver, rgwcls.DirEntryMeta{Category: rgwcls.CategoryMain})
+		}),
+		Entry("that of a write in place", rgwcls.OpAdd, func(ctx context.Context, x *driver.IndexOp, ver rgwcls.EntryVer) error {
+			return x.InPlaceForTest().CompleteSync(ctx, ver, rgwcls.DirEntryMeta{Category: rgwcls.CategoryMain})
+		}),
+		Entry("the null version's removal", rgwcls.OpDel, func(ctx context.Context, x *driver.IndexOp, ver rgwcls.EntryVer) error {
+			return x.CompleteDelSyncForTest(ctx, ver)
+		}),
+	)
 })

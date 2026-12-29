@@ -47,6 +47,13 @@ func (x *IndexOp) CancelAsRadosgwForTest(ctx context.Context) error {
 	return x.guardedWrite(ctx, func(w *radosclient.WriteOp) { rgw.BucketCompleteOp(w, x.cancellation(), x.s.release) })
 }
 
+// CompleteDelAsRadosgwForTest completes the op, a removal, at ver as radosgw does:
+// it compares nothing, and no order of this gateway's has it.
+func (x *IndexOp) CompleteDelAsRadosgwForTest(ctx context.Context, ver rgw.EntryVer) error {
+	c := x.completion(rgw.OpDel, ver, rgw.DirEntryMeta{Category: rgw.CategoryNone})
+	return x.guardedWrite(ctx, func(w *radosclient.WriteOp) { rgw.BucketCompleteOp(w, c, x.s.release) })
+}
+
 // WaitingToSettleForTest is the number of ops that this gateway has to end on
 // their entries (settle).
 func (s *Store) WaitingToSettleForTest() (n int) {

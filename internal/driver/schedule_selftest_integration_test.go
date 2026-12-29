@@ -462,7 +462,6 @@ var _ = Describe("the judge of a schedule", cephtest.CheckCluster, func() {
 			Expect(report.Known()).To(BeEmpty(), "%v", report)
 			Expect(report.Kinds()).To(Equal(map[string]int{kind: 1}), "%v", report)
 		},
-		Entry("tracker 80894, an entry of one gateway's awaited completions", "#80894", entryOther, func(e *schedEnv) { e.goesBack("g00", "g00", "g00") }, otherETag),
 		Entry("tracker 80894, an entry", "#80894", entryOther, func(e *schedEnv) { e.goesBack("g00", "g10", "g10") }, otherETag),
 		Entry("tracker 80894, an entry that another gateway's completion lowered", "#80894", entryOther, func(e *schedEnv) { e.goesBack("g00", "g10", "g00") }, otherETag),
 		Entry("tracker 80894, a completed upload's entry", "#80894", entryOther, func(e *schedEnv) { e.goesBack("_g00", "g10", "g10") }, otherETag),

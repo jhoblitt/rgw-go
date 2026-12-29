@@ -50,3 +50,26 @@ func (m *completionManager) sendAsIs(ctx context.Context, comp *completion, sh i
 	_, err = sh.pool.Write(ctx, sh.oid, w, radosclient.OpFlagNone)
 	return !errors.Is(err, errOvertaken), err
 }
+
+// awaited adds c, x's completion that its request sends and waits for, to its
+// entry's order until answeredAwaited.
+func (m *completionManager) awaited(x *indexOp, c rgw.CompleteOp) *completion {
+	comp := &completion{x: *x, c: c, k: x.waitKey()}
+	if !x.unraced && !m.s.w.logData {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		comp.order = m.join(comp)
+	}
+	return comp
+}
+
+// answeredAwaited ends comp's part in its entry's order. It is nil when it was
+// never about to be sent.
+func (m *completionManager) answeredAwaited(comp *completion) {
+	if comp == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.finish(comp)
+}

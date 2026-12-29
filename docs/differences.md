@@ -22588,10 +22588,9 @@ rgw-go does the following.
   `internal/driver/completion_submit.go`), so that they land in the order they
   were judged in. A completion that is older then goes as a cancel, which leaves
   the entry its version, as every cancel does (the next entry). No completion
-  waits for another's answer. The completions rgw-go awaits have no part in this: those of a version, those of
-  a key's plain or null entry on a bucket that was ever versioned, and the one
-  that undoes a multipart completion whose upload another request ended. What
-  differs:
+  waits for another's answer. The completions that a request awaits go so too,
+  and one that was overtaken answers its request as one that the class skips
+  does. What differs:
   - A write overtaken before its completion left is never listed. radosgw
     sends both, and a listing between the two shows the first. The cancel
     clears its pending op, and removes the entries it names, as the class does
@@ -22609,7 +22608,6 @@ rgw-go does the following.
       answered, as a multipart completion's can while another request holds its
       upload ("CompleteMultipartUpload checks its lock again once its head is
       written");
-    - the awaited completions named above;
     - a zone that logs its bucket index, below.
 
     With requests through a second rgw-go the same three completions are
@@ -22712,9 +22710,9 @@ rgw-go does the following.
   What is left are three completions of an entry that land newest, oldest and
   middle: the class skips the oldest and leaves its version on the entry, over
   which the middle one is applied (tracker
-  [#80894](https://tracker.ceph.com/issues/80894)). Those of one gateway that no
-  request awaits do not land so ("An index completion older than its entry's
-  newest goes as a cancel"). Tasks V60 and V85 track the rest.
+  [#80894](https://tracker.ceph.com/issues/80894)). Those of one gateway do
+  not land so ("An index completion older than its entry's newest goes as a
+  cancel"). Task V85 tracks those of several.
   The listing then shows the middle write, or a removed object where the newest
   is a delete, until the key's next change.
 
