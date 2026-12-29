@@ -655,6 +655,60 @@ var _ = Describe("goceph against a cluster", cephtest.CheckCluster, func() {
 				})
 			}
 
+			It("sends nothing of an op whose OnSubmit refuses it, and holds nothing for it", func(ctx SpecContext) {
+				errRefused := errors.New("refused")
+				before := statsReporter(cluster).Stats()
+				w := radosclient.NewWriteOp()
+				w.WriteFull([]byte("refused"))
+				w.OnSubmit(func(func()) error { return errRefused })
+				_, err := pool.Write(ctx, oid, w, radosclient.OpFlagNone)
+				Expect(err).To(BeIdenticalTo(errRefused))
+				after := statsReporter(cluster).Stats()
+				Expect(after.InflightOps).To(Equal(before.InflightOps))
+				Expect(after.InflightBytes).To(Equal(before.InflightBytes))
+				r := radosclient.NewReadOp()
+				r.Stat()
+				_, err = pool.Read(ctx, oid, r, radosclient.OpFlagNone)
+				Expect(err).To(MatchError(radosclient.ErrNotFound))
+			})
+
+			// The blocking Operate cannot say when librados has its op.
+			if mode != goceph.ModeSync {
+				It("carries out the ops of an object in the order OnSubmit has them sent", func(ctx SpecContext) {
+					const ops = 256
+					versions := make([]uint64, ops)
+					sent := make([]chan struct{}, ops+1)
+					for i := range sent {
+						sent[i] = make(chan struct{})
+					}
+					close(sent[0])
+					var g errgroup.Group
+					// The last starts first, so that an op that did not wait its
+					// turn would land out of it.
+					for i := ops - 1; i >= 0; i-- {
+						g.Go(func() (err error) {
+							w := radosclient.NewWriteOp()
+							w.WriteFull([]byte(strconv.Itoa(i)))
+							w.OnSubmit(func(send func()) error {
+								defer close(sent[i+1])
+								select {
+								case <-sent[i]:
+								case <-ctx.Done():
+									return ctx.Err()
+								}
+								send()
+								return nil
+							})
+							versions[i], err = pool.Write(ctx, oid, w, radosclient.OpFlagNone)
+							return err
+						})
+					}
+					Expect(g.Wait()).To(Succeed())
+					Expect(slices.IsSorted(versions)).To(BeTrue(), "%v", versions)
+					Expect(slices.Compact(slices.Clone(versions))).To(HaveLen(ops))
+				})
+			}
+
 			It("never lets more than the op limit into librados", func(ctx SpecContext) {
 				small := cfg
 				small.MaxInflightOps, small.MaxInflightBytes = 8, 1<<20

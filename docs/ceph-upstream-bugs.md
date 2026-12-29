@@ -948,13 +948,24 @@ Every new entry adds its row to this table, in document order.
   a write that rewrites a version in place. What is left between rgw-go gateways
   is a stale completion of a write that made new data, or of an unversioned
   delete, which lowers the entry for a third that is older than the first and
-  lands last; one gateway sends most of its own stale ones as cancels
+  lands last. One gateway hands its completions of an entry to librados in the
+  order that it judges them in, and sends its stale ones as cancels
   (`docs/differences.md`, "An index completion older than its entry's newest
   goes as a cancel", which has the exceptions). A radosgw's cancels and
   completions lower an entry under rgw-go's writes too.
-  `internal/driver/entry_floor_integration_test.go` and
-  `internal/driver/schedule_floor_integration_test.go` pin what each request
+  `internal/driver/entry_floor_integration_test.go`,
+  `internal/driver/schedule_floor_integration_test.go` and
+  `internal/driver/schedule_order_integration_test.go` pin what each request
   leaves.
+  - Three completions need no cancel among them. Two PUTs and a DELETE of a key,
+    each begun after the one before was answered, whose completions land DELETE,
+    first PUT, second PUT leave the second listed and counted, with no object
+    stored. Behind a PUT in the DELETE's place the second stays listed over the
+    third's data, and with a DELETE for the second the stored object is in no
+    listing. Run with rgw-go's completions, each held and sent in that order, on
+    v19.2.7 and v20.2.4. radosgw's go through the same class call, and by reading
+    alone only those of different radosgws can land so, as librados keeps the
+    order of one's.
   - It needs no overlap between the write that is listed and
     the one that is stored: a PUT is answered 200, a second one after it is
     too, a third that overlapped the second loses and cancels, and the first's

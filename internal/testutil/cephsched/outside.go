@@ -174,10 +174,19 @@ func (p *outsidePool) Read(ctx context.Context, oid string, op *radosclient.Read
 }
 
 func (p *outsidePool) Write(ctx context.Context, oid string, op *radosclient.WriteOp, flags radosclient.OpFlags) (ver uint64, err error) {
-	err = p.call(ctx, func(ctx context.Context) (err error) {
-		ver, err = p.real.Write(ctx, oid, op, flags)
-		return err
-	})
+	// The function the op is handed over by belongs to the bubble. It counts a
+	// send as over once Ceph has answered, and no other is under way.
+	bare := *op
+	bare.OnSubmit(nil)
+	if refused := op.Submit(func() {
+		err = p.call(ctx, func(ctx context.Context) (err error) {
+			ver, err = p.real.Write(ctx, oid, &bare, flags)
+			return err
+		})
+	}); refused != nil {
+		p.o.answered(ctx, refused)
+		return 0, refused
+	}
 	return ver, err
 }
 

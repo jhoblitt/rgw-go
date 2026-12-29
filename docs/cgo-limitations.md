@@ -328,35 +328,30 @@ benchmark was re-run.
   `driver/rados/rgw_rados.cc:9514-9518` at v19.2.6), and librados applies the
   operations one client submits to one object in submission order, so an
   object's completion reaches its index shard before any later operation the
-  same gateway sends there. rgw-go has no submit-then-await split either
-  (see "A stripe's pieces are written one at a time"), so its completion
-  manager runs each completion's blocking write in a goroutine of its own
+  same gateway sends there. `radosclient.Pool.Write` blocks until the answer
+  (see "A stripe's pieces are written one at a time"), so rgw-go's completion
+  manager runs each completion's write in a goroutine of its own
   (`completionManager.submit`, `internal/driver/completion.go`), and a
-  completion can reach the shard after a later prepare or completion of the
-  same entry. A failed UploadPart shows it: the part head's ADD completion
+  completion can reach the shard after a later prepare of the same entry, or
+  after a completion of another. A failed UploadPart shows it: the part head's ADD completion
   can land after the prepare, or the completion, of the DEL that removes
   the head.
-  The completions of two writes of one key, the second begun after the first
-  was answered, can land the wrong way round too. The class skips the older,
-  unless a radosgw's cancel or a completion older still landed between them
-  (`docs/ceph-upstream-bugs.md`, "cls_rgw complete_op writes a stale epoch back
-  when it cancels"): then the listing keeps the older write's ETag, size and
-  mtime until the key's next change. So the gateway remembers an entry's newest
-  unawaited completion, and sends an older one as a cancel (`entryOrder`,
-  `internal/driver/completion.go`), which leaves the end wrong only when three
-  change places on their way to librados. In a spec of 50 writers of one key,
-  41 of 10974 runs ended so without this and 8 of 10535 with it, and under the
-  race detector 99 of 3883 and 29 of 3562. That is on an in-memory stand-in
-  for RADOS since removed, which answered a write in microseconds and landed
-  completions in any order. On a
-  Tentacle cluster the driver ran four DELETEs of a key beside a PUT of it.
-  Through one gateway the stored object was missing from the listing after 40
-  of 9000 runs without this and 13 of 96000 with it: in each of the 13 a cancel
-  or a DEL, and another DEL, were handed to `Pool.Write` 0.02 to 1.9 ms before
-  the PUT's ADD and answered after it. With the PUT through a second gateway,
-  whose completions the first does not know of, and the two rules taken in turn
-  key by key in one process, it was missing after 564 of 95000 runs without this
-  and 449 of 95000 with it, on Squid and Tentacle together.
+  The completions of one entry keep their order. `WriteOp.OnSubmit`
+  (`internal/radosclient/ops.go`) has the driver hand an op to librados itself:
+  goceph calls it around `OperateAsync` alone, once the op is built and admitted
+  (`internal/radosclient/goceph/pool.go`), and librados and the OSD keep the order
+  from there. The completion manager judges a completion against the entry's
+  newest in it and submits it before it lets the entry's next one in
+  (`submission`, `internal/driver/completion_submit.go`). A submission that the
+  objecter's throttle blocks ("The objecter throttle blocks the submitting
+  thread") so holds up its own entry's completions and no others. Until 2026-12-28
+  a completion was judged before it was handed over, and two could change places
+  on the way: on a Tentacle cluster, of four DELETEs of a key beside a PUT of it
+  through one gateway, the stored object was missing from the listing after 13 of
+  96000 runs.
+  In sync mode the blocking Operate returns with the answer, and nothing says when
+  librados has an op, so that a completion is judged just before and two can still
+  change places there. Sync mode is a measured baseline, and not the default.
 - **Cost:** about 400 bytes and the key's name for each entry completed in
   the last second (`docs/differences.md`, "An index completion older than its
   entry's newest goes as a cancel"). Beyond that, one round trip to the index
@@ -454,9 +449,9 @@ benchmark was re-run.
   late ADD after the DEL completed is refused, and one between the DEL's
   prepare and completion is undone by the completion: the entry ends removed
   in every order, and the driver's vanished-upload spec takes the shard's
-  operations in any order (`internal/driver/mp_part_test.go`). A
-  submit-then-await seam would restore librados' order, and would let a
-  versioned write submit its completion and its link without waiting.
+  operations in any order (`internal/driver/mp_part_test.go`). A seam
+  that returned at submission would let a versioned write submit its completion
+  and its link without waiting.
 
 ### The objecter throttle blocks the submitting thread
 

@@ -10,9 +10,9 @@ import (
 
 // hook is a function of the spec's that runs at every operation match takes.
 type hook struct {
-	match         []Match
-	before, after Hook
-	running       int // under the lock of the Tap it hangs on
+	match                 []Match
+	before, handed, after Hook
+	running               int // under the lock of the Tap it hangs on
 }
 
 // Before runs fn before every operation that all of match take, on the
@@ -31,6 +31,13 @@ func (t *Tap) Before(fn Hook, match ...Match) (stop func()) {
 // cannot end the wait for the answer.
 func (t *Tap) After(fn Hook, match ...Match) (stop func()) {
 	return t.hang(&hook{match: match, after: fn})
+}
+
+// AsHanded runs fn as such a write is handed to the client, by the function that
+// the gateway gave it for that if there is one (radosclient.WriteOp.OnSubmit), and
+// so once that has decided to. It is Before's counterpart in every other respect.
+func (t *Tap) AsHanded(fn Hook, match ...Match) (stop func()) {
+	return t.hang(&hook{match: match, handed: fn})
 }
 
 func (t *Tap) hang(h *hook) (stop func()) {
@@ -55,6 +62,7 @@ func (t *Tap) hang(h *hook) (stop func()) {
 }
 
 func beforeOf(h *hook) Hook { return h.before }
+func handedOf(h *hook) Hook { return h.handed }
 func afterOf(h *hook) Hook  { return h.after }
 
 // hung is a hook and the Tap it hangs on.

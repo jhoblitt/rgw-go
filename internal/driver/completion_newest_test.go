@@ -130,7 +130,7 @@ var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 	}
 
 	for _, ops := range [][2]string{{"ADD", "ADD"}, {"ADD", "DEL"}, {"DEL", "ADD"}, {"DEL", "DEL"}} {
-		It(fmt.Sprintf("sends an entry's newer %s at once though the %s before it has not answered", ops[1], ops[0]), func(ctx SpecContext) {
+		It(fmt.Sprintf("sends an entry's newer %s at once though the %s before it is held up on its way, which then goes as a cancel", ops[1], ops[0]), func(ctx SpecContext) {
 			open := hold(ctx, "first")
 			first, second := prepared(ctx, key, "first"), prepared(ctx, key, "second")
 			complete(ops[0], first, ver(2))
@@ -139,9 +139,8 @@ var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 			Eventually(landed).WithTimeout(soon).Should(Equal([]string{"second"}))
 			open("first")
 			drained()
-			for i, op := range []string{ops[1], ops[0]} {
-				Expect(sent.all()[i].Op).To(Equal(map[string]rgwcls.ModifyOp{"ADD": rgwcls.OpAdd, "DEL": rgwcls.OpDel}[op]))
-			}
+			Expect(sent.all()[0].Op).To(Equal(map[string]rgwcls.ModifyOp{"ADD": rgwcls.OpAdd, "DEL": rgwcls.OpDel}[ops[1]]))
+			Expect(sent.all()[1].Op).To(Equal(rgwcls.OpCancel))
 			listsAs(map[string]uint64{"ADD": 3, "DEL": 0}[ops[1]])
 		})
 	}

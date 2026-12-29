@@ -196,6 +196,8 @@ type schedEnv struct {
 	// request that took the completed head away may have before it. They are
 	// not removed twice.
 	uploadIDs []string
+	// sentBy is the gateway of each write tag that the schedule gave a request.
+	sentBy sync.Map
 	// kept are the keys of the other bucket that the schedule copies k to.
 	kept []string
 	// keeps says that the key has the version v1, which nothing here changes.
@@ -294,9 +296,15 @@ func (e *schedEnv) body(name string) string {
 	return schedBody(name)
 }
 
+// tagOf is tag, noted as that of a write that the gateway serves.
+func (e *schedEnv) tagOf(gateway int, tag string) string {
+	e.sentBy.Store(tag, gateway)
+	return tag
+}
+
 func (e *schedEnv) put(ctx context.Context, gateway int, instance, data string, p op.PutParams) error {
 	p.Attrs, p.Size = e.attrs, int64(len(data))
-	p.Tag = cmp.Or(p.Tag, "tag-"+instance+data[:strings.IndexByte(data, '.')])
+	p.Tag = e.tagOf(gateway, cmp.Or(p.Tag, "tag-"+instance+data[:strings.IndexByte(data, '.')]))
 	_, err := e.gateways[gateway].PutObject(ctx, e.rec, schedKey(instance), strings.NewReader(data), p)
 	return err
 }

@@ -73,7 +73,7 @@ func sentTwice(l *schedLane, s *cephsched.Sched, writer string) cephsched.Outcom
 		src, err := g.PrefetchObject(ctx, schedSources(), from)
 		schedMust("reading a copy's source", err)
 		e.kept = append(e.kept, from.Name)
-		p := op.CopyParams{Attrs: e.attrs, ReplaceAttrs: true, Tag: "tag-twice"}
+		p := op.CopyParams{Attrs: e.attrs, ReplaceAttrs: true, Tag: e.tagOf(0, "tag-twice")}
 		if writer == "a copy that streams" {
 			p.StorageClass = coldClass
 		}

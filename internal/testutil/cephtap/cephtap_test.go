@@ -25,7 +25,8 @@ func build(op any) (steps int) {
 	GinkgoHelper()
 	n := 0
 	for m, call := range reflect.ValueOf(op).Methods() {
-		if m.Name == "Steps" || m.Name == "Mtime" {
+		switch m.Name {
+		case "Steps", "Mtime", "OnSubmit", "Submit": // OnSubmit's function is how the op goes, not what it does
 			continue
 		}
 		var args []reflect.Value

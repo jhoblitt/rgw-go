@@ -5487,10 +5487,10 @@ V54's fourth review met what is left of it on a Tentacle cluster, 2026-12-23. It
      completions alone, and no lock another entry needs. One that fails before librados has it lets the next one go.
   4. A completion that a reshard refused is judged anew as it is sent again, and takes its place in the order then.
   5. A stop ends every such wait.
-  6. *To settle: sync mode.* There the call returns when the op has been answered, so it has no submission to report.
-     The completions go as V54 sends them, and the docs say so, unless the brief finds a way.
-- **Seams:** the client reports an op's submission. *To settle in the brief: its shape,* a method of `Pool` or a report through the
-  write op.
+  6. In sync mode the call returns when the op has been answered, so it has no submission to report. The
+     completions are judged just before they go, as V54 sends them, and the docs say so.
+- **Seams:** the client reports an op's submission. **Settled:** through the write op. `WriteOp.OnSubmit` gives the
+  function that hands the op over, which may refuse it, so that the judging and the submission are one step.
 - **Specs:** ops on one object, each submitted once the one before was, land in that order, in callback and in pipe
   mode; a failed submission reports too. The schedule above, with the DEL and the cancel held between the judging and
   the submission: the ADD stays behind them, and the object is listed. The order of seed 3331, with the two ADDs held there:
@@ -5505,6 +5505,8 @@ V54's fourth review met what is left of it on a Tentacle cluster, 2026-12-23. It
 - **First step, once V26 is in:** measure again. In the schedule above the DEL applies because the cancel lowered the
   entry, and V26 ends that. What stays is three completions that change places, the oldest landing between the other
   two: the class skips it and leaves its version. Seed 3331 is one of those, so V26 alone does not make this task needless: run it first.
+  **Done:** V26's specs have the first schedule end right, and seed 3331's order, run by hand, does too, as the tag
+  write's ADD is decided on its entry. Two PUTs and a DELETE through one gateway still end wrong on main.
 - **PR:** one. **Brief:** about 25 lines.
 
 ### Task V65: the late link of an overwritten null write undoes an acknowledged DELETE

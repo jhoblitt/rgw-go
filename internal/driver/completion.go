@@ -104,12 +104,16 @@ const orderMemory = time.Second
 // therefore goes as a cancel (leave), which leaves the entry its version
 // (settle).
 //
-// None waits for another, but for those that settle decides on the entry. A DEL
+// None waits for another's answer, but for those that settle decides on the
+// entry, and each waits for the submission of the one before (submission). A DEL
 // that lands later than radosgw would send it may land behind a newer write of
 // another gateway, and removes that write's entry if a radosgw's cancel, or a
 // stale completion, has lowered the entry's version meanwhile.
 type entryOrder struct {
-	newest     rgw.EntryVer // of the completions submitted, cancels aside
+	newest rgw.EntryVer // of the completions submitted, cancels aside
+	// handing holds a value while a completion of the entry is on its way from
+	// being judged to librados having it (submission).
+	handing    chan struct{}
 	unanswered int
 	idle       time.Time // since when none is unanswered
 	forget     *time.Timer
@@ -236,8 +240,12 @@ func (m *completionManager) send(comp *completion, sh indexShard, locator string
 	c := comp.c
 	c.Locator = locator
 	if !comp.onEntry() {
-		_, err := sh.pool.Write(m.ctx, sh.oid, comp.x.completeOp(c), radosclient.OpFlagNone)
-		return err
+		sent, err := m.sendAsIs(m.ctx, comp, sh, comp.x.completeOp(c))
+		if sent {
+			return err
+		}
+		c = comp.c
+		c.Locator = locator
 	}
 	err := comp.x.settle(m.ctx, c, false)
 	for errors.Is(err, radosclient.ErrCanceled) && m.ctx.Err() == nil {
@@ -260,7 +268,7 @@ func (m *completionManager) join(comp *completion) *entryOrder {
 	case e == nil && comp.c.Op == rgw.OpCancel:
 		return nil
 	case e == nil:
-		e = &entryOrder{newest: comp.c.Ver}
+		e = &entryOrder{newest: comp.c.Ver, handing: make(chan struct{}, 1)}
 		m.orders[k] = e
 	case comp.c.Op != rgw.OpCancel && !isOlder(comp.c.Ver, e.newest):
 		e.newest = comp.c.Ver

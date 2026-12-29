@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"math"
 	"slices"
@@ -398,7 +399,6 @@ var knownDefects = []defect{
 	{"documented", []string{olderCurrent}, (*schedEnv).linkedBeforeRefusal},
 	{"documented", []string{olderCurrent}, (*schedEnv).linkedBesideStalled},
 	{"WP-60", []string{heldMoved, uploadStuck}, (*schedEnv).olhOverCompletion},
-	{"V64", []string{entryOther, listedNoData, storedNotListed, storedNoEntry}, (*schedEnv).entryWentBackInOne},
 	{"V79", []string{writeLost}, (*schedEnv).takenAgain},
 	// The class's own, which writes that two gateways send, or that one awaits
 	// on a bucket ever versioned, cannot avoid:
@@ -1077,23 +1077,23 @@ func (e *schedEnv) olhOverCompletion(f *found) bool {
 
 // wentBack is the completions of the null version's entry of which the class
 // applied old behind the newer newest, as one between the two that it skipped had
-// put the entry's version back. A later completion mends the entry and not the
-// listing, where a link has copied it. It is as the class compares them in one
-// pool:
+// put the entry's version back: lowered. A later completion mends the entry and
+// not the listing, where a link has copied it. It is as the class compares them in
+// one pool:
 // https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1046-L1094
 // https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1181-L1229
-func (e *schedEnv) wentBack() (old, newest indexStep, ok bool) {
+func (e *schedEnv) wentBack() (old, newest, lowered indexStep, ok bool) {
 	var (
 		has    uint64
 		links  = e.calls("bucket_link_olh")
 		listed struct {
-			old, newest indexStep
-			ok          bool
+			old, newest, lowered indexStep
+			ok                   bool
 		}
 	)
 	copied := func(before int) {
 		for len(links) > 0 && links[0].At < before {
-			listed.old, listed.newest, listed.ok = old, newest, ok
+			listed.old, listed.newest, listed.lowered, listed.ok = old, newest, lowered, ok
 			links = links[1:]
 		}
 	}
@@ -1111,30 +1111,53 @@ func (e *schedEnv) wentBack() (old, newest indexStep, ok bool) {
 			} else {
 				newest = st
 			}
+		} else {
+			lowered = st
 		}
 		has = st.epoch
 	}
 	copied(math.MaxInt)
 	if !ok && listed.ok {
-		return listed.old, listed.newest, true
+		return listed.old, listed.newest, listed.lowered, true
 	}
-	return old, newest, ok
+	return old, newest, lowered, ok
 }
-
-// inOne reports whether one gateway sent the two.
-func inOne(a, b indexStep) bool { return a.tag[:min(3, len(a.tag))] == b.tag[:min(3, len(b.tag))] }
 
 func (e *schedEnv) entryWentBackAwaited(f *found) bool {
-	old, newest, ok := e.wentBack()
-	return ok && f.ofNull() && inOne(old, newest) && e.rec.Info.Versioned()
+	inOne, ok := e.wentBackInOne()
+	return ok && f.ofNull() && inOne && e.rec.Info.Versioned()
 }
 
-func (e *schedEnv) entryWentBackInOne(f *found) bool {
-	old, newest, ok := e.wentBack()
-	return ok && f.ofNull() && inOne(old, newest) && !e.rec.Info.Versioned()
+// gatewayOf is the gateway that sent the step, which the write tags that it makes
+// begin with. ok is false for a tag of neither its own nor the schedule's.
+func (e *schedEnv) gatewayOf(st indexStep) (gateway int, ok bool) {
+	if g, noted := e.sentBy.Load(st.tag); noted {
+		gateway, ok = g.(int)
+		return gateway, ok
+	}
+	_, err := fmt.Sscanf(strings.TrimPrefix(st.tag, "_"), "g%1d", &gateway) // a completion's tag has the "_"
+	return gateway, err == nil
 }
 
+// entryWentBackInTwo: more than one gateway sent the completions of which the
+// null version's entry went back.
 func (e *schedEnv) entryWentBackInTwo(f *found) bool {
-	old, newest, ok := e.wentBack()
-	return ok && f.ofNull() && !inOne(old, newest)
+	inOne, ok := e.wentBackInOne()
+	return ok && f.ofNull() && !inOne
+}
+
+// wentBackInOne reports whether one gateway sent all the completions of which the
+// entry went back. ok is false when it did not, or a gateway is not known.
+func (e *schedEnv) wentBackInOne() (inOne, ok bool) {
+	old, newest, lowered, ok := e.wentBack()
+	if !ok {
+		return false, false
+	}
+	first, ok := e.gatewayOf(newest)
+	inOne = true
+	for _, st := range []indexStep{old, lowered} {
+		g, known := e.gatewayOf(st)
+		ok, inOne = ok && known, inOne && g == first
+	}
+	return inOne, ok
 }

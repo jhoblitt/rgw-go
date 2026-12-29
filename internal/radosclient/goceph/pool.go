@@ -431,22 +431,34 @@ func (p *pool) Write(ctx context.Context, oid string, op *radosclient.WriteOp, f
 	if err != nil {
 		return 0, err
 	}
-	cl.writes.add(op.Steps())
 
 	mtime, hasMtime := op.Mtime()
 	if cl.mode == ModeSync {
+		// The blocking Operate does not say when librados has the op.
+		if refused := op.Submit(func() {}); refused != nil {
+			p.state.release(h)
+			return 0, refused
+		}
+		cl.writes.add(op.Steps())
 		held = false
 		defer cl.limit.release(n)
 		return p.writeSync(h, wop, oid, name, fs, wflags, mtime, hasMtime)
 	}
 
 	var c *rados.AioCompletion
-	if hasMtime {
-		c, err = wop.OperateAsyncWithMtime(h.ioctx, oid, timespec(mtime), wflags)
-	} else {
-		c, err = wop.OperateAsync(h.ioctx, oid, wflags)
-	}
+	refused := op.Submit(func() {
+		if hasMtime {
+			c, err = wop.OperateAsyncWithMtime(h.ioctx, oid, timespec(mtime), wflags)
+		} else {
+			c, err = wop.OperateAsync(h.ioctx, oid, wflags)
+		}
+	})
 	p.state.giveBack(h)
+	if refused != nil {
+		p.state.finish(h)
+		return 0, refused
+	}
+	cl.writes.add(op.Steps())
 	if err != nil {
 		p.state.finish(h)
 		return 0, toSeamError(name, err)

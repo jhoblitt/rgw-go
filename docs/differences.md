@@ -22583,10 +22583,12 @@ rgw-go does the following.
   of its own, and two can change places. The gateway remembers the newest
   completion of an index entry, by the pool and epoch the class compares, until
   a second after the entry's last has answered (`entryOrder`,
-  `internal/driver/completion.go`). A completion that is older as it leaves
-  goes as a cancel, which leaves the entry its version, as every cancel does
-  (the next entry). No ordinary completion waits for another. The
-  completions rgw-go awaits have no part in this: those of a version, those of
+  `internal/driver/completion.go`). It judges each at the instant that it hands
+  it to librados, one at a time for an entry (`submission`,
+  `internal/driver/completion_submit.go`), so that they land in the order they
+  were judged in. A completion that is older then goes as a cancel, which leaves
+  the entry its version, as every cancel does (the next entry). No completion
+  waits for another's answer. The completions rgw-go awaits have no part in this: those of a version, those of
   a key's plain or null entry on a bucket that was ever versioned, and the one
   that undoes a multipart completion whose upload another request ended. What
   differs:
@@ -22603,10 +22605,6 @@ rgw-go does the following.
     of one rgw-go do not, however many fail, but for three completions that land
     with the newest first and the oldest last, the one between lowering the
     entry's version. That takes one of:
-    - three completions of one entry that change places in the instant between
-      leaving and librados, which only writes at the very same time can do
-      (`docs/cgo-limitations.md`, "Bucket index completions to one shard can
-      land out of order", has the rate);
     - a completion that comes over a second after the entry's others have
       answered, as a multipart completion's can while another request holds its
       upload ("CompleteMultipartUpload checks its lock again once its head is
@@ -22711,11 +22709,12 @@ rgw-go does the following.
   It was after 4, 6, 11 and 18 of the first 1000 while a cancel went one epoch
   below the newest completion that its gateway remembered, or at -1:0.
 
-  What is left, through one gateway too, are three completions of an entry that
-  land newest, oldest and middle, whether a request awaits them or not: the
-  class skips the oldest and leaves its version on the entry, over which the
-  middle one is applied (tracker [#80894](https://tracker.ceph.com/issues/80894)).
-  Task V64, on the order of one gateway's completions, tracks it.
+  What is left are three completions of an entry that land newest, oldest and
+  middle: the class skips the oldest and leaves its version on the entry, over
+  which the middle one is applied (tracker
+  [#80894](https://tracker.ceph.com/issues/80894)). Those of one gateway that no
+  request awaits do not land so ("An index completion older than its entry's
+  newest goes as a cancel"). Tasks V60 and V85 track the rest.
   The listing then shows the middle write, or a removed object where the newest
   is a delete, until the key's next change.
 

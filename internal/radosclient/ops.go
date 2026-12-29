@@ -97,8 +97,9 @@ func (o *ReadOp) Exec(class, method string, in []byte) *ExecResult {
 // It retains the slices and maps passed to its builders; do not modify them
 // until the op has run.
 type WriteOp struct {
-	steps []Step
-	mtime *time.Time
+	steps  []Step
+	mtime  *time.Time
+	submit func(send func()) error
 }
 
 // NewWriteOp returns an empty write op.
@@ -122,6 +123,31 @@ func (o *WriteOp) Mtime() (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return *o.mtime, true
+}
+
+// OnSubmit has fn hand the op to RADOS: Pool.Write calls fn once the op is ready
+// to go, and send, which fn calls at most once, returns when RADOS has the op and
+// before it has answered. The client keeps the order in which one connection's
+// ops on an object were handed to it, so whoever has one send return before the
+// next begins has them carried out in that order. A fn that returns without
+// calling send must return an error, which is then Write's, with nothing sent.
+//
+// A Pool whose sends block until the answer cannot say when RADOS has an op. It
+// calls fn before it sends, with a send that does nothing, so that fn can still
+// refuse the op, and promises no order.
+//
+// fn runs on Write's goroutine and holds what the op took to be admitted, so it
+// may wait only for another op's send.
+func (o *WriteOp) OnSubmit(fn func(send func()) error) { o.submit = fn }
+
+// Submit runs send as the function OnSubmit was given says, or as it is
+// without one. It is for a Pool.
+func (o *WriteOp) Submit(send func()) error {
+	if o.submit == nil {
+		send()
+		return nil
+	}
+	return o.submit(send)
 }
 
 // AssertExists fails the op with ENOENT unless the object exists.

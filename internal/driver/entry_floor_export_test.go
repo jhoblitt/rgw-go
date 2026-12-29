@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
@@ -62,4 +63,16 @@ func (s *Store) WaitingToSettleForTest() (n int) {
 func (x *IndexOp) InPlaceForTest() *IndexOp {
 	x.inPlace = true
 	return x
+}
+
+// HoldHandingForTest holds up the completions of key's entry, which has an order,
+// on their way to librados, as one that librados is slow to take does, until
+// release is called.
+func (s *Store) HoldHandingForTest(rec *op.BucketRecord, key meta.ObjKey) (release func()) {
+	m, k := s.w.completions, s.newIndexOp(rec, key, "").entryKey()
+	m.mu.Lock()
+	e := m.orders[k]
+	m.mu.Unlock()
+	e.handing <- struct{}{}
+	return sync.OnceFunc(func() { <-e.handing })
 }
