@@ -14433,8 +14433,8 @@ does the following.
   has left an entry, rgw-go's DeleteBucket answers 409 BucketNotEmpty with every
   object gone, as the bucket's count holds the part, where a radosgw's answers
   204, until plan task WP-43 has a bucket delete clear the entries of uploads
-  that ended. A part stored under an id with a NUL byte is 400 InvalidPart too, since
-  librados' C API, which rgw-go calls, ends a name there. An object that a
+  that ended. A part stored under an id with a NUL byte is 400 InvalidPart too,
+  since librados' C API, which rgw-go calls, ends a name there. An object that a
   radosgw completed from such parts is 500 InternalError to read, where a radosgw
   serves it: its data is whole, and a 404 would tell the client that it is gone.
 
@@ -14640,6 +14640,20 @@ does the following.
     in place, where radosgw's removes them, since the head may be another
     key's. A radosgw's second delete of the version finds its instance entry
     and removes it.
+- **A part can be sent again whatever became of its earlier uploads.** An
+  UploadPart or UploadPartCopy of a number the upload has a record of is
+  written under a prefix of its own from the first byte (`streamPart`,
+  `internal/driver/mp_part.go`), read from the part's record beside the
+  upload's. radosgw takes the upload's own prefix again once the head under it
+  is gone, and the class then refuses the part, 409 BucketAlreadyExists, each
+  time it is sent: after a radosgw's refused completion and a GC pass, or an
+  abort that queued the parts and stopped ("[radosgw's refused completion leaves
+  a part that can never be sent
+  again](ceph-upstream-bugs.md#radosgws-refused-completion-leaves-a-part-that-can-never-be-sent-again)").
+  The names and the stored formats are radosgw's, which lists, completes and
+  aborts the upload. A part whose record another request changes between that
+  read and its own registration can still answer the 409, and succeeds when it
+  is sent once more.
 - **A DELETE of a key with versions on a bucket never versioned removes the
   null version.** A radosgw's write naming a `versionId` on a bucket whose
   versioning was never enabled gives the key an OLH head. Both gateways answer
@@ -17547,14 +17561,17 @@ does the following.
     InvalidPart too. A retry would find the same, and AWS says of that error "One or
     more of the specified parts could not be found"
     ([CompleteMultipartUpload, Errors](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html#API_CompleteMultipartUpload_Errors)).
-    Where only some of the part is gone, the client can send it again and complete.
-    Where it is wholly gone the client must abort and start again, as the part cannot be
-    sent again until plan task WP-53: either gateway stores it under its first name,
-    which the part's record refuses
+    The client can send the part again and complete, whether some of it is gone or all of
+    it ("A part can be sent again whatever became of its earlier uploads"). radosgw
+    answers the completion 200, and refuses a part that is wholly gone with 409
+    BucketAlreadyExists however often it is sent: it stores the part under its first
+    name, which the part's record refuses
     ([cls_rgw.cc:4379-4388](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L4379-L4388),
-    [cls_rgw.cc:4781-4790](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L4781-L4790)),
-    and answers 409 BucketAlreadyExists. radosgw answers the completion 200.
+    [cls_rgw.cc:4781-4790](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L4781-L4790)).
     A completion sent again once the upload is gone answers a 500 for such a part.
+    So does one that an abort beats, and any completion after an abort: 500
+    InternalError, "This multipart completion is already in progress", as radosgw
+    answers it, which is plan task WP-72's.
   - A stored part ETag that is not 32 hex digits answers 400 InvalidPart.
     radosgw's `hex_to_buf` hashes whatever it decodes of it into the
     object's ETag (`:3503-3505` at v19.2.6, `:4351-4353` at v20.2.4). Every

@@ -42911,11 +42911,11 @@ Every new entry adds its row to this table, in document order.
   sent twice, by either gateway, part 2 once, and a radosgw's completion with
   a wrong ETag for part 2 answered 400 InvalidPart. After `radosgw-admin gc
   process --include-all`, each of five more UploadParts of part 1, through
-  both gateways, answered 409 BucketAlreadyExists and left no object, no index
+  both gateways, rgw-go's as it then was, answered 409 BucketAlreadyExists and left no object, no index
   entry and no part record. A new part 3 answered 200. The upload then
   completed with the parts it listed, and in another run aborted, and nothing
-  was left in the pool. `test/integration/multipart_resent_test.go` holds both
-  gateways to the 409.
+  was left in the pool. `test/integration/multipart_resent_test.go` and
+  `internal/s3/partresent_integration_test.go` hold a radosgw to the 409.
 - **Impact:** the client cannot correct that part. It must abort the upload and
   send every part again. The part's last registered upload stays whole, and a
   completion that names its ETag still succeeds.
@@ -42923,10 +42923,12 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#49709](https://github.com/ceph/ceph/pull/49709), by the source, as
   the entry above lists them; read at v19.2.7, v20.2.4 and main as at
   9ab3b6e7ee1.
-- **rgw-go:** reproduces the refusal: its UploadPart picks the prefix the same
-  way (`streamPart`, `internal/driver/mp_part.go`) and answers the same 409. It
-  does not cause it, as its completion queues nothing before its head is
-  written. Plan task WP-53 has it pick the prefix from the part's record.
+- **rgw-go:** differs since plan task WP-53: a part the upload has a record of
+  takes a random prefix from its first byte (`streamPart`,
+  `internal/driver/mp_part.go`), so it is stored in the state above
+  (`docs/differences.md`, "A part can be sent again whatever became of its
+  earlier uploads"). It does not cause the state, as its completion queues
+  nothing before its head is written.
 - **Upstream:** [#80923](https://tracker.ceph.com/issues/80923), Fix Under
   Review, filed on 2026-09-27 by Kyle Bader, whose fix,
   [ceph/ceph#72116](https://github.com/ceph/ceph/pull/72116), is open (read at

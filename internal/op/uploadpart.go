@@ -350,7 +350,7 @@ func (o *UploadPart) putPart(ctx context.Context, r *Request, up *Upload, enc En
 	if err := aliasedUpload(o.UploadID); err != nil {
 		return nil, err
 	}
-	upAttrs, uerr := readUpload(ctx, r, up)
+	upAttrs, uerr := readUpload(ctx, r, up, o.PartNumber)
 	if uerr != nil {
 		return nil, uerr
 	}
@@ -403,7 +403,7 @@ func (o *UploadPart) copyPart(ctx context.Context, r *Request, up *Upload, enc E
 	if err := aliasedUpload(o.UploadID); err != nil {
 		return nil, err
 	}
-	upAttrs, uerr := readUpload(ctx, r, up)
+	upAttrs, uerr := readUpload(ctx, r, up, o.PartNumber)
 	if uerr != nil {
 		return nil, uerr
 	}

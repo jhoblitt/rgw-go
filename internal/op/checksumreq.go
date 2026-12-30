@@ -488,19 +488,20 @@ func SuppliedForComplete(in ChecksumInput) (*ChecksumRequest, error) {
 	return nil, fmt.Errorf("%w: %d checksum values, %s and %s", ErrInvalidRequest, len(found), found[0].name, found[1].name)
 }
 
-// readUpload is get_info's read of up's upload for a part, which gives up
+// readUpload is get_info's read of up's upload for its part n, which gives up
 // the upload's destination placement, which MultipartStore.PutPart writes
-// the part to, and its checksum type and flags, for the part's checksum
-// request or for MultipartStore.CopyPart to compute. It returns the attrs of
+// the part to, whether the upload has a record of the part, and its checksum
+// type and flags, for the part's checksum request or for
+// MultipartStore.CopyPart to compute. It returns the attrs of
 // the upload's meta object, whose crypt mode the part must take
 // (UploadPart.refuseEncrypted); they stay out of up, whose Attrs are the
 // part's head's.
-func readUpload(ctx context.Context, r *Request, up *Upload) (map[string][]byte, error) {
-	got, err := r.Env.Multipart.GetUpload(ctx, r.BucketRec, r.Object, up.ID)
+func readUpload(ctx context.Context, r *Request, up *Upload, n int) (map[string][]byte, error) {
+	got, err := r.Env.Multipart.GetUploadForPart(ctx, r.BucketRec, up.Key, up.ID, n)
 	if err != nil || got == nil {
 		return nil, err
 	}
-	up.Placement, up.Checksum = got.Placement, got.Checksum
+	up.Placement, up.Checksum, up.PartStored = got.Placement, got.Checksum, got.PartStored
 	return got.Attrs, nil
 }
 
