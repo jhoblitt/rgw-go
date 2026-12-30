@@ -43400,9 +43400,9 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's CompleteMultipartUpload reads no part checksum from its document
 
 - **Kind:** defect, not security-relevant: an integrity check the
-  completion document offers and the server does not make. Unreproduced on
-  radosgw: derived from the source, and seen on rgw-go, which mirrors it,
-  at Tentacle.
+  completion document offers and the server does not make. Reproduced on
+  v19.2.7 and v20.2.4: a completion whose `Part` names another SHA256 than the
+  part's answers 200.
 - **Evidence:** paths are under `src/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - `RGWMultiPart::xml_end` reads the `PartNumber` and the `ETag` of each
@@ -43427,15 +43427,18 @@ Every new entry adds its row to this table, in document order.
     "[radosgw's UploadPartCopy answers the copied part's checksum in headers, not in CopyPartResult](#radosgws-uploadpartcopy-answers-the-copied-parts-checksum-in-headers-not-in-copypartresult)"
     already noted that the completion reads no part checksum.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it. `ParseCompleteMultipart` reads `PartNumber`
-  and `ETag` (`internal/op/multipartxml.go`), and `assemblePart` compares
-  the ETag alone (`internal/driver/mp_complete.go`). A numbered plan task
-  will change it.
+- **rgw-go:** unaffected on Tentacle: it holds each
+  part's element to the checksum the part was stored with, and refuses the
+  completion as Amazon S3 does. On Squid, whose part records hold no checksum,
+  it completes the upload as radosgw does (`CompletePart.MatchChecksum`,
+  `internal/op/partchecksum.go`; `docs/differences.md`,
+  "CompleteMultipartUpload compares the checksum each part names").
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of encryption and integrity,
-  2026-11-21; seen on rgw-go at Tentacle, and derived from the source for
-  radosgw, not reproduced. Amazon S3's answer to such a completion was not
-  checked.
+  2026-11-21; reproduced on radosgw by phase 2 task WP-35, 2026-12-30.
+  Amazon S3 answers such a completion 400
+  InvalidPart
+  ([complete-multipart-part-checksum-value-mismatch-with-matching-etag.json](https://github.com/aws/aws-emulator-evaluation-suite/blob/8105249defdbe2bc58a38aabfe5ac240df3eb4e3/wire/s3/complete-multipart-part-checksum-value-mismatch-with-matching-etag.json)).
 
 ## radosgw splits x-amz-trailer on commas alone, so a name listed after white space is never found
 

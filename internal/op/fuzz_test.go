@@ -17,6 +17,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/xmltext"
 )
 
+// namesChecksum are the elements of a Part that name a checksum of it.
+var namesChecksum = regexp.MustCompile(`^Checksum(CRC32C?|CRC64NVME|SHA1|SHA256|SHA512|MD5|XXHASH(3|64|128)|XXH3|BLAKE3)$`)
+
 // maxFuzzBody is the longest body the target feeds.
 const maxFuzzBody = 64 << 10
 
@@ -25,8 +28,9 @@ const maxFuzzBody = 64 << 10
 // the document's own tree holds, read without the parser: the Part children
 // of a CompleteMultipartUpload or CompletedMultipartUpload root, each under
 // the number C's atoi makes of its first PartNumber with its first ETag as
-// written, the last of a repeated number kept, in number order. Written back
-// as a document, they must read as the same parts.
+// written, the last of a repeated number kept, in number order, and with it the
+// first of its children that names a checksum and has text, and whether another
+// follows. Written back as a document, they must read as the same parts.
 func FuzzParseCompleteMultipart(f *testing.F) {
 	for _, doc := range []string{
 		"", " \n", "hello",
@@ -50,6 +54,9 @@ func FuzzParseCompleteMultipart(f *testing.F) {
 		completeDoc("<X><Part/></X>", xmlPart("1", "x")),
 		completeDoc("<Part><PartNumber>1</PartNumber><ETag>x</ETag><Part/></Part>"),
 		completeDoc(`<Part PartNumber="1"><ETag>x</ETag></Part>`),
+		completeDoc(xmlPartWith("1", "<ChecksumCRC32>NhCmhg==</ChecksumCRC32>"), xmlPartWith("2", "<ChecksumSHA1/><ChecksumMD5> x</ChecksumMD5>")),
+		completeDoc(xmlPartWith("1", "<ChecksumCRC32>a</ChecksumCRC32><ChecksumXXH3>b</ChecksumXXH3>"), xmlPartWith("1", "<checksumcrc32>c</checksumcrc32>")),
+		completeDoc(xmlPartWith("1", "<ChecksumSHA256>a<ChecksumSHA512>b</ChecksumSHA512></ChecksumSHA256><X><ChecksumCRC32C>c</ChecksumCRC32C></X>")),
 	} {
 		f.Add([]byte(doc))
 	}
@@ -68,17 +75,21 @@ func FuzzParseCompleteMultipart(f *testing.F) {
 		if err != nil || (root.Name != "CompleteMultipartUpload" && root.Name != "CompletedMultipartUpload") {
 			t.Fatalf("%q: read as parts, its tree is %v, %v", doc, root, err)
 		}
-		byNumber := map[int]string{}
+		byNumber := map[int]op.CompletePart{}
 		for p := range root.Find("Part") {
 			num, etag := p.FindFirst("PartNumber"), p.FindFirst("ETag")
 			if num == nil || num.Text == "" || etag == nil {
 				t.Fatalf("%q: read with a Part that lacks a number or an ETag", doc)
 			}
-			byNumber[atoi(num.Text)] = etag.Text
+			part := op.CompletePart{Number: atoi(num.Text), ETag: etag.Text}
+			if sums := slices.DeleteFunc(slices.Clone(p.Children), func(e *xmltext.Element) bool { return e.Text == "" || !namesChecksum.MatchString(e.Name) }); len(sums) > 0 {
+				part.Checksum = op.PartChecksum{Element: sums[0].Name, Value: sums[0].Text, Several: len(sums) > 1}
+			}
+			byNumber[part.Number] = part
 		}
 		var want []op.CompletePart
 		for _, n := range slices.Sorted(maps.Keys(byNumber)) {
-			want = append(want, op.CompletePart{Number: n, ETag: byNumber[n]})
+			want = append(want, byNumber[n])
 		}
 		if len(want) == 0 || !slices.Equal(parts, want) {
 			t.Fatalf("%q: read as %v, its tree holds %v", doc, parts, want)
@@ -87,7 +98,14 @@ func FuzzParseCompleteMultipart(f *testing.F) {
 		var b strings.Builder
 		b.WriteString("<CompleteMultipartUpload>")
 		for _, p := range parts {
-			b.WriteString("<Part><PartNumber>" + strconv.Itoa(p.Number) + "</PartNumber><ETag>" + xmltext.Escape(p.ETag) + "</ETag></Part>")
+			b.WriteString("<Part><PartNumber>" + strconv.Itoa(p.Number) + "</PartNumber><ETag>" + xmltext.Escape(p.ETag) + "</ETag>")
+			if c := p.Checksum; c.Element != "" {
+				b.WriteString("<" + c.Element + ">" + xmltext.Escape(c.Value) + "</" + c.Element + ">")
+				if c.Several {
+					b.WriteString("<ChecksumCRC32>x</ChecksumCRC32>")
+				}
+			}
+			b.WriteString("</Part>")
 		}
 		b.WriteString("</CompleteMultipartUpload>")
 		again, err := op.ParseCompleteMultipart([]byte(b.String()))

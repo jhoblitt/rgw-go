@@ -47,9 +47,9 @@ func ParseCompleteMultipart(doc []byte) ([]CompletePart, error) {
 	default:
 		return nil, ErrMalformedXML
 	}
-	var parts []CompletePart
+	parts := make([]CompletePart, 0, len(root.Children))
 	for p := range root.Find("Part") {
-		parts = append(parts, CompletePart{Number: atoi(p.FindFirst("PartNumber").Text), ETag: p.FindFirst("ETag").Text})
+		parts = append(parts, CompletePart{Number: atoi(p.FindFirst("PartNumber").Text), ETag: p.FindFirst("ETag").Text, Checksum: partChecksum(p)})
 	}
 	if len(parts) == 0 {
 		return nil, ErrMalformedXML

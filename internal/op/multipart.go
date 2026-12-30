@@ -203,20 +203,24 @@ func UploadsFromListing(rec *BucketRecord, lr ListObjectsResult) ListUploadsResu
 type CompletePart struct {
 	Number int
 	ETag   string
+	// Checksum is what the part names beside its ETag, which a completion of
+	// an upload with a checksum type is held to (MatchChecksum).
+	Checksum PartChecksum
 }
 
 // SortCompleteParts is the std::map<int, string> RGWMultiCompleteUpload::xml_end
 // fills from a completion's parts
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_multi.cc#L44-L53 at v19.2.6
-// and v20.2.4): sorted by number, the last ETag of a repeated number kept.
+// and v20.2.4): sorted by number, the last of a repeated number kept,
+// its checksum with its ETag.
 func SortCompleteParts(parts []CompletePart) []CompletePart {
-	byNum := map[int]string{}
-	for _, p := range parts {
-		byNum[p.Number] = p.ETag
+	byNum := map[int]int{} // to the index in parts
+	for i := range parts {
+		byNum[parts[i].Number] = i
 	}
 	out := make([]CompletePart, 0, len(byNum))
 	for _, n := range slices.Sorted(maps.Keys(byNum)) {
-		out = append(out, CompletePart{Number: n, ETag: byNum[n]})
+		out = append(out, parts[byNum[n]])
 	}
 	return out
 }
@@ -292,7 +296,8 @@ type MultipartStore interface {
 	// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7104-L7131 at v20.2.4),
 	// and an upload type that is not cksum.Type.Writable is
 	// ErrNotImplemented; both before anything is written. up.SuppliedChecksum
-	// is compared as its doc says.
+	// is compared as its doc says, and the checksum a part names with the one it
+	// is stored with, after CheckPartChecksums and as MatchChecksum answers.
 	Complete(ctx context.Context, up *Upload, parts []CompletePart) (*PutResult, error)
 	Abort(ctx context.Context, up *Upload) error
 }

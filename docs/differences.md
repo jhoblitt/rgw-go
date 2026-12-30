@@ -22250,6 +22250,62 @@ does the following.
   A Squid upload has no checksum type, so nothing is combined or compared
   on Squid ("Squid clusters get single-object and part checksums, not an
   upload's").
+- **CompleteMultipartUpload compares the checksum each part names.** A `Part`
+  of the completion document may carry a `Checksum<ALG>` element beside its
+  ETag. On Tentacle rgw-go holds it to the checksum the
+  part was stored with (`CheckPartChecksums` and `CompletePart.MatchChecksum`,
+  `internal/op/partchecksum.go`), and refuses the completion, writing nothing and
+  keeping the upload, where they differ. radosgw reads `PartNumber` and `ETag`
+  alone
+  ([rgw_multi.cc:24-71](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_multi.cc#L24-L71),
+  [rgw_multi.cc:24-71](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_multi.cc#L24-L71)),
+  so it completes the upload whatever the element says
+  (`docs/ceph-upstream-bugs.md`, "[radosgw's CompleteMultipartUpload reads no
+  part checksum from its
+  document](ceph-upstream-bugs.md#radosgws-completemultipartupload-reads-no-part-checksum-from-its-document)").
+  - The refusals are Amazon S3's, as its evaluation suite records them: 400
+    InvalidPart for another value than the part's
+    ([complete-multipart-part-checksum-value-mismatch-with-matching-etag.json](https://github.com/aws/aws-emulator-evaluation-suite/blob/8105249defdbe2bc58a38aabfe5ac240df3eb4e3/wire/s3/complete-multipart-part-checksum-value-mismatch-with-matching-etag.json));
+    400 BadDigest for an element of another algorithm than the upload's, one that
+    is right for the part's bytes too
+    ([multipart-complete-part-checksum-elements-per-algorithm.json](https://github.com/aws/aws-emulator-evaluation-suite/blob/8105249defdbe2bc58a38aabfe5ac240df3eb4e3/wire/s3/multipart-complete-part-checksum-elements-per-algorithm.json));
+    and 400 InvalidArgument, before any part is looked at, for a value that is not
+    the base64 of a digest of its algorithm, and for a `Part` with more than one
+    ([multipart-create-forms-part-digests-and-completion-orders.json](https://github.com/aws/aws-emulator-evaluation-suite/blob/8105249defdbe2bc58a38aabfe5ac240df3eb4e3/wire/s3/multipart-create-forms-part-digests-and-completion-orders.json)).
+    A part's checksum is judged before its size, so a part that has both faults
+    answers InvalidPart and not EntityTooSmall.
+  - No element is asked for. Amazon S3 requires one in every `Part` of a COMPOSITE
+    upload, and answers 400 InvalidRequest without it
+    ([complete-multipart-checksums-3.json](https://github.com/aws/aws-emulator-evaluation-suite/blob/8105249defdbe2bc58a38aabfe5ac240df3eb4e3/wire/s3/complete-multipart-checksums-3.json)).
+    rgw-go does not, because a client may not know one: ListParts hides the part
+    checksums of an encrypted upload, and a client that resumes such an upload
+    completes it without them. No radosgw asks for one either, so its clients may
+    send none.
+  - An empty element counts as none, and is never refused. The AWS Common Runtime
+    (CRT), which other SDKs transfer with, sends one for a part whose checksum it
+    does not know, as when it resumes an upload whose ListParts shows none
+    ([s3_request_messages.c:885-912](https://github.com/awslabs/aws-c-s3/blob/84231afd1563d3935446f4cf6c40b9245040c430/source/s3_request_messages.c#L885-L912)).
+  - On Tentacle an upload without a checksum type takes parts of any algorithm, and
+    an element is held to what the part itself was sent with: one that differs is
+    400 InvalidPart, as from Amazon S3
+    ([multipart-complete-2.json](https://github.com/aws/aws-emulator-evaluation-suite/blob/8105249defdbe2bc58a38aabfe5ac240df3eb4e3/wire/s3/multipart-complete-2.json)),
+    and so is one of an algorithm the part was not sent with, which no recording
+    decides. SDKs name what UploadPart answered, or ListParts shows, and each
+    gateway answers there what it stored. A client that names a checksum of its own
+    is refused where a radosgw stored the part and dropped the checksum, as it does
+    with a value sent without an algorithm header
+    ([rgw_cksum_pipe.cc:46-72](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cksum_pipe.cc#L46-L72)).
+  - On Squid no element is read, not even for its form. Its part record has no field
+    for a checksum
+    ([rgw_basic_types.h:253-300](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_basic_types.h#L253-L300)),
+    and rgw-go stores the one it answers in the part's head alone. An upload begun
+    there may be completed after the cluster's upgrade, by a client that names those
+    checksums, so on Tentacle a part whose record holds none is held to its head's,
+    which the request that checks the head reads
+    (`Store.checkPartHeads`, `internal/driver/mp_complete.go`).
+  - Of two `Part`s with one number the last is kept, with its ETag and its
+    checksum, and nothing of the first is read. A completion sent again after it
+    succeeded is answered from what it stored, and its elements are not compared.
 - **A CRC32 or CRC32C upload created without a checksum type completes with
   its composite too.** On Tentacle, a completion of an upload whose creation
   sent `x-amz-checksum-algorithm: CRC32` or `CRC32C` and no
