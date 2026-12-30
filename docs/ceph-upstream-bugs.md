@@ -690,6 +690,7 @@ its checks against the source at a named tag.
 | [radosgw's delete of a null version on a bucket never versioned leaves it listed and served empty](#radosgws-delete-of-a-null-version-on-a-bucket-never-versioned-leaves-it-listed-and-served-empty) | [#83184](https://tracker.ceph.com/issues/83184) | [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901) | ✓ |
 | [radosgw answers 404 to a write naming versionId=null over a key with no null version](#radosgw-answers-404-to-a-write-naming-versionidnull-over-a-key-with-no-null-version) | [#83184](https://tracker.ceph.com/issues/83184) | [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901) | ✓ |
 | [radosgw gives an anonymous request no aws:userid](#radosgw-gives-an-anonymous-request-no-awsuserid) | none | [ceph/ceph#63672](https://github.com/ceph/ceph/pull/63672) |  |
+| [radosgw gives users of one id in two tenants the same aws:userid](#radosgw-gives-users-of-one-id-in-two-tenants-the-same-awsuserid) | none | none | ✓ |
 | [radosgw since 19.2.3 aborts an upload without comparing its version](#radosgw-since-1923-aborts-an-upload-without-comparing-its-version) | none | none | ✓ |
 | [radosgw lists an empty null version when a failed null write overlaps a key's first named version](#radosgw-lists-an-empty-null-version-when-a-failed-null-write-overlaps-a-keys-first-named-version) | none | none | ✓ |
 | [A deeply nested encryption context overflows radosgw's stack](#a-deeply-nested-encryption-context-overflows-radosgws-stack) | [#84027](https://tracker.ceph.com/issues/84027) | [ceph/ceph#74870](https://github.com/ceph/ceph/pull/74870) |  |
@@ -45155,8 +45156,9 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw gives an anonymous request no aws:userid
 
-- **Kind:** defect, possibly security-relevant; fixed in v21.2.0. Unreproduced:
-  derived from the source.
+- **Kind:** defect, possibly security-relevant; fixed in v21.2.0. Reproduced
+  on v19.2.7 and v20.2.4 on 2026-12-30: a Deny of the `aws:userid` `anonymous`
+  lets an anonymous GetObject past.
 - **Evidence:**
   - Only a role session gets the key, as the role's id and the session's name
     (`RoleApplier::modify_request_state`,
@@ -45177,17 +45179,47 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v19.2.7 and v20.2.4. v21.2.0 sets the key for a local user: to
   the account id for an account's root user, and to the user's id for any other,
   and so to `anonymous` here.
-- **rgw-go:** reproduces it (`baseKeys`, `internal/authz/env.go`): on an
-  in-memory stand-in for RADOS since removed, at both releases, an anonymous
-  request is served under that Deny. A Deny on a negated operator or `Null`
-  `true` refuses it, as the key is absent. Plan task S36 has a Deny read the
-  key.
+- **rgw-go:** sets the key for every user on both releases, as v21.2.0 does but for
+  another tenant's user ("radosgw gives users of one id in two tenants the same
+  aws:userid", below), so that Deny refuses an anonymous request (`principalID`, `internal/authz/env.go`;
+  `docs/differences.md`, "A request holds the aws:userid of its user").
 - **Upstream:** [ceph/ceph#63672](https://github.com/ceph/ceph/pull/63672),
   merged on 2025-07-19 for `GetCallerIdentity`, sets the key and names no defect.
   A search of the tracker's full text and of ceph/ceph's pull requests for
   `aws:userid` found no report and no backport on 2026-12-23. We have filed
   nothing.
 - **Found:** plan task S34's adversarial review, 2026-12-23.
+
+## radosgw gives users of one id in two tenants the same aws:userid
+
+- **Kind:** defect, security-relevant. Unreproduced: derived from the source, as
+  neither v19.2.7 nor v20.2.4 sets the key for a user.
+- **Evidence:** at v21.2.0, and the same on main at 82e171eb7a8.
+  - A local user's key is its id without its tenant, but for an account's root user
+    ([rgw_auth.cc:1189-1193](https://github.com/ceph/ceph/blob/v21.2.0/src/rgw/rgw_auth.cc#L1189-L1193),
+    [rgw_auth.cc:1197-1201](https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_auth.cc#L1197-L1201)).
+  - So is that of a user Keystone or LDAP authenticates
+    ([rgw_auth.cc:1056-1060](https://github.com/ceph/ceph/blob/v21.2.0/src/rgw/rgw_auth.cc#L1056-L1060),
+    [rgw_auth.cc:1064-1068](https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_auth.cc#L1064-L1068)).
+  - A role session's is the role's id and the session's name, which is unique
+    ([rgw_auth.cc:1345-1347](https://github.com/ceph/ceph/blob/v21.2.0/src/rgw/rgw_auth.cc#L1345-L1347),
+    [rgw_auth.cc:1354-1356](https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_auth.cc#L1354-L1356)).
+  - Amazon's names one principal, "the requester's principal identifier"
+    ([reference_policies_condition-keys.md:1153](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L1153)).
+- **Trigger:** a bucket policy that allows everyone on `aws:userid` the id of one
+  user, and another tenant with a user of that id.
+- **Impact:** the policy grants both. A Deny written to let in that user alone, by
+  `StringNotEquals`, lets both past.
+- **Releases:** v21.2.0 and main 82e171eb7a8. v19.2.7 and v20.2.4 set the key for role sessions
+  alone.
+- **rgw-go:** does not reproduce it: an Allow of a bucket's policy reads another
+  tenant's user by the id with its tenant, and a Deny reads both forms
+  (`forResource`, `internal/authz/env.go`; `docs/differences.md`, "A request holds
+  the aws:userid of its user").
+- **Upstream:** none; not filed. A search of the tracker's full text and of
+  ceph/ceph's pull requests for `aws:userid` and `modify_request_state` found no
+  report of it on 2026-12-30.
+- **Found:** plan task S36, 2026-12-30, by a review of its first commit.
 
 ## radosgw since 19.2.3 aborts an upload without comparing its version
 

@@ -149,6 +149,9 @@ type limitingKey struct {
 	ip bool
 	// value is the test each of a condition's values must pass.
 	value func(v string) bool
+	// anonymous is the value an anonymous request holds of the key, "" for
+	// none: a condition that holds on it limits no grant.
+	anonymous string
 }
 
 // limitingKeys are the keys Amazon S3 lists. Of its "AWS principal, user,
@@ -161,7 +164,7 @@ var limitingKeys = [...]limitingKey{
 	{name: "aws:SourceVpce", value: fixedValue},
 	{name: "aws:SourceOwner", value: fixedValue},
 	{name: "aws:SourceAccount", value: fixedValue},
-	{name: "aws:userid", value: fixedValue},
+	{name: "aws:userid", value: fixedValue, anonymous: anonymousUser},
 	{name: "aws:PrincipalOrgID", value: fixedValue},
 	{name: "s3:DataAccessPointArn", value: func(v string) bool { return fixedValue(v) || accessPointsOfAccount(v) }},
 	{name: "s3:DataAccessPointAccount", value: fixedValue},
@@ -172,7 +175,9 @@ var limitingKeys = [...]limitingKey{
 // its values: not an IfExists one or ForAllValues, each of which holds for a
 // request without the key, nor a negated one, which holds for every other
 // value. A condition with no value limits nothing, though it holds for no
-// request, so that a malformed block never makes a grant non-public.
+// request, so that a malformed block never makes a grant non-public. Nor does
+// one the anonymous caller meets, aws:userid's "anonymous", which grants every
+// anonymous request.
 func (c Condition) limitsGrant() bool {
 	if c.IfExists || len(c.Values) == 0 {
 		return false
@@ -195,7 +200,18 @@ func (c Condition) limitsGrant() bool {
 	default:
 		return false
 	}
-	return !slices.ContainsFunc(c.Values, func(v string) bool { return !k.value(v) })
+	return !slices.ContainsFunc(c.Values, func(v string) bool { return !k.value(v) }) && !c.admits(k.anonymous)
+}
+
+// admits is whether c holds for a request whose value for c's key is anonymous,
+// "" for a key an anonymous request lacks.
+func (c Condition) admits(anonymous string) bool {
+	if anonymous == "" {
+		return false
+	}
+	var env Env
+	env.Add(c.Key, anonymous)
+	return c.Eval(env, Semantics{})
 }
 
 // fixedValue is a condition value holding no pattern byte of the matching

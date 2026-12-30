@@ -54,6 +54,7 @@ func baseFor(subuser string) [][2]string {
 		{"aws:EpochTime", "1790510400"},
 		{"aws:PrincipalType", "User"},
 		{"aws:SourceIp", "10.1.2.3"},
+		{"aws:userid", "alice"},
 		{"aws:username", "alice"},
 		{"rgw:subuser", subuser},
 		{"sts:authentication", "false"},
@@ -111,6 +112,7 @@ var _ = Describe("BuildEnv", func() {
 				{"aws:SecureTransport", "true"},
 				{"aws:SourceIp", "10.1.2.3"},
 				{"aws:UserAgent", "aws-cli"},
+				{"aws:userid", "alice"},
 				{"aws:username", "alice"},
 				{"rgw:subuser", "ro"},
 				{"sts:authentication", "false"},
@@ -141,6 +143,7 @@ var _ = Describe("BuildEnv", func() {
 			r.Identity = op.Anonymous()
 			env := authz.BuildEnv(cfg, r, policy.S3GetObject)
 			Expect(env.Lookup("aws:username")).To(Equal([]string{"anonymous"}))
+			Expect(env.Lookup("aws:userid")).To(Equal([]string{"anonymous"}))
 			Expect(env.Lookup("rgw:subuser")).To(Equal([]string{""}))
 		})
 

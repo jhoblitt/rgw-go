@@ -799,7 +799,7 @@ func (e *Evaluator) evaluate(ctx context.Context, r *op.Request, env policy.Env,
 		}
 	}
 	if resource != nil {
-		switch resource.Eval(env, id, a, &arn, e.sem) {
+		switch resource.Eval(forResource(env, id, arn.Account), id, a, &arn, e.sem) {
 		case policy.Deny:
 			return policy.Deny, "bucket policy deny"
 		case policy.Allow:

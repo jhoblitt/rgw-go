@@ -43,6 +43,8 @@ type Env struct {
 	also map[string]string
 	// allow are the readings SetForAllow and MarkAbsentForAllow record.
 	allow []allowReading
+	// allowUnknown are the keys MarkUnknownForAllow names.
+	allowUnknown []string
 	// deny are the keys SetForDeny and AddForDeny name, with the values they
 	// give them.
 	deny map[string]*envValues
@@ -233,6 +235,8 @@ func (e *Env) Clone() Env {
 		denyOr: make(map[string][]reading, len(e.denyOr)),
 		budget: e.budget,
 
+		allowUnknown: slices.Clone(e.allowUnknown),
+
 		denyUnknown: slices.Clone(e.denyUnknown),
 		open:        e.open,
 
@@ -295,6 +299,47 @@ func (e *Env) SetForAllow(key, value string) {
 // MarkAbsentForAllow is MarkAbsent for a statement that allows alone.
 func (e *Env) MarkAbsentForAllow(key string) {
 	e.addForAllow(allowReading{key: key, absent: true})
+}
+
+// MarkUnknownForAllow records that no value of key would tell this requester
+// from another. A condition of a statement that allows does not hold where it
+// reads the key, as its own or as a variable, whatever its operator: with the key
+// absent, an IfExists, a ForAllValues or a negated one would. A statement that
+// denies reads the key's values as before.
+func (e *Env) MarkUnknownForAllow(key string) {
+	e.allowUnknown = append(e.allowUnknown, key)
+}
+
+// ForResource is e as a policy of the requested resource reads it, where such a
+// policy names the requester otherwise than the requester's own policies do: with
+// key holding value alone, which is all an Allow then reads, and, for a Deny,
+// each value it held before beside it. It shares e's other storage, and marks no
+// key itself, so neither is to be changed afterwards but by MarkUnknownForAllow.
+func (e *Env) ForResource(key, value string) Env {
+	c := *e
+	c.allowUnknown = slices.Clip(c.allowUnknown)
+	var before []string
+	if v := e.keys[key]; v != nil {
+		before = v.added
+	}
+	c.keys = maps.Clone(e.keys)
+	if c.keys == nil {
+		c.keys = make(map[string]*envValues)
+	}
+	c.keys[key] = &envValues{added: []string{value}, linked: []string{value}}
+	or := slices.Clone(e.denyOr[key])
+	for _, v := range before {
+		or = append(or, reading{value: v})
+	}
+	c.denyOr = maps.Clone(e.denyOr)
+	if c.denyOr == nil {
+		c.denyOr = make(map[string][]reading)
+	}
+	c.denyOr[key] = slices.DeleteFunc(or, func(r reading) bool { return !r.absent && r.value == value })
+	if e.other != nil {
+		c.other = &otherEnv{prefix: e.other.prefix, env: e.other.env.ForResource(key, value)}
+	}
+	return c
 }
 
 func (e *Env) addForAllow(r allowReading) {

@@ -230,7 +230,8 @@ func (s *Statement) EvalPrincipal(id Identity) Effect {
 // the header's absence, by Null or an IfExists operator, still refuses. Where
 // env.SetOtherForDeny sets another environment, a Deny's condition holds where
 // it holds on either. A condition on the key env.SetSource names is judged on the
-// object it describes too, in either effect.
+// object it describes too, in either effect. No condition of an Allow holds that
+// reads a key env.MarkUnknownForAllow names.
 func (s *Statement) EvalConditions(env Env, sem Semantics) Effect {
 	if s.evalConditions(newReadings(env), sem) {
 		return Allow
@@ -268,7 +269,7 @@ func (c Condition) holdsIn(effect Effect, env *readings, sem Semantics) bool {
 		return effect != Deny
 	}
 	if effect != Deny {
-		return c.EvalFor(env.env, sem, effect) &&
+		return !c.readsAny(env.env.allowUnknown) && c.EvalFor(env.env, sem, effect) &&
 			(!env.env.readsForAllow(c, env.setApart) || c.EvalFor(env.forAllow(), sem, effect)) && c.allowsSource(env, sem)
 	}
 	return c.denies(env, sem) ||

@@ -104,13 +104,15 @@ func radosgwEval(p *policy.Policy, env policy.Env, sem policy.Semantics) policy.
 }
 
 // amazonEnv is Amazon S3's whole reading of r, an anonymous request: no
-// aws:username, as BuildEnv gives a request of no user, and the type Anonymous.
+// aws:username, as BuildEnv gives a request of no user, the type Anonymous and the
+// aws:userid anonymous.
 func amazonEnv(cfg authz.Config, r *op.Request, a policy.Action) policy.Env {
 	bare := *r
 	bare.Identity = op.Identity{}
 	env := authz.BuildEnv(cfg, &bare, a)
 	env.Remove("aws:PrincipalType", "User")
 	env.Add("aws:PrincipalType", "Anonymous")
+	env.Add("aws:userid", "anonymous")
 	return env
 }
 
@@ -120,11 +122,12 @@ var _ = Describe("generated policies on who asks over generated anonymous reques
 			const checks = 60_000
 			rng := rand.New(rand.NewPCG(34, uint64(rel)))
 			cfg, sem := envConfig(rel), policy.SemanticsFor(rel)
-			// A user of a tenant with the anonymous user's id has the keys
-			// radosgw gives an anonymous request, and is signed.
+			// A user in a namespace with the anonymous user's id has the keys
+			// radosgw gives an anonymous request, and is signed. One of a tenant
+			// has a second aws:userid in a Deny.
 			named := op.Anonymous()
 			named.Anonymous = false
-			named.User = &meta.UserInfo{UserID: meta.UserID{Tenant: "t", ID: op.AnonymousUserID}}
+			named.User = &meta.UserInfo{UserID: meta.UserID{NS: "n", ID: op.AnonymousUserID}}
 			grants := map[policy.Effect]int{policy.Deny: 0, policy.Pass: 1, policy.Allow: 2}
 			counts := map[string]int{}
 			for range checks {

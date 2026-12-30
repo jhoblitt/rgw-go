@@ -448,6 +448,8 @@ var _ = Describe("public access block ops", cephtest.CheckCluster, func() {
 			},
 			Entry("refusing a grant to everyone", listPlainPolicy(`"*"`, ""), op.ErrAccessDenied),
 			Entry("refusing a grant to everyone over TLS", listPlainPolicy(`"*"`, `{"Bool": {"aws:SecureTransport": "true"}}`), op.ErrAccessDenied),
+			Entry("refusing a grant to every anonymous request by its aws:userid",
+				listPlainPolicy(`"*"`, `{"StringEquals": {"aws:UserId": "anonymous"}}`), op.ErrAccessDenied),
 			Entry("storing a grant to everyone from 1.1.1.1/32 alone", listPlainPolicy(`"*"`, `{"IpAddress": {"aws:SourceIp": "1.1.1.1/32"}}`), nil),
 			Entry("storing a grant to bob alone", listPlainPolicy(`{"AWS": "arn:aws:iam:::user/bob"}`, ""), nil),
 		)

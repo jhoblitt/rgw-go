@@ -2226,13 +2226,23 @@ Found by S34's review on 2026-12-23, on main, and numbered here (PP-12). Mechani
 - **Decision:** Ceph has merged the key for every local user
   ([ceph/ceph#63672](https://github.com/ceph/ceph/pull/63672), 2025-07-19;
   [rgw_auth.cc:1189-1193](https://github.com/ceph/ceph/blob/v21.2.0/src/rgw/rgw_auth.cc#L1189-L1193)), and
-  rgw-go does the same, whole, on both releases, by the rule on merged fixes. The key is one plain value of
-  the request, as the others `baseKeys` sets, and not a second reading for a Deny. The rest of that pull
+  rgw-go sets it on both releases, by the rule on merged fixes, but for one property AWS has and Ceph's
+  value lacks (ruled on 2026-12-30): Amazon's `aws:userid` is unique to a principal, and the bare id is the
+  same for the `bob` of every tenant, so on Ceph an Allow that names one user grants others. AWS decides
+  where a merged fix differs from it. On one resource, no one value of the key lets an Allow hold for two
+  users, as a condition's key in any case or as the variable. `aws:username` is not unique on AWS either,
+  and stays. The rest of that pull
   request, `GetCallerIdentity`, is not this task's, nor are the users of Keystone and LDAP, which
   `docs/exclusions.md` leaves out.
 - **Behaviour,** on both releases, for an Allow and a Deny, in a bucket policy and an identity policy:
   1. `aws:userid`, as a condition's key in any case and as `${aws:userid}`, is the user's id without its
-     tenant, `anonymous` for an anonymous request, and the account's id for an account's root user.
+     tenant, `anonymous` for an anonymous request, and the account's id for an account's root user. A
+     subuser's is its user's, as on Ceph, and so is that of a user's temporary credentials, which act for
+     the user, once STS is served. In an Allow of a bucket's policy a user of another tenant than the
+     bucket's holds `tenant$id`, and one of the default tenant `$id`, which no
+     policy can list, since a value that begins with `$` is a variable or refused: such a user is allowed
+     by its principal. One no form tells from another holds no value an Allow's condition takes. A Deny reads the bare form and the qualified one. The
+     requester's own policies read the bare id.
   2. So a Deny on `StringEquals` `aws:userid` `anonymous` refuses anonymous requests, and an Allow on a
      user's id grants that user. The Allow is one that Squid and Tentacle refuse.
   3. A Deny that held only because the key was missing, such as `Null` `true` or `StringNotEquals` on the
@@ -2247,13 +2257,17 @@ Found by S34's review on 2026-12-23, on main, and numbered here (PP-12). Mechani
   a tenant, a subuser, an account's user and its root user: `Null` with each value, each string operator
   family with its `IfExists` form, the variable, and the key in another case, under a Deny and under an
   Allow; a condition that names this key beside S34's two; each public access block setting over the Allows
-  of behaviour 4. Deliberate breaks: the key left out for each kind of requester, the root user's own id,
-  the tenant kept, the key withheld from an Allow, and `IsPublic` as it is today.
+  of behaviour 4; users of one id in two tenants and in the default one, on a bucket of each, under an Allow
+  by `StringEquals` and by the variable and under a Deny by `StringNotEquals`. Deliberate breaks: the bare id
+  held across tenants, the key left out for each kind of requester, the root user's own id,
+  the tenant kept on the bucket's own tenant's users, the key withheld from an Allow, and `IsPublic` as it
+  is today.
 - **s3-tests (PP-19):** an anonymous GetObject is refused under a Deny on `StringEquals` `aws:userid`
   `anonymous` that serves a signed one. The runs decide the known-differences lines.
 - **Exclusions and registry:** `docs/differences.md`, "An anonymous request has no aws:username", the entry
   on the condition keys Amazon S3 sets, and what the public access blocks say of `aws:UserId`; a new entry
-  for the key, which Squid and Tentacle do not set; `docs/ceph-upstream-bugs.md`, "radosgw gives an
+  for the key, which Squid and Tentacle do not set, with the difference from Ceph's main; an entry for the id
+  two tenants' users share on v21.2.0 and main; `docs/ceph-upstream-bugs.md`, "radosgw gives an
   anonymous request no aws:userid".
 - **PR:** one. **Brief:** about 45 lines.
 

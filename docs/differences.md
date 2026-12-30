@@ -8535,7 +8535,10 @@ rgw-go does the following.
   when the account is fixed. Keys match in any ASCII case. IpAddress limits
   aws:SourceIp; the string and ARN equality and matching operators and
   their ForAnyValue forms limit the rest; IfExists, ForAllValues, the
-  negated operators and a condition with no value limit nothing. A Deny
+  negated operators and a condition with no value limit nothing, and neither
+  does an aws:userid condition the anonymous caller's `anonymous` meets, in any
+  case of the key, which grants every anonymous request ("A request holds the
+  aws:userid of its user", below). A Deny
   statement, and what a statement's actions and resources name, never
   count. An IPv6 range holding ::/96 or ::ffff:0:0/96 holds every IPv4
   address, since radosgw compares an IPv4 address with an IPv6 range as
@@ -8559,9 +8562,7 @@ rgw-go does the following.
     stores it.
   - It stores a grant to everyone limited to fixed values of a listed key
     that the three keys meet, which radosgw refuses on both releases: a
-    range holding 1.1.1.1, such as `IpAddress aws:SourceIp 1.1.1.1/32`, or
-    `StringEquals aws:UserId anonymous`, whose key matches aws:userid in any
-    case.
+    range holding 1.1.1.1, such as `IpAddress aws:SourceIp 1.1.1.1/32`.
   - On Squid it stores a grant to fixed named principals, which Squid's
     radosgw refuses.
 
@@ -8571,10 +8572,8 @@ rgw-go does the following.
   `Bool aws:SecureTransport true`; a grant to `user/alice:*`, whose
   subusers v20.2.4 serves when another user owns the bucket; and a grant to
   `arn:aws:iam:::root`, whose anonymous and default-tenant requesters
-  v20.2.4 serves. It serves two grants that v20.2.4 restricts: a grant to
-  everyone from 1.1.1.1/32 alone, and one under
-  `StringEquals aws:UserId anonymous`, which grants no one in rgw-go, whose
-  environment holds neither aws:UserId nor aws:userid.
+  v20.2.4 serves. It serves one grant that v20.2.4 restricts, a grant to
+  everyone from 1.1.1.1/32 alone.
 
   GetBucketPolicyStatus reports a bucket public when its policy is, by this
   judgment, or its ACL is, whatever its public-access block sets, as
@@ -9891,7 +9890,8 @@ rgw-go does the following.
   is absent from every request's environment, so the operator holds for each.
   rgw-go sets no key radosgw does not set, but for the object-lock keys ("A
   lock a request sets is evaluated with Amazon S3's object-lock condition
-  keys") and, for a Deny alone, the keys of Amazon S3's request context it
+  keys"), `aws:userid` ("A request holds the aws:userid of its user") and, for a
+  Deny alone, the keys of Amazon S3's request context it
   knows the value of ("A Deny reads the condition keys Amazon S3 sets",
   below). A key it does not set is one of two kinds. Keys of AWS
   infrastructure that an on-premises gateway has no value for, among them
@@ -10464,13 +10464,81 @@ rgw-go does the following.
   A signed request's answers do not change, nor does whether a policy is public.
   Amazon's table gives an account's root user no `aws:username` either, and the
   `aws:PrincipalType` `Account`; rgw-go keeps radosgw's values for one, its user
-  id and `User`. It also gives an anonymous caller the `aws:userid` `anonymous`.
-  rgw-go sets that key for no request, as radosgw sets it for a role session
-  alone on both releases (docs/ceph-upstream-bugs.md, "[radosgw gives an
-  anonymous request no
-  aws:userid](ceph-upstream-bugs.md#radosgw-gives-an-anonymous-request-no-awsuserid)"),
-  so a Deny on `StringEquals` `aws:userid` `anonymous` refuses nobody. Plan task
-  S36 has a Deny read it.
+  id and `User`. Its `aws:userid` is the next entry's.
+- **A request holds the aws:userid of its user.** Both releases' radosgw sets
+  `aws:userid` for a role session alone (docs/ceph-upstream-bugs.md, "[radosgw
+  gives an anonymous request no
+  aws:userid](ceph-upstream-bugs.md#radosgw-gives-an-anonymous-request-no-awsuserid)").
+  Ceph sets it for every local user from v21.2.0
+  ([rgw_auth.cc:1189-1193](https://github.com/ceph/ceph/blob/v21.2.0/src/rgw/rgw_auth.cc#L1189-L1193)),
+  and rgw-go does on both releases, for an Allow and a Deny, in bucket and
+  identity policies, as a condition's key and as `${aws:userid}` (`principalID`
+  and `forResource`, `internal/authz/env.go`). It is the user's id without its
+  tenant, but in an Allow of another tenant's bucket (below); a subuser's is its
+  user's; the account's id for an account's root user; and
+  `anonymous` for a request without credentials, the value Amazon's table gives
+  one
+  ([reference_policies_variables.html](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html#principaltable),
+  read on 2026-12-23).
+
+  Against v19.2.7 and v20.2.4, under a policy with a condition on the key:
+  - A Deny on `StringEquals` `aws:userid` `anonymous` refuses every anonymous
+    request, 403 AccessDenied, which radosgw serves; one on `bob` refuses bob. The
+    s3-test `test_bucket_policy_deny_userid_anonymous` checks the first.
+  - An Allow on `StringEquals` `aws:userid` `bob` grants the bob of the bucket's
+    own tenant, and one to everyone
+    on `anonymous` grants every anonymous request, which radosgw refuses. So the
+    second is a public policy: BlockPublicPolicy refuses it,
+    RestrictPublicBuckets restricts it, and GetBucketPolicyStatus reports it.
+  - An Allow or a Deny on `Null` `aws:userid` `true` holds for no request, and one
+    on `StringNotEquals` `aws:userid` a requester's own id not for that
+    requester. A Deny that means to refuse whoever has no name says
+    `StringEquals` `aws:userid` `anonymous`, or `StringNotLike` `aws:username`
+    `*`.
+
+  Amazon S3's value names one principal, "the requester's principal identifier"
+  ([reference_policies_condition-keys.md:1153](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L1153)),
+  and Ceph's does not: users of one id in two tenants share it, so on v21.2.0 and
+  main 82e171eb7a8 a bucket policy that allows everyone on `aws:userid` `bob` grants every
+  tenant's bob (docs/ceph-upstream-bugs.md, "[radosgw gives users of one id in two
+  tenants the same
+  aws:userid](ceph-upstream-bugs.md#radosgw-gives-users-of-one-id-in-two-tenants-the-same-awsuserid)").
+  AWS decides where the two differ. On rgw-go no one value lets an Allow of a
+  bucket's policy hold for two users, as the key or as the variable, but for
+  `anonymous` (below). It reads:
+
+  | Requester | On its own tenant's bucket | On another tenant's |
+  |---|---|---|
+  | A user, and its subusers | `bob` | `t2$bob` |
+  | A user of the default tenant, and its subusers | `bob` | `$bob` |
+  | An account's root user | the account's id | the account's id |
+  | A request without credentials, or signed as the default tenant's user `anonymous` | `anonymous` | `anonymous` |
+
+  - `$bob` is how radosgw reads the default tenant's bob where a tenant is asked
+    for; `bob` would name the bucket's own tenant's. No policy can list it, since
+    neither gateway takes a condition value that begins with `$` and is no
+    variable. To allow that user on another tenant's bucket, name it as the
+    principal, `arn:aws:iam:::user/bob`.
+  - No Allow with a condition on the key, whatever its operator, holds for a user
+    whom none of these forms tells from another: one whose id or tenant holds a
+    `$`, one whose id has the form of an account's id, and a tenant's user whose id
+    is `anonymous`. Name such a user as the principal.
+  - The default tenant's user `anonymous`, if someone creates it, is the user
+    radosgw gives a request without credentials. An Allow on `anonymous` so grants
+    a request signed with its key as well, which could be sent unsigned.
+  - Root users of one account share its id, as on Ceph.
+  - An operator that takes a pattern or ignores case matches as many ids as it
+    says: `StringLike` `*bob` is every tenant's.
+  - An identity policy reads the id without the tenant wherever the resource is:
+    it is the policy of that user, or of a group in its account.
+
+  A Deny reads the id with its tenant beside the one without, and `$bob` too on
+  another tenant's bucket, so that it refuses whomever any form names. One on
+  `StringNotEquals` `bob`, which means to let in one user alone, refuses
+  every user with a tenant, the bucket's own tenant's bob among them, whom v21.2.0
+  lets past. To let a user past it, list both forms, `["bob", "t2$bob"]`; for the
+  default tenant's bob on another tenant's bucket, name it in the Deny's
+  NotPrincipal.
 - **The request's time is in the forms AWS defines.** Both releases' radosgw
   sets `aws:CurrentTime` to a count of seconds and `aws:EpochTime` to an ISO 8601
   date and time, the reverse of AWS's
@@ -10732,13 +10800,10 @@ rgw-go does the following.
     that are configured as static websites"
     ([list_amazons3.md:91](https://github.com/awsdocs/amazon-s3-developer-guide/blob/e5e6bbd2771d39e8ce3736849548a94b98d5094b/doc_source/list_amazons3.md?plain=1#L91)):
     the guide does not say which requests carry it.
-  - The global keys `aws:PrincipalArn`, `aws:PrincipalAccount`, `aws:userid`
-    of a signed request outside a role session, `aws:ResourceAccount` and
-    `aws:RequestedRegion`: AWS gives their values for its own principals,
-    accounts and Regions, and no text for radosgw's users, accounts and
-    zonegroups. An anonymous caller's `aws:userid` AWS does give, as
-    `anonymous`; plan task S36 has a Deny read it ("An anonymous request has no
-    aws:username", above).
+  - The global keys `aws:PrincipalArn`, `aws:PrincipalAccount`,
+    `aws:ResourceAccount` and `aws:RequestedRegion`: AWS gives their values for
+    its own principals, accounts and Regions, and no text for radosgw's users,
+    accounts and zonegroups.
 
   Under a Deny whose condition holds only on Amazon S3's request context,
   rgw-go refuses requests radosgw serves. A Deny of `Bool`
