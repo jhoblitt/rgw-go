@@ -386,11 +386,9 @@ var _ = Describe("a POST object on a cluster", cephtest.CheckCluster, func() {
 		Expect(s.versions(ctx)).To(BeEmpty())
 	})
 
-	// The store's own check takes the file's length, which fits (WP-58 is the
-	// quota that is full).
 	It("holds a system user's request to no quota", func(ctx SpecContext) {
 		s := newPostSite(ctx, func(rec *op.BucketRecord) {
-			rec.Info.Quota = meta.Quota{Enabled: true, MaxSize: 4500, MaxObjects: -1}
+			rec.Info.Quota = meta.Quota{Enabled: true, MaxSize: 1, MaxObjects: -1}
 		})
 		u := signedBy("alice", "data")
 		u.signer.System, u.r.ContentLength = true, 5000

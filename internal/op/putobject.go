@@ -223,7 +223,7 @@ func (o *PutObject) Execute(ctx context.Context, r *Request) error {
 	res, err := r.Env.Objects.PutObject(ctx, r.BucketRec, key, body, PutParams{
 		Attrs: attrs, Size: o.Size, StorageClass: o.StorageClass,
 		IfMatch: storeCondition(o.IfMatch), IfNoneMatch: storeCondition(o.IfNoneMatch), Tag: r.ID, ContentMD5: o.ContentMD5,
-		Checksum: ck, Overwrite: overwriteCheck(r),
+		Checksum: ck, Overwrite: overwriteCheck(r), NoQuota: r.Identity.System,
 	})
 	if err != nil {
 		return err

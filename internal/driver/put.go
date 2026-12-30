@@ -73,7 +73,7 @@ func (s *Store) putObject(ctx context.Context, rec *op.BucketRecord, key meta.Ob
 	return s.putStream(ctx, rec, key, body, l, streamWrite{
 		tag: tag, attrs: p.Attrs, size: p.Size, maxSize: p.MaxSize, mtime: p.Mtime, ifMatch: p.IfMatch, ifNoneMatch: p.IfNoneMatch,
 		client: true, etag: p.ETag, contentMD5: p.ContentMD5, checksum: ck, compression: s.compressionType(l.tailRule),
-		olhEpoch: &epoch, overwrite: p.Overwrite,
+		olhEpoch: &epoch, overwrite: p.Overwrite, noQuota: p.NoQuota,
 	})
 }
 
@@ -94,7 +94,9 @@ type streamWrite struct {
 	// Content-MD5 apply, and the stored ETag is etag, or the body's MD5
 	// when etag is empty. Without it the body is copy_obj_data's, which
 	// checks none of them, and attrs' own user.rgw.etag is stored.
-	client     bool
+	client bool
+	// noQuota is op.PutParams.NoQuota.
+	noQuota    bool
 	etag       string
 	contentMD5 []byte
 	// checksum, when set, computes the plaintext's checksum, which is
@@ -186,7 +188,7 @@ func (s *Store) putStream(ctx context.Context, rec *op.BucketRecord, key meta.Ob
 	if err == nil && w.size >= 0 && uint64(w.size) != plain.n {
 		err = op.ErrRequestTimeout
 	}
-	if err == nil && w.client {
+	if err == nil && w.client && !w.noQuota {
 		err = s.CheckQuota(ctx, rec, rec.Info.Owner, int64(plain.n), 1) //nolint:gosec // an object size is far below 2^63
 	}
 	if err == nil && w.contentMD5 != nil && !bytes.Equal(h.Sum(nil), w.contentMD5) {

@@ -317,7 +317,7 @@ func (o *UploadPart) Execute(ctx context.Context, r *Request) error {
 	// (docs/differences.md, "A write's versionId is ignored").
 	key := r.Object
 	key.Instance = ""
-	up := &Upload{ID: o.UploadID, Bucket: r.BucketRec, Key: key, Attrs: attrs}
+	up := &Upload{ID: o.UploadID, Bucket: r.BucketRec, Key: key, Attrs: attrs, NoQuota: r.Identity.System}
 	var (
 		res *PartResult
 		err error

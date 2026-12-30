@@ -111,7 +111,8 @@ type partResult struct {
 // The stripes take the stored stage made from the body's plaintext, on
 // which the checks that follow are made: the body's length
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L4430-L4433),
-// the quota on the bytes received
+// the quota on the bytes received, for a request that is held to one
+// (op.Upload.NoQuota)
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L4444-L4448),
 // the Content-MD5
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L4483-L4486),
@@ -156,7 +157,7 @@ func (s *Store) streamPart(ctx context.Context, up *op.Upload, n uint32, body io
 	if err == nil && size >= 0 && uint64(size) != plain.n {
 		err = op.ErrRequestTimeout
 	}
-	if err == nil {
+	if err == nil && !up.NoQuota {
 		err = s.CheckQuota(ctx, rec, rec.Info.Owner, int64(plain.n), 1) //nolint:gosec // a part size is far below 2^63
 	}
 	sum := h.Sum(nil)

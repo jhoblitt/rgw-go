@@ -69,6 +69,9 @@ type Upload struct {
 	// Overwrite is Complete's PutParams.Overwrite, request-scoped as WriteTag
 	// is.
 	Overwrite OverwriteCheck
+	// NoQuota is PutParams.NoQuota for the part PutPart or CopyPart stores,
+	// request-scoped as WriteTag is.
+	NoQuota bool
 }
 
 // UploadParams shapes CreateUpload.

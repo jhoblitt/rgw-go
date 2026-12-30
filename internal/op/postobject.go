@@ -526,10 +526,8 @@ func (o *PostObject) chooseACL(ctx context.Context, r *Request) error {
 // the file's own length, and the file is held to the policy's bounds as it is
 // read (postFile), so that one they refuse is not stored. The tag set is
 // stored whenever the form has a tagging field, one of no tags included.
-//
-// A system user's request is held to no quota here, as radosgw holds it to
-// none, but the store's own check has no such exemption until plan task WP-58,
-// so one into a bucket whose quota is full is still refused.
+// A system user's request is held to no quota by either check, as radosgw
+// holds it to none.
 func (o *PostObject) Execute(ctx context.Context, r *Request) error {
 	if err := o.judgeStored(ctx, r); err != nil {
 		return err
@@ -560,7 +558,7 @@ func (o *PostObject) Execute(ctx context.Context, r *Request) error {
 	key := writeKey(r)
 	res, err := r.Env.Objects.PutObject(ctx, r.BucketRec, key, body, PutParams{
 		Attrs: attrs, Size: -1, MaxSize: r.ContentLength, StorageClass: r.PostForm.StorageClass, Tag: r.ID, ContentMD5: sum, Checksum: ck,
-		Overwrite: overwriteCheck(r),
+		Overwrite: overwriteCheck(r), NoQuota: r.Identity.System,
 	})
 	if err != nil {
 		return err
