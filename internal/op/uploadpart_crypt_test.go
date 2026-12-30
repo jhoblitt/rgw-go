@@ -304,6 +304,7 @@ var _ = Describe("UploadPart of an upload radosgw began encrypted", cephtest.Che
 			Expect(op.Run(ctx, f.copyPartOf(id, 1, "missing", ""), r)).To(MatchError(op.ErrNoSuchKey))
 		})
 		It("refuses a source transitioned to a cloud tier first, as radosgw checks the source before get_encrypt_filter", func(ctx SpecContext) {
+			f.put(ctx, "src", nil)
 			f.tiered("src", meta.TierTypeCloudS3)
 			Expect(op.Run(ctx, f.copyPartOf(id, 1, "src", ""), f.req(http.MethodPut, "plain", "k"))).To(MatchError(op.ErrInvalidObjectState))
 		})

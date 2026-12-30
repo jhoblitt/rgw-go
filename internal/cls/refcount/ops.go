@@ -18,9 +18,9 @@ const (
 // Get mirrors cls_refcount_get: it adds tag to the object's refs. With
 // implicitRef, an object with no refcount xattr first gains the wildcard ref.
 // The object must already exist: a get in the op that creates it fails the op
-// with ErrNotFound.
-func Get(op radosclient.Execer, tag string, implicitRef bool, r denc.Release) {
-	op.Exec(class, methodGet, clsutil.Encode(GetOp{Tag: tag, ImplicitRef: implicitRef}, r))
+// with ErrNotFound. srcTag is GetOp's SrcTag, "" for none.
+func Get(op radosclient.Execer, tag string, implicitRef bool, srcTag string, r denc.Release) {
+	op.Exec(class, methodGet, clsutil.Encode(GetOp{Tag: tag, ImplicitRef: implicitRef, SrcTag: srcTag}, r))
 }
 
 // Put mirrors cls_refcount_put: it drops tag, or with implicitRef the

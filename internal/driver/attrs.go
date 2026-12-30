@@ -123,38 +123,48 @@ func (s *Store) attrsEntry(st *op.ObjectState, set map[string][]byte, mtime time
 	if st.Compression != nil {
 		accounted = st.Compression.OrigSize
 	}
-	m := rgw.DirEntryMeta{
-		Category: rgw.CategoryMain, Size: st.Size, AccountedSize: accounted, Mtime: mtime,
+	category, class := s.entryCategory(st.Manifest, pick)
+	return rgw.DirEntryMeta{
+		Category: category, Size: st.Size, AccountedSize: accounted, Mtime: mtime,
 		ETag: rgwBlStr(pick(meta.AttrETag)), ContentType: rgwBlStr(pick(meta.AttrContentType)),
-		StorageClass: rgwBlStr(pick(meta.AttrStorageClass)),
+		StorageClass: class,
 		Owner:        owner, OwnerDisplayName: display,
 	}
-	if s.release >= denc.Tentacle {
-		s.restoreCategory(&m, set)
-	}
-	return m
 }
 
-// restoreCategory is v20.2.4's "Retain Object category as CloudTiered while
-// restore is in progress or failed or if its temporarily restored copy"
-// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7524-L7557 at v20.2.4),
-// which reads set alone, never the stored attrs. A value too short to
-// decode throws, which radosgw catches with the category as it then stands.
-func (s *Store) restoreCategory(m *rgw.DirEntryMeta, set map[string][]byte) {
-	status, ok := set[meta.AttrRestoreStatus]
-	if !ok || len(status) == 0 {
-		return
+// entryCategory is the category and the storage class of the index entry of an
+// object with manifest m, whose attrs attr reads. Lifecycle goes by the entry:
+// one that calls an object in a cloud an ordinary one has a transition write an
+// empty object over it, and nothing names the data in the cloud after that. So
+// the manifest is read first, as Ceph's main reads it
+// (https://github.com/ceph/ceph/blob/c9e83d0445b04c3ddf9f271c273f108499b99455/src/rgw/driver/rados/rgw_rados.cc#L8253-L8303),
+// where v19.2.7 calls every object an ordinary one and v20.2.4 reads the attrs
+// the request sets alone (docs/ceph-upstream-bugs.md, "radosgw's metadata
+// writes list an object in a cloud as an ordinary one"). A restore's state,
+// which Squid has none of, comes second: only a permanent one makes the object
+// the cluster's again, and a temporary one leaves it listed in the cloud's
+// storage class. A value too short to decode ends the reading, as the throw
+// radosgw catches does.
+func (s *Store) entryCategory(m *meta.Manifest, attr func(name string) []byte) (category uint8, storageClass string) {
+	category, storageClass = rgw.CategoryMain, rgwBlStr(attr(meta.AttrStorageClass))
+	if m.InS3Tier() {
+		category = rgw.CategoryCloudTiered
+	}
+	if s.release < denc.Tentacle {
+		return category, storageClass
+	}
+	status := attr(meta.AttrRestoreStatus)
+	if len(status) == 0 {
+		return category, storageClass
 	}
 	if meta.RestoreStatus(status[0]) != meta.CloudRestored {
-		m.Category = rgw.CategoryCloudTiered
-		return
+		return rgw.CategoryCloudTiered, storageClass
 	}
-	rt, ok := set[meta.AttrRestoreType]
-	if !ok || len(rt) == 0 || rt[0] != restoreTemporary {
-		return
+	if kind := attr(meta.AttrRestoreType); len(kind) == 0 || kind[0] != restoreTemporary {
+		return category, storageClass
 	}
-	m.Category = rgw.CategoryCloudTiered
-	if sc, ok := set[meta.AttrCloudTierStorageClass]; ok {
-		m.StorageClass = rgwBlStr(sc)
+	if class := attr(meta.AttrCloudTierStorageClass); len(class) > 0 {
+		storageClass = rgwBlStr(class)
 	}
+	return rgw.CategoryCloudTiered, storageClass
 }

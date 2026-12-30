@@ -78,6 +78,32 @@ var _ = Describe("copy_obj", cephtest.CheckCluster, func() {
 		expectError(w.send(w.alice, http.MethodPut, "/plain/dst", "", copyFrom("/plain/src", "X-Amz-Copy-Source-If-Match", "")...), 412, "PreconditionFailed")
 		Expect(w.send(w.alice, http.MethodPut, "/plain/dst", "", copyFrom("/plain/src", "X-Amz-Copy-Source-If-Match", md5Hex("hello"))...).Code).To(Equal(200))
 	})
+	DescribeTable("applies If-Match and If-None-Match to the destination, and none of them to the source",
+		func(ctx SpecContext, dst, name, value string, status int, code string) {
+			was := w.stat(ctx, dst).ETag
+			rec := w.send(w.alice, http.MethodPut, "/plain/"+dst, "", copyFrom("/plain/src", name, value)...)
+			if code == "" {
+				Expect(rec.Code).To(Equal(status), rec.Body.String())
+				Expect(w.stat(ctx, dst).ETag).To(Equal(md5Hex("hello")))
+				return
+			}
+			expectError(rec, status, code)
+			Expect(w.stat(ctx, dst).ETag).To(Equal(was), "the destination as it was")
+		},
+		Entry("If-None-Match: * over an object", "meta", "If-None-Match", "*", 412, "PreconditionFailed"),
+		Entry("If-None-Match: * over none", "dst", "If-None-Match", "*", 200, ""),
+		Entry("If-None-Match with its ETag", "meta", "If-None-Match", `"`+md5Hex("data")+`"`, 501, "NotImplemented"),
+		Entry("If-None-Match with the source's", "meta", "If-None-Match", `"`+md5Hex("hello")+`"`, 501, "NotImplemented"),
+		Entry("If-None-Match with an ETag over none", "dst", "If-None-Match", `"`+md5Hex("data")+`"`, 501, "NotImplemented"),
+		Entry("If-None-Match with a list", "meta", "If-None-Match", `"`+md5Hex("hello")+`", "`+md5Hex("data")+`"`, 501, "NotImplemented"),
+		Entry("If-None-Match with no value", "meta", "If-None-Match", "", 501, "NotImplemented"),
+		Entry("If-Match with its ETag", "meta", "If-Match", `"`+md5Hex("data")+`"`, 200, ""),
+		Entry("If-Match with the source's", "meta", "If-Match", `"`+md5Hex("hello")+`"`, 412, "PreconditionFailed"),
+		Entry("If-Match with a list whose first is its ETag", "meta", "If-Match", `"`+md5Hex("data")+`", "`+md5Hex("hello")+`"`, 200, ""),
+		Entry("If-Match with a list whose last is its ETag", "meta", "If-Match", `"`+md5Hex("hello")+`", "`+md5Hex("data")+`"`, 412, "PreconditionFailed"),
+		Entry("If-Match with no value", "meta", "If-Match", "", 412, "PreconditionFailed"),
+		Entry("If-Match over none", "dst", "If-Match", "*", 404, "NoSuchKey"),
+	)
 	It("resolves an explicit tenant in the source", func(ctx SpecContext) {
 		Expect(w.send(w.alice, http.MethodPut, "/plain/dst", "", copyFrom(":plain/src")...).Code).To(Equal(200), "the legacy tenant, named explicitly")
 		expectError(w.send(w.alice, http.MethodPut, "/plain/dst", "", copyFrom("other:plain/src")...), 404, "NoSuchBucket")

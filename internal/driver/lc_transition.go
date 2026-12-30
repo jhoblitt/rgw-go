@@ -99,6 +99,12 @@ func (b *lcBucket) transition(ctx context.Context, rec *op.BucketRecord, rule *l
 		slog.WarnContext(ctx, "lifecycle could not read an object due for transition again; it stays", append(attrs, slog.Any("error", err))...)
 		return
 	}
+	if st.Manifest.InS3Tier() {
+		// The entry of an object in a cloud, or restored from one for a time,
+		// can call it an ordinary one (entryCategory).
+		slog.DebugContext(ctx, "lifecycle leaves an object already tiered to a cloud, which its entry does not say", attrs...)
+		return
+	}
 	same, err := b.transitionListed(ctx, rec, &e, st)
 	if err != nil {
 		slog.WarnContext(ctx, "lifecycle could not read an object due for transition again; it stays", append(attrs, slog.Any("error", err))...)
@@ -166,7 +172,7 @@ func (b *lcBucket) transition(ctx context.Context, rec *op.BucketRecord, rule *l
 		// e.Mtime is what the rules age the version by (age).
 		mtime = e.Indexed.Mtime
 	}
-	_, err = s.copyData(ctx, st, cur, dst, d.StorageClass, wattrs, mtime, epoch, olhTag, true, nil)
+	_, err = s.copyData(ctx, st, cur, dst, d.StorageClass, wattrs, mtime, epoch, olhTag, true, nil, op.DestConditions{})
 	switch {
 	case errors.Is(err, errNoOLHEntry), errors.Is(err, errOLHEntryBehind):
 		b.leaveKey(ctx, dst, err)
@@ -377,11 +383,19 @@ func (s *Store) keepCurrent(ctx context.Context, rec *op.BucketRecord, key meta.
 //   - without a composite checksum, which the rewritten object, without
 //     parts, would misreport as its whole body's, as a streamed copy drops it
 //     (compositeChecksum), where radosgw keeps it (docs/differences.md, "A
-//     copy that streams its data drops a composite checksum").
+//     copy that streams its data drops a composite checksum");
+//   - without the append attr, as no append can go on from the manifest the
+//     rewrite gives the object
+//     (https://github.com/ceph/ceph/blob/1d01305de27352e8eaf1dcb8937041f016baaedf/src/rgw/driver/rados/rgw_putobj_processor.cc#L427-L429),
+//     and without the deduplication's, which described the one it had
+//     (https://github.com/ceph/ceph/blob/15a0e8f172406eca23100b72f2fc6955c94cd14b/src/rgw/driver/rados/rgw_rados.cc#L5704-L5707).
 func transitionAttrs(st *op.ObjectState) (map[string][]byte, error) {
 	attrs := maps.Clone(st.Attrs)
 	delete(attrs, meta.AttrIDTag)
 	delete(attrs, meta.AttrTailTag)
+	delete(attrs, meta.AttrAppendPartNum)
+	delete(attrs, meta.AttrSharedManifest)
+	delete(attrs, meta.AttrBlake3)
 	maps.DeleteFunc(attrs, func(name string, _ []byte) bool { return strings.HasPrefix(name, meta.AttrOLHPrefix) })
 	if err := cryptPartLengths(attrs); err != nil {
 		return nil, fmt.Errorf("the part lengths of %s: %w", objName(st), err)

@@ -110,12 +110,13 @@ var _ = Describe("refcount on an object of its own", cephtest.CheckCluster, func
 		// that does not exist yet, even in the op that creates it.
 		w := radosclient.NewWriteOp()
 		w.WriteFull([]byte("tail"))
-		refcount.Get(w, tag, true, denc.Squid)
+		refcount.Get(w, tag, true, "", denc.Squid)
 		_, err := pool.Write(ctx, oid, w, radosclient.OpFlagNone)
 		Expect(err).To(MatchError(radosclient.ErrNotFound))
 
 		write(func(w *radosclient.WriteOp) { w.WriteFull([]byte("tail")) })
-		write(func(w *radosclient.WriteOp) { refcount.Get(w, tag, true, denc.Squid) })
+		// The class of either release skips the source tag.
+		write(func(w *radosclient.WriteOp) { refcount.Get(w, tag, true, "source-tag\x00", denc.Squid) })
 		rc, refs := stored()
 		Expect(refs).To(Equal([]string{"", tag}))
 		Expect(rc).To(Equal(refcount.Refcount{Refs: map[string]bool{"": true, tag: true}}))

@@ -345,6 +345,18 @@ var _ = Describe("a versioned PutObject", cephtest.CheckCluster, func() {
 			Expect(listed()).To(BeEmpty())
 		})
 
+		It("answers an If-None-Match write of an ETag 412 when the version it passed is removed between its init and its link, and shows one with that ETag", func(ctx SpecContext) {
+			overAnother(ctx)
+			c.AfterWrite(testDataPool, "", olhOID, func() {
+				c.AfterWrite(testDataPool, "", olhOID, nil)
+				Expect(s.UnlinkObjInstanceForTest(ctx, rec, version("v2"), driver.OLHUnlink{})).To(Succeed())
+			})
+			_, err := put(ctx, "v3", "three", op.PutParams{IfNoneMatch: md5hex("one")})
+			Expect(err).To(MatchError(op.ErrPreconditionFailed))
+			gone("v3")
+			Expect(listed()).To(Equal([]string{"v1"}))
+		})
+
 		// The class's link_olh refuses a version whose instance entry is gone
 		// with ENOENT
 		// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1668-L1688 at v19.2.7,

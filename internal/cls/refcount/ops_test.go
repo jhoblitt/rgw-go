@@ -53,9 +53,16 @@ var _ = Describe("requests", func() {
 		cs, ops := goldens("cls_refcount_get_op", refcount.DecodeGetOp)
 		for i, c := range cs {
 			w := radosclient.NewWriteOp()
-			refcount.Get(w, ops[i].Tag, ops[i].ImplicitRef, denc.Squid)
+			refcount.Get(w, ops[i].Tag, ops[i].ImplicitRef, "", denc.Squid)
 			Expect(execStep(w.Steps(), "get").In).To(Equal(c.ReEnc), c.Name)
 		}
+	})
+	It("get sends a source tag as the version of cls_refcount_get_op that has it", func() {
+		w := radosclient.NewWriteOp()
+		refcount.Get(w, "tag", true, "src\x00", denc.Tentacle)
+		in := execStep(w.Steps(), "get").In
+		Expect(in).To(Equal([]byte("\x02\x01\x10\x00\x00\x00\x03\x00\x00\x00tag\x01\x04\x00\x00\x00src\x00")))
+		Expect(decodeWhole(in, refcount.DecodeGetOp)).To(Equal(refcount.GetOp{Tag: "tag", ImplicitRef: true, SrcTag: "src\x00"}))
 	})
 	It("put sends every corpus cls_refcount_put_op byte for byte", func() {
 		cs, ops := goldens("cls_refcount_put_op", refcount.DecodePutOp)

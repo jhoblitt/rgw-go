@@ -103,16 +103,26 @@ var _ = Describe("GetObject of a stored head", cephtest.CheckCluster, func() {
 				}
 			}
 		}
-		It("Squid: 403 InvalidObjectState on GET, headers on HEAD", cephtest.On(denc.Squid), func(ctx SpecContext) {
-			_, _, err := serve(ctx, tiered(meta.TierTypeCloudS3, "CLOUDTIER", nil), nil)
+		DescribeTable("Squid: 403 InvalidObjectState on GET, headers on HEAD", cephtest.On(denc.Squid), func(ctx SpecContext, tier string) {
+			stub := func(o *cephstate.Object) {
+				o.Data = nil
+				m := meta.NewManifest()
+				m.TierType, m.TierConfig = tier, meta.NewObjTier()
+				o.Xattrs[meta.AttrManifest] = encoded(m)
+			}
+			_, _, err := serve(ctx, stub, nil)
 			Expect(err).To(MatchError(op.ErrInvalidObjectState))
 			Expect(op.AsError(err).Message).To(Equal("This object was transitioned to cloud-s3"))
-			_, _, err = serve(ctx, tiered(meta.TierTypeCloudS3, "CLOUDTIER", nil), func(o *op.GetObject) { o.GetData = false })
+			_, _, err = serve(ctx, stub, func(o *op.GetObject) { o.GetData = false })
 			Expect(err).NotTo(HaveOccurred())
-		})
-		It("Squid serves a cloud-s3-glacier manifest, which only Tentacle knows", cephtest.On(denc.Squid), func(ctx SpecContext) {
-			_, _, err := serve(ctx, tiered(meta.TierTypeCloudS3Glacier, "CLOUDTIER", nil), nil)
+		},
+			Entry("cloud-s3", meta.TierTypeCloudS3),
+			Entry("cloud-s3-glacier, which Squid does not know", meta.TierTypeCloudS3Glacier),
+		)
+		It("Squid serves the data of an object a Tentacle radosgw restored for a time", cephtest.On(denc.Squid), func(ctx SpecContext) {
+			_, sink, err := serve(ctx, tiered(meta.TierTypeCloudS3, "STANDARD", []byte{byte(meta.CloudRestored)}), nil)
 			Expect(err).NotTo(HaveOccurred())
+			Expect(sink.body.Bytes()).To(Equal(payload(10 << 10)))
 		})
 		Context("Tentacle", cephtest.On(denc.Tentacle), func() {
 			BeforeEach(func(ctx SpecContext) {

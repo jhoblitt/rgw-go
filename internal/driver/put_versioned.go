@@ -231,7 +231,8 @@ func (in *nullInit) inited() *olhInited {
 // outcome is unknown may have landed, its pending attr left to expire. A
 // completion that fails cancels the modification (linkVersion). A head that
 // is no OLH head when the attempt has followed it takes the unversioned
-// write's path. What the guards leave unheld is in docs/differences.md, "A
+// write's path, and one that is not the head a write is held to
+// (headWrite.expect) ends the write. What the guards leave unheld is in docs/differences.md, "A
 // conditional write to a versioned bucket commits only if its condition held
 // when it linked".
 func (s *Store) writeNullVersion(ctx context.Context, hw *headWrite, x *indexOp, head *op.ObjectState, mtime time.Time) (headResult, error) {
@@ -241,6 +242,9 @@ func (s *Store) writeNullVersion(ctx context.Context, hw *headWrite, x *indexOp,
 	for range olhAttempts {
 		if err := s.followOLHHead(ctx, idx, head); err != nil {
 			return x.abandon(err)
+		}
+		if hw.expect != nil && !isExpected(head, hw.expect) {
+			return x.abandon(fmt.Errorf("%w: %w", op.ErrCopySourceChanged, op.ErrConcurrentModification))
 		}
 		if !isOLHHead(head) {
 			return s.doWriteMeta(ctx, hw, x, head, head, mtime, false, nil)
@@ -290,14 +294,13 @@ func (s *Store) olhGuardRefused(ctx context.Context, hw *headWrite, st *op.Objec
 }
 
 // writeCond is hw's conditions as a conditional attempt evaluates them
-// (olhCondition): checkPreconditions on the version current at the attempt,
+// (olhCondition): check on the version current at the attempt,
 // resting on that version for any comparison with it, If-None-Match with an
 // ETag included, and on none for If-None-Match: * alone.
 func (s *Store) writeCond(hw *headWrite) olhCondition {
-	ifMatch, ifNoneMatch := hw.ifMatch, hw.ifNoneMatch
-	matched := ifMatch != "" || ifNoneMatch != "*"
+	matched := hw.ifMatch != "" || hw.ifNoneMatch != "*"
 	return func(_ context.Context, cur *op.ObjectState) (olhPass, error) {
-		return olhPass{Current: matched}, s.checkPreconditions(cur, ifMatch, ifNoneMatch)
+		return olhPass{Current: matched}, s.check(hw, cur)
 	}
 }
 

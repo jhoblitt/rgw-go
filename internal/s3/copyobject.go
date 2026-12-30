@@ -55,6 +55,8 @@ func (wr *objectWrites) copyObject(ctx context.Context, w http.ResponseWriter, r
 		IfNoneMatch:       headerPtr(r, "X-Amz-Copy-Source-If-None-Match"),
 		IfModifiedSince:   headerPtr(r, "X-Amz-Copy-Source-If-Modified-Since"),
 		IfUnmodifiedSince: headerPtr(r, "X-Amz-Copy-Source-If-Unmodified-Since"),
+		DestIfMatch:       headerPtr(r, "If-Match"),
+		DestIfNoneMatch:   headerPtr(r, "If-None-Match"),
 		Secure:            secure,
 	}
 	o.Params = func(_ context.Context, o *op.CopyObject) error { return wr.copyObjectParams(r, o) }

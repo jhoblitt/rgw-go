@@ -13,7 +13,6 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/authz"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/op/opfakes"
@@ -557,11 +556,10 @@ var _ = Describe("CopyObject", cephtest.CheckCluster, func() {
 			Expect(messageOf(err)).To(Equal("This object was transitioned to cloud-s3"))
 			Expect(f.stat(ctx, "dst").Exists).To(BeFalse())
 		},
-		Entry("cloud-s3 on Squid, whatever its size", cephtest.On(denc.Squid), meta.TierTypeCloudS3, uint64(10), true),
-		Entry("cloud-s3-glacier on Squid, which Squid does not know", cephtest.On(denc.Squid), meta.TierTypeCloudS3Glacier, uint64(0), false),
-		Entry("cloud-s3 on Tentacle, empty", cephtest.On(denc.Tentacle), meta.TierTypeCloudS3, uint64(0), true),
-		Entry("cloud-s3-glacier on Tentacle, empty", cephtest.On(denc.Tentacle), meta.TierTypeCloudS3Glacier, uint64(0), true),
-		Entry("cloud-s3 on Tentacle, restored", cephtest.On(denc.Tentacle), meta.TierTypeCloudS3, uint64(10), false),
+		Entry("cloud-s3, without its data", meta.TierTypeCloudS3, uint64(0), true),
+		Entry("cloud-s3-glacier, without its data", meta.TierTypeCloudS3Glacier, uint64(0), true),
+		Entry("cloud-s3, restored for a time", meta.TierTypeCloudS3, uint64(10), false),
+		Entry("cloud-s3-glacier, restored for a time", meta.TierTypeCloudS3Glacier, uint64(10), false),
 		Entry("no tier", "", uint64(0), false),
 	)
 	Describe("the source's ACLs, when no policy decides", func() {

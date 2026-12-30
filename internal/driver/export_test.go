@@ -1097,7 +1097,7 @@ func (s *Store) CopyDataForTest(ctx context.Context, src *op.ObjectState, dst *o
 	if raw {
 		mtime = src.Mtime
 	}
-	return s.copyData(ctx, src, dst, dstKey, storageClass, attrs, mtime, 0, nil, raw, nil)
+	return s.copyData(ctx, src, dst, dstKey, storageClass, attrs, mtime, 0, nil, raw, nil, op.DestConditions{})
 }
 
 // HealOLHForTest is healOLH as a read that found nothing runs it: whether

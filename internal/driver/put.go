@@ -88,6 +88,7 @@ type streamWrite struct {
 	maxSize              int64
 	mtime                time.Time // zero means now
 	ifMatch, ifNoneMatch string
+	dest                 op.DestConditions // headWrite.dest
 	// client marks a client's body, which RGWPutObj::execute checks as it
 	// arrives: rgw_max_put_size, the quota on the bytes received and
 	// Content-MD5 apply, and the stored ETag is etag, or the body's MD5
@@ -231,6 +232,7 @@ func (s *Store) putStream(ctx context.Context, rec *op.BucketRecord, key meta.Ob
 		incompressible: incompressible, olhEpoch: w.olhEpoch, olhTag: w.olhTag, expect: w.expect, keepLock: w.keepLock,
 		overwrite: w.overwrite,
 	}
+	hw.onDest(w.dest)
 	res, err := s.writeMeta(ctx, hw, s.newIndexOp(rec, key, w.tag))
 	if err != nil {
 		// A head write that timed out may yet land on these tails, so they

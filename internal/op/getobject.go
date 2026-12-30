@@ -840,24 +840,17 @@ func (o *GetObject) setObjSize(r *Request) error {
 // checkCloudTier is handle_cloudtier_obj for a GET
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L938-L968 at v19.2.6;
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L989-L1122 at v20.2.4,
-// with read-through). Squid refuses an object transitioned to cloud-s3.
+// with read-through). Squid refuses an object whose data is in a cloud.
 // Tentacle, for either S3 tier type, serves a restored object, answers a
 // restore in progress, and otherwise looks the tier up by the bucket's
 // placement and the object's storage class. A tier that allows read-through
 // would start a restore, which rgw-go does not implement
 // (docs/exclusions.md).
 func (o *GetObject) checkCloudTier(ctx context.Context, r *Request) error {
-	m := o.State.Manifest
-	if m == nil {
-		return nil
-	}
 	if r.Env.Zone.Release() < denc.Tentacle {
-		if m.TierType != meta.TierTypeCloudS3 {
-			return nil
-		}
-		return ErrInvalidObjectState.WithMessage("This object was transitioned to cloud-s3")
+		return cloudRefusal(o.State)
 	}
-	if !isS3Tier(m.TierType) {
+	if !o.State.Manifest.InS3Tier() {
 		return nil
 	}
 	if b, ok := o.State.Attrs[meta.AttrRestoreStatus]; ok {

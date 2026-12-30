@@ -403,7 +403,7 @@ func (o *UploadPart) copyPart(ctx context.Context, r *Request, up *Upload, enc E
 	if uerr != nil {
 		return nil, uerr
 	}
-	if err := o.checkCloudTier(r); err != nil {
+	if err := cloudRefusal(o.src); err != nil {
 		return nil, err
 	}
 	// An admin let through a refusal of a missing source reaches here.
@@ -488,24 +488,6 @@ func (o *UploadPart) refuseEncryptedSource(ctx context.Context, r *Request) erro
 		req.algorithm, req.key, req.keyMD5 = o.CopySourceSSECAlgorithm, o.CopySourceSSECKey, o.CopySourceSSECKeyMD5
 	}
 	return storedCryptRefusal(ctx, r, o.src.Attrs, req)
-}
-
-// checkCloudTier is execute's refusal of a source transitioned to a cloud
-// tier: on Squid one whose manifest names cloud-s3, on Tentacle one whose
-// manifest names either S3 tier type (is_tier_type_s3).
-func (o *UploadPart) checkCloudTier(r *Request) error {
-	m := o.src.Manifest
-	if m == nil {
-		return nil
-	}
-	if r.Env.Zone.Release() < denc.Tentacle {
-		if m.TierType != meta.TierTypeCloudS3 {
-			return nil
-		}
-	} else if !isS3Tier(m.TierType) {
-		return nil
-	}
-	return ErrInvalidObjectState.WithMessage("This object was transitioned to cloud-s3")
 }
 
 // rangeFor is the part of src a copy reads. Without a range it is the whole
