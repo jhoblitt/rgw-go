@@ -65,7 +65,7 @@ var _ = Describe("admin account ops", cephtest.CheckCluster, func() {
 		}})
 	}
 	run := func(ctx context.Context, o op.Op) error {
-		return runAs(ctx, o, meta.Caps{"accounts": meta.CapAll, "account": meta.CapAll})
+		return runAs(ctx, o, meta.Caps{"accounts": meta.CapAll})
 	}
 	create := func(ctx context.Context, p op.AccountParams) meta.AccountInfo {
 		GinkgoHelper()
@@ -180,9 +180,9 @@ var _ = Describe("admin account ops", cephtest.CheckCluster, func() {
 			_, err := modify(ctx, op.AccountParams{ID: id1, Name: "a$b"})
 			Expect(err).To(MatchError(op.ErrInvalidArgument))
 		})
-		It("answers a name another account holds with the BucketAlreadyExists row, as modify passes EEXIST through", func(ctx SpecContext) {
+		It("answers a name another account holds AccountAlreadyExists", func(ctx SpecContext) {
 			_, err := modify(ctx, op.AccountParams{ID: id1, Name: "other"})
-			Expect(err).To(MatchError(op.ErrBucketAlreadyExists))
+			Expect(err).To(MatchError(op.ErrAccountAlreadyExists))
 			got, err := get(ctx, op.AccountParams{ID: id1})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(got.Name).To(Equal("acme"))
@@ -267,7 +267,7 @@ var _ = Describe("admin account ops", cephtest.CheckCluster, func() {
 	})
 
 	Describe("permissions", func() {
-		DescribeTable("checks the caps each release's op checks",
+		DescribeTable("checks the accounts cap",
 			func(ctx SpecContext, o func() op.Op, caps meta.Caps, admitted bool) {
 				create(ctx, op.AccountParams{ID: id1, Name: "acme"})
 				err := runAs(ctx, o(), caps)
@@ -277,12 +277,13 @@ var _ = Describe("admin account ops", cephtest.CheckCluster, func() {
 					Expect(err).To(MatchError(op.ErrAccessDenied))
 				}
 			},
-			Entry("get on Squid with account=read", cephtest.On(denc.Squid), accountGetOp, meta.Caps{"account": meta.CapRead}, true),
-			Entry("get on Squid with accounts=read", cephtest.On(denc.Squid), accountGetOp, meta.Caps{"accounts": meta.CapRead}, false),
+			Entry("get on Squid with account=read", cephtest.On(denc.Squid), accountGetOp, meta.Caps{"account": meta.CapRead}, false),
+			Entry("get on Squid with accounts=read", cephtest.On(denc.Squid), accountGetOp, meta.Caps{"accounts": meta.CapRead}, true),
 			Entry("get on Tentacle with accounts=read", cephtest.On(denc.Tentacle), accountGetOp, meta.Caps{"accounts": meta.CapRead}, true),
 			Entry("get on Tentacle with account=read", cephtest.On(denc.Tentacle), accountGetOp, meta.Caps{"account": meta.CapRead}, false),
-			Entry("remove on Squid with account=write", cephtest.On(denc.Squid), accountRemoveOp, meta.Caps{"account": meta.CapWrite}, true),
-			Entry("remove on Squid with accounts=write", cephtest.On(denc.Squid), accountRemoveOp, meta.Caps{"accounts": meta.CapWrite}, false),
+			Entry("remove on Squid with account=write", cephtest.On(denc.Squid), accountRemoveOp, meta.Caps{"account": meta.CapWrite}, false),
+			Entry("remove on Squid with accounts=write", cephtest.On(denc.Squid), accountRemoveOp, meta.Caps{"accounts": meta.CapWrite}, true),
+			Entry("remove with accounts=read", accountRemoveOp, meta.Caps{"accounts": meta.CapRead}, false),
 			Entry("remove on Tentacle with accounts=write", cephtest.On(denc.Tentacle), accountRemoveOp, meta.Caps{"accounts": meta.CapWrite}, true),
 			Entry("remove on Tentacle with account=write", cephtest.On(denc.Tentacle), accountRemoveOp, meta.Caps{"account": meta.CapWrite}, false),
 			Entry("create on Squid with accounts=write", cephtest.On(denc.Squid), accountCreateOp, meta.Caps{"accounts": meta.CapWrite}, true),

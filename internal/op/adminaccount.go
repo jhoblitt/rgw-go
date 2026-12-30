@@ -7,7 +7,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 )
 
@@ -127,23 +126,6 @@ func loadAccount(ctx context.Context, env *Env, p AccountParams) (*AccountRecord
 	return rec, nil
 }
 
-// accountCapType is the cap type the account get and delete check: Squid
-// checks "account", a type no caps command can grant, so only an admin or
-// system identity passes there
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_account.cc#L173-L174
-// and
-// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_account.cc#L195-L196 at v19.2.6);
-// Tentacle checks "accounts"
-// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_account.cc#L173-L174
-// and
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_account.cc#L195-L196 at v20.2.4).
-func accountCapType(r *Request) string {
-	if r.Env != nil && r.Env.Zone != nil && r.Env.Zone.Release() < denc.Tentacle {
-		return "account"
-	}
-	return "accounts"
-}
-
 // CreateAccount is RGWOp_Account_Create
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_account.cc#L20-L102)
 // and create
@@ -163,7 +145,10 @@ func (o *CreateAccount) VerifyPermission(_ context.Context, r *Request) error {
 	return CheckCaps(r, "accounts", meta.CapWrite)
 }
 
-// Execute validates a name when one is given, builds the account with the
+// Execute validates a name when one is given and then the tenant, as Ceph's main
+// does
+// (https://github.com/ceph/ceph/blob/9598ff3fc1ef708b96811d39ae8c00a52c361049/src/rgw/rgw_account.cc#L119-L130),
+// since the account's users must share it, builds the account with the
 // limits given and the configured default quotas, takes the id given once
 // it is valid or generates one, and writes the account exclusively. An id,
 // name or email another account holds is ErrAccountAlreadyExists, the row
@@ -174,6 +159,9 @@ func (o *CreateAccount) Execute(ctx context.Context, r *Request) error {
 		if err := validateAccountName(p.Name); err != nil {
 			return err
 		}
+	}
+	if !validTenant(p.Tenant) {
+		return ErrInvalidArgument.WithMessage("tenant name may only contain alphanumeric and _ characters")
 	}
 	info := meta.NewAccountInfo()
 	info.Tenant, info.Name, info.Email = p.Tenant, p.Name, p.Email
@@ -199,7 +187,9 @@ func (o *CreateAccount) Execute(ctx context.Context, r *Request) error {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_account.cc#L171-L191)
 // and info
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_account.cc#L461-L496).
-// Cap account=read on Squid, accounts=read on Tentacle.
+// Cap accounts=read on both releases, where Squid's radosgw asks for one that no
+// command grants (docs/differences.md, "Three answers of the account admin API
+// are Ceph's later ones").
 type GetAccountInfo struct {
 	AdminOp
 	Params AccountParams
@@ -209,9 +199,9 @@ type GetAccountInfo struct {
 // Name is get_account.
 func (o *GetAccountInfo) Name() string { return "get_account" }
 
-// VerifyPermission is RGWOp_Account_Get::check_caps at the zone's release.
+// VerifyPermission is RGWOp_Account_Get::check_caps at v20.2.4.
 func (o *GetAccountInfo) VerifyPermission(_ context.Context, r *Request) error {
-	return CheckCaps(r, accountCapType(r), meta.CapRead)
+	return CheckCaps(r, "accounts", meta.CapRead)
 }
 
 // Execute is info's lookup.
@@ -249,8 +239,9 @@ func (o *ModifyAccount) VerifyPermission(_ context.Context, r *Request) error {
 // Execute is modify: the tenant cannot change; a name, once valid, an
 // email and each limit given replace the stored ones; the quota the scope
 // names takes each value given. The write is checked against the version
-// read. A name or email another account holds is radosgw's EEXIST, which
-// modify passes through to the S3 table's BucketAlreadyExists row. A
+// read. A name or email another holds is ErrAccountAlreadyExists, as on Ceph's
+// main
+// (https://github.com/ceph/ceph/blob/04e1b584f6a43f9af7312ba0e1d627cfaa2ac68c/src/rgw/rgw_rest_account.cc#L166-L171). A
 // maximum size below -1, which radosgw stores and reads as no limit, is
 // refused as the user quota's is (validSizeLimit).
 func (o *ModifyAccount) Execute(ctx context.Context, r *Request) error {
@@ -295,11 +286,7 @@ func (o *ModifyAccount) Execute(ctx context.Context, r *Request) error {
 			q.Enabled = *p.QuotaEnabled
 		}
 	}
-	err = r.Env.Accounts.PutAccount(ctx, rec, &old, PutAccountOptions{})
-	switch {
-	case errors.Is(err, ErrAccountAlreadyExists):
-		return ErrBucketAlreadyExists
-	case err != nil:
+	if err := r.Env.Accounts.PutAccount(ctx, rec, &old, PutAccountOptions{}); err != nil {
 		return storeErr(err)
 	}
 	o.Result = rec.Info
@@ -314,7 +301,7 @@ const accountListChunk = 100
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_account.cc#L193-L221)
 // and remove
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_account.cc#L274-L459).
-// Cap account=write on Squid, accounts=write on Tentacle.
+// Cap accounts=write on both releases (GetAccountInfo).
 type RemoveAccount struct {
 	AdminOp
 	Params AccountParams
@@ -323,10 +310,9 @@ type RemoveAccount struct {
 // Name is delete_account.
 func (o *RemoveAccount) Name() string { return "delete_account" }
 
-// VerifyPermission is RGWOp_Account_Delete::check_caps at the zone's
-// release.
+// VerifyPermission is RGWOp_Account_Delete::check_caps at v20.2.4.
 func (o *RemoveAccount) VerifyPermission(_ context.Context, r *Request) error {
-	return CheckCaps(r, accountCapType(r), meta.CapWrite)
+	return CheckCaps(r, "accounts", meta.CapWrite)
 }
 
 // Execute is remove without purge_data, which the REST layer never sets: a

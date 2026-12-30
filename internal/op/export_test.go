@@ -92,3 +92,6 @@ func (o *PostObject) FileForTest() io.Reader { return o.file() }
 
 // GuardRemovalForTest is guardRemoval.
 var GuardRemovalForTest = guardRemoval
+
+// SetBucketMetadataPage lowers the page of the listing of every bucket.
+func SetBucketMetadataPage(n int) { bucketMetadataPage = n }

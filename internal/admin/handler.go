@@ -103,7 +103,7 @@ func (o *unregisteredOp) Name() string { return o.name }
 // VerifyPermission passes when the identity holds any of the route's cap
 // pairs, which Run lets an admin identity through.
 func (o *unregisteredOp) VerifyPermission(_ context.Context, r *op.Request) error {
-	for _, c := range accountCaps(o.name, r.Env.Zone.Release()) {
+	for _, c := range routeCaps[o.name] {
 		if op.CheckCaps(r, c.typ, c.perm) == nil {
 			return nil
 		}

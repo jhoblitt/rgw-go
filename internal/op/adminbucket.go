@@ -260,8 +260,8 @@ func bucketsCap(r *Request, perm uint32) error { return CheckCaps(r, "buckets", 
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1797-L1890
 // and
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1712-L1795).
-// Cap buckets=read. Exactly one of Single, Entries and Names is set: a named
-// bucket's stats; the buckets listed, with stats; or their names.
+// Cap buckets=read. Single is a named bucket's stats; a listing's buckets go to
+// Page.
 type BucketInfo struct {
 	AdminOp
 	// Bucket may be "tenant/name".
@@ -274,16 +274,23 @@ type BucketInfo struct {
 	MaxEntries uint32
 	Marker     string
 
-	Single  *BucketStatsData
-	Entries []BucketStatsData
-	Names   []string
+	// Page renders each page of a listing as it is read. It is the route's,
+	// which holds the formatter; a nil Page renders none.
+	Page BucketPage
+
+	Single *BucketStatsData
 	// Paged is a user's listing with MaxEntries above 0, rendered with
-	// Truncated, Count and NextMarker.
+	// Truncated, Count and NextMarker. It is set before the first page.
 	Paged      bool
 	Truncated  bool
 	Count      uint64
 	NextMarker string
 }
+
+// BucketPage renders one page of a bucket listing: the buckets' stats when the
+// request asked for them, else their names. The op keeps no page, so a listing of
+// every bucket holds one at a time. An error ends the listing.
+type BucketPage func(stats []BucketStatsData, names []string) error
 
 // NewBucketInfo returns a BucketInfo.
 func NewBucketInfo() *BucketInfo { return &BucketInfo{} }
@@ -297,8 +304,8 @@ func (o *BucketInfo) VerifyPermission(_ context.Context, r *Request) error {
 }
 
 // bucketMetadataPage is the page RGWBucketAdminOp::info lists the bucket
-// metadata section in.
-const bucketMetadataPage = 1000
+// metadata section in, a variable for the specs to lower.
+var bucketMetadataPage = 1000
 
 // Execute is RGWBucketAdminOp::info. A named bucket missing is
 // NoSuchBucket
@@ -312,7 +319,7 @@ const bucketMetadataPage = 1000
 // bucket_stats' return there.
 func (o *BucketInfo) Execute(ctx context.Context, r *Request) error {
 	env := r.Env
-	o.Single, o.Entries, o.Names = nil, nil, nil
+	o.Single = nil
 	o.Paged, o.Truncated, o.Count, o.NextMarker = false, false, 0, ""
 	switch {
 	case o.Bucket != "":
@@ -335,26 +342,42 @@ func (o *BucketInfo) Execute(ctx context.Context, r *Request) error {
 	return o.listAll(ctx, env)
 }
 
-// add records one listed bucket: its stats when Stats, skipping a bucket
-// that cannot be read, else its name.
-func (o *BucketInfo) add(ctx context.Context, env *Env, b meta.BucketID, key string) {
-	if !o.Stats {
-		o.Names = append(o.Names, key)
-		return
-	}
-	rec, err := env.Buckets.GetBucket(ctx, b.Tenant, b.Name)
-	var d BucketStatsData
-	if err == nil {
-		d, err = bucketStats(ctx, env, rec)
-	}
-	if err != nil {
-		if !errors.Is(err, ErrNoSuchBucket) {
-			slog.WarnContext(ctx, "could not read a listed bucket's stats, leaving it out", slog.String("bucket", key),
+// listed is a bucket a listing found, by the name it is listed as.
+type listed struct {
+	tenant, name, key string
+}
+
+// render hands Page the buckets of one page: their stats when Stats, leaving out
+// a bucket that cannot be read, else their names.
+func (o *BucketInfo) render(ctx context.Context, env *Env, page []listed) error {
+	var (
+		stats []BucketStatsData
+		names []string
+	)
+	for _, b := range page {
+		if !o.Stats {
+			names = append(names, b.key)
+			continue
+		}
+		rec, err := env.Buckets.GetBucket(ctx, b.tenant, b.name)
+		var d BucketStatsData
+		if err == nil {
+			d, err = bucketStats(ctx, env, rec)
+		}
+		switch {
+		case err == nil:
+			stats = append(stats, d)
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case !errors.Is(err, ErrNoSuchBucket):
+			slog.WarnContext(ctx, "could not read a listed bucket's stats, leaving it out", slog.String("bucket", b.key),
 				slog.String("code", AsError(err).Code))
 		}
-		return
 	}
-	o.Entries = append(o.Entries, d)
+	if o.Page == nil {
+		return nil
+	}
+	return o.Page(stats, names)
 }
 
 // listOwner is list_owner_bucket_info for the uid's user, or for its
@@ -382,11 +405,6 @@ func (o *BucketInfo) listOwner(ctx context.Context, env *Env) error {
 	if o.Paged && int(o.MaxEntries) < chunk { //nolint:gosec // MaxEntries is a uint32
 		items = int(o.MaxEntries)
 	}
-	if o.Stats {
-		o.Entries = []BucketStatsData{}
-	} else {
-		o.Names = []string{}
-	}
 	marker := o.Marker
 	for {
 		if o.Paged && int(uint64(o.MaxEntries)-o.Count) < items { //nolint:gosec // at most MaxEntries
@@ -396,10 +414,14 @@ func (o *BucketInfo) listOwner(ctx context.Context, env *Env) error {
 		if err != nil {
 			return err
 		}
+		page := make([]listed, len(ents))
 		for i := range ents {
-			o.add(ctx, env, meta.BucketID{Tenant: o.UID.Tenant, Name: ents[i].Bucket.Name}, ents[i].Bucket.Name)
-			o.Count++
+			page[i] = listed{o.UID.Tenant, ents[i].Bucket.Name, ents[i].Bucket.Name}
 		}
+		if err := o.render(ctx, env, page); err != nil {
+			return err
+		}
+		o.Count += uint64(len(ents))
 		o.Truncated, marker = more, next
 		if !more || (o.Paged && o.Count >= uint64(o.MaxEntries)) {
 			break
@@ -420,11 +442,6 @@ func (o *BucketInfo) listOwner(ctx context.Context, env *Env) error {
 // and v20.2.4). radosgw's loop stops at a listing failure and answers what it listed
 // with a 200; rgw-go answers the failure.
 func (o *BucketInfo) listAll(ctx context.Context, env *Env) error {
-	if o.Stats {
-		o.Entries = []BucketStatsData{}
-	} else {
-		o.Names = []string{}
-	}
 	marker := ""
 	for {
 		keys, next, more, err := env.Metadata.List(ctx, "bucket", marker, bucketMetadataPage)
@@ -434,9 +451,13 @@ func (o *BucketInfo) listAll(ctx context.Context, env *Env) error {
 		if err != nil {
 			return err
 		}
-		for _, k := range keys {
+		page := make([]listed, len(keys))
+		for i, k := range keys {
 			tenant, name := splitBucket(k, "")
-			o.add(ctx, env, meta.BucketID{Tenant: tenant, Name: name}, k)
+			page[i] = listed{tenant, name, k}
+		}
+		if err := o.render(ctx, env, page); err != nil {
+			return err
 		}
 		if !more || next == marker {
 			return nil

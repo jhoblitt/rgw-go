@@ -4,12 +4,14 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/formatter"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/rgwtext"
 )
 
 // The bucket routes are driver/rados/rgw_rest_bucket.cc's RGWOp_* execute
@@ -39,7 +41,9 @@ func (f *flags) destructive(name string) bool {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rest_bucket.cc#L33-L62):
 // uid, bucket, stats, max-entries and marker, the readers unchecked as
 // radosgw's are, so a value they refuse is the default. The body is
-// RGWBucketAdminOp::info's, its flusher started
+// RGWBucketAdminOp::info's, its flusher started, and a listing's goes out page by
+// page (docs/differences.md, "The admin bucket listings are written as they are
+// read")
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_bucket.cc#L1649-L1650).
 func getBucketInfo(ctx context.Context, w http.ResponseWriter, r *op.Request, q Request) error {
 	a := q.Args
@@ -51,56 +55,94 @@ func getBucketInfo(ctx context.Context, w http.ResponseWriter, r *op.Request, q 
 	if n, _, err := a.Uint32("max-entries", 0); err == nil {
 		o.MaxEntries = n
 	}
-	o.Marker, _ = a.String("marker", "")
+	o.Marker = markerArg(a)
+	rel := r.Env.Zone.Release()
+	body := startBody(w, r, q)
+	d := &bucketsDoc{f: body.f, o: o, rel: rel}
+	o.Page = func(stats []op.BucketStatsData, names []string) error {
+		d.page(stats, names)
+		return body.flush()
+	}
 	if err := runChecked(ctx, o, r, q.Args, nil); err != nil {
 		return err
 	}
-	rel := r.Env.Zone.Release()
-	return WriteBody(w, r, q, func(f formatter.Formatter) { dumpBucketInfo(f, o, rel) })
+	if o.Single != nil {
+		return WriteBody(w, r, q, func(f formatter.Formatter) { dumpBucketStats(f, *o.Single, rel) })
+	}
+	d.close()
+	return body.flush()
 }
 
-// dumpBucketInfo is info's document: one bucket's stats; or a "buckets"
-// array of stats or of "bucket" names, inside a "result" section with
+// bucketsDoc is info's document for a listing, written as its pages come: a
+// "buckets" array of stats or of "bucket" names, inside a "result" section with
 // truncated, count and, when truncated, marker for a user's listing given
 // max-entries (list_owner_bucket_info,
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_bucket.cc#L1582-L1626).
-func dumpBucketInfo(f formatter.Formatter, o *op.BucketInfo, rel denc.Release) {
-	if o.Single != nil {
-		dumpBucketStats(f, *o.Single, rel)
-		return
-	}
-	if o.Paged {
-		f.OpenObjectSection("result")
-	}
-	f.OpenArraySection("buckets")
-	for i := range o.Entries {
-		dumpBucketStats(f, o.Entries[i], rel)
-	}
-	for _, name := range o.Names {
-		f.DumpString("bucket", name)
-	}
-	f.CloseSection()
-	if o.Paged {
-		f.DumpBool("truncated", o.Truncated)
-		f.DumpUnsigned("count", o.Count)
-		if o.Truncated {
-			f.DumpString("marker", listedMarker(o.NextMarker))
+type bucketsDoc struct {
+	f      formatter.Formatter
+	o      *op.BucketInfo
+	rel    denc.Release
+	opened bool
+}
+
+func (d *bucketsDoc) page(stats []op.BucketStatsData, names []string) {
+	if !d.opened {
+		d.opened = true
+		if d.o.Paged {
+			d.f.OpenObjectSection("result")
 		}
-		f.CloseSection()
+		d.f.OpenArraySection("buckets")
+	}
+	for i := range stats {
+		dumpBucketStats(d.f, stats[i], d.rel)
+	}
+	for _, name := range names {
+		d.f.DumpString("bucket", name)
 	}
 }
 
+func (d *bucketsDoc) close() {
+	d.page(nil, nil)
+	d.f.CloseSection()
+	if d.o.Paged {
+		d.f.DumpBool("truncated", d.o.Truncated)
+		d.f.DumpUnsigned("count", d.o.Count)
+		if d.o.Truncated {
+			d.f.DumpString("marker", listedMarker(d.o.NextMarker))
+		}
+		d.f.CloseSection()
+	}
+}
+
+// encodedMarker starts a marker that holds a bucket's name url-encoded. No name
+// starts with it: what comes before a "/" is the bucket's tenant.
+const encodedMarker = "/"
+
 // listedMarker is what a listing answers for the marker name, a bucket's: name
-// itself, or, for one that is not UTF-8, name encoded whole as a query argument
-// is. A client encodes the marker once and get_string decodes it twice, so the
-// encoded form comes back as name's own bytes, where the text name is listed as
-// would start the next page elsewhere (docs/differences.md, "An admin JSON
-// document is always UTF-8").
+// itself, or, for one that is not UTF-8, which the document cannot carry, its
+// encoded form (docs/differences.md, "An admin JSON document is always UTF-8").
+// A name that starts as that form does takes it too, so markerArg gives every
+// name back.
 func listedMarker(name string) string {
-	if utf8.ValidString(name) {
+	if utf8.ValidString(name) && !strings.HasPrefix(name, encodedMarker) {
 		return name
 	}
-	return url.QueryEscape(name)
+	return encodedMarker + url.QueryEscape(name)
+}
+
+// markerArg is the name that a listing's marker argument holds, as listedMarker
+// wrote it.
+func markerArg(a Args) string {
+	v, _ := a.String("marker", "")
+	enc, ok := strings.CutPrefix(v, encodedMarker)
+	if !ok {
+		return v
+	}
+	name, ok := rgwtext.URLDecodeOK(enc, true)
+	if !ok {
+		a.refuse(undecodable("marker"))
+	}
+	return name
 }
 
 // bucketCategories is RGWObjCategory's enum order under to_string's names

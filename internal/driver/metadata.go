@@ -218,7 +218,7 @@ func (s *Store) List(ctx context.Context, section, marker string, maxEntries int
 		return nil, "", false, nil
 	}
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", false, readErr(err)
 	}
 	token := marker
 	if maxEntries <= 0 {
@@ -259,5 +259,15 @@ func listErr(err error) error {
 	if errors.Is(err, radosclient.ErrBadOp) {
 		return fmt.Errorf("%w: the listing marker is not one this gateway issued", op.ErrInvalidArgument)
 	}
-	return err
+	return readErr(err)
+}
+
+// readErr is op.FromRADOS for a read whose missing pool or object is not the
+// entity a request names: that stays the error it is, an InternalError with the
+// name in the log, and never becomes a 404.
+func readErr(err error) error {
+	if errors.Is(err, radosclient.ErrNotFound) {
+		return err
+	}
+	return op.FromRADOS(err, op.ScopeService)
 }

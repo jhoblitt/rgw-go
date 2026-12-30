@@ -312,6 +312,7 @@ its checks against the source at a named tag.
 | [radosgw's global ratelimit set rewrites the period config unguarded](#radosgws-global-ratelimit-set-rewrites-the-period-config-unguarded) | pending | pending | ✓ |
 | [radosgw hands the zone's system key to any holder of zone=read](#radosgw-hands-the-zones-system-key-to-any-holder-of-zoneread) | [#83765](https://tracker.ceph.com/issues/83765) | [ceph/ceph#74526](https://github.com/ceph/ceph/pull/74526) | ✓ |
 | [radosgw's account modify answers BucketAlreadyExists for a taken name or email](#radosgws-account-modify-answers-bucketalreadyexists-for-a-taken-name-or-email) | [#82344](https://tracker.ceph.com/issues/82344) | [ceph/ceph#73493](https://github.com/ceph/ceph/pull/73493), [ceph/ceph#73875](https://github.com/ceph/ceph/pull/73875), [ceph/ceph#73874](https://github.com/ceph/ceph/pull/73874) | ✓ |
+| [radosgw creates an account in a tenant that no user can be in](#radosgw-creates-an-account-in-a-tenant-that-no-user-can-be-in) | [#83331](https://tracker.ceph.com/issues/83331) | [ceph/ceph#74088](https://github.com/ceph/ceph/pull/74088) |  |
 | [radosgw's bucket delete and user purge orphan the objects of a bucket with no zonegroup id](#radosgws-bucket-delete-and-user-purge-orphan-the-objects-of-a-bucket-with-no-zonegroup-id) | pending | pending | ✓ |
 | [radosgw's user suspension and account adoption act on another owner's bucket through a stale list entry](#radosgws-user-suspension-and-account-adoption-act-on-another-owners-bucket-through-a-stale-list-entry) | [#83804](https://tracker.ceph.com/issues/83804) | [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611) | ✓ |
 | [radosgw cannot suspend a user whose bucket list names a bucket that is gone](#radosgw-cannot-suspend-a-user-whose-bucket-list-names-a-bucket-that-is-gone) | [#83804](https://tracker.ceph.com/issues/83804) | [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611) | ✓ |
@@ -7346,13 +7347,12 @@ Every new entry adds its row to this table, in document order.
   are unaffected.
 - **Releases:** v19.2.6, v20.2.0, v20.2.1 and origin/squid (a742f50616e);
   fixed in v20.2.2 and main (still fixed at 8aa24c51928, 2026-10-30).
-- **rgw-go:** reproduces it. The account get and delete check `account`
-  on Squid and `accounts` on Tentacle, so on Squid only an admin or a
-  system identity gets past them (`GetAccountInfo` and `RemoveAccount`,
-  `internal/op/adminaccount.go`; `accountCaps`, `internal/admin/dispatch.go`).
-  `test/admin/baseline/squid.json` holds both calls' subtests as skipped,
-  and `tentacle.json` as passed. Plan task F88 checks `accounts` on both
-  releases.
+- **rgw-go:** does not reproduce it: the account get and delete check `accounts`
+  on both releases (`GetAccountInfo` and `RemoveAccount`,
+  `internal/op/adminaccount.go`; `docs/differences.md`, "Three answers of the
+  account admin API are Ceph's later ones"). `test/admin/baseline/squid.json`
+  holds both calls' subtests as skipped, since go-ceph's suite skips them for the
+  release, and `tentacle.json` as passed.
 - **Upstream:** fixed upstream before this entry; not found by us.
   - Fixed on main by [ceph/ceph#65480](https://github.com/ceph/ceph/pull/65480)
     (187573e9e7d, merged 2025-10-22), the admin API's account-quota work,
@@ -12114,13 +12114,9 @@ Every new entry adds its row to this table, in document order.
   ([rgw_common.cc:881](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_common.cc#L881))
   and the argument again
   ([rgw_rest.cc:838-839](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_rest.cc#L838-L839)).
-- **rgw-go:** mirrors it (`Args.String`, `internal/admin/request.go`), so
-  an admin request means the same with either gateway; `Args.Get` keeps
-  the single decoding the handlers' own `args.get` calls see.
-  The marker a user's bucket listing answers for a name that is not UTF-8
-  (`listedMarker`, `internal/admin/bucket.go`) counts on the second
-  decoding, so it changes with `Args.String` when plan task F88 takes
-  the fix.
+- **rgw-go:** does not reproduce it: it decodes the query once on both releases
+  (`Args.String`, `internal/admin/request.go`), as main does at 9a4296433d23.
+  `docs/differences.md`, "An admin argument is decoded once".
 - **Upstream:** [#83360](https://tracker.ceph.com/issues/83360), another
   reporter's, seen on running releases, and its fix,
   [ceph/ceph#74090](https://github.com/ceph/ceph/pull/74090), merged to main
@@ -16975,10 +16971,11 @@ Every new entry adds its row to this table, in document order.
   error whose code is `BucketAlreadyExists`, which matches none of the
   admin package's named errors, `ErrAccountAlreadyExists` among them.
 - **Releases:** v19.2.6 and v20.2.4.
-- **rgw-go:** reproduces it: the account modify passes the store's
-  `ErrAccountAlreadyExists` through as `ErrBucketAlreadyExists`, radosgw's
-  answer (`internal/op/adminaccount.go`), and the admin gate compares the
-  two gateways' bodies byte for byte. Plan task F88 answers AccountAlreadyExists.
+- **rgw-go:** does not reproduce it: the account modify answers
+  AccountAlreadyExists on both releases, as main does at 9f1909077e0
+  (`ModifyAccount`, `internal/op/adminaccount.go`; `docs/differences.md`, "Three answers of the
+  account admin API are Ceph's later ones"), and the admin gate compares the
+  rest of the two gateways' bodies byte for byte.
 - **Upstream:** [#82344](https://tracker.ceph.com/issues/82344), whose fix,
   [ceph/ceph#73493](https://github.com/ceph/ceph/pull/73493), merged to main
   on 2026-11-13 (9f1909077e0) and answers AccountAlreadyExists. Its backports,
@@ -16987,6 +16984,30 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#73874](https://github.com/ceph/ceph/pull/73874), open, are to
   tentacle and umbrella.
 - **Found:** phase 1 unit N, Task 7, recorded by Task 13, 2026-10-12.
+
+## radosgw creates an account in a tenant that no user can be in
+
+- **Kind:** defect, not security-relevant: an account that can hold no user.
+  Unreproduced by us: derived from the source.
+- **Evidence:**
+  - `rgw::account::create` checks the account's name and copies its tenant
+    unchecked
+    ([rgw_account.cc:119-129](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_account.cc#L119-L129),
+    [rgw_account.cc:119-129](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_account.cc#L119-L129)).
+  - A user must be of its account's tenant, and a user create refuses a tenant
+    that holds anything but letters, digits and `_`
+    (`rgw_validate_tenant_name`). An account modify refuses another tenant.
+- **Trigger:** `POST /admin/account?name=N&tenant=my-tenant`, or `radosgw-admin
+  account create` with the same.
+- **Impact:** the only thing to do with the account is to remove it.
+- **Releases:** v19.2.7 and v20.2.4; fixed at main da4ea9090541.
+- **rgw-go:** does not reproduce it: the create refuses the tenant on both releases
+  (`CreateAccount`, `internal/op/adminaccount.go`). `docs/differences.md`, "Three
+  answers of the account admin API are Ceph's later ones".
+- **Upstream:** [#83331](https://tracker.ceph.com/issues/83331), another
+  reporter's, and its fix, [ceph/ceph#74088](https://github.com/ceph/ceph/pull/74088),
+  merged to main on 2026-12-08 (da4ea9090541). In no release.
+- **Found:** plan task F88, 2026-12-27, taking the fix.
 
 ## radosgw's bucket delete and user purge orphan the objects of a bucket with no zonegroup id
 
@@ -45444,7 +45465,10 @@ Every new entry adds its row to this table, in document order.
 - **Impact:** the user's record shows an active key that no request can use, since a request finds its user by the
   index. Only removing the key and making it again helps.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** the same today; plan task F74 mends it.
+- **rgw-go:** does not reproduce it: a request writes the index of the key it names
+  whether or not the user had the key (`PutUserOptions.Named`, `internal/op/user.go`).
+  `docs/differences.md`, "A key that a request names is indexed even when the user has
+  it already".
 - **Upstream:** none found on 2026-12-24. The tracker was searched for `s3_key_active`, for a missing key index and for a
   key that is refused after a failed create, and ceph/ceph's pull requests for `s3_key_active` and the key index. We
   have filed nothing.
@@ -45579,10 +45603,9 @@ Every new entry adds its row to this table, in document order.
   email stay, naming the user, whose record no longer lists them.
 - **Releases:** v19.2.7 and v20.2.4, and ceph main at b2f7fff4efe (2026-12-23);
   older releases not checked.
-- **rgw-go:** reproduces it on an in-memory stand-in for RADOS since removed,
-  at both releases (`writeUser`, `internal/op/adminuser.go`), and the first
-  record's access key ids then stay claimed for the user. Plan task F69 makes
-  the create exclusive.
+- **rgw-go:** does not reproduce it: a create stores the user only where RADOS holds
+  none (`PutUserOptions.Create`, `internal/op/user.go`; `docs/differences.md`, "A user
+  create never writes over a user").
 - **Upstream:** none. On 2026-12-23 searches of the tracker's full text for
   `store_user exclusive`, `execute_add`, `RGWUser::update` and `concurrent user
   create`, and of ceph/ceph's pull requests for `store_user exclusive` and

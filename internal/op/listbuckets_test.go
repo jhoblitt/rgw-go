@@ -41,6 +41,30 @@ func (p *bucketPages) ListUserBuckets(ctx context.Context, owner meta.Owner, mar
 	return ents, next, more, err
 }
 
+// listing is a BucketInfo that keeps what its pages held.
+type listing struct {
+	*op.BucketInfo
+	stats []op.BucketStatsData
+	names []string
+	pages int
+	after func()
+}
+
+func listInfo() *listing {
+	l := &listing{BucketInfo: op.NewBucketInfo()}
+	l.Page = l.keep
+	return l
+}
+
+func (l *listing) keep(stats []op.BucketStatsData, names []string) error {
+	l.stats, l.names = append(l.stats, stats...), append(l.names, names...)
+	l.pages++
+	if l.after != nil {
+		l.after()
+	}
+	return nil
+}
+
 var _ = Describe("ListBuckets", cephtest.CheckCluster, func() {
 	var (
 		store *cephsite.Store

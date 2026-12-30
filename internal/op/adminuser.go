@@ -296,12 +296,13 @@ func accountNameTaken(ctx context.Context, env *Env, info *meta.UserInfo) (bool,
 	}
 }
 
-// writeUser stores rec.Info over old as RGWUser::update's store_user does,
-// non-exclusively whether it creates or modifies
+// writeUser stores rec.Info over old, a modify checked against the version it
+// read, and without old only where no user is (PutUserOptions.Create). radosgw's
+// RGWUser::update stores a new user without a condition, over one that another
+// create made since it looked
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_user.cc#L1500 at v19.2.6,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1505 at v20.2.4),
-// so the uid object and every index object are overwritten as radosgw
-// overwrites them, and a modify is checked against the version it read. A
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1505 at v20.2.4;
+// docs/differences.md, "A user create never writes over a user"). A
 // display name another user of the account holds refuses the write with exists,
 // radosgw's EEXIST as the op translates it
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L272-L290 at v19.2.6).
@@ -326,19 +327,39 @@ func accountNameTaken(ctx context.Context, env *Env, info *meta.UserInfo) (bool,
 // store and the old entry's removal leaves that entry naming the user
 // under its old name; it holds nothing off but the account's removal,
 // which the user's membership holds off anyway, and every reader skips it
-// once the user is gone. Nothing is undone on a failure. Every error is
-// storeErr's.
-func writeUser(ctx context.Context, env *Env, rec *UserRecord, old *meta.UserInfo, exists *Error) error {
-	opts := PutUserOptions{SharedEmail: !uniqueEmails(env)}
+// once the user is gone. Nothing is undone on a failure, but for a create that
+// was refused: its entry goes (ReleaseAccountUser), so a create that stores the
+// user looks at its own again. A create goes on without its client, as what it
+// would have to give up may land after it has. Every error is storeErr's.
+func writeUser(ctx context.Context, env *Env, rec *UserRecord, old *meta.UserInfo, exists *Error, named NamedKey) error {
+	opts := PutUserOptions{Named: named, SharedEmail: !uniqueEmails(env)}
 	if old != nil {
 		opts.IfVersion = &rec.Version
+	} else {
+		opts.Create = true
 	}
 	return writeUserWith(ctx, env, rec, old, exists, opts)
 }
 
 // writeUserWith is writeUser with the user's write under opts.
 func writeUserWith(ctx context.Context, env *Env, rec *UserRecord, old *meta.UserInfo, exists *Error, opts PutUserOptions) error {
+	if opts.Create {
+		if err := ctx.Err(); err != nil {
+			return storeErr(err)
+		}
+		ctx = context.WithoutCancel(ctx)
+	}
 	newLink, oldLink := linkOf(&rec.Info), linkOf(old)
+	joins := opts.Create && newLink != (accountLink{})
+	release := func() {
+		if !joins {
+			return
+		}
+		if err := env.Accounts.ReleaseAccountUser(ctx, rec.Info.AccountID, rec.Info); err != nil {
+			slog.WarnContext(ctx, "leaving the entry of a refused create in its account's list of users",
+				slog.String("user", rec.Info.UserID.String()), slog.String("account", rec.Info.AccountID), slog.Any("error", storeErr(err)))
+		}
+	}
 	if newLink != (accountLink{}) {
 		taken, err := accountNameTaken(ctx, env, &rec.Info)
 		if err != nil {
@@ -348,11 +369,20 @@ func writeUserWith(ctx context.Context, env *Env, rec *UserRecord, old *meta.Use
 			return exists
 		}
 		if err := env.Accounts.AddAccountUser(ctx, rec.Info.AccountID, rec.Info); err != nil {
+			release()
 			return storeErr(err)
 		}
 	}
 	if err := env.Users.PutUser(ctx, rec, opts); err != nil {
+		if errors.Is(err, ErrUserNotStored) {
+			release()
+		}
 		return storeErr(err)
+	}
+	if joins {
+		if err := env.Accounts.KeepAccountUser(ctx, rec.Info.AccountID, rec.Info); err != nil {
+			return storeErr(err)
+		}
 	}
 	if oldLink != (accountLink{}) && (oldLink.account != newLink.account || !rgwtext.EqualFold(oldLink.name, newLink.name)) {
 		err := env.Accounts.RemoveAccountUser(ctx, old.AccountID, old.DisplayName)
@@ -423,12 +453,15 @@ func (o *CreateUser) Execute(ctx context.Context, r *Request) error {
 		return err
 	}
 	switch {
+	case l.rec != nil && l.rec.Info.UserID == uid:
+		if err := finishKey(ctx, env, l.rec, o.Key); err != nil {
+			return err
+		}
+		return ErrUserAlreadyExists
 	case l.foundByEmail:
 		return ErrEmailExists
 	case l.foundByKey:
 		return ErrKeyExists
-	case l.rec != nil:
-		return ErrUserAlreadyExists
 	}
 	if o.DisplayName == "" || uid == anonymousUser {
 		return ErrInvalidArgument
@@ -485,12 +518,17 @@ func (o *CreateUser) Execute(ctx context.Context, r *Request) error {
 	}
 	info.CreateDate = meta.Time{Time: env.Clock()}
 
+	var named NamedKey
 	if o.Key.hasKeyOp() {
 		key := o.Key
 		if key.Type == KeyTypeUndefined {
 			key.Type = KeyTypeS3 // RGWUser::check_op's type "set by context"
 		}
-		if err := addKey(ctx, env, &info, key); err != nil {
+		var err error
+		if named, err = addKey(ctx, env, &info, key); err != nil {
+			if holder, herr := env.Users.GetUserByAccessKey(ctx, key.AccessKey); errors.Is(err, ErrKeyExists) && herr == nil && holder.Info.UserID == uid {
+				return ErrUserAlreadyExists
+			}
 			return err
 		}
 	}
@@ -500,11 +538,39 @@ func (o *CreateUser) Execute(ctx context.Context, r *Request) error {
 		}
 	}
 	rec := &UserRecord{Info: info}
-	if err := writeUser(ctx, env, rec, nil, ErrUserAlreadyExists); err != nil {
+	if err := writeUser(ctx, env, rec, nil, ErrUserAlreadyExists, named); err != nil {
 		return err
 	}
 	o.Result = rec.Info
 	return nil
+}
+
+// finishKey indexes the key a create of the user rec names, when rec holds it
+// active with the secret the create names and its access key finds nobody: a create
+// that stored the user and failed at the key's index leaves it so, and the client
+// sends that create again. A Swift key's index is written without a look, which
+// this store has none for.
+func finishKey(ctx context.Context, env *Env, rec *UserRecord, key UserKeyParams) error {
+	if key.Type == KeyTypeUndefined {
+		key.Type = KeyTypeS3
+	}
+	id, held, err := keyCheck(&rec.Info, key, key.Type)
+	if err != nil || !held || key.SecretKey == "" {
+		return nil //nolint:nilerr // a request that names no key the user holds has none to finish
+	}
+	k, named := rec.Info.AccessKeys[id], NamedKey{Access: id}
+	if key.Type == KeyTypeSwift {
+		k, named = rec.Info.SwiftKeys[id], NamedKey{Swift: id}
+	}
+	if !k.Active || k.Secret != key.SecretKey {
+		return nil
+	}
+	if named.Access != "" {
+		if _, err := env.Users.GetUserByAccessKey(ctx, id); !errors.Is(err, ErrNoSuchUser) {
+			return nil //nolint:nilerr // the key is indexed, or an unread index is left to a request that names it
+		}
+	}
+	return putUser(ctx, env, rec, named)
 }
 
 // joinAccount is execute_add's and execute_modify's account step: a valid
@@ -690,17 +756,19 @@ func (o *ModifyUser) Execute(ctx context.Context, r *Request) error {
 	if o.Path != "" {
 		info.Path = o.Path
 	}
+	var named NamedKey
 	if o.Key.hasKeyOp() {
 		key := o.Key
 		if key.Type == KeyTypeUndefined {
 			key.Type = KeyTypeS3
 		}
-		if err := addKey(ctx, env, &info, key); err != nil {
+		var err error
+		if named, err = addKey(ctx, env, &info, key); err != nil {
 			return err
 		}
 	}
 	rec.Info = info
-	if err := writeUser(ctx, env, rec, &old, ErrBucketAlreadyExists); err != nil {
+	if err := writeUser(ctx, env, rec, &old, ErrBucketAlreadyExists, named); err != nil {
 		return err
 	}
 	o.Result = rec.Info

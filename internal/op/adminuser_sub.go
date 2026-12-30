@@ -101,12 +101,17 @@ func keyCheck(info *meta.UserInfo, p UserKeyParams, typ KeyType) (id string, exi
 // otherwise. A modify that leaves an S3 key active refuses an id another
 // user also holds, active or not (refuseHeldKey); one that leaves it
 // inactive goes through, as a removal does, since neither can put a second
-// user on the id. It changes info; the caller writes it.
-func addKey(ctx context.Context, env *Env, info *meta.UserInfo, p UserKeyParams) error {
+// user on the id. It changes info; the caller writes it, naming the key it
+// answers.
+func addKey(ctx context.Context, env *Env, info *meta.UserInfo, p UserKeyParams) (NamedKey, error) {
 	typ := p.keyType()
 	id, existing, err := keyCheck(info, p, typ)
 	if err != nil {
-		return err
+		return NamedKey{}, err
+	}
+	named := NamedKey{Access: id}
+	if typ == KeyTypeSwift {
+		named = NamedKey{Swift: id}
 	}
 	if existing {
 		active := info.AccessKeys[id].Active
@@ -115,12 +120,12 @@ func addKey(ctx context.Context, env *Env, info *meta.UserInfo, p UserKeyParams)
 		}
 		if typ == KeyTypeS3 && active {
 			if err := refuseHeldKey(ctx, env, info.UserID, id); err != nil {
-				return err
+				return NamedKey{}, err
 			}
 		}
-		return modifyKey(info, p, typ, id)
+		return named, modifyKey(info, p, typ, id)
 	}
-	return generateKey(ctx, env, info, p, typ)
+	return named, generateKey(ctx, env, info, p, typ)
 }
 
 // generateKey is generate_key
@@ -360,10 +365,10 @@ func foundUser(uid meta.UserID, l userLookup, err error) (*UserRecord, error) {
 
 // putUser is RGWUser::update for an op that changes neither the account,
 // the path nor the display name: rec written against the version it was
-// read at, every error storeErr's.
-func putUser(ctx context.Context, env *Env, rec *UserRecord) error {
+// read at, every error storeErr's. named is the key the request names, if any.
+func putUser(ctx context.Context, env *Env, rec *UserRecord, named NamedKey) error {
 	old := rec.Info
-	return writeUser(ctx, env, rec, &old, ErrBucketAlreadyExists)
+	return writeUser(ctx, env, rec, &old, ErrBucketAlreadyExists, named)
 }
 
 // CreateKey is RGWOp_Key_Create and RGWUserAdminOp_Key::create
@@ -404,10 +409,11 @@ func (o *CreateKey) Execute(ctx context.Context, r *Request) error {
 		return err
 	}
 	o.Type = key.keyType()
-	if err := addKey(ctx, r.Env, &rec.Info, key); err != nil {
+	named, err := addKey(ctx, r.Env, &rec.Info, key)
+	if err != nil {
 		return err
 	}
-	if err := putUser(ctx, r.Env, rec); err != nil {
+	if err := putUser(ctx, r.Env, rec, named); err != nil {
 		return err
 	}
 	o.Result = rec.Info
@@ -445,7 +451,7 @@ func (o *RemoveKey) Execute(ctx context.Context, r *Request) error {
 	if err := removeKey(&rec.Info, key); err != nil {
 		return err
 	}
-	return putUser(ctx, r.Env, rec)
+	return putUser(ctx, r.Env, rec, NamedKey{})
 }
 
 // subuserCheck is RGWSubUserPool::check_op
@@ -508,7 +514,7 @@ func (o *CreateSubuser) Execute(ctx context.Context, r *Request) error {
 	}
 	info := &rec.Info
 	perm := meta.ParseSubuserPerm(o.Perm)
-	if _, err := subuserCheck(info, &key, perm); err != nil {
+	if _, err = subuserCheck(info, &key, perm); err != nil {
 		return err
 	}
 	if key.Type == KeyTypeS3 && key.AccessKey == "" {
@@ -517,7 +523,8 @@ func (o *CreateSubuser) Execute(ctx context.Context, r *Request) error {
 	if key.SecretKey == "" {
 		key.GenSecret = true
 	}
-	if err := addKey(ctx, r.Env, info, key); err != nil {
+	named, err := addKey(ctx, r.Env, info, key)
+	if err != nil {
 		return err
 	}
 	if _, ok := info.SubUsers[key.Subuser]; !ok {
@@ -526,7 +533,7 @@ func (o *CreateSubuser) Execute(ctx context.Context, r *Request) error {
 		}
 		info.SubUsers[key.Subuser] = meta.SubUser{Name: key.Subuser, Perm: perm}
 	}
-	if err := putUser(ctx, r.Env, rec); err != nil {
+	if err := putUser(ctx, r.Env, rec, named); err != nil {
 		return err
 	}
 	o.Result = rec.Info
@@ -585,8 +592,9 @@ func (o *ModifySubuser) Execute(ctx context.Context, r *Request) error {
 		return ErrNoSuchSubUser
 	}
 	su := info.SubUsers[key.Subuser]
+	var named NamedKey
 	if key.hasKeyOp() {
-		if err := addKey(ctx, r.Env, info, key); err != nil {
+		if named, err = addKey(ctx, r.Env, info, key); err != nil {
 			return err
 		}
 	}
@@ -594,7 +602,7 @@ func (o *ModifySubuser) Execute(ctx context.Context, r *Request) error {
 		su.Perm = perm
 	}
 	info.SubUsers[key.Subuser] = su
-	if err := putUser(ctx, r.Env, rec); err != nil {
+	if err := putUser(ctx, r.Env, rec, named); err != nil {
 		return err
 	}
 	o.Result = rec.Info
@@ -653,7 +661,7 @@ func (o *RemoveSubuser) Execute(ctx context.Context, r *Request) error {
 		}
 	}
 	delete(info.SubUsers, key.Subuser)
-	return putUser(ctx, r.Env, rec)
+	return putUser(ctx, r.Env, rec, NamedKey{})
 }
 
 // AddCaps is RGWOp_Caps_Add and RGWUserAdminOp_Caps::add
@@ -702,7 +710,7 @@ func (o *AddCaps) change(ctx context.Context, r *Request, fn func(*meta.Caps) er
 	if err := fn(&rec.Info.Caps); err != nil {
 		return ErrInvalidCapability
 	}
-	if err := putUser(ctx, r.Env, rec); err != nil {
+	if err := putUser(ctx, r.Env, rec, NamedKey{}); err != nil {
 		return err
 	}
 	o.Result = rec.Info.Caps
@@ -887,7 +895,7 @@ func (o *SetUserQuota) Execute(ctx context.Context, r *Request) error {
 	if info.AccountID != "" && !validIAMUserName(info.DisplayName) {
 		return ErrInvalidArgument
 	}
-	return putUser(ctx, env, rec)
+	return putUser(ctx, env, rec, NamedKey{})
 }
 
 // setOne records q as the quota QuotaType names.

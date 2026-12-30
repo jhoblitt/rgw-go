@@ -220,7 +220,7 @@ func (s *Store) ListUserBuckets(ctx context.Context, owner meta.Owner, marker st
 	}
 	pool, oid, err := s.ownerBucketsPool(ctx, owner)
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", false, readErr(err)
 	}
 	var tenant string
 	resolved := false
@@ -233,7 +233,7 @@ func (s *Store) ListUserBuckets(ctx context.Context, owner meta.Owner, marker st
 			if errors.Is(err, radosclient.ErrNotFound) {
 				return ents, "", false, nil
 			}
-			return nil, "", false, err
+			return nil, "", false, readErr(err)
 		}
 		entries, page, truncated, err := res.Entries()
 		if err != nil {

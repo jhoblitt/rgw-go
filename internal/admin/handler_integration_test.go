@@ -22,7 +22,6 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/admin"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/formatter"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
@@ -116,16 +115,14 @@ var _ = Describe("admin handler", cephtest.CheckCluster, func() {
 		Expect(res.StatusCode).To(Equal(501))
 		Expect(body(res)).To(HavePrefix(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>NotImplemented</Code>`))
 	})
-	It("refuses a caller an unregistered route's op would refuse", cephtest.On(denc.Squid), func() {
+	It("refuses a caller an unregistered route's op would refuse", func() {
 		fx.handler.Register("get_realm", admin.Unregistered("get_realm"))
 		Expect(fx.get("/admin/realm", "").StatusCode).To(Equal(403), "anonymous")
 		res := fx.get("/admin/realm", "nocaps")
 		Expect(res.StatusCode).To(Equal(403))
 		Expect(body(res)).To(HavePrefix(`{"Code":"AccessDenied",`))
-		Expect(fx.get("/admin/account?id=RGW00000000000000001", "admin").StatusCode).To(Equal(403),
-			"Squid's account get checks the cap \"account\", which no caps command grants")
 	})
-	It("admits an accounts holder to the account get on Tentacle, which checks \"accounts\"", cephtest.On(denc.Tentacle), func() {
+	It("admits an accounts holder to the account get, which checks \"accounts\"", func() {
 		Expect(fx.get("/admin/account?id=RGW00000000000000001", "admin").StatusCode).To(Equal(404), "admitted, and no such account")
 		Expect(fx.get("/admin/account?id=RGW00000000000000001", "nocaps").StatusCode).To(Equal(403))
 	})

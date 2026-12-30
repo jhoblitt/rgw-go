@@ -48,14 +48,14 @@ var _ = Describe("ParseArgs", func() {
 		v, _ = sys.Get("uid")
 		Expect(v).To(Equal("v"))
 	})
-	It("decodes a value again in String, as RESTArgs::get_string does, and once in Get", func() {
+	It("decodes a value once, in String and in Get alike", func() {
 		a := admin.ParseArgs("uid=a%252Bb&display-name=x%2B")
 		v, _ := a.String("uid", "")
-		Expect(v).To(Equal("a+b"), "%252B decodes to %2B, then to +")
+		Expect(v).To(Equal("a%2Bb"))
 		v, _ = a.Get("uid")
 		Expect(v).To(Equal("a%2Bb"))
 		v, _ = a.String("display-name", "")
-		Expect(v).To(Equal("x "), "%2B decodes to +, which the second decode reads as a space")
+		Expect(v).To(Equal("x+"))
 		v, ok := a.String("absent", "def")
 		Expect([]any{v, ok}).To(Equal([]any{"def", false}))
 	})

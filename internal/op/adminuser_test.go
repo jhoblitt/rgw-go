@@ -942,17 +942,17 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 	})
 
 	Describe("partial failures", func() {
-		It("stores a new user non-exclusively, as RGWUser::update does", func(ctx SpecContext) {
+		It("refuses a create of a user another create made since it looked", func(ctx SpecContext) {
 			// Another create of the uid lands just before this one's write.
 			store.Site.On(cephtap.Writes, store.Site.At(store.User(meta.UserID{ID: "leseb"}))).Before(func(ctx context.Context, _ cephtap.Op) {
 				other := meta.NewUserInfo()
 				other.UserID, other.DisplayName = meta.UserID{ID: "leseb"}, "Another"
 				Expect(store.PutUser(ctx, &op.UserRecord{Info: other}, op.PutUserOptions{Exclusive: true})).To(Succeed())
 			}).Send()
-			create(ctx, "leseb", "", "", "")
+			Expect(run(ctx, newCreate("leseb", "", "", ""))).To(MatchError(op.ErrUserAlreadyExists))
 			rec, err := store.GetUser(ctx, meta.UserID{ID: "leseb"})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(rec.Info.DisplayName).To(Equal("This is leseb"), "the last create stands")
+			Expect(rec.Info.DisplayName).To(Equal("Another"))
 		})
 		It("refuses a create over an account's email index, which radosgw writes over", func(ctx SpecContext) {
 			store.AddAccount(meta.AccountInfo{ID: "RGW00000000000000007", Name: "holder", Email: "taken@example.com"})
@@ -1093,7 +1093,7 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 		DescribeTable("drops the store's own error from the answer to a request the cluster refuses",
 			func(ctx SpecContext, refused func() cephtap.Pick, request func() op.Op) {
 				drops(ctx, refused, op.ErrUnknown, func() error {
-					return runAs(ctx, request(), meta.Caps{"users": meta.CapAll, "accounts": meta.CapAll, "account": meta.CapAll, "buckets": meta.CapAll})
+					return runAs(ctx, request(), meta.Caps{"users": meta.CapAll, "accounts": meta.CapAll, "buckets": meta.CapAll})
 				})
 			},
 			Entry("a lookup by uid", func() cephtap.Pick { return reads(leseb()) },
@@ -1168,7 +1168,7 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 			Entry("a put's lookup of an account by the email", func() cephtap.Pick { return reads(emailIndex()) }, put(meta.UserInfo{Email: email}), op.ErrUnknown),
 			Entry("a put's lookup of a user by the email", func() cephtap.Pick { return reads(emailIndex()).Skip(1) }, put(meta.UserInfo{Email: email}), op.ErrUnknown),
 			Entry("a removal's read of the user", func() cephtap.Pick { return reads(leseb()) }, remove("leseb"), op.ErrUnknown),
-			Entry("a removal's list of the user's buckets", func() cephtap.Pick { return reads(store.OwnerBuckets(user("leseb"))) }, remove("leseb"), op.ErrInternalError),
+			Entry("a removal's list of the user's buckets", func() cephtap.Pick { return reads(store.OwnerBuckets(user("leseb"))) }, remove("leseb"), op.ErrUnknown),
 			Entry("a removal's removal of the user", func() cephtap.Pick { return writes(leseb()) }, remove("leseb"), op.ErrUnknown),
 			Entry("a removal's removal from the account", leavesAccount, remove("member"), op.ErrUnknown),
 		)

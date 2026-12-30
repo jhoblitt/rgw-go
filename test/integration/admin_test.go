@@ -411,18 +411,11 @@ var _ = Describe("the admin gate", Ordered, ContinueOnFailure, Label("integratio
 		acct, err = api.ModifyAccount(ctx, goadmin.Account{ID: acct.ID, MaxBuckets: &accountBuckets})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(acct.MaxBuckets).To(HaveValue(Equal(accountBuckets)))
-		if release < denc.Tentacle {
-			// Squid's radosgw checks a cap type no caps command can grant for
-			// both (docs/ceph-upstream-bugs.md, "Squid's account admin API
-			// checks a cap type that does not exist for get and delete").
-			_, err = api.GetAccount(ctx, acct.ID)
-			Expect(err).To(MatchError(goadmin.ErrAccessDenied))
-			Expect(api.DeleteAccount(ctx, acct.ID)).To(MatchError(goadmin.ErrAccessDenied))
-		} else {
-			got, getErr := api.GetAccount(ctx, acct.ID)
-			Expect(getErr).NotTo(HaveOccurred())
-			Expect(got.Name).To(Equal(rookAccount))
-			Expect(got.MaxBuckets).To(HaveValue(Equal(accountBuckets)))
+		got, err := api.GetAccount(ctx, acct.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.Name).To(Equal(rookAccount))
+		Expect(got.MaxBuckets).To(HaveValue(Equal(accountBuckets)))
+		if release >= denc.Tentacle {
 			quotaSize := int64(1 << 20)
 			Expect(api.SetAccountQuota(ctx, goadmin.AccountQuotaSpec{
 				ID: acct.ID, QuotaType: goadmin.AccountQuotaTypeAccount, Enabled: &enabled, MaxSize: &quotaSize,
@@ -431,8 +424,8 @@ var _ = Describe("the admin gate", Ordered, ContinueOnFailure, Label("integratio
 			Expect(err).NotTo(HaveOccurred())
 			Expect(got.Quota.Enabled).To(HaveValue(BeTrue()))
 			Expect(got.Quota.MaxSize).To(HaveValue(Equal(quotaSize)))
-			Expect(api.DeleteAccount(ctx, acct.ID)).To(Succeed())
 		}
+		Expect(api.DeleteAccount(ctx, acct.ID)).To(Succeed())
 
 		users, err := api.GetUsers(ctx)
 		Expect(err).NotTo(HaveOccurred())
@@ -441,20 +434,13 @@ var _ = Describe("the admin gate", Ordered, ContinueOnFailure, Label("integratio
 
 	It("answers every request as radosgw does, in JSON, XML and HTML", func(ctx SpecContext) {
 		formats := []adminFormat{formatJSON, formatXML}
-		// Squid's radosgw checks a cap no caps command grants for an account
-		// get (docs/ceph-upstream-bugs.md, "Squid's account admin API checks
-		// a cap type that does not exist for get and delete").
-		accountGetStatus := http.StatusOK
-		if release < denc.Tentacle {
-			accountGetStatus = http.StatusForbidden
-		}
 		// Every difference is collected, so that one run reports them all.
 		var failures []string
 		check := func(f func()) { failures = append(failures, InterceptGomegaFailures(f)...) }
 		// radosgw's account modify answers a name another account holds with
-		// the S3 table's 409 BucketAlreadyExists (docs/ceph-upstream-bugs.md,
-		// "radosgw's account modify answers BucketAlreadyExists for a taken
-		// name or email"), and rgw-go answers it alike.
+		// the S3 table's 409 BucketAlreadyExists, and rgw-go with 409
+		// AccountAlreadyExists (docs/differences.md, "Three answers of the account
+		// admin API are Ceph's later ones").
 		const renameToTaken = "account rename to a taken name"
 
 		// Each gateway creates and changes fixtures of its own, alike but for
@@ -499,6 +485,7 @@ var _ = Describe("the admin gate", Ordered, ContinueOnFailure, Label("integratio
 					Expect(string(r[0].body)).To(ContainSubstring(code), "%s: radosgw's error code", what)
 				})
 				check(func() { expectAdminHeaders(what, f, headerRules{}, r[0], r[1]) })
+				r[0].body = bytes.ReplaceAll(r[0].body, []byte("BucketAlreadyExists"), []byte("AccountAlreadyExists"))
 				check(func() { expectSameBody(what, normaliseFixture, r[0], r[1]) })
 			}
 		}
@@ -517,11 +504,11 @@ var _ = Describe("the admin gate", Ordered, ContinueOnFailure, Label("integratio
 			{what: "user quota", path: "/admin/user?quota&uid=" + gateUser + "&quota-type=user"},
 			{what: "user bucket quota", path: "/admin/user?quota&uid=" + gateUser + "&quota-type=bucket"},
 			{what: "bucket info", path: "/admin/bucket?bucket=" + gateBucket},
-			{what: "bucket list", path: "/admin/bucket"},
-			{what: "bucket list with stats", path: "/admin/bucket?stats=true"},
-			{what: "a uid's buckets", path: "/admin/bucket?uid=" + gateUser},
-			{what: "a uid's buckets with stats", path: "/admin/bucket?uid=" + gateUser + "&stats=true"},
-			{what: "a uid's buckets paged", path: "/admin/bucket?uid=" + gateUser + "&max-entries=1"},
+			{what: "bucket list", path: "/admin/bucket", rules: headerRules{paged: true}},
+			{what: "bucket list with stats", path: "/admin/bucket?stats=true", rules: headerRules{paged: true}},
+			{what: "a uid's buckets", path: "/admin/bucket?uid=" + gateUser, rules: headerRules{paged: true}},
+			{what: "a uid's buckets with stats", path: "/admin/bucket?uid=" + gateUser + "&stats=true", rules: headerRules{paged: true}},
+			{what: "a uid's buckets paged", path: "/admin/bucket?uid=" + gateUser + "&max-entries=1", rules: headerRules{paged: true}},
 			{what: "bucket policy", path: "/admin/bucket?policy&bucket=" + gateBucket},
 			{what: "object policy", path: "/admin/bucket?policy&bucket=" + gateBucket + "&object=obj1"},
 			{
@@ -539,7 +526,6 @@ var _ = Describe("the admin gate", Ordered, ContinueOnFailure, Label("integratio
 				},
 			},
 			{what: "bucket index check", path: "/admin/bucket?index&bucket=" + gateBucket + "&check-objects=true&fix=true"},
-			{what: "account get", path: "/admin/account?id=" + accountID, status: accountGetStatus},
 			{what: "metadata get user", path: "/admin/metadata/user?key=" + gateUser},
 			{what: "metadata get bucket", path: "/admin/metadata/bucket?key=" + gateBucket},
 			{what: "metadata get bucket instance", path: "/admin/metadata/bucket.instance?key=" + b1Instance},
@@ -589,6 +575,18 @@ var _ = Describe("the admin gate", Ordered, ContinueOnFailure, Label("integratio
 				status: http.StatusMethodNotAllowed,
 			},
 			{what: "405 on the admin root", path: "/admin/", rules: headerRules{jsonType: true}, status: http.StatusMethodNotAllowed},
+		}
+		accountGet := readCase{what: "account get", path: "/admin/account?id=" + accountID}
+		if release >= denc.Tentacle {
+			reads = append(reads, accountGet)
+		} else {
+			// Squid's radosgw asks for a cap that no caps command grants, and rgw-go
+			// for accounts (docs/differences.md, "Three answers of the account admin
+			// API are Ceph's later ones").
+			for g, want := range map[adminGateway]int{radosgw: http.StatusForbidden, rgwgo: http.StatusOK} {
+				r := adminCall(ctx, g, gateAdminKey, http.MethodGet, accountGet.path)
+				check(func() { Expect(r.status).To(Equal(want), "%s's account get: %s", g.name, r.body) })
+			}
 		}
 		for _, f := range formats {
 			for _, c := range reads {

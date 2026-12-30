@@ -39,7 +39,7 @@ const usageTrimWindow = 1000
 func (s *Store) ReadUsage(ctx context.Context, user, bucket string, start, end uint64, maxRecs uint32, it *op.UsageIter) (recs []op.UsageRecord, truncated bool, err error) {
 	pool, err := s.pools.get(ctx, s.zone.Params.UsageLogPool)
 	if err != nil {
-		return nil, false, err
+		return nil, false, readErr(err)
 	}
 	first := s.usageOID(user, 0)
 	oid := first
@@ -59,7 +59,7 @@ func (s *Store) ReadUsage(ctx context.Context, user, bucket string, start, end u
 		switch {
 		case errors.Is(err, radosclient.ErrNotFound):
 		case err != nil:
-			return nil, false, err
+			return nil, false, readErr(err)
 		default:
 			truncated = ret.Truncated
 			// radosgw's num is a uint32_t, so a call asking for 0, which the
@@ -150,13 +150,13 @@ func aggregateUsageEntry(dst, e rgwcls.UsageLogEntry) rgwcls.UsageLogEntry {
 func (s *Store) TrimUsage(ctx context.Context, user, bucket string, start, end uint64) error {
 	pool, err := s.pools.get(ctx, s.zone.Params.UsageLogPool)
 	if err != nil {
-		return err
+		return readErr(err)
 	}
 	first := s.usageOID(user, 0)
 	oid := first
 	for index := uint32(1); ; index++ {
 		if err := s.trimUsageShard(ctx, pool, oid, user, bucket, start, end); err != nil {
-			return err
+			return readErr(err)
 		}
 		if oid = s.usageOID(user, index); oid == first {
 			return nil

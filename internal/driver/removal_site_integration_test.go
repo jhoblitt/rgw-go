@@ -171,7 +171,7 @@ func (f *removalSite) run(ctx context.Context, env *op.Env, o op.Op) error {
 	admin := meta.NewUserInfo()
 	admin.UserID = meta.UserID{ID: "admin"}
 	return op.Run(ctx, o, &op.Request{Env: env, Identity: op.Identity{
-		User: &admin, Owner: meta.UserOwner(admin.UserID), OpMask: op.OpTypeAll, Caps: meta.Caps{"buckets": meta.CapAll, "users": meta.CapAll},
+		User: &admin, Owner: meta.UserOwner(admin.UserID), OpMask: op.OpTypeAll, Caps: meta.Caps{"buckets": meta.CapAll, "users": meta.CapAll, "accounts": meta.CapAll},
 	}})
 }
 
@@ -366,6 +366,24 @@ func (f *removalSite) atStep(rec *op.BucketRecord, n int, change func()) (reache
 		stop()
 		return steps.Load() >= int64(n)
 	}
+}
+
+// atOp runs change with during run whole before change's n-th read or write, and
+// reports whether there was one.
+func (f *removalSite) atOp(n int, change, during func()) bool {
+	GinkgoHelper()
+	var ops atomic.Int64 // a creation writes the shards of an index at once
+	var inside atomic.Bool
+	stop := f.c.Before(func(context.Context, cephtap.Op) {
+		if !inside.Load() && ops.Add(1) == int64(n) {
+			inside.Store(true)
+			during()
+			inside.Store(false)
+		}
+	}, readsOrWrites)
+	change()
+	stop()
+	return ops.Load() >= int64(n)
 }
 
 func readsOrWrites(op cephtap.Op) bool { return cephtap.Reads(op) || cephtap.Writes(op) }

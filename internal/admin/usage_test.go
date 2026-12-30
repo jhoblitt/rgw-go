@@ -264,7 +264,7 @@ var _ = Describe("admin usage routes", cephtest.CheckCluster, func() {
 			fx.store.Site.On(cephtap.Reads, fx.store.Site.At(fx.store.UsageShard(""))).Refuse(cephtap.EIO)
 			res := fx.get("/admin/usage", "usager")
 			Expect(res.StatusCode).To(Equal(500))
-			Expect(errCode(res)).To(Equal("InternalError"))
+			Expect(errCode(res)).To(Equal("UnknownError"))
 		})
 
 		It("names the length of a listing that fits the response buffer and frames a larger one chunked", func() {
