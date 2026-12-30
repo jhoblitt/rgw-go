@@ -240,9 +240,9 @@ var _ = Describe("multipart handlers", cephtest.CheckCluster, func() {
 		Entry("a completion naming a part never uploaded", func(id string) (string, string, string, []string) {
 			return http.MethodPost, "/plain/k?uploadId=" + id, completion(md5Hex("x")), nil
 		}, 400, "InvalidPart"),
-		Entry("a completion body over rgw_max_put_param_size", func(id string) (string, string, string, []string) {
-			return http.MethodPost, "/plain/k?uploadId=" + id, strings.Repeat(" ", 1<<20+1), nil
-		}, 416, "InvalidRange"),
+		Entry("a completion body over 8 MiB, where radosgw refuses one over rgw_max_put_param_size with 416", func(id string) (string, string, string, []string) {
+			return http.MethodPost, "/plain/k?uploadId=" + id, strings.Repeat(" ", 8<<20+1), nil
+		}, 400, "EntityTooLarge"),
 		Entry("a ListParts part-number-marker strict_strtol refuses", func(id string) (string, string, string, []string) {
 			return http.MethodGet, "/plain/k?uploadId=" + id + "&part-number-marker=one", "", nil
 		}, 400, "InvalidArgument"),

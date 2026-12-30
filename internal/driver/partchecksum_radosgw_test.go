@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
@@ -146,4 +148,43 @@ var _ = Describe("a completion's part checksums, beside radosgw", cephtest.Check
 			Expect(out.ChecksumSHA256).To(BeNil(), "radosgw answers no checksum, so an SDK that names what it answered names none")
 		}
 	})
+
+	It("are read of 10,000 parts, which radosgw's rgw_max_put_param_size refuses by default", func(ctx SpecContext) {
+		w := newMixedSite(ctx, "")
+		create, err := w.rgwGo.CreateMultipartUpload(ctx, &awss3.CreateMultipartUploadInput{
+			Bucket: aws.String("mixed"), Key: aws.String("k"), ChecksumAlgorithm: types.ChecksumAlgorithmSha256,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		const parts = 10_000
+		u := &upload{key: "k", id: aws.ToString(create.UploadId), parts: make([]types.CompletedPart, parts), body: strings.Repeat("x", parts)}
+		sum := sha256.Sum256([]byte("x"))
+		armor := aws.String(base64.StdEncoding.EncodeToString(sum[:]))
+		sends, sctx := errgroup.WithContext(ctx)
+		sends.SetLimit(32)
+		for i := range u.parts {
+			sends.Go(func() error {
+				n := aws.Int32(int32(i + 1)) //nolint:gosec // a part number
+				out, sendErr := w.rgwGo.UploadPart(sctx, &awss3.UploadPartInput{
+					Bucket: aws.String("mixed"), Key: aws.String("k"), UploadId: aws.String(u.id), PartNumber: n, Body: strings.NewReader("x"), ChecksumSHA256: armor,
+				})
+				if sendErr != nil {
+					return sendErr
+				}
+				u.parts[i] = types.CompletedPart{PartNumber: n, ETag: out.ETag, ChecksumSHA256: armor}
+				return nil
+			})
+		}
+		Expect(sends.Wait()).To(Succeed())
+		_, err = u.complete(ctx, w.radosgw)
+		Expect(statusOf(err)).To(Equal(http.StatusRequestedRangeNotSatisfiable), "%v", err)
+		if cephlink.Release() >= denc.Tentacle {
+			last := &u.parts[parts-1]
+			last.ChecksumSHA256 = aws.String("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+			_, err = u.complete(ctx, w.rgwGo)
+			Expect(err).To(MatchError(ContainSubstring("InvalidPart")), "the last part's is compared")
+			last.ChecksumSHA256 = armor
+		}
+		Expect(u.complete(ctx, w.rgwGo)).Error().NotTo(HaveOccurred())
+		Expect(w.fault(ctx, u, nil)).To(BeEmpty())
+	}, NodeTimeout(5*time.Minute))
 })

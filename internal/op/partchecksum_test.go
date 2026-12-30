@@ -120,6 +120,38 @@ var _ = Describe("a Part's checksum element", func() {
 		Entry("none named, in an upload of no type", "", "", cksum.None, nil, nil),
 	)
 
+	It("fits a completion's bound and the reader's, ten a Part in 10,000 Parts", func() {
+		var every strings.Builder
+		for _, e := range []struct {
+			element string
+			size    int
+		}{
+			{"ChecksumCRC32", 4},
+			{"ChecksumCRC32C", 4},
+			{"ChecksumCRC64NVME", 8},
+			{"ChecksumSHA1", 20},
+			{"ChecksumSHA256", 32},
+			{"ChecksumSHA512", 64},
+			{"ChecksumMD5", 16},
+			{"ChecksumXXHASH64", 8},
+			{"ChecksumXXHASH3", 8},
+			{"ChecksumXXHASH128", 16},
+		} {
+			every.WriteString("<" + e.element + ">" + armoredBytes(e.size, 1) + "</" + e.element + ">")
+		}
+		var doc strings.Builder
+		doc.WriteString(`<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+		for n := 1; n <= 10_000; n++ {
+			fmt.Fprintf(&doc, "<Part><PartNumber>%05d</PartNumber><ETag>&quot;%032x&quot;</ETag>%s</Part>", n, n, every.String())
+		}
+		doc.WriteString("</CompleteMultipartUpload>")
+		Expect(doc.Len()).To(Equal(6_960_137), "the length maxCompletionBody's doc derives")
+		parts, err := op.ParseCompleteMultipart([]byte(doc.String()))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(parts).To(HaveLen(10_000))
+		Expect(parts[9_999].Checksum).To(Equal(op.PartChecksum{Element: "ChecksumCRC32", Value: armoredBytes(4, 1), Several: true}))
+	})
+
 	It("costs one pass over a Part, however many it repeats", func() {
 		// As many elements as a body of the default rgw_max_put_param_size and
 		// the reader's bound leave room for, in one Part.

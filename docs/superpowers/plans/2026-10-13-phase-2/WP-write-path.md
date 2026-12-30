@@ -3718,6 +3718,42 @@ Found on 2026-12-26 by WP-59, and shown by its fourth review to need no gateway 
   is left of it; the registry entry's rgw-go line follows.
 - **PR:** one. **Brief:** about 20 lines.
 
+### Task WP-71: a CompleteMultipartUpload of 10,000 parts with checksum elements is read, within a stated bound
+
+Found on 2026-12-30 by WP-35, in rgw-go and in radosgw alike.
+
+- **Layer:** op. **Cluster:** yes, both releases.
+- **Files:** `CompleteMultipart.Execute` (`internal/op/completemultipart.go`), the body's read
+  (`internal/op/parambody.go`), their specs; the element count in `internal/xmltext/reader.go`'s doc;
+  `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: how much of an untrusted document is read and parsed. Adversarial review applies
+  (PP-14).
+- **Why:** both gateways read a completion's document up to `rgw_max_put_param_size`, 1 MiB by default, and answer
+  416 past it
+  ([rgw_rest.cc:1585-1600](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1585-L1600),
+    [rgw_rest.cc:1585-1600](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1585-L1600)).
+  10,000 parts with a SHA256 each are 1.77 MB. Amazon S3 takes them, SDKs send them by default, and the client
+  learns of the refusal once every part is stored.
+- **Behaviour:**
+  1. A completion has a bound of its own, 8 MiB. The service model's `CompletedPart` has ten checksum elements
+     ([service-2.json:2759](https://github.com/boto/botocore/blob/4c688659d4a2ccc0edcdc3357107a534a52e478d/botocore/data/s3/2006-03-01/service-2.json#L2759)).
+     A `Part` is 100 bytes with a five-digit number and an ETag between `&quot;` entities, and 596 more with all ten,
+     so 10,000 are 6,960,137 bytes with the root and the XML declaration. The rest is for white space.
+  2. `rgw_max_put_param_size` raises the bound where it is larger, and never lowers it.
+  3. A longer document is 400 EntityTooLarge. One whose Content-Length says so is not read, a chunked one is
+     read at most 128 KiB past the bound, and neither is parsed. Every other request's bound and its 416 stay.
+  4. The reader's own bounds stay (`xmltext.MaxElements`): the document of every element holds 130,002 of the
+     131,072 elements and attributes it allows.
+- **Specs:** 10,000 parts sent with their SHA256 complete, on both releases, where radosgw answers 416; the bound's
+  last byte read and one more refused, with a Content-Length and chunked, by default and with
+  `rgw_max_put_param_size` below and above it; the arithmetic, against a document built of it.
+  Deliberate breaks: the option alone as the bound; the option lowering it; a chunked body unbounded; the refusal
+  416; the refusal after the parse.
+- **s3-tests (PP-19):** a completion of 10,000 parts with checksums, of an upload that has one, is refused for its
+  parts and not for its length. radosgw refuses its length, so the test is `fails_on_rgw`.
+- **Exclusions and registry:** a `docs/differences.md` entry; a registry entry.
+- **PR:** with WP-35, WP-66 and F95. **Brief:** about 35 lines.
+
 ## Defects
 
 The report's §6 table, carried with class and status. Every entry is new and unreproduced,

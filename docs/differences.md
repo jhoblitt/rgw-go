@@ -4590,12 +4590,16 @@ following.
   the 23,000 tags 1 MiB holds, 69,000 elements and attributes, and 1,000
   rules of S3's ten tags, 43,000; an ACL of the 5,588 grants a body holds,
   39,000, each grantee carrying two attributes; a CompleteMultipartUpload of
-  `rgw_multipart_part_upload_limit` parts, 10,000, 30,000; a PutBucketCors
+  `rgw_multipart_part_upload_limit` parts, 10,000, each with a checksum, 40,000;
+  a PutBucketCors
   of `rgw_cors_rules_max_num` rules of the most headers a body holds,
   33,000; a DeleteObjects of `rgw_delete_multi_obj_max_num` keys with every
   element, 6,000; six levels at most, a lifecycle rule's tag key; and start
   tags of under 100 bytes, an ACL grantee's. The element bound is 1.9 times
-  the densest of these and 3 times the largest an S3 client writes. An
+  the densest of these and 3 times the largest an S3 client writes. A completion
+  of 10,000 parts each with all ten of S3's checksums, which only its own bound
+  lets be read ("A CompleteMultipartUpload names 10,000 parts with their
+  checksums"), holds 130,002. An
   operator who raises `rgw_lc_max_rules` past 3,000 rules of 43 elements,
   `rgw_delete_multi_obj_max_num` past 21,000 keys of 6, or
   `rgw_multipart_part_upload_limit` past 32,000 parts of 4, with
@@ -22306,6 +22310,34 @@ does the following.
   - Of two `Part`s with one number the last is kept, with its ETag and its
     checksum, and nothing of the first is read. A completion sent again after it
     succeeded is answered from what it stored, and its elements are not compared.
+- **A CompleteMultipartUpload names 10,000 parts with their checksums.** radosgw
+  reads a completion's document up to `rgw_max_put_param_size`, 1 MiB by default,
+  and answers 416 InvalidRange past it
+  ([rgw_rest.cc:1585-1600](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1585-L1600),
+  [rgw_rest.cc:1585-1600](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1585-L1600);
+  `docs/ceph-upstream-bugs.md`, "[radosgw refuses the completion of an upload of
+  10,000 parts with their
+  checksums](ceph-upstream-bugs.md#radosgw-refuses-the-completion-of-an-upload-of-10000-parts-with-their-checksums)").
+  Amazon S3 takes 10,000 parts
+  ([qfacts.md](https://github.com/awsdocs/amazon-s3-userguide/blob/f71b60ebae39abc1e27e173e61499c1e4cdab0d4/doc_source/qfacts.md)),
+  and SDKs name each one's checksum, which makes 1.77 MB of them with SHA256.
+  - rgw-go reads 8 MiB (`maxCompletionBody`, `internal/op/parambody.go`). A `Part`
+    is at most 100 bytes with a five-digit number and its ETag between `&quot;`
+    entities, 221 with the longest element, SHA512's, and 696 with all ten of
+    Amazon S3's, so 10,000 of those and the root are 6,960,137 bytes, and 142
+    bytes a part are left for a client that indents.
+  - `rgw_max_put_param_size` raises the bound where it is larger, and never lowers
+    it: one lowered to restrain other requests' documents would refuse uploads
+    whose every part is already stored, and the document's cost is bounded anyway.
+  - A longer document is 400 EntityTooLarge, not 416: unread where its
+    Content-Length says so, and otherwise at most 128 KiB past the bound, before any
+    of it is parsed. No recording of Amazon S3's evaluation suite shows its
+    answer.
+  - Measured on one host with go1.27.3, reading and parsing a completion of 10,000
+    parts took 26 ms of CPU and 13 MB of allocation without checksums, and 42 ms and
+    20 MB with a SHA256 each. The most a body within the bound cost was 174 ms, for
+    all ten elements in each part, and 70 MB, for 131,071 elements of text. The
+    requester is authorized before the body is read.
 - **A CRC32 or CRC32C upload created without a checksum type completes with
   its composite too.** On Tentacle, a completion of an upload whose creation
   sent `x-amz-checksum-algorithm: CRC32` or `CRC32C` and no

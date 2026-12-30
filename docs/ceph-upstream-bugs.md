@@ -658,6 +658,7 @@ its checks against the source at a named tag.
 | [radosgw's CompleteMultipartUpload loses a part after a gap in the part numbers when the first part was sent again](#radosgws-completemultipartupload-loses-a-part-after-a-gap-in-the-part-numbers-when-the-first-part-was-sent-again) | [#11622](https://tracker.ceph.com/issues/11622) (Resolved; this case remains) | none; [ceph/ceph#4675](https://github.com/ceph/ceph/pull/4675) fixed #11622 and leaves this case | ✓ |
 | [radosgw's bucket instance metadata put names every index shard a document's num_shards counts](#radosgws-bucket-instance-metadata-put-names-every-index-shard-a-documents-num_shards-counts) | pending | pending | ✓ |
 | [radosgw's CompleteMultipartUpload reads no part checksum from its document](#radosgws-completemultipartupload-reads-no-part-checksum-from-its-document) | pending | pending | ✓ |
+| [radosgw refuses the completion of an upload of 10,000 parts with their checksums](#radosgw-refuses-the-completion-of-an-upload-of-10000-parts-with-their-checksums) | pending | pending | ✓ |
 | [radosgw splits x-amz-trailer on commas alone, so a name listed after white space is never found](#radosgw-splits-x-amz-trailer-on-commas-alone-so-a-name-listed-after-white-space-is-never-found) | pending | pending | ✓ |
 | [radosgw's writes naming no version replace an object under object lock when the bucket's versioning is not enabled](#radosgws-writes-naming-no-version-replace-an-object-under-object-lock-when-the-buckets-versioning-is-not-enabled) | private report | pending |  |
 | [radosgw decides a write's version on bucket info loaded before versioning and object lock were enabled](#radosgw-decides-a-writes-version-on-bucket-info-loaded-before-versioning-and-object-lock-were-enabled) | pending | pending | ✓ |
@@ -43439,6 +43440,43 @@ Every new entry adds its row to this table, in document order.
   Amazon S3 answers such a completion 400
   InvalidPart
   ([complete-multipart-part-checksum-value-mismatch-with-matching-etag.json](https://github.com/aws/aws-emulator-evaluation-suite/blob/8105249defdbe2bc58a38aabfe5ac240df3eb4e3/wire/s3/complete-multipart-part-checksum-value-mismatch-with-matching-etag.json)).
+
+## radosgw refuses the completion of an upload of 10,000 parts with their checksums
+
+- **Kind:** S3 compatibility, not security-relevant: with the default
+  configuration an upload of 10,000 parts whose completion names each part's
+  checksum cannot be completed. Reproduced on v19.2.7 and v20.2.4.
+- **Evidence:**
+  - `RGWCompleteMultipart_ObjStore::get_params` reads the document up to
+    `rgw_max_put_param_size`
+    ([rgw_rest.cc:1585-1600](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1585-L1600),
+    [rgw_rest.cc:1585-1600](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1585-L1600)),
+    1 MiB by default
+    ([rgw.yaml.in:138-145](https://github.com/ceph/ceph/blob/v19.2.7/src/common/options/rgw.yaml.in#L138-L145),
+    [rgw.yaml.in:144-151](https://github.com/ceph/ceph/blob/v20.2.4/src/common/options/rgw.yaml.in#L144-L151)),
+    and a longer one is `-ERANGE`, 416 InvalidRange
+    ([rgw_rest.cc:1555-1558](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1555-L1558),
+    [rgw_rest.cc:1555-1558](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1555-L1558)).
+  - `rgw_multipart_part_upload_limit` allows 10,000 parts by default
+    ([rgw.yaml.in:2373-2380](https://github.com/ceph/ceph/blob/v19.2.7/src/common/options/rgw.yaml.in#L2373-L2380),
+    [rgw.yaml.in:2467-2474](https://github.com/ceph/ceph/blob/v20.2.4/src/common/options/rgw.yaml.in#L2467-L2474)).
+    One names its part in at most 100 bytes without a checksum, so 10,000 of them
+    fit in 1 MiB, but in 177 bytes with a SHA256: about 5,900 of those fit.
+  - An AWS SDK's transfer manager names the checksum each UploadPart answered, or
+    the upload's algorithm's. v19.2.7 answers none, so there only a client that
+    names checksums of its own meets it.
+- **Impact:** a client learns of it once every part is stored, and no retry
+  helps. It has to complete without the checksums, or with larger parts, or the
+  operator has to raise the option.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** unaffected: it reads a completion of up to 8 MiB
+  (`readCompletionBody`, `internal/op/parambody.go`; `docs/differences.md`, "A
+  CompleteMultipartUpload names 10,000 parts with their checksums").
+- **Upstream:** pending.
+- **Found:** phase 2 task WP-35, 2026-12-30, reproduced by WP-71 the same day: an
+  upload of 10,000 parts sent with their SHA256, whose completion naming them
+  each radosgw answers 416 and rgw-go 200
+  (`internal/driver/partchecksum_radosgw_test.go`).
 
 ## radosgw splits x-amz-trailer on commas alone, so a name listed after white space is never found
 
