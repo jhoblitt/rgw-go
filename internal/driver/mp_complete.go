@@ -103,7 +103,11 @@ type assembly struct {
 // entry, "<prefix>.<n>" in the multipart namespace, is to be retired, and so
 // is its history (retirePart). A part whose manifest radosgw would append as
 // an explicit one is ErrInvalidPart (docs/differences.md, "An explicit part
-// manifest is not appended"). Once every part matched, the stored records
+// manifest is not appended"). So is one whose stripes the object's manifest, or a
+// radosgw that reads it, would not find: a manifest has one tail instance, and a
+// radosgw names a part's first object without the versionId it was sent with
+// (docs/differences.md, "A part a radosgw stored under a versionId is sent
+// again"). Once every part matched, the stored records
 // are the assembly's parts.
 func (s *Store) assemble(key meta.ObjKey, uploadID string, stored []meta.UploadPartInfo, parts []op.CompletePart) (*assembly, error) {
 	if len(parts) == 0 {
@@ -134,6 +138,53 @@ func (s *Store) assemble(key meta.ObjKey, uploadID string, stored []meta.UploadP
 	return a, nil
 }
 
+// tailInstance is the version id in the names of m's tail objects, which leave
+// null out.
+func tailInstance(m *meta.Manifest) string {
+	if m.TailInstance == meta.NullInstance {
+		return ""
+	}
+	return m.TailInstance
+}
+
+// retireHead adds to c the keys that an index entry of a part m, whose head is
+// name there, can have. A radosgw puts the version id that an UploadPart named in
+// the head's name, reads that name back, and writes the part's attributes and its
+// entry to the key it reads
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_putobj_processor.cc#L466-L470 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_putobj_processor.cc#L500-L504 at v20.2.4),
+// and neither its completion nor, of a part's earlier uploads, its abort removes
+// that entry. The key is another than the head's where the id holds an underscore,
+// and names an object that no manifest does where the id begins with one: c
+// retires that too.
+func (s *Store) retireHead(c *partCleanup, m *meta.Manifest, name string) error {
+	c.removeObjs = append(c.removeObjs, rgw.ObjKey{Name: name})
+	instance := tailInstance(m)
+	head, ok := meta.ParseIndexKeyName(name)
+	if instance == "" || !ok {
+		return nil
+	}
+	head.Instance = instance
+	read, ok := meta.ParseIndexKeyName(head.OID())
+	if !ok {
+		return nil
+	}
+	c.removeObjs = append(c.removeObjs, rgw.ObjKey{Name: read.IndexKeyName(), Instance: read.Instance})
+	if read.OID() == head.OID() {
+		return nil
+	}
+	one := *m
+	one.ObjSize = min(one.ObjSize, 1)
+	chain, _, err := s.stripesOf(one, one.Prefix)
+	if err != nil || len(chain) == 0 {
+		return err
+	}
+	stray := chain[0]
+	stray.Key.Name = meta.Stripe{Obj: meta.Obj{Bucket: m.Obj.Bucket, Key: read}}.OID()
+	c.strays = append(c.strays, stray)
+	return nil
+}
+
 // assemblePart is one step of complete's loop
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L3478-L3577)
 // for part p, the i-th of n requested, against st, the i-th stored.
@@ -150,10 +201,18 @@ func (s *Store) assemblePart(a *assembly, key meta.ObjKey, uploadID string, st m
 	if partManifestEmpty(st.Manifest) {
 		return fmt.Errorf("%w: part %d has an empty manifest", op.ErrInvalidPart, st.Num)
 	}
+	prefix := st.Manifest.Prefix
+	switch instance, first := tailInstance(&st.Manifest), tailInstance(&a.manifest); {
+	case instance != "" && meta.IsUploadPrefix(prefix):
+		return fmt.Errorf("%w: part %d was stored under versionId %q and must be sent again", op.ErrInvalidPart, st.Num, instance)
+	case strings.Contains(instance, "\x00"): // which librados' C API cuts a name at
+		return fmt.Errorf("%w: part %d was stored under versionId %q, whose objects have names that rgw-go cannot send, and must be sent again", op.ErrInvalidPart, st.Num, instance)
+	case i > 0 && instance != first:
+		return fmt.Errorf("%w: parts were stored under versionIds %q and %q, and each that has one must be sent again", op.ErrInvalidPart, first, instance)
+	}
 	if err := a.manifest.Append(st.Manifest); err != nil {
 		return fmt.Errorf("%w: part %d: %w", op.ErrInvalidPart, st.Num, err)
 	}
-	prefix := st.Manifest.Prefix
 	if prefix != "" {
 		a.cleanup.seen(st.Num, prefix)
 	}
@@ -161,7 +220,9 @@ func (s *Store) assemblePart(a *assembly, key meta.ObjKey, uploadID string, st m
 		return err
 	}
 	head := meta.ObjKey{Name: meta.MultipartPartName(cmp.Or(prefix, meta.MultipartPrefix(key.Name, uploadID)), st.Num), NS: meta.NSMultipart}
-	a.cleanup.removeObjs = append(a.cleanup.removeObjs, rgw.ObjKey{Name: head.IndexKeyName()})
+	if err := s.retireHead(&a.cleanup, &st.Manifest, head.IndexKeyName()); err != nil {
+		return err
+	}
 	if err := s.retirePart(st, &a.cleanup); err != nil {
 		return err
 	}
@@ -930,7 +991,7 @@ func (s *Store) retireUpload(ctx context.Context, up *op.Upload, hold *completio
 	}
 	leave := func() {
 		logLeft(ctx, up, cleanup, 0, "the lock on a completed upload lapsed; the parts sent since are leaked")
-		cleanup.uploads, cleanup.earlier = nil, nil
+		cleanup.uploads, cleanup.earlier, cleanup.strays = nil, nil, nil
 	}
 	for attempt := range maxMetaDeleteRetries {
 		err := s.deleteMeta(ctx, d)

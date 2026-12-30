@@ -14378,14 +14378,15 @@ does the following.
   A name's skipped deletes run together, up to
   `rgw_multi_obj_del_max_aio` at once, so the epochs the class gives a
   name's delete markers follow the order they land in, on both gateways.
-- **A write's versionId is ignored.** S3's PutObject, CopyObject and
-  CompleteMultipartUpload take no `versionId`, and rgw-go writes the
-  object at the instance the bucket's versioning gives, whatever
-  `versionId` the request names: a new version where versioning is
+- **A write's versionId is ignored.** S3's PutObject, CopyObject,
+  UploadPart, UploadPartCopy and CompleteMultipartUpload take no `versionId`.
+  rgw-go stores a part as one whose request names none, whichever id each of
+  an upload's parts names, and writes the object at the instance the bucket's
+  versioning gives, whatever `versionId` the request names: a new version where versioning is
   enabled, the null version where it is suspended, and the plain object
   where it was never enabled (`VersionForWrite`, `internal/op/version.go`).
-  A CopyObject's source is still the version its `x-amz-copy-source`
-  names. radosgw keys the request's object with its `versionId`
+  A copy's source, an object's or a part's, is still the version its
+  `x-amz-copy-source` names. radosgw keys the request's object with its `versionId`
   ([rgw_rest_s3.cc:4976-4985](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L4976-L4985) at v19.2.7,
   [rgw_rest_s3.cc:5506-5515](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5506-L5515) at v20.2.4)
   and replaces that instance only on a bucket whose versioning is enabled
@@ -14402,6 +14403,40 @@ does the following.
   versionId=null on an unversioned bucket under the null
   instance](ceph-upstream-bugs.md#radosgw-indexes-a-putobject-naming-versionidnull-on-an-unversioned-bucket-under-the-null-instance)"),
   and another id writes a version of that id.
+
+  A part whose UploadPart or UploadPartCopy names an id is answered 200 by
+  radosgw, and so is the completion of its upload, whose object no request can
+  read ("[radosgw loses a multipart upload whose UploadPart names a
+  versionId](ceph-upstream-bugs.md#radosgw-loses-a-multipart-upload-whose-uploadpart-names-a-versionid)").
+  rgw-go reads, copies and frees such an object by the names a radosgw gave its
+  RADOS objects, the first of each part without the id and the others with it
+  (`implicitLocation`, `internal/meta/manifest_iter.go`): it serves an object
+  each of whose parts named the same id, or whose parts under another id than
+  the first's are of one stripe, where a radosgw answers 404. The later stripes
+  of another part under another id than the first's are at names no record
+  holds. Neither gateway reads or frees those.
+- **A part a radosgw stored under a versionId is sent again.** A completion
+  that names a part whose manifest holds a version id is 400 InvalidPart, and
+  the upload stays, where the part's first object is at another name than a
+  radosgw reads it at, or where the id is not the first part's, since the
+  object's manifest holds one (`assemblePart`,
+  `internal/driver/mp_complete.go`). The client sends the part again, which
+  stores it under no id. radosgw answers 200 to that completion, and the object
+  cannot be read. What a radosgw named with an id and the client sent again under
+  another, or under none, stays in the pool on both gateways, as a part's record
+  keeps the prefix of its earlier uploads and not their id. A radosgw indexes a
+  part sent again under the id as it reads it back from the part's name, which
+  is another key where the id holds an underscore, and an object of its own
+  where it begins with one. Its completion removes neither, and its abort leaves
+  that object and the entries of the part's earlier uploads.
+  rgw-go's do (`retireHead`), but for such an earlier upload's. Once a radosgw
+  has left an entry, rgw-go's DeleteBucket answers 409 BucketNotEmpty with every
+  object gone, as the bucket's count holds the part, where a radosgw's answers
+  204, until plan task WP-43 has a bucket delete clear the entries of uploads
+  that ended. A part stored under an id with a NUL byte is 400 InvalidPart too, since
+  librados' C API, which rgw-go calls, ends a name there. An object that a
+  radosgw completed from such parts is 500 InternalError to read, where a radosgw
+  serves it: its data is whole, and a 404 would tell the client that it is gone.
 
   radosgw's writes also read a system request's `rgwx-version-id` for
   the instance and its `rgwx-versioned-epoch` for the OLH epoch
@@ -14605,36 +14640,6 @@ does the following.
     in place, where radosgw's removes them, since the head may be another
     key's. A radosgw's second delete of the version finds its instance entry
     and removes it.
-
-  A request's `versionId` still reaches a RADOS name outside a version's
-  head: `UploadPart` and `UploadPartCopy` keep it on the upload's key, so a
-  part's stripes are named `_multipart:<versionId>_<key>.<upload id>.<n>` and
-  `_shadow:…` (`implicitLocation`, `internal/meta/manifest_iter.go`), which
-  the head write reaches without `headRef` (`headWriteRef`,
-  `internal/driver/headwrite.go`). Nothing reads a namespaced object by key
-  and instance. This is a defect, which plan task WP-63 ends; the next entry
-  gives what a client meets.
-- **A part whose UploadPart names a versionId is answered otherwise than
-  radosgw answers it, until plan task WP-63.** S3 has no such parameter on
-  UploadPart and UploadPartCopy, and neither gateway ignores it. radosgw
-  loses the part ("[radosgw loses a multipart upload whose UploadPart names a
-  versionId](ceph-upstream-bugs.md#radosgw-loses-a-multipart-upload-whose-uploadpart-names-a-versionid)").
-  Seen on v19.2.7 and v20.2.4, 2026-12-25, on buckets with versioning and
-  without:
-  - Every part with the same id: rgw-go's object reads whole, where the GET
-    of radosgw's answers 404 NoSuchKey.
-  - Different ids, or some parts without one: both complete with 200.
-    rgw-go's GET breaks off after the first part, and radosgw's answers 404.
-  - A part sent again under another id, or with one where it had none: 409
-    BucketAlreadyExists, where radosgw answers 200.
-  - After any such part, the upload completed or aborted, DeleteBucket
-    answers 409 BucketNotEmpty though every version is gone, where radosgw's
-    deletes the bucket.
-
-  By source, not run: what keeps the bucket is the part's entry in the bucket
-  index, which neither a completion nor an abort removes, and the admin bucket
-  removal with purge-objects does not check for it (`DeleteBucketPurged`,
-  `internal/driver/bucketops.go`).
 - **A DELETE of a key with versions on a bucket never versioned removes the
   null version.** A radosgw's write naming a `versionId` on a bucket whose
   versioning was never enabled gives the key an OLH head. Both gateways answer

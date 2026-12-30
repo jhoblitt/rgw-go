@@ -313,7 +313,11 @@ func (o *UploadPart) Execute(ctx context.Context, r *Request) error {
 		attrs = map[string][]byte{}
 	}
 	attrs[meta.AttrACL] = encodeAt(o.ACL, r.Env.Zone.Release())
-	up := &Upload{ID: o.UploadID, Bucket: r.BucketRec, Key: r.Object, Attrs: attrs}
+	// A part has no version, so the versionId a request names plays no part
+	// (docs/differences.md, "A write's versionId is ignored").
+	key := r.Object
+	key.Instance = ""
+	up := &Upload{ID: o.UploadID, Bucket: r.BucketRec, Key: key, Attrs: attrs}
 	var (
 		res *PartResult
 		err error

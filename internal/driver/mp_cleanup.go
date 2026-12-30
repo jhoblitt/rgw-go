@@ -301,6 +301,7 @@ type partCleanup struct {
 	removeObjs []rgw.ObjKey
 	uploads    []partUpload
 	earlier    []*earlierUpload
+	strays     []rgw.GCObj // objects of theirs that no manifest names (retireHead)
 	search     *earlierSearch
 	prefixes   map[uint32]map[string]bool
 	// tag is, for an abort, that of a completion which stored no head, though it may
@@ -426,7 +427,9 @@ func (s *Store) retireEarlier(p meta.UploadPartInfo, c *partCleanup) error {
 		if headKey == "" {
 			headKey = meta.ObjKey{Name: meta.MultipartPartName(pp, p.Num), NS: meta.NSMultipart}.IndexKeyName()
 		}
-		c.removeObjs = append(c.removeObjs, rgw.ObjKey{Name: headKey})
+		if err := s.retireHead(c, &p.Manifest, headKey); err != nil {
+			return err
+		}
 		if !p.Manifest.ExplicitObjs { // whose pieces are the last upload's
 			c.earlier = append(c.earlier, c.search.upload(part, pp))
 		}
@@ -452,10 +455,10 @@ func (s *Store) retireCurrentPart(p meta.UploadPartInfo, c *partCleanup) error {
 		return err
 	}
 	c.uploads = append(c.uploads, partUpload{num: p.Num, manifest: p.Manifest, stripes: len(chain)})
-	if headKey != "" {
-		c.removeObjs = append(c.removeObjs, rgw.ObjKey{Name: headKey})
+	if headKey == "" {
+		return nil
 	}
-	return nil
+	return s.retireHead(c, &p.Manifest, headKey)
 }
 
 // retireParts adds every upload of each of parts, current and past, to c,
@@ -1036,7 +1039,9 @@ func (s *Store) retainedCleanup(ctx context.Context, uploadID string, parts []me
 		for _, prefix := range append([]string{p.Manifest.Prefix}, p.PastPrefixes...) {
 			if prefix != "" && named.has(prefix, p.Num) && !belowOne(p) && !c.seen(p.Num, prefix) {
 				key := meta.ObjKey{Name: meta.MultipartPartName(prefix, p.Num), NS: meta.NSMultipart}
-				c.removeObjs = append(c.removeObjs, rgw.ObjKey{Name: key.IndexKeyName()})
+				if err := s.retireHead(&c, &p.Manifest, key.IndexKeyName()); err != nil {
+					return partCleanup{}, err
+				}
 			}
 		}
 		if err := s.retireCurrentPart(*p, &c); err != nil {

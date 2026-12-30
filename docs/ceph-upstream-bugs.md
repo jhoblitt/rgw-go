@@ -46066,6 +46066,21 @@ Every new entry adds its row to this table, in document order.
     run, the part's object was still in the data pool and the bucket's stats no
     longer counted it. A part of an upload that was aborted stayed too, and
     both outlived the removal of the bucket with `--purge-objects`.
+  - A part sent again takes the id in its first object's name as well, and
+    radosgw reads the name back to find where to write the part's attributes and
+    its index entry
+    ([rgw_putobj_processor.cc:466-470](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_putobj_processor.cc#L466-L470),
+    [rgw_putobj_processor.cc:500-504](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_putobj_processor.cc#L500-L504)).
+    The name splits at its first underscore
+    ([rgw_obj_types.h:285-310](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_types.h#L285-L310),
+    [rgw_obj_types.h:285-310](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_obj_types.h#L285-L310)),
+    so an id with one is cut there: the entry has another key than the part's,
+    and with an id that begins with one the attributes go to a second object,
+    `_multipart_<id less its underscore>_<key>.<random>.<n>`, which no manifest
+    names. Run on both releases, 2026-12-30: a part sent three times with one id.
+    radosgw's abort leaves that object of the second and third sending and the
+    index entry of the second. Its completion leaves the entry of the part that
+    it completes too, as run on 2026-12-29.
 - **Trigger:** a `versionId` in the query of an UploadPart or UploadPartCopy. S3
   defines none there and the AWS SDKs offer none, so few clients send it. A part
   that replaces an earlier one of the same upload is spared, as its first object
@@ -46073,20 +46088,23 @@ Every new entry adds its row to this table, in document order.
   ([rgw_putobj_processor.cc:420-433](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_putobj_processor.cc#L420-L433),
   [rgw_putobj_processor.cc:454-467](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_putobj_processor.cc#L454-L467)):
   a part sent without an id and then with one read whole on both releases.
+  RADOS objects of its earlier upload then stay in the pool, since the clean-up
+  names them by the new manifest's instance. Seen on v19.2.7 and v20.2.4,
+  2026-12-29, once the object was deleted and `radosgw-admin gc process
+  --include-all` had run: the first object of a part of 11 bytes sent without an
+  id and then with one, its upload completed by radosgw; and the later stripes of
+  two parts of 5 MiB sent so, their upload completed by rgw-go, which names the
+  first objects right.
 - **Impact:** acknowledged data that no S3 request reads. Whoever may write to a
   bucket can also store data that is freed by nothing radosgw runs and, once the
   object or upload is gone, counted for no bucket and no user, so past any
   quota. That is derived from the run above; no quota was filled this way.
 - **Releases:** v19.2.7, v20.2.4 and v20.2.6 by running it; v21.2.2, and main
   before c163de7e6c1, by source.
-- **rgw-go:** does not lose the data the same way, and has a defect of its own.
-  It puts the instance on all of a part's names, so parts with one id read whole.
-  Parts with different ids do not, a part cannot be sent again under another, and
-  the bucket cannot be deleted afterwards (`docs/differences.md`, "A part whose
-  UploadPart names a versionId is answered otherwise than radosgw answers it,
-  until plan task WP-63"). Plan task WP-63 has it ignore the id, as Ceph's fix
-  does. A part or object that a radosgw stored this way is lost to rgw-go too,
-  which reads and frees by the same manifest.
+- **rgw-go:** differs. It ignores the id, as Ceph's fix does (`docs/differences.md`,
+  "A write's versionId is ignored"). It reads and frees what a radosgw stored by
+  the names radosgw gave it, and has a client send again a part of an upload not
+  completed yet ("A part a radosgw stored under a versionId is sent again").
 - **Upstream:** no report of it was found on 2026-12-25, in the tracker's full
   text for `versionId UploadPart`, `upload part versionId`, `tail_instance`,
   `set_tail_instance`, `create_begin tail_instance` and `multipart versionId
