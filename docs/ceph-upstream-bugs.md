@@ -724,6 +724,7 @@ its checks against the source at a named tag.
 | [radosgw answers 200 to an append it dropped for another write of the object](#radosgw-answers-200-to-an-append-it-dropped-for-another-write-of-the-object) | none | none | ✓ |
 | [radosgw's copy ignores If-Match and If-None-Match on its destination](#radosgws-copy-ignores-if-match-and-if-none-match-on-its-destination) | [#79570](https://tracker.ceph.com/issues/79570) | [ceph/ceph#71588](https://github.com/ceph/ceph/pull/71588) |  |
 | [radosgw's main answers 200 to a copy with If-Match: * whose data it dropped](#radosgws-main-answers-200-to-a-copy-with-if-match--whose-data-it-dropped) | [#80906](https://tracker.ceph.com/issues/80906) | [ceph/ceph#72109](https://github.com/ceph/ceph/pull/72109) |  |
+| [radosgw reads the last of two x-amz-trailer headers alone, and stores a wrong checksum that the first names](#radosgw-reads-the-last-of-two-x-amz-trailer-headers-alone-and-stores-a-wrong-checksum-that-the-first-names) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -47037,3 +47038,47 @@ Every new entry adds its row to this table, in document order.
   answers 409 in `Object::Write::_do_write_meta`, which a copy uses too. Neither
   names CopyObject. Searched 2026-12-28.
 - **Found:** by reading, for phase 2 task WP-64, 2026-12-26.
+
+## radosgw reads the last of two x-amz-trailer headers alone, and stores a wrong checksum that the first names
+
+- **Kind:** defect, an integrity check that a client asked for is skipped while
+  the write succeeds. Reproduced on v20.2.4.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - The frontend copies a request's headers into its environment one by one, each
+    under its name in upper case, so that the last of two headers of a name is
+    what stays
+    ([rgw_asio_client.cc:36-66](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_client.cc#L36-L66),
+    [rgw_asio_client.cc:36-66](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_client.cc#L36-L66)).
+    HTTP reads the two as one list
+    ([RFC 9110, section 5.3](https://www.rfc-editor.org/rfc/rfc9110#section-5.3)).
+  - `extract_trailing_headers` looks for the names of that list alone among the
+    payload's trailers
+    ([rgw_auth_s3.cc:1504-1532](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L1504-L1532),
+    [rgw_auth_s3.cc:1459-1487](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L1459-L1487)),
+    so PutObject finds no value for the checksum that the first header names, and
+    stores the one it computed
+    ([rgw_op.cc:4757-4791](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4757-L4791)).
+    v19.2.7 has no checksum of an object to compare.
+  - Run on v20.2.4, 2026-12-30: a PutObject with the payload
+    `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, `x-amz-sdk-checksum-algorithm: CRC32`,
+    a first `x-amz-trailer` of `x-amz-checksum-crc32`, a second of another name,
+    and a trailer with a wrong CRC32 is answered 200, and the object has a
+    checksum. With the checksum's name in the last header, or both names in one,
+    it is 400 BadDigest.
+- **Trigger:** two `x-amz-trailer` headers, which none of the AWS SDK for Go v2,
+  botocore and the AWS SDK for Java v2 sends. A SigV4 signature covers the last
+  one alone, so that whoever is on the path can add another before it. That one
+  only adds a name, and takes none from the list the client signed.
+- **Impact:** the bytes are stored with a checksum of what arrived, not of what
+  the client sent, and later reads verify against that.
+- **Releases:** v20.2.4 by running it; v19.2.7 reads the header alike.
+- **rgw-go:** differs. It refuses a request that repeats the header with 400
+  InvalidArgument (`trailerList`, `internal/op/checksumreq.go`;
+  `docs/differences.md`, "aws-chunked trailer sections are read line by line").
+  `test_trailer_list_repeated_header_never_drops_a_checksum` of `s3-tests` shows it.
+- **Upstream:** none found on 2026-12-30, by a search of the tracker's full text
+  for `x-amz-trailer`, `extract_trailing_headers` and `trailer checksum repeated
+  header`, and of ceph/ceph's pull requests for the first two. We have filed
+  nothing. Beside it: [#84914](https://tracker.ceph.com/issues/84914), a name in
+  mixed case.
+- **Found:** the review of plan task WP-41, 2026-12-30.

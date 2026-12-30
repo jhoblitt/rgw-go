@@ -83,7 +83,7 @@ type trailerCase struct {
 }
 
 // fields is the field lookup of a write that lists c's trailer.
-func (c trailerCase) fields() func(string) (string, bool) {
+func (c trailerCase) fields() func(string) []string {
 	list := c.list
 	if list == "" {
 		list = "x-amz-checksum-crc32c"

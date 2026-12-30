@@ -618,12 +618,12 @@ const attrCost = 128
 // A form signs for neither (postpolicy.Policy.Check), and either only holds
 // the file to a value or stores its checksum. The write keeps the value, which
 // is copied for the reason dropFields gives.
-func (o *PostObject) checksumField(r *Request) func(name string) (string, bool) {
-	return func(name string) (string, bool) {
+func (o *PostObject) checksumField(r *Request) func(name string) []string {
+	return func(name string) []string {
 		if v, ok := o.Field(name); ok {
-			return strings.Clone(v), true
+			return []string{strings.Clone(v)}
 		}
-		return HeaderValue(r.Header, name)
+		return r.Header.Values(name)
 	}
 }
 

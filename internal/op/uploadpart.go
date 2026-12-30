@@ -61,7 +61,7 @@ type UploadPart struct {
 	// reads with the request's Trailers (ChecksumInput). A copy reads
 	// neither: AWS defines no checksum request header for UploadPartCopy,
 	// and its part takes its upload's type (MultipartStore.CopyPart).
-	ChecksumField func(name string) (string, bool)
+	ChecksumField func(name string) []string
 	// SSECAlgorithm is the x-amz-server-side-encryption-customer-algorithm
 	// header, nil when it is not sent: one sent with no value is present
 	// (sseCRequest). SSECKey and SSECKeyMD5 are the -key and -key-MD5

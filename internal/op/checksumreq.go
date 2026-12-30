@@ -19,9 +19,10 @@ import (
 // request's headers, or POST object's form fields, through Field; the
 // trailers of its aws-chunked payload; and the body they follow.
 type ChecksumInput struct {
-	// Field returns the value of the field of a lower-case name, and false
-	// for one the request does not carry; nil carries none.
-	Field func(name string) (string, bool)
+	// Field returns every value the request gives the field of a lower-case
+	// name, in the order they arrived, none for one it does not carry; nil
+	// carries none.
+	Field func(name string) []string
 	// Trailers are the payload's trailers, AuthResult.Trailers; nil when
 	// the payload keeps none.
 	Trailers Trailers
@@ -29,9 +30,19 @@ type ChecksumInput struct {
 	Body io.Reader
 }
 
+// field is a field's value, the last of a repeated one's as radosgw's
+// environment keeps it (HeaderValue).
 func (in ChecksumInput) field(name string) (string, bool) {
-	if in.Field == nil {
+	vs := in.values(name)
+	if len(vs) == 0 {
 		return "", false
+	}
+	return vs[len(vs)-1], true
+}
+
+func (in ChecksumInput) values(name string) []string {
+	if in.Field == nil {
+		return nil
 	}
 	return in.Field(name)
 }
@@ -143,15 +154,8 @@ func algorithmField(in ChecksumInput) (string, bool) {
 // trailer section, and the op, which looks for a checksum's name among them,
 // so that no name the one keeps the other drops.
 //
-// values is every instance of the header the request carries, and the arity
-// rule is stated here alone: zero names nothing, one is the list, and more
-// than one is ErrInvalidArgument, so a caller that can carry only one value
-// (trailerValues) never sees that error. HTTP reads a repeated list header
-// as one list, radosgw's environment keeps the last instance alone (one env
-// variable per header field in arrival order,
-// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_client.cc#L36-L66 at v19.2.7
-// and v20.2.4), and reading the last here would leave a checksum trailer an
-// earlier instance lists uncompared.
+// values is every instance of the header the request carries, of which
+// trailerList takes at most one.
 //
 // The reading is bounded by the frontend's header limit, 16 KiB by default
 // and 64 KiB at most (internal/frontend/spec.go), which net/http enforces
@@ -165,14 +169,32 @@ func algorithmField(in ChecksumInput) (string, bool) {
 // on the preflight route (internal/auth/payload.go), so it is the cost of an
 // access key id alone.
 func TrailerNames(values []string) ([]string, error) {
-	if len(values) > 1 {
-		return nil, fmt.Errorf("%w: %d %s headers, which name one list", ErrInvalidArgument, len(values), trailerField)
+	list, err := trailerList(values)
+	if err != nil || list == "" {
+		return nil, err
 	}
-	if len(values) == 0 {
-		return nil, nil
+	names := make([]string, 0, strings.Count(list, ",")+1)
+	return slices.AppendSeq(names, trailerNames(list)), nil
+}
+
+// trailerList is the one list among values, every instance of x-amz-trailer a
+// request carries, and "" for none. The arity rule is stated here alone, for
+// every route: more than one instance is ErrInvalidArgument. HTTP reads a
+// repeated list header as one list, while radosgw's environment keeps the last
+// instance alone (one env variable per header field in arrival order,
+// https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_client.cc#L36-L66 at v19.2.7
+// and v20.2.4). Reading the last here would leave a checksum trailer an earlier
+// instance lists uncompared, and reading them as one list would take names from
+// an instance that anyone on the path can add to a signed request without
+// disturbing its signature.
+func trailerList(values []string) (string, error) {
+	switch len(values) {
+	case 0:
+		return "", nil
+	case 1:
+		return values[0], nil
 	}
-	names := make([]string, 0, strings.Count(values[0], ",")+1)
-	return slices.AppendSeq(names, trailerNames(values[0])), nil
+	return "", fmt.Errorf("%w: %d %s headers, which name one list", ErrInvalidArgument, len(values), trailerField)
 }
 
 // trailerNames is TrailerNames of one list, which it does not hold: a form's
@@ -217,16 +239,13 @@ func valueFields(in ChecksumInput) ([]checksumValue, error) {
 // trailerValues are the checksum trailers x-amz-trailer names: each name
 // TrailerNames reads from the list, as the aws-chunked reader reads it, that
 // is x-amz-checksum- in any case followed by an algorithm's name, once
-// however often it is listed. Any other name is no checksum's.
-//
-// The field carries one value per name, the last instance of a repeated
-// header as radosgw's environment holds it, so a request that repeats
-// x-amz-trailer is refused where every instance is in view, in the
-// authenticator (internal/auth/payload.go).
+// however often it is listed. Any other name is no checksum's. A request that
+// repeats x-amz-trailer is refused (trailerList), which of a SigV4 request the
+// authenticator has done before (internal/auth/payload.go).
 func trailerValues(in ChecksumInput) ([]checksumValue, error) {
-	list, ok := in.field(trailerField)
-	if !ok {
-		return nil, nil
+	list, err := trailerList(in.values(trailerField))
+	if err != nil {
+		return nil, err
 	}
 	var vs []checksumValue
 	for name := range trailerNames(list) {

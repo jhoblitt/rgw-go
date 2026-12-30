@@ -14,14 +14,13 @@ import (
 )
 
 // checksumField is the field lookup a write op reads its checksum request
-// through (op.ChecksumInput.Field): r's headers as radosgw's environment
-// holds them (op.HeaderValue), looked up when the op asks, so that what auth
-// folds into them counts. radosgw reads the checksum fields from the
+// through (op.ChecksumInput.Field): r's headers, looked up when the op asks,
+// so that what auth folds into them counts. radosgw reads the checksum fields from the
 // environment alone
 // (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cksum_pipe.h#L65-L136 at v20.2.4),
 // and an aws-chunked payload's trailers reach the op as op.Request.Trailers.
-func checksumField(r *op.Request) func(name string) (string, bool) {
-	return func(name string) (string, bool) { return op.HeaderValue(r.Header, name) }
+func checksumField(r *op.Request) func(name string) []string {
+	return func(name string) []string { return r.Header.Values(name) }
 }
 
 // setChecksumHeaders is the checksum a PutObject or an UploadPart answers

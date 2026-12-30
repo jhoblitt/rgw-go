@@ -80,7 +80,7 @@ type PutObject struct {
 	Secure func(*Request) bool
 	// ChecksumField is the request's checksum fields, which ChecksumForPut
 	// reads with the request's Trailers (ChecksumInput).
-	ChecksumField func(name string) (string, bool)
+	ChecksumField func(name string) []string
 	// Append is ?append, a write to an appendable object, which rgw-go does
 	// not serve (appendUnserved).
 	Append bool

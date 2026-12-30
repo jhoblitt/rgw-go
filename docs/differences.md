@@ -3448,31 +3448,29 @@ review and verified against the tree.
     at v19.2.7 and v20.2.4;
     [rgw_auth_s3.h:425-428](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.h#L425-L428),
     [rgw_auth_s3.h:427-430](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.h#L427-L430)).
-    rgw-go refuses a SigV4 request that carries more than one instance with
-    400 InvalidArgument, whatever the payload's form, in the authenticator,
-    the one reader that sees every instance; on the CORS preflight route,
-    where no signature is compared, the refusal is made on the access key
-    id alone. HTTP reads the instances as one list, while the SigV4
-    canonical request, where one is compared, covers the last alone, so
-    reading them as one list would take names from an instance anyone on the
-    path can add to a signed request without disturbing its signature, and
-    reading the last alone would drop a checksum trailer an earlier instance
-    lists. Two instances that differ only in the case of the header's name
-    are one repetition here, since Go keys a header by its canonical
-    spelling; radosgw folds them to one environment variable as well
-    (`ys_header_mangle`,
+    rgw-go refuses a request that carries more than one instance with 400
+    InvalidArgument on every route, whatever the payload's form, and stores
+    nothing: a SigV4 request in the authenticator, on the CORS preflight
+    route on the access key id alone, as no signature is compared there, and
+    an anonymous or SigV2 one where the write reads its checksum request
+    (`trailerList`, `internal/op/checksumreq.go`). So a request that reads no
+    such list, and a CreateMultipartUpload or CompleteMultipartUpload on
+    Squid, which keeps no checksum, is served on those routes as before. HTTP
+    reads the instances as one list, while the SigV4 canonical request, where
+    one is compared, covers the last alone, so reading them as one list would
+    take names from an instance anyone on the path can add to a signed
+    request without disturbing its signature, and reading the last alone
+    would drop a checksum trailer an earlier instance lists, and store the
+    object with that checksum uncompared. Two instances that differ only in
+    the case of the header's name are one repetition here, since Go keys a
+    header by its canonical spelling; radosgw folds them to one environment
+    variable as well (`ys_header_mangle`,
     [rgw_common.h:2086-2096](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.h#L2086-L2096),
     [rgw_common.h:2080-2090](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.h#L2080-L2090)),
-    reads the last and serves the request.
-    An anonymous or SigV2 request, whose payload the authenticator reads no
-    trailer from, keeps radosgw's reading: the write's checksum request
-    reads the last instance, which is the instance a SigV2 signature covers
-    and the one radosgw reads on any route, and no trailer of such a payload
-    brings a value, so a checksum trailer it lists is refused with 400
-    BadDigest. A checksum trailer only an earlier instance lists is not read
-    at all, and that is the one place the reading stays fail-open: such a
-    write succeeds, with the checksum an algorithm header names computed and
-    stored unverified, or with no checksum at all when it names none.
+    reads the last and serves the request. The AWS SDKs send one instance. On
+    a route whose payload the authenticator reads no trailer from, no trailer
+    brings a value, so a checksum trailer the one instance lists is refused
+    with 400 BadDigest.
 - **Some bucket sub-records are carried opaque in phase 0.**
   RGWBucketInfo's object-lock configuration and sync policy are kept as
   the encoded bytes radosgw wrote and written back unchanged; the compat
