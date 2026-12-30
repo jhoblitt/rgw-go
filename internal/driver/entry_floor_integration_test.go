@@ -492,6 +492,27 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 		Expect([]any{en.Meta.ETag, en.Ver, len(en.PendingMap)}).To(Equal([]any{"12", ver(12), 0}))
 	}, inTime)
 
+	It("answers a late removal whose DEL another holder of the turn finds landed", func(ctx SpecContext) {
+		adds(late, prepares(ctx, late, "first", rgwcls.OpAdd), 10)
+		mine, other := prepares(ctx, s, "mine", rgwcls.OpDel).LateForTest(), prepares(ctx, s, "other", rgwcls.OpAdd)
+		landed, hears := make(chan struct{}), make(chan struct{})
+		c.On(cephtap.Calls("bucket_complete_op"), cephtap.Has[*radosclient.OmapCmpStep]).After(func(context.Context, cephtap.Op) {
+			close(landed)
+			awaits(ctx, hears)
+		}).Send()
+		done := make(chan error, 1)
+		go func() { done <- mine.CompleteDelSyncForTest(ctx, ver(12)) }()
+		Eventually(ctx, landed).Should(BeClosed())
+		other.Cancel()
+		settle(s) // by the turn that it takes over from mine
+		close(hears)
+		var err error
+		Eventually(ctx, done).Should(Receive(&err))
+		Expect(err).NotTo(HaveOccurred())
+		en, _ := entry()
+		Expect([]any{en.Exists, len(en.PendingMap)}).To(Equal([]any{false, 0}))
+	}, inTime)
+
 	It("holds up no prepare once nobody waits for its turn, though no op landed", func(ctx SpecContext) {
 		adds(late, prepares(ctx, late, "first", rgwcls.OpAdd), 10)
 		mine, tries, prepared := prepares(ctx, s, "mine", rgwcls.OpAdd).InPlaceForTest(), 0, make(chan struct{})

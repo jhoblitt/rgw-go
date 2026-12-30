@@ -92,6 +92,7 @@ func (s *Store) SetObjectAttrs(ctx context.Context, st *op.ObjectState, set map[
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L2382-L2384).
 	mtime := st.Mtime.Add(time.Nanosecond)
 	w.SetMtime(mtime)
+	sent := time.Now()
 	epoch, err := ref.pool.Write(ctx, ref.oid, w, radosclient.OpFlagNone)
 	if err != nil {
 		// Unlike a PUT's head write, set_attrs cancels whatever the failure,
@@ -100,6 +101,7 @@ func (s *Store) SetObjectAttrs(ctx context.Context, st *op.ObjectState, set map[
 		x.cancel()
 		return op.FromRADOS(err, op.ScopeObject)
 	}
+	x.headSent = sent
 	s.completePlain(ctx, rec, key, x, rgw.EntryVer{Pool: ref.pool.ID(), Epoch: epoch}, s.attrsEntry(st, set, mtime))
 	return nil
 }

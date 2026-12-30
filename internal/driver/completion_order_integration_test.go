@@ -205,19 +205,27 @@ var _ = Describe("a write of a key that other requests race for, on a cluster", 
 	// one of a lower version has landed there first (docs/ceph-upstream-bugs.md,
 	// "cls_rgw complete_op writes a stale epoch back when it cancels"). So had a
 	// gateway sent the second of its own as a cancel one epoch lower, the third
-	// gateway's would remove the write's entry.
+	// gateway's would remove the write's entry. That one's removes the head, as a
+	// DELETE that finds it gone is decided on what is stored.
 	It("is listed behind the late DELETEs of the object before it, two through one gateway and one through a third", func(ctx SpecContext) {
 		first, third := &lateCompletions{after: make(chan struct{})}, &lateCompletions{after: make(chan struct{})}
 		var removals sync.WaitGroup
 		removals.Add(3)
+		removed := make(chan struct{})
 		racing := func(l *lateCompletions) *driver.Store {
 			return open(ctx, func(o *radosclient.WriteOp, send sendFunc) (uint64, error) {
-				if cp, ok := completionOf(o); ok {
+				// One that is decided on its entry follows as a cancel, at the entry's version.
+				if cp, ok := completionOf(o); ok && cp.Op != rgwcls.OpCancel {
 					return l.hold(cp.Ver, send)
 				}
 				if removesHead(o) {
 					removals.Done()
 					removals.Wait()
+					if l == third {
+						defer close(removed)
+					} else {
+						<-removed
+					}
 				}
 				return send()
 			})

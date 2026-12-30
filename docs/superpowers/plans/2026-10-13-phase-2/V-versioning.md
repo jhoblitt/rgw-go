@@ -6797,6 +6797,53 @@ v19.2.7. The seed shows it on both releases. Main has it, without V71: no DELETE
 - **Exclusions and registry:** none is known yet. If radosgw's class or gateway does it too, the registry gains an entry.
 - **PR:** one. **Brief:** about 20 lines.
 
+### Task V85: completions of one key that land newest, oldest, middle list the newest write and no removed object
+
+V26's review found it (2026-12-28), and forced three histories of it. It is older than V26. It joins V64 and V60: one
+branch and one PR.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/completion_submit.go`, `internal/driver/entry_floor.go` (`settled`),
+  `internal/driver/indexop.go`, `internal/driver/headwrite.go`, `internal/driver/attrs.go`, `internal/driver/delete.go`,
+  specs; `docs/differences.md`, `docs/cgo-limitations.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:**
+  - The class skips a completion older than the version its entry has, and still leaves that completion's version there
+    (tracker #80894). A third completion, older than the newest and newer than the skipped one, then applies.
+  - **The histories.** On a bucket never versioned, through three gateways, PUT A, PUT B and DELETE D of a key answer
+    in that order, and their completions land D, A, B: B is listed and counted for good, and no object is stored. On a
+    suspended bucket, PUTs A, B and N answer in that order and their completions land N, A, B: B stays listed over N's
+    data, through one gateway and through two.
+  - V64 and V60 end those of one gateway, which knows its own completions. No gateway knows another's.
+  - **What really happens.** A traced race of four DELETEs beside a PUT through two or three gateways lost the stored
+    object's entry about once in 2,000 runs, though all of its completions left within 2 ms. Two of the DELETEs had
+    found the object gone, and radosgw's rule has each send a DEL for it all the same.
+- **Decision:** the completions that can meet are decided on what is stored, and every other goes as it is. A head write
+  that changes data has seen the one before it, so prompt completions of three do not meet. Those that can are the one
+  of a delete that found nothing, and one held up between its head write and librados for as long as another gateway's
+  whole write takes. Rejected: a limit under a second for the second kind, which on a busy host costs ordinary writes
+  two reads by chance and did not lower the race's rate, a read before every completion, which costs each write a round
+  trip (V60's Behaviour 4 forbids it), and a compare without a read, as the OSD compares no part of an omap value.
+- **Behaviour:**
+  1. The completion of a delete that found the head gone reads its entry and the head, and goes in an op that compares
+     that entry (V26's `settle`). So does one that is handed to librados over a second after its head write was sent.
+     When that landed only its answer tells, which can come as late as the completion.
+  2. It goes as a cancel at the entry's own version where the class would skip it, where the head holds a newer write,
+     and where an ADD finds no data or a DEL finds some.
+  3. A head whose writer the entry does not know proves nothing: a reader's fence changes the tag and completes no op.
+  4. Every other completion costs nothing more than on main. One whose head write takes over a second is late, and so is
+     an overwrite whose tail takes that long to queue.
+  5. A zone that logs its index sends each as it is, as V54 has it.
+- **What it cannot end:** completions that librados or the connection holds, and a delay shorter than the limit, which
+  are V96's, and a radosgw's completions beside rgw-go's. The class alone could, as ceph/ceph#72097 has it.
+- **Seams:** V64's.
+- **Specs:** the three histories, and the traced one, on both releases; a late completion whose head is its
+  own, whose entry another op changes under it, and whose head a fence retagged.
+- **s3-tests (PP-19):** none: the race needs steps held apart.
+- **Exclusions and registry:** what is left goes in `docs/differences.md`, "A cancel leaves an index entry its
+  version", with its rate, and in the #80894 entry.
+- **PR:** one, with V64 and V60. **Brief:** about 25 lines.
+
 ## Defects
 
 The report's §6 table, then from row 18 the defects V4 and its review found, with the task that

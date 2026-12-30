@@ -20,10 +20,11 @@ import (
 // an older write is listed in place of the one stored (docs/ceph-upstream-bugs.md,
 // "cls_rgw complete_op writes a stale epoch back when it cancels").
 //
-// So a cancel, and the completion of a write that rewrites an entry in place
-// (indexOp.inPlace), is decided on the entry as read and sent in an op that
-// compares it (settle). Nothing can land between the two: the op is refused then,
-// and decided again.
+// So a cancel, the completion of a write that rewrites an entry in place
+// (indexOp.inPlace) and one that can land among others that
+// its head write knew nothing of (indexOp.onStored) are decided on the entry
+// as read and sent in an op that compares it (settle). Nothing can land between
+// the two: the op is refused then, and decided again.
 
 // errVersionTaken ends the completion of a write in place whose version a
 // removal took once the write's head had landed.
@@ -134,28 +135,45 @@ func (x *indexOp) settleSync(ctx context.Context, c rgw.CompleteOp, landing bool
 // already, and its completion takes the entry later, or changes it and refuses
 // the op.
 //
+// The head decides one of onStored too, whatever the entry has: the entry of a
+// newer write can have been put back by an older completion. A DEL goes where the
+// head holds no data, and an ADD where the data is its own (overtaken). A DEL that
+// found nothing has the version of the removal before it, or a later one if others
+// have written to the placement group since. Both are decided alike.
+//
 // taken is errVersionTaken when the version's data is gone. An ADD that a newer
 // write has overtaken is no failure: the entry is that write's, whose head holds
 // what this one wrote or replaced it.
 func (x *indexOp) settled(c rgw.CompleteOp, en rgw.DirEntry, readHead func() (*op.ObjectState, error)) (send rgw.CompleteOp, taken, err error) {
 	cancel := canceling(c, en)
+	skipped := skips(c.Ver, en.Ver) && (!x.foundNothing || c.Ver != en.Ver)
 	switch {
 	case c.Op == rgw.OpCancel:
 		return cancel, nil, nil
-	case skips(c.Ver, en.Ver) && en.Exists:
+	case skipped && (en.Exists || !x.inPlace):
 		return cancel, nil, nil
-	case skips(c.Ver, en.Ver):
+	case skipped:
 		return cancel, errVersionTaken, nil
-	case en.Exists && en.Ver.Pool == c.Ver.Pool:
+	case en.Exists && en.Ver.Pool == c.Ver.Pool && !x.onStored():
 		return c, nil, nil
 	}
 	head, err := readHead()
-	switch {
-	case err != nil:
+	if err != nil {
 		return c, nil, fmt.Errorf("reading the head over an index entry that does not tell whether it is there: %w", err)
-	case !head.Exists, x.obj.Key.Instance == "" && !storesNull(head):
+	}
+	gone := !head.Exists || x.obj.Key.Instance == "" && !storesNull(head)
+	switch {
+	case gone && c.Op == rgw.OpDel:
+		return c, nil, nil
+	case c.Op == rgw.OpDel:
+		return cancel, nil, nil
+	case gone && x.inPlace:
 		return cancel, errVersionTaken, nil
-	case en.Exists && rawTag(head, meta.AttrIDTag) != x.tag+"\x00":
+	case gone:
+		return cancel, nil, nil
+	case x.inPlace && en.Exists && en.Ver.Pool != c.Ver.Pool && rawTag(head, meta.AttrIDTag) != x.tag+"\x00":
+		return cancel, nil, nil
+	case x.overtaken(head, en):
 		return cancel, nil, nil
 	}
 	return c, nil, nil

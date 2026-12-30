@@ -222,7 +222,23 @@ var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 		Expect(cancels).NotTo(BeZero())
 	})
 
-	It("sends a completion that a newer one overtakes while its shard is looked up as a cancel", func(ctx SpecContext) {
+	// An entry's own removal, without a head's, has no version (deleteObjIndex).
+	It("sends each of two DELs without a version as it is", func(ctx SpecContext) {
+		open := hold(ctx, "first")
+		first, second := prepared(ctx, key, "first"), prepared(ctx, key, "second")
+		complete("DEL", first, ver(0))
+		hasLeft("first")
+		complete("DEL", second, ver(0))
+		Eventually(landed).WithTimeout(soon).Should(Equal([]string{"second"}))
+		open("first")
+		drained()
+		for _, o := range sent.all() {
+			Expect(o.Op).To(Equal(rgwcls.OpDel), o.Tag)
+		}
+		listsAs(0)
+	})
+
+	DescribeTable("sends a completion that another overtakes while its shard is looked up as a cancel,", func(ctx SpecContext, epoch uint64) {
 		hold(ctx)
 		prepared(ctx, key, "older")
 		older, newer := st.NewIndexOpForTest(rec, key, "older"), prepared(ctx, key, "newer") // older has yet to look its shard up
@@ -232,14 +248,18 @@ var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 		stacks := make([]byte, 1<<22)
 		goroutines := func() string { return string(stacks[:runtime.Stack(stacks, true)]) }
 		Eventually(goroutines).WithTimeout(soon).Should(ContainSubstring("driver.(*poolCache).get("), "the look-up waits")
-		complete("ADD", newer, ver(3))
+		complete("ADD", newer, ver(epoch))
 		Eventually(landed).WithTimeout(soon).Should(Equal([]string{"newer"}))
 		release()
 		drained()
 		o := sent.all()[1]
-		Expect([]any{o.Tag, o.Op, o.Ver}).To(Equal([]any{"older", rgwcls.OpCancel, ver(3)}))
-		listsAs(3)
-	})
+		Expect([]any{o.Tag, o.Op, o.Ver}).To(Equal([]any{"older", rgwcls.OpCancel, ver(epoch)}))
+		listsAs(epoch)
+	},
+		Entry("a newer one", uint64(3)),
+		// Two DELETEs that find nothing have the version of the write before them.
+		Entry("a later one of its own version", uint64(2)),
+	)
 
 	It("remembers an entry's newest completion for a second after the last has answered, and has older ones go as cancels", func(ctx SpecContext) {
 		hold(ctx)

@@ -376,8 +376,10 @@ func (s *Store) removeHeadFlagged(ctx context.Context, rec *op.BucketRecord, key
 	if how.await && key.Instance == "" {
 		read.Go(func() { x.readBack(ctx) })
 	}
+	sent := time.Now()
 	epoch, err := ref.pool.Write(ctx, ref.oid, w, radosclient.OpFlagFullTry)
 	read.Wait()
+	x.headSent, x.foundNothing = sent, errors.Is(err, radosclient.ErrNotFound)
 	var finishErr error
 	switch {
 	case errors.Is(err, radosclient.ErrTimedOut):

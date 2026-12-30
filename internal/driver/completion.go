@@ -111,6 +111,10 @@ const orderMemory = time.Second
 // stale completion, has lowered the entry's version meanwhile.
 type entryOrder struct {
 	newest rgw.EntryVer // of the completions submitted, cancels aside
+	// newestTag is the write tag of the last one submitted at newest. A removal
+	// that found nothing completes at the version of the last write to its
+	// placement group, which can be that of the removal before it.
+	newestTag string
 	// handing holds a value while a completion of the entry is on its way from
 	// being judged to librados having it (submission).
 	handing    chan struct{}
@@ -149,6 +153,8 @@ type completionManager struct {
 	// or had one within orderMemory, which specs change.
 	orders      map[entryKey]*entryOrder
 	orderMemory time.Duration
+	// lateAfter is lateAfter, which specs change.
+	lateAfter time.Duration
 	// turns holds each entry that this gateway has an op to settle on.
 	turns map[entryKey]*entryTurn
 	// links holds the turns of each name's links of its null version (linkTurn).
@@ -162,7 +168,7 @@ func newCompletionManager(ctx context.Context, s *Store) *completionManager {
 	return &completionManager{
 		s: s, ctx: mctx, cancel: cancel, wake: make(chan struct{}, 1),
 		retries: map[string]*retryQueue{}, waits: map[waitKey]map[*flight]struct{}{},
-		orders: map[entryKey]*entryOrder{}, orderMemory: orderMemory,
+		orders: map[entryKey]*entryOrder{}, orderMemory: orderMemory, lateAfter: lateAfter,
 		turns: map[entryKey]*entryTurn{},
 		links: map[waitKey]*turn{},
 	}
@@ -268,10 +274,10 @@ func (m *completionManager) join(comp *completion) *entryOrder {
 	case e == nil && comp.c.Op == rgw.OpCancel:
 		return nil
 	case e == nil:
-		e = &entryOrder{newest: comp.c.Ver, handing: make(chan struct{}, 1)}
+		e = &entryOrder{newest: comp.c.Ver, newestTag: comp.x.tag, handing: make(chan struct{}, 1)}
 		m.orders[k] = e
 	case comp.c.Op != rgw.OpCancel && !isOlder(comp.c.Ver, e.newest):
-		e.newest = comp.c.Ver
+		e.newest, e.newestTag = comp.c.Ver, comp.x.tag
 	}
 	e.unanswered++
 	return e
@@ -284,7 +290,8 @@ func isOlder(ver, newest rgw.EntryVer) bool {
 }
 
 // leave has comp go as a cancel when it is older than its entry's newest
-// (entryOrder). It looks each time comp is about to be sent, since a newer one
+// (entryOrder), or was submitted before another of the same version, as the
+// class skips the second of those. It looks each time comp is about to be sent, since a newer one
 // may have been submitted since. One turned into a cancel keeps the
 // entries its op removes with its own (RemoveObjs): the class removes them for a
 // cancel too, as for a completion it skips, and they are of parts that comp's
@@ -292,7 +299,11 @@ func isOlder(ver, newest rgw.EntryVer) bool {
 func (m *completionManager) leave(comp *completion) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if e := comp.order; e != nil && comp.c.Op != rgw.OpCancel && isOlder(comp.c.Ver, e.newest) {
+	e := comp.order
+	if e == nil || comp.c.Op == rgw.OpCancel {
+		return
+	}
+	if isOlder(comp.c.Ver, e.newest) || comp.c.Ver == e.newest && comp.c.Ver.Epoch != 0 && comp.x.tag != e.newestTag {
 		comp.c = comp.x.cancellation()
 	}
 }

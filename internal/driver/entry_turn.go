@@ -25,8 +25,8 @@ type settling struct {
 	landing bool // settle
 	ended   chan struct{}
 	err     error
-	// sentAdds counts the ADDs sent of c that no answer says were refused. It is the
-	// manager's lock's.
+	// sentAdds counts the ADDs and DELs sent of c that no answer says were
+	// refused. It is the manager's lock's.
 	sentAdds int
 }
 
@@ -56,7 +56,7 @@ func (it *settling) alone() bool { return it.landing || len(it.c.RemoveObjs) > 0
 type entryTurn struct {
 	turn
 	waiting []*settling
-	// adds is set when the last op sent was an ADD, for the cancels to go next.
+	// adds is set when the last op sent was no cancel, for the cancels to go next.
 	adds bool
 	// refused counts the tries refused since an op last landed, and shut is
 	// closed once the prepares it holds up may go on (admit).
@@ -331,8 +331,8 @@ func (m *completionManager) tried(t *entryTurn, it *settling, err error) time.Du
 }
 
 // settleRound reads the entry and sends one op, which ends its caller's op own or
-// others that wait: the newest ADD, or every cancel. It ends without one those that
-// the entry no longer holds.
+// others that wait: the newest ADD or DEL, or every cancel. It ends without one
+// those that the entry no longer holds.
 func (x *indexOp) settleRound(ctx context.Context, m *completionManager, t *entryTurn, own *settling) error {
 	items := []*settling{own}
 	m.mu.Lock()
@@ -444,7 +444,7 @@ func (x *indexOp) sendSettled(ctx context.Context, m *completionManager, t *entr
 		rgw.BucketCompleteOp(w, send, x.s.release)
 		then(w)
 	})
-	add := send.Op == rgw.OpAdd
+	add := send.Op != rgw.OpCancel
 	if add {
 		m.countAdd(items[0].settling, 1) // before it goes: another holder can read the entry it leaves
 	}

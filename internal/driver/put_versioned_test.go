@@ -962,18 +962,16 @@ var _ = Describe("a versioned PutObject", cephtest.CheckCluster, func() {
 			})
 		}
 
-		// refuseCompletion has the class refuse the next completion, which it
-		// answers after hold, for a reshard of the shard, which is over by the
-		// time the completion is sent again.
+		// refuseCompletion has the class refuse the next completion, whose answer
+		// comes after hold, for a reshard of the shard, which is over by the time
+		// the completion is sent again.
 		refuseCompletion := func(ctx context.Context, hold func()) {
 			c.On(cephtap.Calls("bucket_complete_op")).
-				Before(func(context.Context, cephtap.Op) {
-					hold()
-					setReshardStatus(ctx, c, shard, rgwcls.ReshardInProgress)
-				}).
+				Before(func(context.Context, cephtap.Op) { setReshardStatus(ctx, c, shard, rgwcls.ReshardInProgress) }).
 				After(func(_ context.Context, o cephtap.Op) {
 					Expect(o.Err).To(MatchError(radosclient.ErrBusyResharding))
 					setReshardStatus(ctx, c, shard, rgwcls.ReshardNone)
+					hold()
 				}).Send()
 		}
 

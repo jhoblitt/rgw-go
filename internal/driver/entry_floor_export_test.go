@@ -11,6 +11,10 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
 )
 
+// SetLateAfterForTest has a completion be late once it follows its head write by
+// d. No completion of the store's may be on its way meanwhile.
+func (s *Store) SetLateAfterForTest(d time.Duration) { s.w.completions.lateAfter = d }
+
 // CancelPendingOpForTest is cancelPendingOp for the external specs.
 func (s *Store) CancelPendingOpForTest(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, tag string) error {
 	return s.cancelPendingOp(ctx, rec, key, s.newIndexOp(rec, key, ""), tag)
@@ -69,6 +73,12 @@ func (s *Store) WaitingToSettleForTest() (n int) {
 // InPlaceForTest marks the op as one of a write that rewrites a version in place.
 func (x *IndexOp) InPlaceForTest() *IndexOp {
 	x.inPlace = true
+	return x
+}
+
+// LateForTest marks the op as one whose head write was sent long ago.
+func (x *IndexOp) LateForTest() *IndexOp {
+	x.headSent = time.Now().Add(-time.Hour)
 	return x
 }
 

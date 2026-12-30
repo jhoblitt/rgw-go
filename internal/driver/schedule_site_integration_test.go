@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"os"
 	"slices"
 	"strconv"
@@ -246,6 +247,8 @@ func (l *schedLane) open(s *cephsched.Sched, gateways int) *schedEnv {
 			schedMust("closing a gateway", st.Close())
 		})
 		st.SetReshardWaitForTest(0)
+		// How long a schedule takes is the host's, so nothing is late by itself.
+		st.SetLateAfterForTest(math.MaxInt64)
 		var n atomic.Int64
 		st.SetRandForTest(func(k int) string { v := fmt.Sprintf("g%d%029d", i, n.Add(1)); return v[:min(k, len(v))] })
 		driver.SetCondSleepForTest(st, func(ctx context.Context, _ time.Duration) error { return s.Wait(ctx, "backoff") })

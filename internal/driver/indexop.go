@@ -126,6 +126,11 @@ type indexOp struct {
 	// readback is the null version's data entry as the prepare left it, when
 	// readBack has read it.
 	readback *rgw.BIEntry
+	// headSent is when the op's head write or removal was sent, once it was answered
+	// (onStored). It is zero for an op that has none of its own.
+	headSent time.Time
+	// foundNothing marks a removal that found the head gone.
+	foundNothing bool
 }
 
 // newIndexOp starts the index change of key in rec's bucket under tag, or,
