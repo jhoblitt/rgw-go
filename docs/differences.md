@@ -10070,6 +10070,49 @@ rgw-go does the following.
   A CopyObject, a CreateMultipartUpload, a part and a completion that send no
   ACL have no such key on rgw-go, so their answers do not change. Neither does
   any Deny's, nor whether a policy is public.
+- **An Allow does not take a key the request did not send for one it sent.**
+  radosgw's request environment holds a value for things a request does not
+  send, and none for one that Amazon S3's always has, and an Allow grants by
+  both:
+  - `rgw:subuser` is empty for a request no subuser makes
+    ([rgw_op.cc:900-902](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L900-L902),
+    [rgw_op.cc:935-937](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L935-L937)),
+    and `aws:Referer` and `aws:UserAgent` are for a header sent empty
+    (docs/ceph-upstream-bugs.md, "[radosgw holds a condition key empty for a
+    subuser or a header the request does not
+    have](ceph-upstream-bugs.md#radosgw-holds-a-condition-key-empty-for-a-subuser-or-a-header-the-request-does-not-have)").
+    So an Allow under `StringLike` `rgw:subuser` `*`, written for subusers, or
+    under `Null` `false` on Tentacle, grants the user's own keys.
+  - `aws:SecureTransport` is absent without TLS ("[radosgw never sets
+    aws:SecureTransport to
+    false](ceph-upstream-bugs.md#radosgw-never-sets-awssecuretransport-to-false)"),
+    so an Allow under `BoolIfExists` `aws:SecureTransport` `true`, or under
+    `Null` `true`, grants requests over plain HTTP.
+
+  rgw-go refuses them, 403 AccessDenied, on both releases. A condition of a
+  statement that allows, in a bucket or an identity policy, that reads one of
+  these keys, as its own or as a policy variable, holds only where radosgw's
+  evaluation holds and it holds too with the empty key absent, or with
+  `aws:SecureTransport` `false` (`policy.Env.MarkAbsentForAllow`,
+  `policy.Env.SetForAllow`). The request is over TLS as rgw-go judges it for
+  radosgw's key, by the connection or a trusted proxy's word. What each operator
+  answers on the absent key is as for an ACL header the request does not send
+  ("An Allow's condition on an ACL header the request does not send holds only
+  where it holds without the key", above): `StringNotEquals` `rgw:subuser` `app`
+  still grants the user's own keys, and `StringEquals` `rgw:subuser` `""` no
+  longer does; `StringNotLike` `?*` is the way to write that. No Amazon text says
+  whether a header sent empty makes its key, so rgw-go chooses the reading that
+  refuses.
+
+  An Allow under `NumericLessThanEquals` `s3:max-keys` `1000` still grants a
+  listing that names no `max-keys`, as radosgw does, which holds the default of
+  1000 there: "By default, the API returns up to 1,000 keys"
+  ([amazon-s3-policy-keys.md:518](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L518)),
+  and the guide does not say whether the key is then set. No Deny's answer
+  changes, nor whether a policy is public, and nothing is granted that radosgw
+  refuses. The s3-test
+  `test_bucket_policy_allow_boolifexists_secure_transport_over_http` checks the
+  rule for plain HTTP.
 - **A Deny's condition key names match whatever their case.** radosgw keeps
   a condition's key as the policy writes it
   ([rgw_iam_policy.cc:477-483](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L477-L483),
@@ -10491,9 +10534,11 @@ rgw-go does the following.
   radosgw's environment, with the request's time as the entry above has it.
   Amazon S3's request context is that environment with each key below holding the value Amazon S3 gives it, alone
   (`amazonKeys`, `internal/authz/env.go`). A
-  statement that allows reads none of these values, so that rgw-go never
+  statement that allows reads none of these values but `aws:SecureTransport`'s
+  `false`, which only narrows it ("An Allow does not take a key the request did
+  not send for one it sent", above), so that rgw-go never
   grants what a radosgw serving the same zone refuses: an Allow conditioned on
-  one of these keys answers as radosgw's does. The keys of an anonymous
+  another of these keys answers as radosgw's does. The keys of an anonymous
   request's user are read by both effects ("An anonymous request has no
   aws:username", above).
 

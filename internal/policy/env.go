@@ -41,6 +41,8 @@ type Env struct {
 	absent []string
 	// also are the keys and values SetAlso sets.
 	also map[string]string
+	// allow are the readings SetForAllow and MarkAbsentForAllow record.
+	allow []allowReading
 	// deny are the keys SetForDeny and AddForDeny name, with the values they
 	// give them.
 	deny map[string]*envValues
@@ -66,6 +68,13 @@ type Env struct {
 type reading struct {
 	value  string
 	absent bool
+}
+
+// allowReading is Amazon S3's reading of key, which an Allow needs to hold on
+// too.
+type allowReading struct {
+	key string
+	reading
 }
 
 // otherEnv is an environment that differs from the one that holds it in keys
@@ -219,6 +228,7 @@ func (e *Env) Clone() Env {
 		unsent: slices.Clone(e.unsent),
 		absent: slices.Clone(e.absent),
 		also:   maps.Clone(e.also),
+		allow:  slices.Clone(e.allow),
 		deny:   make(map[string]*envValues, len(e.deny)),
 		denyOr: make(map[string][]reading, len(e.denyOr)),
 		budget: e.budget,
@@ -274,6 +284,27 @@ func (e *Env) SetAlso(key, other string) {
 	e.also[key] = other
 }
 
+// SetForAllow records that Amazon S3's request context holds key with value
+// alone, where radosgw's holds none: each condition of a statement that allows
+// needs to hold on both. A statement that denies never reads it; SetForDeny
+// gives it the key.
+func (e *Env) SetForAllow(key, value string) {
+	e.addForAllow(allowReading{key: key, value: value})
+}
+
+// MarkAbsentForAllow is MarkAbsent for a statement that allows alone.
+func (e *Env) MarkAbsentForAllow(key string) {
+	e.addForAllow(allowReading{key: key, absent: true})
+}
+
+func (e *Env) addForAllow(r allowReading) {
+	if e.allow == nil {
+		// Few requests have more readings than this.
+		e.allow = make([]allowReading, 0, 3)
+	}
+	e.allow = append(e.allow, r)
+}
+
 // withAlso is a copy of e's keys, with each key SetAlso names holding the value
 // it was set to, alone. It shares the other keys' values with e, which no
 // evaluation changes.
@@ -287,10 +318,17 @@ func (e *Env) withAlso() map[string]*envValues {
 }
 
 // forAllow is the request context an Allow's conditions also need to hold on
-// where MarkAbsent or SetAlso names a key: e with SetAlso's values, and with
-// MarkAbsent's keys as MarkUnsent's.
+// where MarkAbsent, SetAlso, MarkAbsentForAllow or SetForAllow names a key: e
+// with the values set, and with the absent keys as MarkUnsent's.
 func (e *Env) forAllow() Env {
 	c := Env{keys: e.withAlso(), unsent: slices.Concat(e.unsent, e.absent)}
+	for _, r := range e.allow {
+		if r.absent {
+			c.unsent = append(c.unsent, r.key)
+			continue
+		}
+		c.keys[r.key] = &envValues{added: []string{r.value}, linked: []string{r.value}}
+	}
 	c.sentKeys = c.sent().keys
 	return c
 }
@@ -325,13 +363,15 @@ func (e *Env) onlyUnsent(name string, budget *meter) bool {
 // knownAbsent is whether Amazon S3's request context lacks the key name, in any
 // case, wherever e does: a header or a parameter the request sends or not; a name
 // or a subuser the requester has or not; a tag of the requester, which no user of
-// radosgw has; and a key MarkUnsent names. Every other key e lacks may be one Amazon S3 sets.
+// radosgw has; a key MarkUnsent names; and one an Allow is judged on forAllow's
+// reading of as well. Every other key e lacks may be one Amazon S3 sets.
 func (e *Env) knownAbsent(name string) bool {
 	folds := func(key string) bool { return rgwtext.EqualFold(key, name) }
 	const tag = "aws:PrincipalTag/"
 	return len(name) > len(tag) && rgwtext.EqualFold(name[:len(tag)], tag) ||
 		slices.ContainsFunc([]string{"aws:Referer", "aws:UserAgent", "aws:username", "rgw:subuser", "s3:prefix", "s3:delimiter"}, folds) ||
-		slices.ContainsFunc(e.unsent, folds)
+		slices.ContainsFunc(e.unsent, folds) ||
+		slices.ContainsFunc(e.allow, func(r allowReading) bool { return folds(r.key) })
 }
 
 // otherSpellings returns the keys the request sends whose names differ from
@@ -466,6 +506,13 @@ func (e *Env) addDenyOr(key string, r reading) {
 // e alone.
 func (e *Env) SetOtherForDeny(prefix string, other Env) {
 	e.other = &otherEnv{prefix: prefix, env: other}
+}
+
+// readsForAllow is whether c reads a key that Amazon S3 reads otherwise for an
+// Allow: one of apart, the keys setApart returns, or one SetForAllow or
+// MarkAbsentForAllow names.
+func (e *Env) readsForAllow(c Condition, apart []string) bool {
+	return c.readsAny(apart) || slices.ContainsFunc(e.allow, func(r allowReading) bool { return c.readsAny([]string{r.key}) })
 }
 
 // setApart are the keys MarkAbsent and SetAlso name, whose readings go

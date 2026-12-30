@@ -626,6 +626,7 @@ its checks against the source at a named tag.
 | [radosgw's typed condition operators read one value of a repeated tag key](#radosgws-typed-condition-operators-read-one-value-of-a-repeated-tag-key) | [#58373](https://tracker.ceph.com/issues/58373), [#73329](https://tracker.ceph.com/issues/73329) | [ceph/ceph#74916](https://github.com/ceph/ceph/pull/74916) (the root) | ✓ |
 | [radosgw's replay of an OLH log removes a version that a later entry of the same log links](#radosgws-replay-of-an-olh-log-removes-a-version-that-a-later-entry-of-the-same-log-links) | pending | [ceph/ceph#67661](https://github.com/ceph/ceph/pull/67661) (partial) |  |
 | [radosgw never sets aws:SecureTransport to false](#radosgw-never-sets-awssecuretransport-to-false) | [#84126](https://tracker.ceph.com/issues/84126); [#42521](https://tracker.ceph.com/issues/42521) is related | [ceph/ceph#74922](https://github.com/ceph/ceph/pull/74922) |  |
+| [radosgw holds a condition key empty for a subuser or a header the request does not have](#radosgw-holds-a-condition-key-empty-for-a-subuser-or-a-header-the-request-does-not-have) | none | none | ✓ |
 | [radosgw sets few of the condition keys Amazon S3 sets on S3 requests](#radosgw-sets-few-of-the-condition-keys-amazon-s3-sets-on-s3-requests) | pending | pending | ✓ |
 | [radosgw never sets s3:RequestObjectTagKeys](#radosgw-never-sets-s3requestobjecttagkeys) | none | [ceph/ceph#16901](https://github.com/ceph/ceph/pull/16901) (closed, names it as to do) | ✓ |
 | [radosgw refuses a condition value that starts with a policy variable and goes on after it](#radosgw-refuses-a-condition-value-that-starts-with-a-policy-variable-and-goes-on-after-it) | none | none | ✓ |
@@ -41223,8 +41224,8 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw never sets aws:SecureTransport to false
 
-- **Kind:** defect, possibly security-relevant. Unreproduced: derived from
-  the source.
+- **Kind:** defect, possibly security-relevant. Reproduced on v19.2.7 and
+  v20.2.4 on 2026-12-30, for an Allow.
 - **Evidence:**
   - `rgw_build_iam_environment` adds `aws:SecureTransport` with the value
     `true` when the request's transport is secure, and adds no such key
@@ -41248,12 +41249,16 @@ Every new entry adds its row to this table, in document order.
     in the IAM User Guide's archived source).
 - **Releases:** v19.2.7, v20.2.4 and main at 203e7c52025d (2026-10-30); older
   releases not checked.
-- **rgw-go:** reproduces it for an Allow, and not for a Deny. `baseKeys`
-  adds the key as radosgw does, with the value `true` for a secure request
-  alone, and an Allow reads that environment alone. A Deny reads Amazon S3's
-  request context beside it, where the key is `false` for a request that is
-  not secure (`amazonKeys`, `internal/authz/env.go`; `docs/differences.md`,
-  "A Deny reads the condition keys Amazon S3 sets").
+  - So an Allow under `BoolIfExists` `aws:SecureTransport` `true`, or `Null`
+    `true`, grants a request over plain HTTP: on both releases each
+    of the two granted another user and an anonymous request.
+- **rgw-go:** does not reproduce it. `baseKeys` adds the key as radosgw does,
+  with the value `true` for a secure request alone, and both effects read Amazon
+  S3's beside it, `false` for a request that is not secure: a Deny holds where
+  either does (`amazonKeys`, `internal/authz/env.go`; `docs/differences.md`,
+  "A Deny reads the condition keys Amazon S3 sets"), and an Allow only where
+  both do, so that it grants no more than radosgw's (`markForAllow`; "An Allow
+  does not take a key the request did not send for one it sent").
 - **Upstream:** we filed [#84126](https://tracker.ceph.com/issues/84126), whose
   fix, [ceph/ceph#74922](https://github.com/ceph/ceph/pull/74922), is open ("rgw: fix
   aws:SecureTransport, negated conditions and condition key case"):
@@ -41263,7 +41268,42 @@ Every new entry adds its row to this table, in document order.
   related, not a fix: it was closed in 2021 with "I believe this is fixed in
   current Ceph" and no fix linked.
 - **Found:** phase 2 task S9's implementation, 2026-11-15, listing the keys a
-  Deny's negated operator meets; derived from the source, not reproduced.
+  Deny's negated operator meets, derived from the source; reproduced by phase 2
+  task S35.
+
+## radosgw holds a condition key empty for a subuser or a header the request does not have
+
+- **Kind:** defect, possibly security-relevant, conditional on a policy that
+  allows on the presence of `rgw:subuser`, `aws:Referer` or `aws:UserAgent`.
+  Reproduced for `rgw:subuser` on v19.2.7 and v20.2.4 on 2026-12-30: an Allow
+  under `StringLike` `*` granted a user's own keys and an anonymous request, and
+  one under `Null` `false` did on v20.2.4. The headers' half is derived from the
+  source.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `rgw_build_iam_environment` adds `rgw:subuser` with whatever
+    `get_subuser()` gives, the empty string for a request no subuser makes
+    ([rgw_op.cc:900-902](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L900-L902),
+    [rgw_op.cc:935-937](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L935-L937)),
+    and `aws:Referer` and `aws:UserAgent` with a header's value, also an empty
+    one
+    ([rgw_op.cc:860-863](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L860-L863)
+    and [:888-891](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L888-L891),
+    [rgw_op.cc:895-898](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L895-L898)
+    and [:923-926](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L923-L926)).
+  - So an Allow under `StringLike` `rgw:subuser` `*` on both releases, or under
+    `Null` `rgw:subuser` `false` on v20.2.4, which reads as one for subusers
+    alone, grants the user's own keys too, and one on the presence of a Referer
+    grants a request that sends the header empty.
+- **Releases:** v19.2.7 and v20.2.4; older releases not checked.
+- **rgw-go:** holds the keys as radosgw does, and an Allow's condition on one
+  holds only where it holds with the key absent too, on both releases
+  (`markForAllow`, `internal/authz/env.go`; `docs/differences.md`, "An Allow does
+  not take a key the request did not send for one it sent").
+- **Upstream:** none found on 2026-12-30: tracker.ceph.com and ceph/ceph's pull
+  requests searched for `rgw:subuser`, `aws:Referer` and
+  `rgw_build_iam_environment`.
+- **Found:** phase 2 task S31's review, 2026-12-23, by its reading of the keys an
+  Allow meets for something not sent; numbered as task S35.
 
 ## radosgw sets few of the condition keys Amazon S3 sets on S3 requests
 

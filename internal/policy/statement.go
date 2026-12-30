@@ -269,7 +269,7 @@ func (c Condition) holdsIn(effect Effect, env *readings, sem Semantics) bool {
 	}
 	if effect != Deny {
 		return c.EvalFor(env.env, sem, effect) &&
-			(!c.readsAny(env.setApart) || c.EvalFor(env.forAllow(), sem, effect)) && c.allowsSource(env, sem)
+			(!env.env.readsForAllow(c, env.setApart) || c.EvalFor(env.forAllow(), sem, effect)) && c.allowsSource(env, sem)
 	}
 	return c.denies(env, sem) ||
 		env.other != nil && c.readsUnder(env.env.other.prefix) && c.denies(env.other(), sem)

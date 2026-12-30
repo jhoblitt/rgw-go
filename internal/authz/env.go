@@ -271,7 +271,36 @@ func baseEnvFor(cfg Config, r *op.Request, a policy.Action, v objectVersion) pol
 		env.SetSource(s)
 	}
 	markAnonymous(&env, r)
+	markForAllow(cfg, &env, r)
 	return env
+}
+
+// markForAllow adds Amazon S3's reading, for an Allow, of the keys radosgw holds
+// for something the request does not send, or does not hold: a subuser the
+// requester is not, a header sent empty, and that a request came without TLS,
+// which Amazon S3's aws:SecureTransport always tells (amazonKeys). s3:max-keys of
+// a listing that names none is not among them: no Amazon text says whether the
+// key is then set (docs/differences.md, "An Allow does not take a key the request
+// did not send for one it sent").
+func markForAllow(cfg Config, env *policy.Env, r *op.Request) {
+	if subuser(r) == "" {
+		env.MarkAbsentForAllow("rgw:subuser")
+	}
+	for _, h := range [...]struct{ header, key string }{{"Referer", "aws:Referer"}, {"User-Agent", "aws:UserAgent"}} {
+		if v, ok := op.HeaderValue(r.Header, h.header); ok && v == "" {
+			env.MarkAbsentForAllow(h.key)
+		}
+	}
+	if !secureTransport(cfg, r) {
+		env.SetForAllow("aws:SecureTransport", "false")
+	}
+}
+
+// subuser is the subuser r's requester is, "" for none. get_subuser() goes into
+// the environment through c_str(), which ends it at a NUL.
+func subuser(r *op.Request) string {
+	s, _, _ := strings.Cut(r.Identity.SubUser, "\x00")
+	return s
 }
 
 // markAnonymous adds Amazon S3's reading of the keys radosgw sets from the user
@@ -324,7 +353,8 @@ func stateVersion(st *op.ObjectState) objectVersion {
 // (docs/ceph-upstream-bugs.md, "radosgw sets few of the condition keys
 // Amazon S3 sets on S3 requests" and "radosgw never sets aws:SecureTransport to
 // false"; docs/differences.md, "A Deny reads the condition keys Amazon S3 sets").
-// A Deny reads them in place of radosgw's values, and an Allow never does.
+// A Deny reads them in place of radosgw's values, and an Allow never does;
+// markForAllow gives it the one it needs.
 // Keys whose value no Amazon text cited there gives, and those whose value
 // rgw-go does not hold when it authorizes, are left as radosgw leaves them:
 // absent. others are the second readings of the keys whose value Amazon's
@@ -651,9 +681,7 @@ func baseKeys(cfg Config, r *op.Request, now time.Time) []envPair {
 	if u := r.Identity.User; u != nil {
 		ps = append(ps, envPair{"aws:username", u.UserID.ID})
 	}
-	// get_subuser() goes in through c_str(), which ends it at a NUL.
-	subuser, _, _ := strings.Cut(r.Identity.SubUser, "\x00")
-	ps = append(ps, envPair{"rgw:subuser", subuser})
+	ps = append(ps, envPair{"rgw:subuser", subuser(r)})
 	sts := "false"
 	if _, ok := op.HeaderValue(r.Header, "X-Amz-Security-Token"); ok {
 		sts = "true"
