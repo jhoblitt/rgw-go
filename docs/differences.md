@@ -9853,10 +9853,12 @@ rgw-go does the following.
   take one
   ([reference_policies_elements_condition_operators.md:206](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L206));
   an empty value list, a typed negated operator none of whose values
-  converts and one whose key value does not keep radosgw's answer. The s3-test
+  converts and one whose key value does not keep radosgw's answer, but for the
+  Date operators, next. The s3-test
   `test_bucket_policy_deny_stringnotlike_key_absent` checks the first rule. A key
   the request holds is evaluated as radosgw evaluates it, in either effect,
-  except where a condition value names a policy variable, where the request
+  except where a condition value names a policy variable, under a Date operator of a
+  Deny (below), where the request
   holds the key in another case ("A Deny's condition key names match whatever
   their case" and "An Allow's condition on a key the request sends in another
   case holds only where Amazon S3's answer for that key does", below) or, in a
@@ -9868,9 +9870,34 @@ rgw-go does the following.
   evaluations. A statement that names no Effect counts as a Deny, as
   radosgw's does, so it takes this rule.
 
+  A Deny's Date operator also holds, over a key the request holds as written,
+  where Amazon S3's answer for it is defined and holds. radosgw ends a time at an
+  upper-case `Z` alone and skips any other (docs/ceph-upstream-bugs.md,
+  "[radosgw's date conditions read no UTC
+  offset](ceph-upstream-bugs.md#radosgws-date-conditions-read-no-utc-offset)"),
+  so a Deny on `DateGreaterThan` `aws:CurrentTime` `2026-01-01T00:00:00+00:00`, or
+  `-05:00`, refuses nobody there. IAM takes "one of the W3C implementations of the
+  ISO 8601 date formats" or epoch time
+  ([reference_policies_elements_condition_operators.md:131](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L131)),
+  and rgw-go refuses the requests such a Deny names, by the instant the date and
+  time names, 403 AccessDenied. A tag's value written with an offset is read too.
+  A date without a time, a year and month, or a year is any instant of it, as "A
+  Deny's condition key names match whatever their case", below, says. Where that
+  entry gives Amazon S3 no answer, for a value in no W3C form and for a key of
+  several values among them, radosgw's evaluation alone decides here. So a
+  comparison with a time that ends in a lower-case `z`, or has a lower-case `t`,
+  holds in neither effect, on either gateway: write the letters in upper case.
+  (A Deny's `DateNotEquals` holds over such a value, which it skips.) Several values
+  are alternatives, so one that can be read and holds decides, whatever stands
+  beside it: a Deny on `DateGreaterThan` `["2026-01-01T00:00:00+00:00", "x"]`
+  refuses. The s3-tests `test_bucket_policy_deny_date_greater_than_utc_offset` and
+  `test_bucket_policy_deny_date_greater_than_lower_case_z` check this.
+
   A statement that allows keeps radosgw's evaluation of every condition, but
   for one that names a policy variable ("An Allow's condition that names a policy
-  variable holds only where Amazon S3 reads it so", below), and one whose key
+  variable holds only where Amazon S3 reads it so", below), one with a Date
+  operator ("An Allow's Date condition holds only where Amazon S3 reads the dates
+  so", below), and one whose key
   Amazon S3 finds where radosgw does not ("An Allow's condition on a key the request sends in
   another case holds only where Amazon S3's answer for that key does", below)
   or the reverse:
@@ -10013,6 +10040,46 @@ rgw-go does the following.
   `Null`. The s3-test
   `test_bucket_policy_allow_stringnotequals_of_a_value_and_a_variable` checks the
   first rule.
+- **An Allow's Date condition holds only where Amazon S3 reads the dates so.** radosgw
+  skips a date it does not convert, such as one with an offset from UTC
+  (docs/ceph-upstream-bugs.md, "[radosgw's date conditions read no UTC
+  offset](ceph-upstream-bugs.md#radosgws-date-conditions-read-no-utc-offset)"), and
+  `DateNotEquals` holds over a value it skips. So on v20.2.4 an Allow on
+  `DateNotEquals` `aws:CurrentTime` `2026-12-30T12:00:00+00:00` grants at that very
+  instant. rgw-go judges an Allow's Date condition by the kind of each value it
+  lists, in a bucket and in an identity policy, on both releases
+  (`policy.Condition.EvalFor`):
+  - A value Amazon S3 reads as one instant: a date and time with `Z` or an offset, or
+    epoch seconds. The Allow holds only where radosgw's reading holds and Amazon S3's
+    does. So `DateNotEquals` with an offset refuses at the instant it names, 403
+    AccessDenied, and grants at every other, and a comparison with an offset grants
+    nothing, as on radosgw. A year radosgw wraps, past 2554, is one instant too: an
+    Allow on `DateGreaterThan` `aws:CurrentTime` `2600-01-01T00:00:00Z`, which radosgw
+    reads as a day of 2015 and grants, grants nothing.
+  - A value Amazon S3 cannot read: one with a field that does not exist, such as 30
+    February, second 60 or hour 24, a date and time without a zone, one with a
+    lower-case `t` or `z`, any other text and the empty string. The Allow grants
+    nothing by it, under a positive operator and under `DateNotEquals`. So one on
+    `DateGreaterThan` `2026-02-30T00:00:00Z`, which radosgw rolls over to 2 March and
+    grants after, grants nothing, and one on `DateNotEquals` `x`, which radosgw grants
+    always, grants nothing. In a list, a positive operator still holds by another
+    value that both gateways read; `DateNotEquals` does not.
+  - A date without a time: a date, or a year and month. radosgw's reading alone
+    decides, as on both releases: midnight UTC at the start of `2026-12-30` or
+    `2026-12`.
+  - Four digits alone are a year to the W3C and a count of seconds to radosgw, and
+    the guide does not tell the two apart. The Allow holds only where both readings
+    hold, the year's at every instant of it in every time zone. So one on
+    `DateGreaterThan` `aws:CurrentTime` `2027`, which radosgw reads as 2,027 seconds
+    after 1970 and grants everybody today, grants nobody until 2027 is over, 14 hours
+    into 2028 by UTC, and one on `DateNotEquals` `2027` nobody during it. To
+    open a bucket in 2027, write `2027-01-01` or a date and time.
+
+  The value of the key is judged by the same kinds. Of a key that holds several
+  values, as a tag named twice, it is the one radosgw reads. A condition on a key the
+  request lacks is settled without its values. Nothing is granted that radosgw refuses.
+  A Deny is judged as "A Deny's condition holds where Amazon S3's evaluation or
+  radosgw's holds", above, says.
 - **An Allow's condition on an ACL header the request does not send holds only
   where it holds without the key.** radosgw adds `s3:x-amz-acl` empty to the
   check of a PutObject, or of an operation that sets an ACL, that sends no

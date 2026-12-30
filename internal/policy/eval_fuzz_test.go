@@ -83,8 +83,8 @@ func namesVariable(c policy.Condition) bool {
 // allows, the Deny must deny: a condition holds for a Deny wherever it holds
 // for an Allow. A Pass gets radosgw's evaluation. An Allow holds nowhere
 // radosgw's does not, and everywhere it does but for a key marked unsent, a
-// key the request holds in another case, and a condition that names a policy
-// variable.
+// key the request holds in another case, a condition that names a policy
+// variable, and a Date operator's.
 // A Deny never makes a policy public.
 func FuzzEval(f *testing.F) {
 	for _, s := range []struct {
@@ -226,7 +226,8 @@ func FuzzEval(f *testing.F) {
 				if asAllow && !radosgw {
 					t.Fatalf("on %s: the condition %+v holds for an Allow and not for radosgw, for the request %v", rel, c, held)
 				}
-				if radosgw && !asAllow && flags&envUnsent == 0 && !inOtherCase(held, c) && !namesVariable(c) {
+				dated := c.Op >= policy.OpDateEquals && c.Op <= policy.OpDateGreaterThanEquals
+				if radosgw && !asAllow && flags&envUnsent == 0 && !inOtherCase(held, c) && !namesVariable(c) && !dated {
 					t.Fatalf("on %s: the condition %+v holds for radosgw and not for an Allow, for the request %v", rel, c, held)
 				}
 			}

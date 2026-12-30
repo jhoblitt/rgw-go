@@ -207,9 +207,9 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 // ACL header the request does not send holds only where it holds without the
 // key" and "An Allow's condition on a key the request sends in another case
 // holds only where Amazon S3's answer for that key does"). One whose values name
-// a policy variable holds only where Amazon S3's answer does as well
-// (allowsVariables). The two evaluations
-// differ in four places:
+// a policy variable, or that has a Date operator, holds only where Amazon S3's
+// answer does as well (allowsVariables, allowsDate). The two evaluations
+// differ in five places:
 //
 //   - The case of the key's name. Amazon S3 finds the key whatever its case:
 //     "Condition key names are not case-sensitive. For example, including the
@@ -280,14 +280,25 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 //     It gives no answer there, and a Deny's typed or negated condition holds
 //     where one value alone makes it hold, whichever value radosgw reads.
 //
+//   - A Date operator over a time written with an offset from UTC, or in another
+//     W3C form radosgw does not convert: it ends a time at an upper-case Z alone
+//     (https://github.com/ceph/ceph/blob/v20.2.4/src/common/iso_8601.cc#L74-L78)
+//     and skips a value it does not convert. IAM takes "one of the W3C
+//     implementations of the ISO 8601 date formats" or epoch time
+//     (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L131).
+//     A Deny's also holds where Amazon S3's answer is defined and holds
+//     (deniesDate), and where the guide gives none radosgw's stands alone. An
+//     Allow's holds only where Amazon S3's reading of each date and time does too
+//     (allowsDate).
+//
 // A key the request holds as written is evaluated as radosgw evaluates it, in
 // either effect, except where the request holds the key in another case too, or
-// in a Deny a condition value names a policy variable or the key holds several
-// values under a typed or negated operator. An effect other than Allow and
+// in a Deny a condition value names a policy variable, the key holds several
+// values under a typed or negated operator, or the operator is a Date one. An effect other than Allow and
 // Deny, Pass included, gets radosgw's evaluation.
 func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
 	if effect != Deny {
-		return c.eval(env, sem, false) && (effect != Allow || c.amazonAllows(env))
+		return c.eval(env, sem, false) && (effect != Allow || c.amazonAllows(env, sem))
 	}
 	keys := env.keysFolding(c.Key, c.budget)
 	// The key as written takes the Deny's evaluation where the request holds
@@ -326,13 +337,15 @@ func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
 //
 //   - A value of c names a policy variable (allowsVariables).
 //
+//   - c has a Date operator (allowsDate).
+//
 //   - c reads several values of RequestObjectTagKeys without a set operator, or
 //     that key as a variable.
 //
 // Where the guide gives no answer the condition does not hold. amazonAllows is
 // true for a condition that reads no such key, and grants nothing by itself:
 // EvalFor needs radosgw's answer beside it.
-func (c Condition) amazonAllows(env Env) bool {
+func (c Condition) amazonAllows(env Env, sem Semantics) bool {
 	if env.onlyUnsent(c.Key, c.budget) {
 		return c.absentAllows()
 	}
@@ -343,6 +356,9 @@ func (c Condition) amazonAllows(env Env) bool {
 		return false
 	}
 	if c.namesVariable() && !c.allowsVariables(env) {
+		return false
+	}
+	if c.Op.comparesDates() && !c.allowsDate(env, sem) {
 		return false
 	}
 	spellings, settled := env.otherSpellings(c.Key, c.budget)
@@ -406,12 +422,78 @@ func (c Condition) allowsVariables(env Env) bool {
 	return c.amazonHolds(env, sent)
 }
 
+// allowsDate is whether c, a condition of an Allow with a Date operator that
+// radosgw's evaluation holds, holds as Amazon S3 reads the dates too. radosgw
+// skips a value it does not convert, so its DateNotEquals holds at the very
+// instant a value with an offset names, and it wraps and rolls over others. Each
+// value is one of three (amazonInstants):
+//   - One instant, a date and time or epoch seconds, which is compared as such.
+//   - Nothing Amazon S3 reads. It satisfies no comparison, and leaves open what a
+//     negated operator excludes, which so does not hold.
+//   - A date without a time, or a year and month, which radosgw's reading alone
+//     compares: the first instant of it in UTC. The guide recommends the form and
+//     does not say which instant it is.
+//
+// Four digits alone are a count of seconds, as radosgw reads them, and a year, and
+// the guide does not tell the two apart. Both readings must hold, the year's at
+// every instant of it.
+//
+// The key's value is the one radosgw reads, and is one of the three too. Where the
+// request lacks c.Key as written the operator is settled without its values, as
+// radosgw settles it.
+func (c Condition) allowsDate(env Env, sem Semantics) bool {
+	sent := env.sent()
+	x, ok := sent.Find(c.Key, sem)
+	if !ok {
+		return true
+	}
+	steps := amazonConversions * convertSteps(len(x))
+	for _, d := range c.Values {
+		steps += convertSteps(len(d))
+	}
+	if !c.budget.affords(steps) {
+		return false
+	}
+	as := amazonInstants(x)
+	if as == nil {
+		return false
+	}
+	negated, some := c.Op.negated(), false
+	for _, d := range c.Values {
+		bs := amazonInstants(d)
+		switch {
+		case bs == nil && negated:
+			return false
+		case bs == nil:
+		case as[0].one() && bs[0].one() && len(as) == 1 && len(bs) == 1:
+			always, _ := as[0].relates(int(c.Op-OpDateEquals), bs[0])
+			some = some || always
+		default:
+			one := c
+			one.Values = []string{d}
+			if negated {
+				one.Op = OpDateEquals
+			}
+			holds := one.evalTyped(x)
+			if len(as) > 1 || len(bs) > 1 {
+				always, never := amazonRelates(int(c.Op-OpDateEquals), as, bs)
+				holds = holds && always || negated && !never
+			}
+			some = some || holds
+		}
+	}
+	return some != negated
+}
+
 // amazonHolds is whether Amazon S3's answer for c over sent, what env's request
 // sends, lets an Allow hold: it is defined and holds, no variable a negated
-// operator names is without a value, and none is read by a default Amazon S3 may
-// have a value instead of (defaultsUnknown).
+// operator names is without a value, none is read by a default Amazon S3 may
+// have a value instead of (defaultsUnknown), and Amazon S3 reads every date.
 func (c Condition) amazonHolds(env, sent Env) bool {
 	if holds, defined := c.amazonAnswer(sent); !holds || !defined {
+		return false
+	}
+	if c.Op.comparesDates() && slices.ContainsFunc(c.Values, func(d string) bool { return amazonInstants(d) == nil }) {
 		return false
 	}
 	return !c.namesVariable() || !c.defaultsUnknown(env, sent) && (!c.Op.negated() || !c.namesNoValue(sent))
@@ -535,7 +617,7 @@ func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
 
 	if c.Op.typed() {
 		if deny {
-			return slices.ContainsFunc(vs, c.evalTyped)
+			return slices.ContainsFunc(vs, c.evalTyped) || c.deniesDate(env)
 		}
 		return c.evalTyped(s)
 	}
@@ -580,6 +662,19 @@ func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
 	}
 	return false
 }
+
+// deniesDate is whether c, a condition of a Deny, is one of a Date operator that
+// Amazon S3's answer holds over the key as written (EvalFor).
+func (c Condition) deniesDate(env Env) bool {
+	if !c.Op.comparesDates() {
+		return false
+	}
+	holds, defined := c.amazonAnswer(env)
+	return holds && defined
+}
+
+// comparesDates is whether o is a Date operator.
+func (o Operator) comparesDates() bool { return o >= OpDateEquals && o <= OpDateGreaterThanEquals }
 
 // typed is whether o is a typed operator, Numeric, Date, Bool, BinaryEquals,
 // IpAddress or NotIpAddress, which converts one value of the key.
@@ -817,7 +912,7 @@ func (c Condition) amazonTyped(v string) (holds, defined bool) {
 	switch {
 	case c.Op >= OpNumericEquals && c.Op <= OpNumericGreaterThanEquals:
 		return amazonNumbers(int(c.Op-OpNumericEquals), v, c.Values)
-	case c.Op >= OpDateEquals && c.Op <= OpDateGreaterThanEquals:
+	case c.Op.comparesDates():
 		return amazonDates(int(c.Op-OpDateEquals), v, c.Values)
 	case c.Op == OpBool:
 		if v != "true" && v != "false" {
@@ -996,6 +1091,9 @@ type amazonSpan struct {
 	open   bool
 }
 
+// one is whether a is one instant.
+func (a amazonSpan) one() bool { return !a.open }
+
 // before is whether every instant of a is before every instant of b.
 func (a amazonSpan) before(b amazonSpan) bool {
 	k := a.hi.compare(b.lo)
@@ -1022,10 +1120,25 @@ func (a amazonSpan) relates(rel int, b amazonSpan) (always, never bool) {
 	return a.notAfter(b) && b.notAfter(a), a.before(b) || b.before(a)
 }
 
+// amazonRelates is relates over every reading of two values: whether the
+// comparison holds between each of as and each of bs, and whether between none.
+func amazonRelates(rel int, as, bs []amazonSpan) (always, never bool) {
+	always, never = true, true
+	for _, a := range as {
+		for _, b := range bs {
+			t, f := a.relates(rel, b)
+			always, never = always && t, never && f
+		}
+	}
+	return always, never
+}
+
 // amazonDates is a Date operator over x, the key's value, and ds: rel is as
 // amazonNumbers takes it. A date may name any of several instants
 // (amazonInstants), so the operator has the answer every reading of x and of
-// ds gives, and none where the readings differ.
+// ds gives, and none where the readings differ. The values are alternatives, so
+// one that satisfies the comparison decides it beside one that names no instant,
+// which leaves every other answer open.
 func amazonDates(rel int, x string, ds []string) (holds, defined bool) {
 	as := amazonInstants(x)
 	if as == nil {
@@ -1033,25 +1146,20 @@ func amazonDates(rel int, x string, ds []string) (holds, defined bool) {
 	}
 	// some is whether one value satisfies the comparison under every
 	// reading, and none whether every value fails it under every reading.
-	some, none := false, true
+	some, none, read := false, true, true
 	for _, d := range ds {
 		bs := amazonInstants(d)
 		if bs == nil {
-			return false, false
+			read = false
+			continue
 		}
-		always, never := true, true
-		for _, a := range as {
-			for _, b := range bs {
-				t, f := a.relates(rel, b)
-				always, never = always && t, never && f
-			}
-		}
+		always, never := amazonRelates(rel, as, bs)
 		some, none = some || always, none && never
 	}
 	switch {
-	case some:
+	case some && (read || rel != 1):
 		return rel != 1, true
-	case none:
+	case none && read:
 		return rel == 1, true
 	}
 	return false, false

@@ -999,8 +999,16 @@ So a Deny written with `+00:00` never holds, on either gateway. `amazonAnswer` n
 (`amazonAllows`, S31); this task changes neither. Line numbers below are those of the day the section was
 written; go by the function's name.
 
-**Deliberate breaks:** the new reading given to an Allow; an undefined answer taken to hold; an offset dropped
-in place of applied.
+**Changed on 2026-12-30, by the bundle's review.** An Allow's Date condition holds only where radosgw's evaluation
+and Amazon S3's both do, as one that names a variable does (S47): `DateNotEquals` holds over a value radosgw skips, so
+one with an offset granted at the instant it excludes. That is for a value that names one instant. One Amazon S3 cannot
+read grants nothing, and a date without a time keeps radosgw's reading alone, but for four digits: those are a year
+and a count of seconds, and both readings must hold. In a Deny's list one readable value that
+holds decides, whatever stands beside it. "Every Allow answer is what it was" above no
+longer stands.
+
+**Deliberate breaks:** the new reading given to an Allow in place of radosgw's; an undefined answer taken to hold; an
+offset dropped in place of applied; an unreadable value that ends the list.
 
 Found by S14's adversarial review (outside the PR, older than it), and numbered here before S14
 merged (PP-12).

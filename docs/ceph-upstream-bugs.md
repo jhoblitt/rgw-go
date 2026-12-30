@@ -40318,8 +40318,10 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's date conditions read no UTC offset
 
 - **Kind:** defect, possibly security-relevant, conditional on a date
-  condition meeting a date written with a UTC offset. Unreproduced: derived
-  from the source.
+  condition meeting a date written with a UTC offset. Reproduced on v19.2.7
+  and v20.2.4 on 2026-12-30: a Deny under `DateGreaterThan` `aws:CurrentTime`
+  an hour ago refuses a GetObject where the time ends in `Z`, and lets it past
+  where it ends in `+00:00` or `+09:00`.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's;
   `iso_8601.cc` is the same at both tags.
   - `Condition::as_date` converts a date condition's values and the
@@ -40375,12 +40377,13 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** reproduces it wherever it evaluates as radosgw does:
   `policy.AsDate` converts through `iso8601.ParseWrapped`, which reads the
   forms `from_iso_8601` reads (`internal/policy/convert.go`,
-  `internal/iso8601/iso8601.go`), for every Allow and for a Deny's condition
-  on a key the request holds as written. Amazon S3's answer, which a Deny
-  takes for a key the request holds in another ASCII case than the
-  condition's, reads a date and time with an offset as the instant it
-  names (`internal/policy/condition.go`; `docs/differences.md`, "A Deny's
-  condition key names match whatever their case").
+  `internal/iso8601/iso8601.go`), for every Allow and for one of the two
+  answers a Deny's condition takes. The other, Amazon S3's, reads a date and time
+  with an offset as the instant it names, for a key the request holds as the
+  condition writes it and for one in another ASCII case
+  (`internal/policy/condition.go`; `docs/differences.md`, "A Deny's condition
+  holds where Amazon S3's evaluation or radosgw's holds" and "A Deny's condition
+  key names match whatever their case").
 - **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task S10's adversarial review, its third re-run,
   2026-11-19, comparing the date forms radosgw converts with the W3C

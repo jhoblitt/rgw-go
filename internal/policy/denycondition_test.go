@@ -458,7 +458,7 @@ var _ = Describe("a condition under its statement's effect", func() {
 
 	// What no Amazon S3 text decides stays as radosgw answers it, in either
 	// effect.
-	DescribeTable("keeps radosgw's answer where there is no Amazon S3 answer to take",
+	DescribeTable("keeps radosgw's answer where there is no Amazon S3 answer to take, but for an Allow's dates",
 		func(c policy.Condition, kv []string, want verdict) {
 			expectVerdict(c, kv, want)
 		},
@@ -466,7 +466,8 @@ var _ = Describe("a condition under its statement's effect", func() {
 		Entry("a Numeric environment value that does not convert", cond(policy.OpNumericNotEquals, "k", "5"), []string{"k", "abc"}, same(false)),
 		Entry("a Date environment value that does not convert", cond(policy.OpDateNotEquals, "k", "2024-01-01T00:00:00Z"), []string{"k", "abc"}, same(false)),
 		Entry("Numeric values none of which converts", cond(policy.OpNumericNotEquals, "k", "x"), []string{"k", "5"}, same(true)),
-		Entry("Date values none of which converts", cond(policy.OpDateNotEquals, "k", "x"), []string{"k", "2024-01-01T00:00:00Z"}, same(true)),
+		Entry("Date values none of which converts", cond(policy.OpDateNotEquals, "k", "x"), []string{"k", "2024-01-01T00:00:00Z"},
+			verdict{denySquid: true, denyTentacle: true}),
 	)
 
 	Describe("Null", func() {
