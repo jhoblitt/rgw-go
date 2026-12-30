@@ -198,15 +198,17 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 // does, so that it refuses what either refuses; an Allow statement's keeps
 // radosgw's, so that rgw-go never grants what a radosgw serving the same zone
 // refuses (docs/differences.md, "A Deny's condition holds where Amazon S3's
-// evaluation or radosgw's holds"), and holds only where two readings of it by
-// Amazon S3 hold as well, so that it grants no request its condition leaves out:
+// evaluation or radosgw's holds"), and holds only where the readings of it by
+// Amazon S3 below hold as well, so that it grants no request its condition leaves out:
 // a condition on a key radosgw adds empty for a header the
 // request does not send, only where it holds on the key's absence too; and one
 // on a key the request sends in another case, only where it holds on that key's
 // values too (amazonAllows; docs/differences.md, "An Allow's condition on an
 // ACL header the request does not send holds only where it holds without the
 // key" and "An Allow's condition on a key the request sends in another case
-// holds only where Amazon S3's answer for that key does"). The two evaluations
+// holds only where Amazon S3's answer for that key does"). One whose values name
+// a policy variable holds only where Amazon S3's answer does as well
+// (allowsVariables). The two evaluations
 // differ in four places:
 //
 //   - The case of the key's name. Amazon S3 finds the key whatever its case:
@@ -322,15 +324,10 @@ func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
 //     guide does not say either how the case of a letter outside ASCII folds,
 //     so a key that is c's by some fold and not by ASCII's has no answer.
 //
-//   - Either is true of the key of the variable radosgw compares c.Key's values
-//     with (runtimeKey). c.Key's own values then need Amazon S3's answer.
+//   - A value of c names a policy variable (allowsVariables).
 //
 //   - c reads several values of RequestObjectTagKeys without a set operator, or
 //     that key as a variable.
-//
-//   - c is a negated operator on RequestObjectTagKeys over several values, one of
-//     which names a policy variable. radosgw's evaluation compares the key with
-//     the variable's values alone and not with the others c lists.
 //
 // Where the guide gives no answer the condition does not hold. amazonAllows is
 // true for a condition that reads no such key, and grants nothing by itself:
@@ -342,28 +339,13 @@ func (c Condition) amazonAllows(env Env) bool {
 	if env.namesTagKeys(c) {
 		return false
 	}
-	if keys := env.Lookup(c.Key); c.Key == RequestObjectTagKeys && c.Op != OpNull && len(keys) > 0 {
-		if len(keys) > 1 && !c.Op.forSet() {
-			return false
-		}
-		if c.IsRuntime && c.Op.negated() && len(c.Values) > 1 {
-			// One the guide gives no answer for does not hold either.
-			if holds, _ := c.amazonAnswer(env); !holds {
-				return false
-			}
-		}
+	if c.Key == RequestObjectTagKeys && c.Op != OpNull && !c.Op.forSet() && len(env.Lookup(c.Key)) > 1 {
+		return false
+	}
+	if c.namesVariable() && !c.allowsVariables(env) {
+		return false
 	}
 	spellings, settled := env.otherSpellings(c.Key, c.budget)
-	if _, _, ok := variableForm(c.Op); ok && c.IsRuntime {
-		variable := runtimeKey(c.Values)
-		others, variableSettled := env.otherSpellings(variable, c.budget)
-		if len(others) > 0 || env.onlyUnsent(variable, c.budget) {
-			settled = settled && variableSettled
-			if env.keys[c.Key] != nil {
-				spellings = append(spellings, c.Key)
-			}
-		}
-	}
 	if len(spellings) == 0 {
 		return true
 	}
@@ -374,11 +356,97 @@ func (c Condition) amazonAllows(env Env) bool {
 	for _, key := range spellings {
 		found := c
 		found.Key = key
-		if holds, defined := found.amazonAnswer(sent); !holds || !defined {
+		if !found.amazonHolds(env, sent) {
 			return false
 		}
 	}
 	return true
+}
+
+// namesVariable is whether one of c's values names a policy variable, as one
+// whole or inside a longer text.
+func (c Condition) namesVariable() bool {
+	return slices.ContainsFunc(c.Values, func(v string) bool {
+		_, after, ok := strings.Cut(v, "${")
+		return ok && strings.Contains(after, "}")
+	})
+}
+
+// allowsVariables is whether c, a condition of an Allow that radosgw's
+// evaluation holds and one of whose values names a policy variable, holds as
+// Amazon S3 reads the variables too. radosgw takes a variable's key from the
+// last value alone and compares c.Key's values with that key's, in place of
+// every value c lists and as patterns under a Like operator, and compares a
+// variable inside a longer text literally (Eval, runtimeKey). So it grants the
+// requests a negated operator lists beside the variable, those whose variable
+// is not the last value or has a default, and those whose own header is the
+// pattern. c holds only where Amazon S3's answer does (amazonAnswer), and a
+// negated one only where each variable has a value or a default. The guide
+// matches it against a null value, but a variable env has no value for may have
+// one for Amazon S3: env lacks most of a principal's keys, and an object's tags
+// that a variable alone names. For the same reason a default counts only for a
+// key whose absence is known (Env.knownAbsent).
+//
+// Where the request lacks c.Key as written the operator is settled without its
+// values, as radosgw settles it, but for a Null, which no variable has a
+// meaning in.
+func (c Condition) allowsVariables(env Env) bool {
+	if c.Op == OpNull {
+		return false
+	}
+	sent := env.sent()
+	if sent.keys[c.Key] == nil {
+		return true
+	}
+	if _, _, ok := variableForm(c.Op); ok && c.IsRuntime {
+		if _, settled := env.otherSpellings(runtimeKey(c.Values), c.budget); !settled {
+			return false
+		}
+	}
+	return c.amazonHolds(env, sent)
+}
+
+// amazonHolds is whether Amazon S3's answer for c over sent, what env's request
+// sends, lets an Allow hold: it is defined and holds, no variable a negated
+// operator names is without a value, and none is read by a default Amazon S3 may
+// have a value instead of (defaultsUnknown).
+func (c Condition) amazonHolds(env, sent Env) bool {
+	if holds, defined := c.amazonAnswer(sent); !holds || !defined {
+		return false
+	}
+	return !c.namesVariable() || !c.defaultsUnknown(env, sent) && (!c.Op.negated() || !c.namesNoValue(sent))
+}
+
+// defaultsUnknown is whether one of c's values names a variable with a default
+// that sent holds no value for, and whose absence from Amazon S3's request
+// context is not known. Amazon S3 takes the default only where the key is absent,
+// and sets keys sent lacks, such as aws:PrincipalAccount, for every request.
+func (c Condition) defaultsUnknown(env, sent Env) bool {
+	return slices.ContainsFunc(c.Values, func(d string) bool {
+		for {
+			_, after, ok := strings.Cut(d, "${")
+			if !ok {
+				return false
+			}
+			inner, rest, ok := strings.Cut(after, "}")
+			if !ok {
+				return false
+			}
+			name, _, hasDefault := strings.Cut(inner, ", '")
+			if hasDefault && !env.knownAbsent(name) && len(sent.keysFolding(name, c.budget)) == 0 {
+				return true
+			}
+			d = rest
+		}
+	})
+}
+
+// namesNoValue is whether one of c's values names a variable that env holds no
+// value for and that has no default.
+func (c Condition) namesNoValue(env Env) bool {
+	ds := newConditionTexts(env, c.Values, c.budget)
+	defer ds.release()
+	return slices.ContainsFunc(c.Values, func(d string) bool { return !ds.t.set(&ds.values, d) })
 }
 
 // sent are the values env holds for c's key. Each evaluation of c takes them

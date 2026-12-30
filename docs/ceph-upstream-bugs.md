@@ -7875,11 +7875,14 @@ Every new entry adds its row to this table, in document order.
   tentacle (7411a080411, 2026-09-30) and main (8aa24c51928, 2026-10-30,
   [rgw_iam_policy.cc:1052-1060](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_iam_policy.cc#L1052-L1060))
   branch heads; older releases not checked.
-- **rgw-go:** reproduces the key taken from the last value, and works
-  around the termination: for a last value shorter than three bytes it
-  reads the empty key, which no request sets, so the string and ARN
-  operators compare with no values (`policy.Condition.Eval`).
-  `docs/differences.md` records the difference.
+- **rgw-go:** takes the key from the last value too, but lets that reading
+  grant nothing alone: an Allow's condition that names a policy variable holds
+  only where Amazon S3's answer does as well, and a Deny's where either does
+  (`policy.Condition.EvalFor`; `docs/differences.md`, "An Allow's condition that
+  names a policy variable holds only where Amazon S3 reads it so"). It works
+  around the termination: for a last value shorter than three bytes it reads the
+  empty key, which no request sets, so the string and ARN operators compare with
+  no values (`policy.Condition.Eval`).
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
   2026-10-05; awaiting response. A prior-art search found no report or fix;
   it is distinct from the parse-time terminations

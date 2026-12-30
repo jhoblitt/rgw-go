@@ -8145,7 +8145,9 @@ rgw-go does the following.
   value is short"). rgw-go reads the empty key instead, which no request
   sets, so the condition's string and ARN operators compare the key's
   values with none: the positive and `ForAllValues` operators do not hold,
-  and a negated one holds, as no value matches. A request that stops radosgw gets an answer from rgw-go.
+  and a negated one holds in a Deny, as no value matches, and not in an Allow
+  ("An Allow's condition that names a policy variable holds only where Amazon S3
+  reads it so", below). A request that stops radosgw gets an answer from rgw-go.
 - **Out-of-range epoch seconds in a date condition convert as on x86-64.**
   `as_date` casts a count's whole seconds and its fraction to `uint64_t`
   and sums them in signed int64 nanoseconds. The seconds cast (a count of
@@ -8389,8 +8391,8 @@ rgw-go does the following.
   `StringNotEquals` `s3:ExistingObjectTag/owner`
   `["${aws:username}", "admin"]` refuses an object tagged
   `owner=carol&owner=bob`, which Squid's radosgw, finding no key for its
-  runtime reading of the values, serves. An Allow keeps radosgw's reading,
-  so it grants what radosgw grants. A key whose values none makes the
+  runtime reading of the values, serves. An Allow without a variable keeps
+  radosgw's reading, so it grants what radosgw grants. A key whose values none makes the
   condition hold is judged as before. The same holds for a bucket's tag
   set under `s3:ResourceTag/<key>`. Each condition of a statement is
   judged on its own, so two conditions met by different values hold
@@ -9837,7 +9839,9 @@ rgw-go does the following.
   radosgw's does, so it takes this rule.
 
   A statement that allows keeps radosgw's evaluation of every condition, but
-  for a condition whose key Amazon S3 finds where radosgw does not ("An Allow's condition on a key the request sends in
+  for one that names a policy variable ("An Allow's condition that names a policy
+  variable holds only where Amazon S3 reads it so", below), and one whose key
+  Amazon S3 finds where radosgw does not ("An Allow's condition on a key the request sends in
   another case holds only where Amazon S3's answer for that key does", below)
   or the reverse:
   Amazon S3's answer would grant a request that a radosgw serving the same
@@ -9907,8 +9911,8 @@ rgw-go does the following.
     radosgw answers each the other way round. An Allow of
     `"Null": {"s3:x-amz-acl": "false"}` so grants a CreateMultipartUpload or
     CopyObject that names an ACL, and none that does not, nor any completion.
-  - A negated string or ARN operator whose one value is a policy variable the
-    request has no value for holds, in an Allow too, where radosgw's does not.
+  - A Deny's negated string or ARN operator whose one value is a policy variable
+    the request has no value for refuses, where radosgw's does not hold.
 
   A `Null` value is read as `as_bool` reads it: true but for the empty string,
   `false` in any case and a number that is zero or not a number
@@ -9920,6 +9924,64 @@ rgw-go does the following.
   `test_bucket_policy_allow_null_false_key_absent`,
   `test_bucket_policy_allow_stringnotequals_of_two_values` and
   `test_bucket_policy_deny_stringnotequals_of_two_values` check these rules.
+- **An Allow's condition that names a policy variable holds only where Amazon S3
+  reads it so.** radosgw takes a variable's key from a condition's last value alone
+  and compares the condition key's values with that key's, in place of every value
+  the condition lists
+  ([rgw_iam_policy.cc:871-879](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L871-L879),
+  [rgw_iam_policy.cc:891-899](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L891-L899);
+  docs/ceph-upstream-bugs.md, "[radosgw reads a runtime condition's key from its
+  last value, and terminates when that value is
+  short](ceph-upstream-bugs.md#radosgw-reads-a-runtime-conditions-key-from-its-last-value-and-terminates-when-that-value-is-short)").
+  It knows no default and no variable inside a longer value. So an Allow of
+  `{"StringNotEquals": {"aws:username": ["admin", "${aws:PrincipalTag/x}"]}}`
+  grants the user `admin` once the variable has a value, and on v20.2.4 without one
+  too. rgw-go holds the condition only where radosgw's
+  evaluation and Amazon S3's both do, in a bucket and in an identity policy, on
+  both releases (`policy.Condition.EvalFor`). Under an Allow it refuses, 403
+  AccessDenied, where a v20.2.4 radosgw grants:
+  - the requests a negated string or ARN operator lists beside the variable; the
+    variable's own value where the variable is not the last value; the default of
+    `${key, 'default'}`, or the value in its place; and the text a variable inside
+    a longer value makes, as `StringNotLike` `home/${aws:username}/*`;
+  - every condition one of whose values gives a default to a variable that has no
+    value here and may have one on Amazon S3, which takes the default only where the
+    key is absent. The default counts for `aws:username`, `aws:PrincipalTag/`,
+    `aws:Referer`, `aws:UserAgent`, `aws:SecureTransport`, `rgw:subuser`,
+    `s3:prefix` and `s3:delimiter`, and for `s3:x-amz-acl` and the `s3:x-amz-grant-`
+    keys in the check of a write that sets no ACL or grant. It counts for no other
+    key the request has no value for: `aws:PrincipalAccount`, `aws:PrincipalArn`,
+    `aws:ResourceAccount`, `aws:RequestedRegion`, `aws:PrincipalIsAWSService`,
+    `aws:ViaAWSService`, the organization's keys, `s3:authType`,
+    `s3:signatureversion`, `s3:signatureAge`, `s3:TlsVersion`,
+    `s3:x-amz-content-sha256`, `s3:VersionId`, `s3:LocationConstraint`, the tag keys
+    and any key not named here. So `StringNotEquals` `aws:Referer`
+    `${aws:PrincipalAccount, 'none'}` grants nobody;
+  - every request a negated operator would hold on where one of its variables has
+    no value and no default. Amazon S3 holds a negated operator there: "Inverted
+    condition operators like `StringNotEquals` or `StringNotLike` do match against
+    a null value"
+    ([reference_policies_variables.md:249](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_variables.md?plain=1#L249)).
+    rgw-go refuses all the same, since a variable without a value here may have
+    one on Amazon S3: rgw-go sets few of the principal's keys, and loads an
+    object's tags for an Allow's condition key and not for its variables. A default
+    grants there for the keys the entry before this one lists first;
+  - a Like or ARN operator whose variable's value holds a wildcard, which radosgw
+    matches as a pattern, so that under `StringLike` `s3:prefix`
+    `${aws:Referer}` a request that sends the Referer `*` lists any prefix;
+  - a variable whose key the request holds several values for, a key of several
+    values itself, and a value that holds `${*}`, `${?}` or `${$}`, for which the
+    guide gives no answer rgw-go can compute;
+  - a Numeric, Date, Bool, BinaryEquals, IpAddress or `Null` condition one of whose
+    values names a variable, which the guide gives the String and ARN operators
+    alone.
+
+  Nothing is granted that radosgw refuses. A Deny holds by either reading ("A
+  Deny's condition holds where Amazon S3's evaluation or radosgw's holds", above).
+  A condition on a key the request lacks is settled without its values, but for
+  `Null`. The s3-test
+  `test_bucket_policy_allow_stringnotequals_of_a_value_and_a_variable` checks the
+  first rule.
 - **An Allow's condition on an ACL header the request does not send holds only
   where it holds without the key.** radosgw adds `s3:x-amz-acl` empty to the
   check of a PutObject, or of an operation that sets an ACL, that sends no
@@ -10254,7 +10316,9 @@ rgw-go does the following.
   ([reference_policies_variables.md:55](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_variables.md?plain=1#L55)).
   Tentacle's radosgw holds a negated operator over a variable whose key it does
   not find, so an Allow on `StringNotEquals` `aws:Referer` `${AWS:username}`
-  grants there whatever the two hold. rgw-go's needs Amazon S3's answer as well.
+  grants there whatever the two hold. rgw-go's needs Amazon S3's answer as well
+  ("An Allow's condition that names a policy variable holds only where Amazon S3
+  reads it so", above).
   `${S3:ExistingObjectTag/env}`, in any case, is the exception. For an Allow
   rgw-go loads an object's tags, as radosgw does, only where a condition's key
   names them, and those a Deny's variable names reach the Deny alone ("A Deny
@@ -10262,9 +10326,9 @@ rgw-go does the following.
   (docs/ceph-upstream-bugs.md, "[radosgw does not load an object's tags for a
   policy variable that names
   one](ceph-upstream-bugs.md#radosgw-does-not-load-an-objects-tags-for-a-policy-variable-that-names-one)").
-  Elsewhere the variable has no value on either reading, so on Tentacle an Allow
-  on `StringNotEquals` `aws:username` `${S3:ExistingObjectTag/env}` grants bob a
-  GetObject of an object tagged `env=bob`, as radosgw's does.
+  Elsewhere the variable has no value here, so an Allow on `StringNotEquals`
+  `aws:username` `${S3:ExistingObjectTag/env}` grants no GetObject, where a
+  v20.2.4 radosgw grants bob one of an object tagged `env=bob`.
 
   The rule only refuses. An Allow whose operator radosgw answers false on an
   absent key, `StringEquals` or a negated one without `IfExists` among them,
@@ -17023,10 +17087,6 @@ does the following.
   - `s3:x-amz-acl` and the `s3:x-amz-grant-*` keys on a CopyObject, a
     CreateMultipartUpload and a browser upload;
   - the object-lock keys on every write that sets a lock.
-
-  Where one of an Allow's values for `s3:RequestObjectTagKeys` names a policy
-  variable, which makes radosgw compare the key with that variable alone, the key
-  must differ from the others too.
 
   An UploadPartCopy's `s3:x-amz-copy-source` is not among them, since radosgw
   authorizes a part copy without it. A Deny's condition on it holds where Amazon's

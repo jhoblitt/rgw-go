@@ -2,7 +2,6 @@ package policy_test
 
 import (
 	"encoding/json"
-	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -125,10 +124,10 @@ var _ = Describe("a typed or negated operator over a key holding several values"
 	// Amazon S3's substitution of the variable, one value of the key at a
 	// time, as it reads a literal. radosgw's runtime reading takes a key from
 	// the last value, which it does not find for the runtime forms (unfound),
-	// so its multimap_none over no value is true whatever the key holds. The last entry is no runtime form, and
-	// radosgw reads its value as a literal pattern, which every value of that
-	// entry matches.
-	DescribeTable("holds a negated operator naming a policy variable in a Deny for either order of a value that matches and one that does not, and in an Allow as radosgw does for a variable in its key's case",
+	// so its multimap_none over no value is true whatever the key holds. The last
+	// entry is no runtime form, and radosgw reads its value as a literal pattern,
+	// which every value of that entry matches.
+	DescribeTable("holds a negated operator naming a policy variable in a Deny for either order of a value that matches and one that does not, and in an Allow only for one value that does not match",
 		func(op string, values []string, match, differ string, unfound bool) {
 			const owner = "s3:ExistingObjectTag/owner"
 			for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
@@ -145,18 +144,16 @@ var _ = Describe("a typed or negated operator over a key holding several values"
 					}
 					return envOf(kv...)
 				}
-				radosgw := unfound
-				// A variable in another case than its key's needs Amazon S3's
-				// answer too, which has none for several values.
-				otherCase := strings.Contains(values[0], "AWS:USERNAME")
+				// An Allow needs Amazon S3's answer too, which has none for
+				// several values.
 				for _, vs := range [][]string{{match, differ}, {differ, match}, {differ}} {
 					env := envFor(vs...)
 					Expect(holds(policy.Deny, c, env, sem)).To(BeTrue(), "a Deny on %v over %v", rel, vs)
-					Expect(holds(policy.Allow, c, env, sem)).To(Equal(radosgw && (!otherCase || len(vs) == 1)), "an Allow on %v over %v", rel, vs)
+					Expect(holds(policy.Allow, c, env, sem)).To(Equal(unfound && len(vs) == 1), "an Allow on %v over %v", rel, vs)
 				}
 				env := envFor(match)
-				Expect(holds(policy.Deny, c, env, sem)).To(Equal(radosgw), "a Deny on %v over the matching value alone", rel)
-				Expect(holds(policy.Allow, c, env, sem)).To(Equal(radosgw && !otherCase), "an Allow on %v over the matching value alone", rel)
+				Expect(holds(policy.Deny, c, env, sem)).To(Equal(unfound), "a Deny on %v over the matching value alone", rel)
+				Expect(holds(policy.Allow, c, env, sem)).To(BeFalse(), "an Allow on %v over the matching value alone", rel)
 			}
 		},
 		Entry("a variable and a literal", "StringNotEquals", []string{"${aws:username}", "admin"}, "bob", "carol", true),

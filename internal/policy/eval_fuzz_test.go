@@ -57,22 +57,21 @@ func quoted(t *testing.T, s string) string {
 	return string(b)
 }
 
-// inOtherCase is whether the request holds c's key, or the key of the variable
-// its last value names, under a name that differs from it in case alone.
+// inOtherCase is whether the request holds c's key under a name that differs
+// from it in case alone.
 func inOtherCase(held map[string][]string, c policy.Condition) bool {
-	names := []string{c.Key}
-	if n := len(c.Values); c.IsRuntime && len(c.Values[n-1]) > 2 {
-		names = append(names, c.Values[n-1][2:len(c.Values[n-1])-1])
-	}
 	mapped := func(s string) string { return strings.ToLower(strings.ToUpper(s)) }
-	for _, name := range names {
-		for k, vs := range held {
-			if len(vs) > 0 && k != name && (strings.EqualFold(k, name) || mapped(k) == mapped(name)) {
-				return true
-			}
+	for k, vs := range held {
+		if len(vs) > 0 && k != c.Key && (strings.EqualFold(k, c.Key) || mapped(k) == mapped(c.Key)) {
+			return true
 		}
 	}
 	return false
+}
+
+// namesVariable is whether a value of c may name a policy variable.
+func namesVariable(c policy.Condition) bool {
+	return slices.ContainsFunc(c.Values, func(v string) bool { return strings.Contains(v, "${") })
 }
 
 // FuzzEval writes one statement around an arbitrary condition, once as a
@@ -83,8 +82,9 @@ func inOtherCase(held map[string][]string, c policy.Condition) bool {
 // or Pass, and must leave the environment as it found it. Whatever the Allow
 // allows, the Deny must deny: a condition holds for a Deny wherever it holds
 // for an Allow. A Pass gets radosgw's evaluation. An Allow holds nowhere
-// radosgw's does not, and everywhere it does but for a key marked unsent, and
-// for a key, or a policy variable, the request holds in another case.
+// radosgw's does not, and everywhere it does but for a key marked unsent, a
+// key the request holds in another case, and a condition that names a policy
+// variable.
 // A Deny never makes a policy public.
 func FuzzEval(f *testing.F) {
 	for _, s := range []struct {
@@ -226,7 +226,7 @@ func FuzzEval(f *testing.F) {
 				if asAllow && !radosgw {
 					t.Fatalf("on %s: the condition %+v holds for an Allow and not for radosgw, for the request %v", rel, c, held)
 				}
-				if radosgw && !asAllow && flags&envUnsent == 0 && !inOtherCase(held, c) {
+				if radosgw && !asAllow && flags&envUnsent == 0 && !inOtherCase(held, c) && !namesVariable(c) {
 					t.Fatalf("on %s: the condition %+v holds for radosgw and not for an Allow, for the request %v", rel, c, held)
 				}
 			}

@@ -322,6 +322,18 @@ func (e *Env) onlyUnsent(name string, budget *meter) bool {
 		!slices.ContainsFunc(e.keysFolding(name, budget), func(key string) bool { return !slices.Contains(e.unsent, key) })
 }
 
+// knownAbsent is whether Amazon S3's request context lacks the key name, in any
+// case, wherever e does: a header or a parameter the request sends or not; a name
+// or a subuser the requester has or not; a tag of the requester, which no user of
+// radosgw has; and a key MarkUnsent names. Every other key e lacks may be one Amazon S3 sets.
+func (e *Env) knownAbsent(name string) bool {
+	folds := func(key string) bool { return rgwtext.EqualFold(key, name) }
+	const tag = "aws:PrincipalTag/"
+	return len(name) > len(tag) && rgwtext.EqualFold(name[:len(tag)], tag) ||
+		slices.ContainsFunc([]string{"aws:Referer", "aws:UserAgent", "aws:username", "rgw:subuser", "s3:prefix", "s3:delimiter"}, folds) ||
+		slices.ContainsFunc(e.unsent, folds)
+}
+
 // otherSpellings returns the keys the request sends whose names differ from
 // name in the case of their letters alone, in no particular order, and whether
 // ASCII's letters are all they differ in. A letter outside ASCII is compared by

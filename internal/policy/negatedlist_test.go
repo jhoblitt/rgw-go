@@ -68,8 +68,8 @@ var _ = Describe("a condition that names what it leaves out", func() {
 				expect(cond(policy.OpDateNotEquals, "k", "2024-01-01T00:00:00Z", "x"), []string{"k", "abc"}, false, false)
 			})
 
-			It("holds for a variable the request has no value for", func() {
-				expect(runtime(cond(policy.OpStringNotEquals, "k", "${missing}")), []string{"k", "x"}, true, true)
+			It("holds for a variable the request has no value for in a Deny alone", func() {
+				expect(runtime(cond(policy.OpStringNotEquals, "k", "${missing}")), []string{"k", "x"}, false, true)
 			})
 
 			It("reads Null's values", func() {

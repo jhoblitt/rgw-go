@@ -92,6 +92,16 @@ type verdict struct {
 // same is a condition that holds, or does not, however it is evaluated.
 func same(holds bool) verdict { return verdict{holds, holds, holds, holds} }
 
+// parsedCondition is a condition as a parsed policy holds it.
+func parsedCondition(op, key string, values ...string) policy.Condition {
+	GinkgoHelper()
+	vals, err := json.Marshal(values)
+	Expect(err).NotTo(HaveOccurred())
+	text := `{"Version": "2012-10-17", "Statement": {"Effect": "Deny", "Principal": "*", "Action": "s3:ListBucket",
+		"Resource": "arn:aws:s3:::b", "Condition": {"` + op + `": {"` + key + `": ` + string(vals) + `}}}}`
+	return mustParse(text, parseOpts(denc.Squid)).Statements[0].Conditions[0]
+}
+
 var _ = Describe("a condition under its statement's effect", func() {
 	var (
 		squid, tentacle policy.Semantics
@@ -176,9 +186,9 @@ var _ = Describe("a condition under its statement's effect", func() {
 			})
 
 			if n.stringOrARN {
-				It("holds in either effect for a policy variable the request has no value for", func() {
+				It("holds in a Deny alone for a policy variable the request has no value for", func() {
 					c := runtime(n.cond("${missing}"))
-					expectVerdict(c, []string{n.key, n.matching}, same(true))
+					expectVerdict(c, []string{n.key, n.matching}, verdict{denySquid: true, denyTentacle: true})
 				})
 
 				It("evaluates a policy variable the request has a value for, in either effect", func() {
@@ -231,11 +241,12 @@ var _ = Describe("a condition under its statement's effect", func() {
 	})
 
 	// The typed operators read the condition's own values and take no policy
-	// variable: "${missing}" converts to nothing and is skipped.
-	It("evaluates a typed negated operator whose value names a policy variable as radosgw does, in either effect", func() {
-		expectVerdict(runtime(cond(policy.OpNumericNotEquals, "k", "${missing}")), []string{"k", "5"}, same(true))
-		expectVerdict(runtime(cond(policy.OpDateNotEquals, "k", "${missing}")), []string{"k", "2024-01-01T00:00:00Z"}, same(true))
-		expectVerdict(runtime(cond(policy.OpNotIPAddress, "k", "${missing}")), []string{"k", "192.168.1.5"}, same(true))
+	// variable: "${missing}" converts to nothing and is skipped. An Allow holds
+	// on none, since the guide gives a variable there no meaning.
+	It("evaluates a typed negated operator whose value names a policy variable as radosgw does, in a Deny alone", func() {
+		expectVerdict(runtime(cond(policy.OpNumericNotEquals, "k", "${missing}")), []string{"k", "5"}, verdict{denySquid: true, denyTentacle: true})
+		expectVerdict(runtime(cond(policy.OpDateNotEquals, "k", "${missing}")), []string{"k", "2024-01-01T00:00:00Z"}, verdict{denySquid: true, denyTentacle: true})
+		expectVerdict(runtime(cond(policy.OpNotIPAddress, "k", "${missing}")), []string{"k", "192.168.1.5"}, verdict{denySquid: true, denyTentacle: true})
 		expectVerdict(runtime(cond(policy.OpNumericEquals, "k", "${n}")), []string{"k", "5", "n", "5"}, same(false))
 	})
 
@@ -248,49 +259,40 @@ var _ = Describe("a condition under its statement's effect", func() {
 	// parsedCondition is the condition the policy parser makes of a Deny
 	// statement's op block over key and values, so that IsRuntime is as
 	// radosgw's parser sets it.
-	parsedCondition := func(op, key string, values ...string) policy.Condition {
-		GinkgoHelper()
-		vals, err := json.Marshal(values)
-		Expect(err).NotTo(HaveOccurred())
-		text := `{"Version": "2012-10-17", "Statement": {"Effect": "Deny", "Principal": "*", "Action": "s3:ListBucket",
-			"Resource": "arn:aws:s3:::b", "Condition": {"` + op + `": {"` + key + `": ` + string(vals) + `}}}}`
-		return mustParse(text, parseOpts(denc.Squid)).Statements[0].Conditions[0]
-	}
-
 	// Amazon S3 replaces a policy variable with the request's value for its
 	// key, and a variable it has no value for makes the value null, which
 	// matches nothing. radosgw, once a value starts with a "$", takes a key from
 	// the last value, whatever it is, and compares the key's values with that
 	// key's values in place of every value of the condition.
-	DescribeTable("evaluates a string or ARN operator whose values name policy variables as either evaluation does in a Deny, and radosgw's in an Allow",
+	DescribeTable("evaluates a string or ARN operator whose values name policy variables as either evaluation does in a Deny, and as both do in an Allow",
 		func(op, key string, values, kv []string, want verdict) {
 			expectVerdict(parsedCondition(op, key, values...), kv, want)
 		},
 		// A mixed list: radosgw's variable is the last value's alone.
 		Entry("a variable then the key's own value, the variable unset", "StringNotEquals", "aws:username",
-			[]string{"${aws:userid}", "alice"}, []string{"aws:username", "alice"}, same(true)),
+			[]string{"${aws:userid}", "alice"}, []string{"aws:username", "alice"}, verdict{denySquid: true, denyTentacle: true}),
 		Entry("the key's own value then a variable, the variable unset", "StringNotEquals", "aws:username",
-			[]string{"alice", "${missing}"}, []string{"aws:username", "alice"}, same(true)),
+			[]string{"alice", "${missing}"}, []string{"aws:username", "alice"}, verdict{denySquid: true, denyTentacle: true}),
 		Entry("a variable then another value, the variable unset and the key another", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid}", "alice"}, []string{"aws:username", "bob"},
-			same(true)),
+			verdict{denySquid: true, denyTentacle: true}),
 		Entry("another value then a variable, the variable unset and the key another", "StringNotEquals", "aws:username",
 			[]string{"alice", "${missing}"}, []string{"aws:username", "bob"},
-			same(true)),
+			verdict{denySquid: true, denyTentacle: true}),
 		Entry("a variable then the key's own value, the variable set to another", "StringNotEquals", "aws:username",
-			[]string{"${aws:userid}", "alice"}, []string{"aws:username", "alice", "aws:userid", "carol"}, same(true)),
+			[]string{"${aws:userid}", "alice"}, []string{"aws:username", "alice", "aws:userid", "carol"}, verdict{denySquid: true, denyTentacle: true}),
 		Entry("a variable then another value, the variable set to a third and the key another", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid}", "alice"}, []string{"aws:username", "bob", "aws:userid", "carol"},
 			same(true)),
 		// A variable alone.
 		Entry("a variable alone, unset, and the key an empty value", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid}"}, []string{"aws:username", ""},
-			same(true)),
+			verdict{denySquid: true, denyTentacle: true}),
 		Entry("a variable alone, set to the key's value", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid}"}, []string{"aws:username", "alice", "aws:userid", "alice"}, same(false)),
 		Entry("a variable alone, unset", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid}"}, []string{"aws:username", "alice"},
-			same(true)),
+			verdict{denySquid: true, denyTentacle: true}),
 		Entry("a variable alone, holding two values, which Amazon S3 takes for no value", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid}"}, []string{"aws:username", "carol", "aws:userid", "carol", "aws:userid", "dave"},
 			verdict{denySquid: true, denyTentacle: true}),
@@ -298,7 +300,7 @@ var _ = Describe("a condition under its statement's effect", func() {
 			[]string{"${aws:userid}"}, []string{"aws:username", "ALICE", "aws:userid", "alice"}, same(false)),
 		Entry("a variable alone under StringNotEqualsIgnoreCase, unset", "StringNotEqualsIgnoreCase", "aws:username",
 			[]string{"${aws:userid}"}, []string{"aws:username", "ALICE"},
-			same(true)),
+			verdict{denySquid: true, denyTentacle: true}),
 		// A variable inside a value, which radosgw's parser does not read as one.
 		Entry("a variable inside a value, set, and the key that value written out", "StringNotEquals", "s3:prefix",
 			[]string{"home/${aws:username}/x"}, []string{"s3:prefix", "home/${aws:username}/x", "aws:username", "alice"},
@@ -307,7 +309,7 @@ var _ = Describe("a condition under its statement's effect", func() {
 			[]string{"home/${aws:username}/x"}, []string{"s3:prefix", "home/${aws:username}/x"},
 			verdict{denySquid: true, denyTentacle: true}),
 		Entry("a variable inside a value, set, and the key its value", "StringNotEquals", "s3:prefix",
-			[]string{"home/${aws:username}/x"}, []string{"s3:prefix", "home/alice/x", "aws:username", "alice"}, same(true)),
+			[]string{"home/${aws:username}/x"}, []string{"s3:prefix", "home/alice/x", "aws:username", "alice"}, verdict{denySquid: true, denyTentacle: true}),
 		Entry("a variable inside a StringNotLike pattern, set, and the key that pattern written out", "StringNotLike", "s3:prefix",
 			[]string{"home/${aws:username}/*"}, []string{"s3:prefix", "home/${aws:username}/k", "aws:username", "alice"},
 			verdict{denySquid: true, denyTentacle: true}),
@@ -353,7 +355,7 @@ var _ = Describe("a condition under its statement's effect", func() {
 		Entry("a default, the request's key in upper case and the default the key's value", "StringNotEquals", "k",
 			[]string{"${v, 'x'}"}, []string{"k", "x", "V", "y"}, same(true)),
 		Entry("a default, the request holding no key in any case and the default the key's value", "StringNotEquals", "k",
-			[]string{"${V, 'x'}"}, []string{"k", "x"}, same(true)),
+			[]string{"${V, 'x'}"}, []string{"k", "x"}, verdict{denySquid: true, denyTentacle: true}),
 		Entry("a variable the request holds under two keys that differ in case, which is no value", "StringNotEquals", "k",
 			[]string{"${v}"}, []string{"k", "x", "v", "x", "V", "x"}, verdict{denySquid: true, denyTentacle: true}),
 		Entry("StringEquals, a variable inside a value written in upper case, the request's key in lower", "StringEquals", "k",
@@ -371,18 +373,21 @@ var _ = Describe("a condition under its statement's effect", func() {
 			[]string{"${aws:userid, 'anon'}"}, []string{"aws:username", "alice", "aws:userid", "carol"},
 			same(true)),
 		Entry("a default, the variable set to the key's value", "StringNotEquals", "aws:username",
-			[]string{"${aws:userid, 'anon'}"}, []string{"aws:username", "alice", "aws:userid", "alice"}, same(true)),
+			[]string{"${aws:userid, 'anon'}"}, []string{"aws:username", "alice", "aws:userid", "alice"}, verdict{denySquid: true, denyTentacle: true}),
 		Entry("a default, the variable unset and the default another value than the key's", "StringNotEquals", "aws:username",
-			[]string{"${aws:userid, 'anon'}"}, []string{"aws:username", "alice"},
+			[]string{"${aws:Referer, 'anon'}"}, []string{"aws:username", "alice"},
 			same(true)),
+		Entry("a default, the variable unset but one Amazon S3 always sets", "StringNotEquals", "aws:username",
+			[]string{"${aws:userid, 'anon'}"}, []string{"aws:username", "alice"},
+			verdict{denySquid: true, denyTentacle: true}),
 		Entry("a default, the variable unset and the default the key's value", "StringNotEquals", "aws:username",
-			[]string{"${aws:userid, 'anon'}"}, []string{"aws:username", "anon"}, same(true)),
+			[]string{"${aws:userid, 'anon'}"}, []string{"aws:username", "anon"}, verdict{denySquid: true, denyTentacle: true}),
 		Entry("a default, the variable holding two values and the default the key's value", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid, 'anon'}"}, []string{"aws:username", "anon", "aws:userid", "carol", "aws:userid", "dave"},
-			same(true)),
+			verdict{denySquid: true, denyTentacle: true}),
 		Entry("a default, the variable holding two values and the default another value than the key's", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid, 'anon'}"}, []string{"aws:username", "alice", "aws:userid", "carol", "aws:userid", "dave"},
-			same(true)),
+			verdict{denySquid: true, denyTentacle: true}),
 		Entry("a default inside a value, the variable unset, and the key that value written out", "StringNotEquals", "s3:prefix",
 			[]string{"home/${aws:userid, 'anon'}/x"}, []string{"s3:prefix", "home/${aws:userid, 'anon'}/x"},
 			verdict{denySquid: true, denyTentacle: true}),
@@ -400,7 +405,7 @@ var _ = Describe("a condition under its statement's effect", func() {
 			[]string{"arn:aws:s3:::b/${*}"}, []string{"aws:SourceArn", "arn:aws:s3:::b/${*}"}, verdict{denySquid: true, denyTentacle: true}),
 		Entry("${*} after a variable the request has no value for", "StringNotEquals", "s3:prefix",
 			[]string{"${missing}${*}"}, []string{"s3:prefix", "${missing}${*}"},
-			same(true)),
+			verdict{denySquid: true, denyTentacle: true}),
 		Entry("${*} beside a value that matches", "StringNotEquals", "aws:username",
 			[]string{"alice", "a${*}b"}, []string{"aws:username", "alice"},
 			verdict{denySquid: true, denyTentacle: true}),

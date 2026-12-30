@@ -119,13 +119,13 @@ var _ = Describe("a policy conditioned on who asks", cephtest.CheckCluster, func
 			Entry("StringEquals ${aws:username} on a Referer of bob",
 				referred(`"StringEquals": {"aws:Referer": "${aws:username}"}`, "bob", nameAnswers{false, true, false, true})),
 			Entry("StringNotEquals ${aws:username} on a Referer of bob",
-				referred(`"StringNotEquals": {"aws:Referer": "${aws:username}"}`, "bob", nameAnswers{true, false, true, false})),
+				referred(`"StringNotEquals": {"aws:Referer": "${aws:username}"}`, "bob", nameAnswers{true, false, false, false})),
 			Entry("StringNotLike with ${aws:username} inside its value",
-				referred(`"StringNotLike": {"aws:Referer": "home/${aws:username}/*"}`, "home/anonymous/x", nameAnswers{true, true, true, true})),
+				referred(`"StringNotLike": {"aws:Referer": "home/${aws:username}/*"}`, "home/anonymous/x", nameAnswers{true, true, false, true})),
 			Entry("StringNotEquals ${aws:username} beside another value",
 				// radosgw takes the last value for the variable's key and finds
 				// none.
-				referred(`"StringNotEquals": {"aws:Referer": ["${aws:username}", "x"]}`, "anonymous", nameAnswers{true, true, true, true})),
+				referred(`"StringNotEquals": {"aws:Referer": ["${aws:username}", "x"]}`, "anonymous", nameAnswers{true, true, false, true})),
 			Entry("StringEquals ${aws:username} with a default on a key an Allow does not have",
 				answered(`"StringEquals": {"aws:SecureTransport": "${aws:username, 'false'}"}`, nameAnswers{true, false, false, false})),
 			Entry("StringEquals ${aws:username} with a default",

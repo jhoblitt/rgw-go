@@ -2851,6 +2851,59 @@ Found on 2026-12-26 by S17's review, on main, and numbered here (PP-12).
   keys radosgw does not set says that `s3:authType` was run. rgw-rs is told.
 - **PR:** one. **Brief:** about 15 lines.
 
+### Task S47: an Allow whose condition lists a policy variable beside other values holds only where Amazon S3 reads it so
+
+Found on 2026-12-30 while S41 was built, on main, and numbered here (PP-12). In one pull request with S41, S44,
+S35, S36, S18, S43 and S28, its commit after S41's.
+
+- **Layer:** policy. **Cluster:** yes, both releases.
+- **Files:** `Condition.EvalFor` and what it asks for an Allow (`internal/policy/condition.go`), its specs;
+  `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: policy evaluation. Adversarial review applies (PP-14).
+- **Why.** radosgw takes a runtime condition's key from its last value, and compares with that key's values in
+  place of all the condition lists
+  ([rgw_iam_policy.cc:871-879](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L871-L879),
+  [rgw_iam_policy.cc:891-899](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L891-L899)).
+  rgw-go did the same for an Allow, but for `s3:RequestObjectTagKeys`. So an Allow on
+  `{"StringNotEquals": {"aws:username": ["admin", "${aws:PrincipalTag/x}"]}}` serves the user `admin`, and once
+  S41 is in, everyone where the variable has no value.
+- **Decision:** an Allow's condition one of whose values names a policy variable holds only where radosgw's
+  evaluation holds and Amazon S3's answer is defined and holds too, whatever the key, on both releases.
+  - A negated operator with a variable that has neither a value nor a default does not hold in an Allow. Amazon
+    S3 holds it: "Inverted condition operators like `StringNotEquals` or `StringNotLike` do match against a null
+    value"
+    ([reference_policies_variables.md:249](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_variables.md?plain=1#L249)).
+    Reason: rgw-go has no value for keys Amazon S3 has one for, so that a variable is empty here does not say
+    that it is there.
+  - A default is no value either, for a variable whose key Amazon S3 may have a value for and rgw-go does not, such as
+    `aws:PrincipalAccount` (the review, 2026-12-30). It counts for the keys whose absence is known, which
+    `docs/differences.md` lists.
+  - A typed operator or `Null` that names a variable does not hold in an Allow: the guide gives variables to the
+    String and ARN operators alone.
+  - A Deny is not touched. It holds by either reading already.
+- **What a client meets.** Nothing is newly served. Refused with 403, where only that Allow granted it: a value
+  listed beside the variable under a negated operator; a variable's default, or a variable inside a longer value,
+  under one; a variable without a value under one; a Like or ARN operator whose variable's value is a pattern.
+- **Behaviour:**
+  1. The rule holds for a variable at any place in the list, with a default, inside a longer value, several in
+     one value, and for the `IfExists` and set forms.
+  2. A condition on a key the request lacks is settled without its values, as before, but for `Null`.
+  3. A condition without a variable does not change.
+- **Seams:** none new.
+- **Specs,** for the evaluator, without a store: ordinary keys beside those there are for
+  `s3:RequestObjectTagKeys`, in both effects and on both releases: each form above. On a cluster of each release:
+  a bucket policy and a user policy of that shape, a request for a listed value refused and one for another
+  served. The fuzz target holds that an Allow never grants where radosgw's evaluation does not.
+
+  Deliberate breaks: the guard left on the one key; a variable without a value taken for holding; the default
+  form skipped.
+- **s3-tests (PP-19):** an Allow with StringNotEquals of a literal and `${aws:username}`: the request whose value
+  is the literal is refused, one for a third value served. `fails_on_rgw` on both releases. The pin moves in the
+  same task.
+- **Exclusions and registry:** `docs/differences.md` gains an entry. The registry's "radosgw reads a runtime
+  condition's key from its last value, and terminates when that value is short": its rgw-go line.
+- **PR:** the bundle's. **Brief:** about 25 lines.
+
 ## The phase 2 gate
 
 Spec §9: "Every phase gate includes writing with one gateway and reading with the other on a shared zone, s3-tests parity with radosgw for the phase's ops, and a benchmark run." For phase 2 that is:
