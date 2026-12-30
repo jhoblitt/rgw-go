@@ -107,7 +107,7 @@ func (wr *objectWrites) putObject(ctx context.Context, w http.ResponseWriter, r 
 // hold's (requestLock.addAttrs). radosgw checks the last two after
 // authorizing, and the attrs once the body is stored (docs/differences.md).
 func (wr *objectWrites) putObjectParams(r *op.Request, o *op.PutObject) error {
-	if r.ContentLength == 0 && r.Header.Get("Content-Length") == "" {
+	if r.NoLength {
 		return op.ErrMissingContentLength
 	}
 	if err := putObjectEncryption(r, o); err != nil {

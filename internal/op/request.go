@@ -76,8 +76,13 @@ type Request struct {
 	Trailers Trailers
 	// BodySHA256 is AuthResult.BodySHA256, for RefuseUnreadBody.
 	BodySHA256 *string
-	// ContentLength is the declared length, -1 when unknown.
+	// ContentLength is the declared length, -1 when unknown. For an aws-chunked
+	// payload it is what the payload decodes to, by its
+	// x-amz-decoded-content-length.
 	ContentLength int64
+	// NoLength is that the request was sent with neither a Content-Length nor
+	// a chunked Transfer-Encoding, whatever its payload says it decodes to.
+	NoLength bool
 	// RemoteAddr is the client's address as net/http gives it, host and port.
 	// radosgw's REMOTE_ADDR is the address alone
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_asio_client.cc#L92 at v19.2.6

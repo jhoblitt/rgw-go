@@ -98,6 +98,7 @@ func ParseRequest(req *http.Request, cfg Config, now time.Time) (Parsed, error) 
 		Header:        req.Header,
 		Body:          req.Body,
 		ContentLength: req.ContentLength,
+		NoLength:      req.ContentLength == 0 && req.Header.Get("Content-Length") == "",
 		RemoteAddr:    req.RemoteAddr,
 		Referer:       req.Referer(),
 		TLS:           req.TLS != nil,
