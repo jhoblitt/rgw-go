@@ -1,0 +1,1 @@
+{"v":2,"task":"T-gate","kind":"depended","actor":"phase2-controller","reason":"a phase 2 defect task: the phase gate waits for it","dependencies":["F109"],"parent":"f0b28c6b95cdbfbd73d247cd39e5b77f2b2e19cd"}
