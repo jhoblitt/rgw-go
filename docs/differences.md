@@ -3120,22 +3120,26 @@ review and verified against the tree.
   `x-amz-decoded-content-length` (`RGWPutObj_ObjStore::get_data`,
   `rgw_rest.cc:1068-1101` at v19.2.6, `:1073-1106` at v20.2.4), and rgw-go
   reads the same length. Like radosgw, rgw-go answers 400
-  XAmzContentSHA256Mismatch when the chunk in progress at that length
+  XAmzContentSHA256Mismatch when the chunk that ends at that length
   fails its signature, and ends a payload that expects no trailer
-  signature at that length when more data, or the end of the body,
+  signature at that length when the end of the body
   follows the chunk there (`complete()`, `rgw_auth_s3.cc:1555-1694` at
   v19.2.6, `:1532-1671` at v20.2.4). rgw-go refuses such a payload that
   expects a trailer signature with 403 SignatureDoesNotMatch. They differ
   as follows.
-  - Chunks that carry more data than the length: with a Content-MD5,
-    radosgw answers 400 BadDigest on both floors (`rgw_op.cc:4483-4486` at
-    v19.2.6, `:4715-4718` at v20.2.4), and on Tentacle it answers 400
-    BadDigest for a trailing checksum it finds after the length
-    (`rgw_op.cc:4757-4790` at v20.2.4). The Content-MD5 is rgw-go's op's to
-    compare. rgw-go keeps a trailing checksum only from the trailer section
-    after the final chunk, which it never reads past a length the chunks
-    overrun, so it keeps none from such a payload and accepts it where
-    Tentacle answers BadDigest for a checksum.
+  - Chunks that carry more data than the length: rgw-go refuses them with 400
+    InvalidArgument, as it does chunks that carry less, and stores nothing.
+    radosgw stores the data up to the length and answers 200, an empty object
+    for a length of 0, unless the length falls inside a signed chunk (400
+    XAmzContentSHA256Mismatch), a signed trailer is expected (403
+    SignatureDoesNotMatch), or a Content-MD5 or, on Tentacle, a trailing
+    checksum it finds says otherwise (400 BadDigest)
+    (`docs/ceph-upstream-bugs.md`, "radosgw does not check aws-chunked framing
+    against x-amz-decoded-content-length"). The code is rgw-go's own choice, made
+    from the sources of the AWS SDK for Go v2 and botocore, which send the length
+    of the data they frame and name no answer of S3's. Amazon's own documents of
+    the form and its emulator suite were not read, nor, for this, its SDK for
+    Java v2, so what Amazon S3 answers is not established.
   - Chunks that carry less data than the length: radosgw answers 403
     SignatureDoesNotMatch when the final chunk's signature is wrong and 400
     InvalidArgument otherwise, as rgw-go does, except when the payload's

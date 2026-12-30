@@ -414,6 +414,9 @@ var _ = Describe("chunkedReader, trailer values", func() {
 			stream[dataIndex(stream, "hello")] = 'j'
 			return bytes.NewReader(stream)
 		}, trailerSignedClass, op.ErrContentSHA256Mismatch),
+		Entry("chunks that run past the decoded length", func(context.Context) io.Reader {
+			return bytes.NewReader(unsignedWith("hello world", 11, crc32Line))
+		}, unsignedClass, op.ErrInvalidArgument),
 		Entry("a malformed final chunk line", func(context.Context) io.Reader {
 			return strings.NewReader("5\r\nhello\r\n0x\r\n" + crc32Line + "\r\n")
 		}, unsignedClass, op.ErrInvalidArgument),
@@ -437,9 +440,6 @@ var _ = Describe("chunkedReader, trailer values", func() {
 		}, unsignedClass, crc32Name),
 		Entry("its line cut off by the end of the body, before its CRLF", func(context.Context) []byte {
 			return []byte("5\r\nhello\r\n0\r\n" + crc32Name + ":" + helloCRC32)
-		}, unsignedClass, crc32Name),
-		Entry("a section after chunks that run past the decoded length, which is never read", func(context.Context) []byte {
-			return unsignedWith("hello world", 11, crc32Line)
 		}, unsignedClass, crc32Name),
 		Entry("its line, when x-amz-trailer lists another name", func(ctx context.Context) []byte {
 			return helloWith(ctx, unsignedClass, crc32Line, "")

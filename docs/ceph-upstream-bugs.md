@@ -7115,7 +7115,8 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw does not check aws-chunked framing against x-amz-decoded-content-length
 
-- **Kind:** defect. Unreproduced: derived from the source.
+- **Kind:** defect. Chunks that carry more data than the length are reproduced;
+  the rest is derived from the source.
 - **Evidence:** paths are under `src/rgw/`; the code is the same at v19.2.6
   and v20.2.4, and each pair of lines is v19.2.6's, then v20.2.4's.
   - PutObject and UploadPart ask the aws-chunked decoder for
@@ -7161,6 +7162,9 @@ Every new entry adds its row to this table, in document order.
     (`rgw_op.cc:4430-4433`, `:4662-4665`).
   - An empty chunk followed by more data is read past, so an upload whose
     chunks around it carry the length is stored.
+  - Run on v19.2.7 and v20.2.4, 2026-12-30: a PutObject and an UploadPart with a
+    chunked Transfer-Encoding, a length of 0 and a chunk of `hello` were each
+    answered 200, and the object was empty.
 - **Impact:** an upload whose `x-amz-decoded-content-length` falls short of
   its chunks is stored at that length with 200 when the length falls on a
   chunk boundary or the payload is unsigned, and no trailer, Content-MD5
@@ -7169,11 +7173,12 @@ Every new entry adds its row to this table, in document order.
   radosgw's reads fall.
 - **Releases:** checked at v19.2.6 and v20.2.4.
 - **rgw-go:** the aws-chunked reader (`internal/auth/chunked.go`) reads the
-  same length and verifies the chunk in progress there as `complete()`
-  does. When more data or the end of the body follows that chunk, it
+  same length and verifies the chunk that ends there as `complete()`
+  does. It refuses a payload with more data with 400 InvalidArgument, and
+  stores nothing. When the end of the body follows that chunk, it
   refuses a payload that expects a trailer signature with 403
   SignatureDoesNotMatch, and ends any other there, as radosgw's
-  `complete()` does, leaving the rest of the body unread. A Content-MD5 is
+  `complete()` does. A Content-MD5 is
   the op's to compare, and so is a checksum trailer, which the reader hands
   on once the body has ended (`internal/op/checksumreq.go`). A
   payload short of its length is answered as radosgw answers it when the

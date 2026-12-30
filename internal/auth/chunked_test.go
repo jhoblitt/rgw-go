@@ -362,16 +362,8 @@ var _ = Describe("chunkedReader, signed chunks", func() {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest.cc#L1068-L1101 at v19.2.6).
 var _ = Describe("chunkedReader, framing that disagrees with x-amz-decoded-content-length", func() {
 	Context("chunks that carry more data", func() {
-		It("delivers the decoded length and checks the chunk it ends in, as radosgw's complete() does", func(ctx SpecContext) {
-			stream, _ := signedChunks(ctx, []byte("hello world"), 11, streamSeed)
-			got, err := io.ReadAll(chunkedFor(bytes.NewReader(stream), signedClass, 5, ""))
-			Expect(string(got)).To(Equal("hello"))
-			Expect(err).To(MatchError(op.ErrContentSHA256Mismatch), "the chunk's signature covers bytes the decoder never read")
-		})
-
 		// radosgw's complete() accepts a payload without a trailer signature
-		// whose decoded length is followed by more data, or by the end of the
-		// body
+		// whose decoded length is followed by the end of the body
 		// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth_s3.cc#L1555-L1694 at v19.2.6).
 		helloWorldIn5 := func(ctx context.Context) []byte {
 			stream, _ := signedChunks(ctx, []byte("hello world"), 5, streamSeed)
@@ -385,10 +377,35 @@ var _ = Describe("chunkedReader, framing that disagrees with x-amz-decoded-conte
 			stream := hello(ctx)
 			return stream[:dataIndex(stream, "hello")+len("hello")]
 		}
-		unsignedHelloWorld := func(context.Context) []byte { return unsignedChunks([]byte("hello world"), 11) }
+		inOne := func(ctx context.Context) []byte {
+			stream, _ := signedChunks(ctx, []byte("hello world"), 11, streamSeed)
+			return stream
+		}
+		unsignedInOne := func(context.Context) []byte { return unsignedChunks([]byte("hello world"), 11) }
+		unsignedIn5 := func(context.Context) []byte { return unsignedChunks([]byte("hello world"), 5) }
 		empty := func(context.Context) []byte { return nil }
 
-		DescribeTable("end the payload at the decoded length when no final chunk follows it",
+		for form, class := range map[string]payloadClass{"signed": signedClass, "signed, with a signed trailer": trailerSignedClass, "unsigned": unsignedClass} {
+			DescribeTable("are refused with InvalidArgument once the length is delivered: "+form,
+				func(ctx SpecContext, signed, unsigned func(context.Context) []byte, decoded uint64, want string) {
+					stream := signed
+					if class.unsignedChunked {
+						stream = unsigned
+					}
+					r := chunkedFor(bytes.NewReader(stream(ctx)), class, decoded, crc32Name)
+					got, err := io.ReadAll(r)
+					Expect(string(got)).To(Equal(want))
+					Expect(err).To(MatchError(op.ErrInvalidArgument))
+					Expect(ask(r, crc32Name)).To(BeZero(), "no trailer of a refused payload")
+				},
+				Entry("a data chunk after the chunk that reaches it", helloWorldIn5, unsignedIn5, uint64(5), "hello"),
+				Entry("a chunk that runs past it", inOne, unsignedInOne, uint64(5), "hello"),
+				Entry("a data chunk where a zero length expects the final chunk", helloWorldIn5, unsignedIn5, uint64(0), ""),
+				Entry("one byte too many", inOne, unsignedInOne, uint64(10), "hello worl"),
+			)
+		}
+
+		DescribeTable("end the payload at the decoded length when the body ends there",
 			func(ctx SpecContext, stream func(context.Context) []byte, class payloadClass, decoded uint64, want string) {
 				r := chunkedFor(bytes.NewReader(stream(ctx)), class, decoded, "")
 				got, err := io.ReadAll(r)
@@ -396,9 +413,6 @@ var _ = Describe("chunkedReader, framing that disagrees with x-amz-decoded-conte
 				Expect(string(got)).To(Equal(want))
 				expectEOF(r)
 			},
-			Entry("a data chunk after the chunk that reaches it", helloWorldIn5, signedClass, uint64(5), "hello"),
-			Entry("an unsigned chunk that runs past it", unsignedHelloWorld, unsignedClass, uint64(5), "hello"),
-			Entry("a data chunk where a zero length expects the final chunk", hello, signedClass, uint64(0), ""),
 			Entry("the end of the body right after the chunk that reaches it", helloThenEnd, signedClass, uint64(5), "hello"),
 			Entry("an empty body for a zero length", empty, signedClass, uint64(0), ""),
 		)
@@ -409,16 +423,14 @@ var _ = Describe("chunkedReader, framing that disagrees with x-amz-decoded-conte
 				Expect(string(got)).To(Equal(want))
 				Expect(err).To(MatchError(op.ErrSignatureDoesNotMatch))
 			},
-			Entry("a data chunk after the chunk that reaches it", helloWorldIn5, uint64(5), "hello"),
-			Entry("a data chunk where a zero length expects the final chunk", hello, uint64(0), ""),
 			Entry("the end of the body right after the chunk that reaches it", helloThenEnd, uint64(5), "hello"),
 		)
 
-		It("leave the rest of the body unread", func(ctx SpecContext) {
+		It("leave the rest of the body unread once refused", func(ctx SpecContext) {
 			stream := helloWorldIn5(ctx)
 			body := io.MultiReader(bytes.NewReader(stream[:dataIndex(stream, " worl")]), iotest.ErrReader(errors.New("read past the next chunk header")))
 			got, err := io.ReadAll(chunkedFor(body, signedClass, 5, ""))
-			Expect(err).NotTo(HaveOccurred())
+			Expect(err).To(MatchError(op.ErrInvalidArgument))
 			Expect(string(got)).To(Equal("hello"))
 		})
 
@@ -454,7 +466,7 @@ var _ = Describe("chunkedReader, framing that disagrees with x-amz-decoded-conte
 			},
 			Entry("a signed chunk that reaches the length", signedBigThenEnd, signedClass, len(bigData()), nil),
 			Entry("an unsigned chunk that reaches the length", unsignedBigThenEnd, unsignedClass, len(bigData()), nil),
-			Entry("an unsigned chunk that runs past the length", unsignedBigCut, unsignedClass, 12288, nil),
+			Entry("an unsigned chunk that runs past the length", unsignedBigCut, unsignedClass, 12288, op.ErrInvalidArgument),
 			Entry("a signed chunk that reaches the length, with a trailer signature expected", signedBigThenEnd, trailerSignedClass, len(bigData()), op.ErrSignatureDoesNotMatch),
 		)
 	})

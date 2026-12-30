@@ -3784,6 +3784,40 @@ Found on 2026-12-28 by a schedule of two writers, and numbered here (PP-12).
   entry's rgw-go line.
 - **PR:** with WP-63. **Brief:** about 10 lines.
 
+### Task WP-70: an aws-chunked upload that carries more data than its decoded length is refused
+
+Numbered on 2026-12-30 by the review of WP-63's pull request (PP-12).
+
+- **Layer:** auth. **Cluster:** yes, both releases.
+- **Files:** `complete` (`internal/auth/chunked.go`), its unit specs, a spec in `internal/auth`;
+  `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the frontend. Adversarial review applies (PP-14).
+- **Why:** an upload whose chunks carry more than `x-amz-decoded-content-length` says was stored cut off at that
+  length and answered 200, as radosgw stores it (registry, "radosgw does not check aws-chunked framing against
+  x-amz-decoded-content-length"). With a length of 0 the object is empty. The client is told that its data is kept.
+- **What was read of Amazon's:** the sources of the AWS SDK for Go v2 and botocore, and nothing else. Both send the
+  length of the very data that they frame, so neither sends such an upload unless its file grows meanwhile, and neither
+  names S3's answer to one. Amazon's documents of the streaming forms, its emulator suite and the source of its SDK for
+  Java v2 were out of reach and were not read. So S3's answer is not established, for this or for a wrong signature on
+  the final chunk. Whoever can read them checks both codes here against them.
+- **Decision:** refuse it with 400 InvalidArgument, what rgw-go answers chunks that carry less than the length, and
+  store nothing. The signature that a final chunk declares stays uncompared once the length is delivered, as it was:
+  without Amazon's documents, a rule for it would be a guess. A payload that sends no length has it compared already.
+- **Behaviour:**
+  1. Chunks that go on past the length are refused in every form of payload, whether the chunk that reaches the
+     length goes on or another follows it, a length of 0 included. The error comes in place of the body's end, so
+     no op stores what it has read.
+  2. Nothing past the length is delivered, and nothing past the next chunk's header is read.
+  3. A body that ends right at the length without a final chunk is judged as before.
+- **Specs,** on a cluster of each release: PutObject and UploadPart in the three forms, with lengths of 0, 1, 5 and
+  10 of 11 bytes in chunks of 1, 5 and 11, by Content-Length and chunked; the same data with its own length. Unit
+  specs of the reader's data, error and trailers. Deliberate breaks: the chunk that goes on let through; the chunk
+  that follows let through.
+- **s3-tests (PP-19):** a PutObject and an UploadPart whose chunks go on past the length are refused and store nothing.
+- **Exclusions and registry:** `docs/differences.md`, "aws-chunked framing is read strictly"; the registry entry's
+  rgw-go line.
+- **PR:** with WP-63. **Brief:** about 10 lines.
+
 ## Defects
 
 The report's §6 table, carried with class and status. Every entry is new and unreproduced,

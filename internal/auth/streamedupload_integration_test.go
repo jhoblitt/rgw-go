@@ -169,7 +169,7 @@ func (g *uploadGateway) streamed(ctx context.Context, target, form string, data 
 	var stream bytes.Buffer
 	for _, chunk := range append(slices.Collect(slices.Chunk(data, size)), nil) {
 		ext := ""
-		if form == streamingSigned {
+		if form != streamingUnsignedTrailer {
 			sig, err := signer.GetSignature(ctx, nil, chunk, now)
 			Expect(err).NotTo(HaveOccurred())
 			ext = fmt.Sprintf(";chunk-signature=%x", sig)
@@ -652,3 +652,45 @@ var _ = Describe("An empty upload in chunks that says it decodes to 0 bytes", ce
 type failing struct{ err error }
 
 func (f *failing) Read([]byte) (int, error) { return 0, f.err }
+
+// A client whose file grows while it is sent can say a length that its chunks
+// go on past. radosgw stores what the length holds and answers 200.
+var _ = Describe("An upload in chunks that carry more than the length they say they decode to", cephtest.CheckCluster, func() {
+	const body = "hello world"
+	var g *uploadGateway
+	BeforeEach(func(ctx SpecContext) { g = newUploadGateway(ctx, nil) })
+
+	for _, form := range []string{streamingSigned, streamingSignedTrailer, streamingUnsignedTrailer} {
+		It("is refused, with nothing stored, as a PutObject and as an UploadPart: "+form, func(ctx SpecContext) {
+			g.store.AddObject(g.plain, meta.ObjKey{Name: "k"}, "before", op.PutParams{})
+			for _, target := range []string{"/plain/k", g.part(ctx, "p")} {
+				for _, size := range []int{1, 5, len(body)} {
+					for _, length := range []string{"0", "1", "5", "10"} {
+						for _, f := range []bodyFraming{sizedBody, chunkedBody} {
+							before := g.kept()
+							req := g.streamed(ctx, target, form, []byte(body), size, nil, "X-Amz-Decoded-Content-Length", length)
+							f.sent(req)
+							code, answer := g.send(req)
+							what := fmt.Sprintf("%s in chunks of %d, a length of %s, %s: %s", target, size, length, f.name, answer)
+							Expect(code).To(Equal(http.StatusBadRequest), what)
+							Expect(answer).To(ContainSubstring("<Code>InvalidArgument</Code>"), what)
+							Eventually(g.kept).WithTimeout(20*time.Second).Should(Equal(before), what)
+						}
+					}
+				}
+			}
+			Expect(g.read(ctx, "k")).To(Equal([]byte("before")))
+		})
+	}
+
+	It("is stored when they carry just that", func(ctx SpecContext) {
+		for _, form := range []string{streamingSigned, streamingUnsignedTrailer} {
+			for _, size := range []int{1, 5, len(body)} {
+				req := g.streamed(ctx, "/plain/k", form, []byte(body), size, nil, "X-Amz-Decoded-Content-Length", "11")
+				code, answer := g.send(req)
+				Expect(code).To(Equal(http.StatusOK), "%s in chunks of %d: %s", form, size, answer)
+				Expect(g.read(ctx, "k")).To(Equal([]byte(body)))
+			}
+		}
+	})
+})
