@@ -714,7 +714,7 @@ var _ = Describe("two completions of an upload on a versioned bucket, the first 
 		u := begin(ctx, w.rgwGo, "k", "", twoParts...)
 		refuse(ctx, u)
 		w.loseTail(ctx, u)
-		completeAs(ctx, u, w.rgwGo).refused("rgw-go")
+		completeAs(ctx, u, w.rgwGo).lacksAPart()
 		Expect(listed(ctx, w.rgwGo, "k")).To(BeEmpty())
 		Expect(abort(ctx, w.rgwGo, u)).To(Succeed())
 		Expect(get(ctx, w.rgwGo, awss3.GetObjectInput{Key: aws.String("k")})).Error().To(HaveOccurred(), "which takes the key's OLH")
@@ -895,7 +895,7 @@ var _ = Describe("two completions of an upload on a versioned bucket, the first 
 			w.lapse(ctx, u)
 			w.loseTail(ctx, u)
 			for range 2 {
-				Expect(statusOf(completeAs(ctx, u, w.rgwGo).err)).To(Equal(http.StatusInternalServerError))
+				completeAs(ctx, u, w.rgwGo).lacksAPart()
 			}
 			Expect(abort(ctx, w.rgwGo, u)).To(Succeed())
 			Expect(w.stands(ctx, u)).To(Equal(http.StatusNotFound))
@@ -1708,7 +1708,7 @@ var _ = Describe("two completions of an upload on a versioned bucket, the first 
 			Expect(removing.Release()).To(Succeed())
 			second = <-done
 		}).refused("rgw-go")
-		Expect(statusOf(retried.err)).To(Equal(http.StatusInternalServerError), "%v", retried.err)
+		retried.lacksAPart()
 		only(ctx, &n, second)
 		emptied(ctx, u)
 	}, SpecTimeout(2*time.Minute))
@@ -1956,19 +1956,26 @@ var _ = Describe("two completions of an upload on a versioned bucket, the first 
 })
 
 var _ = Describe("a completion retried after a refusal", cephtest.CheckCluster, func() {
-	// again has the upload of u, whose part 2 was sent twice, completed at the
-	// second try, and checks that only the object's parts are stored.
-	again := func(ctx context.Context, w *mixedSite) (*upload, completed) {
+	// refusal is an upload whose part 2 was sent twice, and whose first completion was
+	// refused.
+	refusal := func(ctx context.Context, w *mixedSite) *upload {
 		GinkgoHelper()
 		u := begin(ctx, w.rgwGo, "k", "", twoParts...)
 		n := w.resend(ctx, u, 2)
 		wrong := *n
 		wrong.parts = []types.CompletedPart{{PartNumber: aws.Int32(9), ETag: n.parts[0].ETag}}
 		Expect(completeAs(ctx, &wrong, w.rgwGo).err).To(HaveOccurred())
+		return n
+	}
+	// again has such an upload completed at the second try, and checks that only the
+	// object's parts are stored.
+	again := func(ctx context.Context, w *mixedSite) (*upload, completed) {
+		GinkgoHelper()
+		n := refusal(ctx, w)
 		got := completeAs(ctx, n, w.rgwGo)
 		Expect(got.err).NotTo(HaveOccurred())
 		w.collect(ctx)
-		Expect(w.stored(ctx)).NotTo(ContainElement(HaveSuffix(u.id+".2")), "part 2's earlier upload")
+		Expect(w.stored(ctx)).NotTo(ContainElement(HaveSuffix(n.id+".2")), "part 2's earlier upload")
 		return n, got
 	}
 	It("leaves no part's earlier upload stored on an indexless bucket, which shows no write under way", func(ctx SpecContext) {
@@ -1988,9 +1995,19 @@ var _ = Describe("a completion retried after a refusal", cephtest.CheckCluster, 
 			w := newMixedSite(ctx, status)
 			g, tap := w.tapped(ctx)
 			lands := putting(ctx, g, tap, "k", at)
-			n, got := again(ctx, w)
-			Expect(w.fault(ctx, n, got.version)).To(BeEmpty())
-			lands()
+			if status == types.BucketVersioningStatusEnabled {
+				n, got := again(ctx, w)
+				Expect(w.fault(ctx, n, got.version)).To(BeEmpty())
+				lands()
+			} else { // the write may be another completion's
+				n := refusal(ctx, w)
+				completeAs(ctx, n, w.rgwGo).refused("rgw-go")
+				lands()
+				Expect(completeAs(ctx, n, w.rgwGo).err).NotTo(HaveOccurred())
+				w.collect(ctx)
+				Expect(w.stored(ctx)).NotTo(ContainElement(HaveSuffix(n.id+".2")), "part 2's earlier upload")
+				Expect(w.fault(ctx, n, nil)).To(BeEmpty())
+			}
 			for _, id := range listed(ctx, w.rgwGo, "k") {
 				Expect(w.rgwGo.DeleteObject(ctx, &awss3.DeleteObjectInput{Bucket: aws.String("mixed"), Key: aws.String("k"), VersionId: aws.String(id)})).Error().NotTo(HaveOccurred())
 			}
@@ -2000,11 +2017,11 @@ var _ = Describe("a completion retried after a refusal", cephtest.CheckCluster, 
 	}
 })
 
-// The null version has no references of its own, and the upload no record of it.
+// The upload has no record of the null version, which gets references of its own first.
 var _ = Describe("a completion that finds the null version of a radosgw that stopped before its removal of the upload", cephtest.CheckCluster, func() {
 	for _, status := range []types.BucketVersioningStatus{"", types.BucketVersioningStatusSuspended} {
 		for _, by := range []string{"rgw-go", "radosgw"} {
-			It(fmt.Sprintf("ends the upload though its lock lapses, so that %s refuses the completion once the object is deleted, versioning %q", by, status), func(ctx SpecContext) {
+			It(fmt.Sprintf("is refused where its lock lapses, and the next ends the upload, so that %s refuses the completion once the object is deleted, versioning %q", by, status), func(ctx SpecContext) {
 				w := newMixedSite(ctx, status)
 				u := begin(ctx, w.rgwGo, "k", "", twoParts...)
 				w.stopped(ctx, u, func(ctx context.Context, g *awss3.Client) error { return completeAs(ctx, u, g).err })
@@ -2013,6 +2030,8 @@ var _ = Describe("a completion that finds the null version of a radosgw that sto
 					defer GinkgoRecover()
 					w.lapse(ctx, u)
 				}).Send()
+				completeAs(ctx, u, g).refused("rgw-go")
+				Expect(w.stands(ctx, u)).To(Equal(http.StatusOK))
 				Expect(completeAs(ctx, u, g).err).NotTo(HaveOccurred())
 				Expect(w.fault(ctx, u, nil)).To(BeEmpty())
 				Expect(w.stands(ctx, u)).To(Equal(http.StatusNotFound))

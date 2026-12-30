@@ -1076,14 +1076,9 @@ var _ = Describe("a part's number", cephtest.CheckCluster, func() {
 							radosgw := w.radosgw(ctx).stalls(ctx, up, two...)
 							made[late.instance] = radosgw.instance
 							w.dropAttrs(mOID, uploadLock)
-							if late.recorded != "" {
-								refused := map[string]error{"abort": op.ErrServiceUnavailable, "replay": op.ErrCompletionInProgress}[name]
-								Expect(end(ctx)).To(MatchError(refused), "beside the radosgw's write")
-								Expect(w.c.Object(extraPoolName, "", mOID)).NotTo(BeNil(), "the upload stands")
-							} else {
-								Expect(end(ctx)).To(Succeed(), "the radosgw's lock lapsed")
-								Expect(w.c.Object(extraPoolName, "", mOID)).To(BeNil())
-							}
+							refused := map[string]error{"abort": op.ErrServiceUnavailable, "replay": op.ErrCompletionInProgress}[name]
+							Expect(end(ctx)).To(MatchError(refused), "beside the radosgw's write")
+							Expect(w.c.Object(extraPoolName, "", mOID)).NotTo(BeNil(), "the upload stands")
 							Expect(radosgw.ends(ctx)).To(Succeed(), "a radosgw does not look at its lock again")
 							whole(ctx, late.instance, second)
 							Expect(w.state().data).To(ContainElements(sent), "the parts it was to name")

@@ -173,8 +173,8 @@ func (g *Gateway) running() error {
 
 // Hold holds one request, the one at names among those the gateway sends from
 // now on, until its Release or the spec's end, and for a minute at the most.
-// The spec fails at its end when no request matched, with those that came, and
-// when the request went on or the gateway ended before the Release, unless the
+// The spec fails at its end when no request matched, with those that came, unless
+// at says that it may take none, and when the request went on or the gateway ended before the Release, unless the
 // spec called Kill. A request that Squid sends under a lock, one of those to
 // every shard of a bucket's index, is not held but ends the Hold with
 // ErrLocked.
@@ -184,7 +184,11 @@ func (g *Gateway) Hold(at At) *Hold {
 	Expect(err).NotTo(HaveOccurred())
 	g.holds = append(g.holds, h)
 	g.atEnd(func() error {
-		if err := h.Release(); err != nil && (!g.killed || !errors.Is(err, ErrGone)) {
+		err := h.Release()
+		if at.MayTakeNone && errors.Is(err, ErrUnmatched) {
+			return nil
+		}
+		if err != nil && (!g.killed || !errors.Is(err, ErrGone)) {
 			return fmt.Errorf("the hold %+v: %w", at, err)
 		}
 		return nil

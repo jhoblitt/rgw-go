@@ -274,8 +274,9 @@ var _ = Describe("Complete", cephtest.CheckCluster, func() {
 		del := c.LastWrite(extraPoolName, "", mOID)
 		Expect(del.Flags()).To(Equal(radosclient.OpFlagFullTry))
 		ds := del.Steps()
-		Expect(execStep(ds[0]).Method).To(Equal("obj_remove"))
-		check := execStep(ds[1])
+		Expect(execStep(ds[0]).Method).To(Equal("assert_locked"))
+		Expect(execStep(ds[1]).Method).To(Equal("obj_remove"))
+		check := execStep(ds[2])
 		Expect([]string{check.Class, check.Method}).To(Equal([]string{"version", "check_conds"}))
 		chk := version.DecodeCheckOp(denc.NewDecoder(check.In))
 		Expect(chk.Objv.Ver).To(BeEquivalentTo(4), "the first part registration's inc creates the version at 1 and increments it, the next two increment it")
@@ -427,10 +428,12 @@ var _ = Describe("Complete", cephtest.CheckCluster, func() {
 			Expect(rerr).NotTo(HaveOccurred())
 			Expect(again.Mtime).To(BeTemporally("==", first.Mtime))
 			again.Mtime = first.Mtime // the same instant, in another zone
+			Expect(again.Epoch).To(BeNumerically(">", want.Epoch), "so that a completion that stalled does not remove the object")
+			want.Epoch = again.Epoch
 			Expect(again).To(Equal(want),
 				"%v: check_previously_completed matches the etags and sets etag = oetag (rgw_op.cc:6584 at v19.2.7, :7472 at v20.2.4)", st.Release())
 		}
-		Expect(c.Writes(testDataPool, "", headOID)).To(BeZero())
+		Expect(c.Writes(testDataPool, "", headOID)).To(BeEquivalentTo(2))
 		_, err = s.Complete(ctx, &op.Upload{ID: "2~nope", Bucket: rec, Key: key}, completeParts(etags[:1]))
 		Expect(err).To(MatchError(op.ErrInternalError), "a lock on a missing object is ENOENT, and the etag does not match")
 	})
@@ -472,7 +475,7 @@ var _ = Describe("Complete", cephtest.CheckCluster, func() {
 		Expect(res.Size).To(BeEquivalentTo(10<<20), "part 3 is not part of the object")
 		Expect(c.Object(extraPoolName, "", mOID)).To(BeNil(), "the second removal succeeded")
 		Expect(execMethods(c.WritesTo(extraPoolName, "", mOID))).To(HaveExactElements(
-			"lock", "lock", "mp_upload_part_info_update", "inc", "obj_remove", "check_conds", "assert_locked", "obj_remove", "check_conds"), "the lock, its renewal, part 3, two removals, the second under the lock")
+			"lock", "lock", "mp_upload_part_info_update", "inc", "assert_locked", "obj_remove", "check_conds", "assert_locked", "obj_remove", "check_conds"), "the lock, its renewal, part 3, two removals under the lock")
 		for n := 1; n <= 3; n++ {
 			_, ok := c.Entry(rookIndexPool, "", shard, partEntry(up, n))
 			Expect(ok).To(BeFalse(), "part %d", n)
@@ -717,7 +720,7 @@ var _ = Describe("Complete", cephtest.CheckCluster, func() {
 			res, err := s.Complete(ctx, up, completeParts(etags))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(res.ETag).To(Equal(mpETag(etags...)))
-			Expect(c.Writes(testDataPool, "", headOID)).To(Equal(headWrites))
+			Expect(c.Writes(testDataPool, "", headOID)).To(Equal(headWrites+1), "the head's version moves once")
 			Expect(c.Object(extraPoolName, "", metaOID(rec, "k", up.ID))).To(BeNil())
 		})
 		It("leaves the parts recoverable when the meta object's removal times out after the head write", func(ctx SpecContext) {
@@ -793,8 +796,7 @@ var _ = Describe("Complete", cephtest.CheckCluster, func() {
 				for n := 1; n <= 3; n++ {
 					Expect(c.Object(testDataPool, "", partHeadOID("k."+up.ID, n))).NotTo(BeNil(), "part %d's data", n)
 					_, ok := c.Entry(rookIndexPool, "", shard, partEntry(up, n))
-					// A version may be removed again, and the upload completed anew.
-					Expect(ok).To(Equal(n == 3 || instance != ""), "part %d's entry: the refused removal took the object's own", n)
+					Expect(ok).To(BeTrue(), "part %d's entry, as the upload may be completed anew", n)
 				}
 
 				if again {

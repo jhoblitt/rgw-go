@@ -70,6 +70,8 @@ type At struct {
 	Object string
 	Step   string
 	Nth    int
+	// MayTakeNone has a spec whose radosgw sends no such request pass.
+	MayTakeNone bool
 }
 
 func (at At) matches(c Call) bool {

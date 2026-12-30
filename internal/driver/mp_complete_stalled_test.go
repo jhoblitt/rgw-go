@@ -1091,6 +1091,8 @@ var _ = Describe("a completion that stalled past its lock", cephtest.CheckCluste
 				Expect(atRemoval.Load()).To(Equal(want), kind.name)
 				if kind.instance != "" {
 					want++ // the failed removal leaves the upload to another completion
+				} else {
+					want += 2 // and the head is moved, once its parts have references of its own
 				}
 				Expect(n.Load()).To(Equal(want), kind.name)
 

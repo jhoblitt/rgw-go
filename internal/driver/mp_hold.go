@@ -34,6 +34,26 @@ type completionHold struct {
 	// lapsed says that check found the lock lapsed, though the completion holds
 	// it again: another may have completed the upload in between, and left it.
 	lapsed bool
+	// first is lockMeta's. own gives the head that the completion is to write references
+	// of its own on its parts, nil where that head can replace nothing, a named version's.
+	// owned says that own was called, and may have given some though it failed.
+	first bool
+	own   func(ctx context.Context) error
+	owned bool
+}
+
+// needsOwn reports whether the parts may be queued for the GC, by whoever locked the upload
+// before, and the head to be written has no references of its own yet. A completion that
+// finds a part gone only later has already replaced the key's object, which nothing brings
+// back.
+func (h *completionHold) needsOwn() bool {
+	return h != nil && h.own != nil && !h.owned && (!h.first || h.lapsed)
+}
+
+// takeOwn calls own, once.
+func (h *completionHold) takeOwn(ctx context.Context) error {
+	h.owned = true
+	return h.own(ctx)
 }
 
 // left is how much of the lock's term the hold has at least, by both of the
@@ -218,7 +238,7 @@ func (s *Store) loseHold(ctx context.Context, hw *headWrite, x *indexOp, st *op.
 		gone, radosgws = errors.Is(err, radosclient.ErrNotFound), who == heldByRadosgw
 	}
 	if gone || radosgws {
-		res.removed = s.undoHead(ctx, hw, x, st, ref, epoch) && radosgws
+		res.removed = s.undoHead(ctx, hw, x, st, ref, epoch)
 	}
 	if in != nil {
 		s.olhCancelModification(ctx, s.newOLHIndex(hw.rec, hw.key), in.left, in.opTag)

@@ -147,7 +147,12 @@ func (s *Store) newIndexOp(rec *op.BucketRecord, key meta.ObjKey, tag string) *i
 // every completion and cancel do nothing. It is read from the bucket record,
 // so it holds for an op however it was made.
 func (x *indexOp) blind() bool {
-	return x.rec.Info.Layout.Current.Layout.Type == meta.IndexIndexless
+	return indexless(x.rec)
+}
+
+// indexless reports whether rec's bucket has no index.
+func indexless(rec *op.BucketRecord) bool {
+	return rec.Info.Layout.Current.Layout.Type == meta.IndexIndexless
 }
 
 // currentShard is UpdateIndex::get_bucket_shard: the shard found from the

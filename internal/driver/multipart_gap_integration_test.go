@@ -320,8 +320,10 @@ var _ = Describe("an upload whose first part was sent again and whose part numbe
 									defer GinkgoRecover()
 									Expect(tap.Direct.Close()).To(Succeed())
 								}).Send()
-							// The head stands, so the answer is 200 though the upload stays.
-							Expect(u.complete(ctx, g)).Error().NotTo(HaveOccurred())
+							// The head stands, but so does the upload, and rgw-go cannot give the head
+							// references of its own. The upload's next completion may cost it its parts.
+							_, err := u.complete(ctx, g)
+							completed{err: err}.refused("rgw-go")
 							Expect(death.Hits()).To(Equal(1))
 						}
 						Expect(w.stat(ctx, "k").Size).To(BeEquivalentTo(len(u.body)))

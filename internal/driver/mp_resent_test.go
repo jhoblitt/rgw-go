@@ -944,10 +944,13 @@ var _ = Describe("a part sent again", cephtest.CheckCluster, func() {
 					if end == "an abort" {
 						Expect(s.Abort(ctx, up)).To(MatchError(op.ErrRequestTimedOut))
 					} else {
-						Expect(s.Complete(ctx, up, parts)).Error().NotTo(HaveOccurred())
+						Expect(s.Complete(ctx, up, parts)).Error().To(MatchError(op.ErrCompletionInProgress), "it cannot tell that the upload is gone")
 					}
 					settle(s)
 					Expect(w.c.Object(extraPoolName, "", metaOID(w.rec, "k", up.ID))).To(BeNil())
+					if end != "an abort" {
+						Expect(w.complete(ctx, up, parts...)).To(Succeed(), "sent again")
+					}
 					w.collect(ctx)
 					Expect(w.state().data).To(Equal(before))
 					uploads, count := named(logs, "if it took effect, they are leaked")
