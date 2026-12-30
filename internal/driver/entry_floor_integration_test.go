@@ -53,6 +53,14 @@ func awaits(ctx context.Context, done <-chan struct{}) {
 	}
 }
 
+// ofNewerRelease is entry with one more field, as a newer release would write it.
+func ofNewerRelease(entry []byte) []byte {
+	b := append(slices.Clone(entry), 1)
+	b[0]++
+	binary.LittleEndian.PutUint32(b[2:], uint32(len(b)-6)) //nolint:gosec // an entry is far below 2^32
+	return b
+}
+
 // A cancel, by whichever of its senders, of an op on a version's entry.
 var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() {
 	const pool = 7
@@ -349,10 +357,7 @@ var _ = Describe("the version of an index entry", cephtest.CheckCluster, func() 
 			newer := func() {
 				c.Edit(rookIndexPool, "", oid, func(o *cephstate.Object) {
 					k := rgwcls.InstanceIndexKey(rgwcls.ObjKey{Name: "k", Instance: "v1"}, false)
-					b := append(slices.Clone(o.Omap[k]), 1) // one more field of the struct
-					b[0]++
-					binary.LittleEndian.PutUint32(b[2:], uint32(len(b)-6))
-					o.Omap[k] = b
+					o.Omap[k] = ofNewerRelease(o.Omap[k])
 				})
 			}
 			newer()
@@ -1156,4 +1161,161 @@ var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster,
 		Entry("on a versioned bucket", inTime, 1, map[string]string{"tag": "2 reads, 3 writes", "PUT": "3 reads, 7 writes", "DELETE": "6 reads, 7 writes"}),
 		Entry("on a suspended bucket", inTime, 2, map[string]string{"tag": "2 reads, 3 writes", "PUT": "3 reads, 4 writes", "DELETE": "7 reads, 8 writes"}),
 	)
+})
+
+// pastClass matches a write of index entries that is no call of the class's.
+func pastClass(o cephtap.Op) bool {
+	return cephtap.Has[*radosclient.OmapSetStep](o) && !cephtap.Calls("bucket_complete_op")(o)
+}
+
+// A link writes the entries of what it links with the ops pending then, and the
+// cancel of one takes it from them past the class.
+var _ = Describe("the entries a link of the null version left another's op on", cephtest.CheckCluster, func() {
+	const mine = "mine"
+	var (
+		c       *site
+		s, late *driver.Store
+		rec     *op.BucketRecord
+		oid     string
+	)
+	BeforeEach(func(ctx SpecContext) {
+		c = newIndexSite(ctx)
+		rec = testBucket("zone-ceph-objectstore.4156.1", 11)
+		seedShards(c, rec)
+		seedRecordInstance(c, rec)
+		oid = indexShardOID(rec, "k")
+		for _, g := range []**driver.Store{&s, &late} {
+			var err error
+			*g, err = openOn(ctx, c, nil, driver.Options{})
+			Expect(err).NotTo(HaveOccurred())
+		}
+	})
+	stored := func(idx string) []byte {
+		GinkgoHelper()
+		return slices.Clone(c.Object(rookIndexPool, "", oid).Omap[idx])
+	}
+	edit := func(idx string, fn func(b []byte) []byte) {
+		GinkgoHelper()
+		c.Edit(rookIndexPool, "", oid, func(o *cephstate.Object) {
+			Expect(o.Omap).To(HaveKey(idx))
+			o.Omap[idx] = fn(o.Omap[idx])
+		})
+	}
+	tags := func(idx string) []string {
+		GinkgoHelper()
+		en, ok := c.Entry(rookIndexPool, "", oid, idx)
+		Expect(ok).To(BeTrue(), "%q", idx)
+		names := []string{}
+		for _, p := range en.PendingMap {
+			names = append(names, p.Tag)
+		}
+		return names
+	}
+	beside := func(b []byte) []byte {
+		en := rgwcls.DecodeDirEntry(denc.NewDecoder(b))
+		en.PendingMap = append(en.PendingMap, rgwcls.PendingEntry{Tag: "other", Info: rgwcls.PendingInfo{Op: uint8(rgwcls.OpAdd)}})
+		return encodeAt(en, cephlink.Release())
+	}
+	// linked stores the null version, prepares the op of a write by s, and links the
+	// null version or, with marker, a null delete marker over it. entry is the
+	// marker's, or none, and list what the link listed.
+	linked := func(ctx context.Context, marker bool) (x *driver.IndexOp, entry, list string) {
+		GinkgoHelper()
+		key, null := meta.ObjKey{Name: "k"}, rgwcls.ObjKey{Name: "k"}
+		first := late.NewIndexOpForTest(rec, key, "first")
+		Expect(first.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+		first.Complete(rgwcls.EntryVer{Pool: 7, Epoch: 10}, rgwcls.DirEntryMeta{Category: rgwcls.CategoryMain, ETag: "10"})
+		settle(late)
+		x = s.NewIndexOpForTest(rec, key, mine)
+		Expect(x.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+		head := &op.ObjectState{Bucket: rec, Key: key, Exists: true, Attrs: map[string][]byte{meta.AttrOLHIDTag: []byte("olh")}}
+		Expect(late.NewOLHIndexForTest(rec, key).LinkOLH(ctx, head, key, "link", driver.OLHLinkFields{DeleteMarker: marker})).To(Succeed())
+		entry = rgwcls.InstanceIndexKey(null, marker)
+		en, ok := c.Entry(rookIndexPool, "", oid, entry)
+		Expect(ok).To(BeTrue())
+		list = rgwcls.ListIndexKey(null, en.VersionedEpoch)
+		Expect(tags(entry)).To(Equal([]string{mine}))
+		Expect(tags(list)).To(Equal([]string{mine}))
+		return x, entry, list
+	}
+
+	for _, marker := range []bool{true, false} {
+		what := map[bool]string{true: "a null delete marker", false: "the null version"}[marker]
+
+		It("are freed of it by its cancel: "+what, func(ctx SpecContext) {
+			x, entry, list := linked(ctx, marker)
+			was := []string{entry, list}
+			want := make([]rgwcls.DirEntry, len(was))
+			for i, idx := range was {
+				want[i], _ = c.Entry(rookIndexPool, "", oid, idx)
+				want[i].PendingMap = nil
+			}
+			x.Cancel()
+			settle(s)
+			for i, idx := range was {
+				en, _ := c.Entry(rookIndexPool, "", oid, idx)
+				Expect(en.PendingMap).To(BeEmpty(), "%q", idx)
+				Expect([]any{en.Exists, en.Meta, en.VersionedEpoch, en.Ver}).To(Equal([]any{want[i].Exists, want[i].Meta, want[i].VersionedEpoch, want[i].Ver}), "%q", idx)
+				if marker || idx == list {
+					Expect(en.Flags).To(Equal(want[i].Flags), "%q", idx)
+				}
+			}
+		}, inTime)
+
+		It("stay as a newer release wrote them: "+what, func(ctx SpecContext) {
+			x, entry, list := linked(ctx, marker)
+			left := []string{list}
+			if marker {
+				left = append(left, entry)
+			}
+			was := map[string][]byte{}
+			for _, idx := range left {
+				edit(idx, ofNewerRelease)
+				was[idx] = stored(idx)
+			}
+			x.Cancel()
+			settle(s)
+			for _, idx := range left {
+				Expect(stored(idx)).To(Equal(was[idx]), "%q", idx)
+			}
+		}, inTime)
+
+		It("keep an op of another's that comes as it is taken off them: "+what, func(ctx SpecContext) {
+			x, entry, list := linked(ctx, marker)
+			c.On(pastClass, cephtap.Object(oid)).Before(func(context.Context, cephtap.Op) { edit(list, beside) }).Send()
+			x.Cancel()
+			settle(s)
+			Expect(tags(list)).To(ContainElement("other"))
+			Expect(tags(entry)).To(BeEmpty())
+			if !marker {
+				Expect(tags(list)).To(Equal([]string{"other"}))
+			}
+		}, inTime)
+
+		It("are not written while a reshard copies the shard from its log: "+what, cephtest.On(denc.Tentacle), func(ctx SpecContext) {
+			s.SetReshardWaitForTest(50 * time.Millisecond)
+			x, entry, list := linked(ctx, marker)
+			setReshardStatus(ctx, c, oid, rgwcls.ReshardInLogRecord)
+			writes := c.Record(pastClass, cephtap.Object(oid))
+			x.Cancel()
+			Consistently(writes.Ops).WithTimeout(300 * time.Millisecond).Should(BeEmpty())
+			Expect(tags(list)).To(Equal([]string{mine}))
+			setReshardStatus(ctx, c, oid, rgwcls.ReshardNone)
+			stop := runStore(ctx, s) // which sends again what a reshard refused
+			settle(s)
+			Expect(tags(list)).To(BeEmpty())
+			Expect(tags(entry)).To(BeEmpty())
+			Expect(stop()).To(Succeed())
+		}, inTime)
+	}
+
+	It("keep a list entry that is not the null delete marker's own", func(ctx SpecContext) {
+		x, entry, list := linked(ctx, true)
+		edit(list, beside)
+		was := stored(list)
+		x.Cancel()
+		settle(s)
+		Expect(stored(list)).To(Equal(was))
+		Expect(tags(entry)).To(BeEmpty())
+	}, inTime)
 })

@@ -168,10 +168,10 @@ var _ = Describe("a versioned PutObject", cephtest.CheckCluster, func() {
 		GinkgoHelper()
 		ws := shardWrites("bucket_complete_op")
 		Expect(len(ws)).To(BeNumerically(">", i), "completion %d", i)
-		at := 2
-		if _, compares := ws[i].Steps()[at].(*radosclient.OmapCmpStep); compares { // a cancel (settle)
-			at++
-		}
+		at := slices.IndexFunc(ws[i].Steps(), func(st radosclient.Step) bool { // behind what the op compares
+			x, ok := st.(*radosclient.ExecStep)
+			return ok && x.Method == "bucket_complete_op"
+		})
 		return execIn(ws[i], at, "bucket_complete_op", rgwcls.DecodeCompleteOp)
 	}
 	// gone checks that version instance has no head and is not listed.

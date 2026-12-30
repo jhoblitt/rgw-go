@@ -970,7 +970,7 @@ func fakeTag(st *op.ObjectState) string {
 // no version: a head write's, or an attr write's (SetObjectAttrs). The write
 // of an object's plain or null entry, its key in no namespace and its
 // instance empty or null, on a bucket whose flags carry BUCKET_VERSIONED,
-// awaits it (indexOp.completeSync), under a context its caller's end does not
+// awaits it (indexOp.completeUnmarked), under a context its caller's end does not
 // cancel, as the completion manager's is not: the key's next delete there
 // links the null delete marker, which takes the pending op of the null entry
 // it replaces, and a completion landing after that link clears the op from
@@ -986,7 +986,7 @@ func (s *Store) completePlain(ctx context.Context, rec *op.BucketRecord, key met
 		x.complete(ver, m)
 		return
 	}
-	err := x.completeSync(context.WithoutCancel(ctx), ver, m)
+	err := x.completeUnmarked(context.WithoutCancel(ctx), ver, m)
 	if errors.Is(err, radosclient.ErrCanceled) {
 		x.complete(ver, m) // other gateways kept changing the entry (settle)
 		return

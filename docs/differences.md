@@ -22584,6 +22584,19 @@ rgw-go does the following.
   to the index shard per versioned write, and per such write or attr write,
   that radosgw does not wait for, though the OSD applies the two operations
   in turn either way.
+  A DELETE can still land between such a write's prepare and its completion.
+  Before the head write it refuses a conditional write, which answers 404 or
+  412. After the head write it removes what the write stored. The write then
+  takes its op from the null delete marker's entry and its list entry too, in
+  an op that compares both (`clearMarker`, `internal/driver/entry_turn.go`).
+  Another PUT can follow the DELETE, or land by itself on a key that has
+  versions, before the write completes its index entry. It replaces the marker,
+  and its link writes the null version's list entry with the first write's op
+  on it, which that write then takes from there in the same way (`clearList`).
+  radosgw's cancel and completion leave each of these pending for good, for its
+  listing to repair over the key's version marker, after which both gateways
+  list the key twice. A gateway that dies between the prepare and the
+  completion leaves its own op pending in rgw-go too, which is plan task V95's.
   The driver's versioned PutObject, CopyObject and CompleteMultipartUpload
   await it (`linkVersion`, `internal/driver/put_versioned.go`).
 - **An index completion older than its entry's newest goes as a cancel.**

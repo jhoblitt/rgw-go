@@ -393,7 +393,7 @@ func (s *Store) linkVersion(ctx context.Context, hw *headWrite, x *indexOp, ver 
 		l.WriteTag = []byte(hw.tag + "\x00")
 	}
 	if hw.key.Instance == "" {
-		return false, op.FromRADOS(s.linkNull(ctx, hw, l), op.ScopeObject)
+		return false, op.FromRADOS(s.linkNull(ctx, hw, x, l), op.ScopeObject)
 	}
 	if completion {
 		var refused bool
@@ -541,7 +541,7 @@ var errNullLinkGaveWay = fmt.Errorf("%w: a removal of the null version's data is
 // none (linkCond). A link that has lost a round goes on when it has its turn
 // among this gateway's (linkTurn). Rounds that keep losing their compare to
 // other writers end at olhAttempts with UnknownError, as a relink's rounds do.
-func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
+func (s *Store) linkNull(ctx context.Context, hw *headWrite, x *indexOp, l olhLink) error {
 	rec, key := hw.rec, hw.key
 	what := versionName(rec, key)
 	idx := s.newOLHIndex(rec, key)
@@ -556,6 +556,9 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 	for range olhAttempts {
 		entry, err := s.linkEntry(ctx, idx, key, &w)
 		var ru *removalUnderway
+		if errors.As(err, &ru) || errors.Is(err, radosclient.ErrNotFound) {
+			x.leaveMarker(ctx) // no link of the write's removes the marker
+		}
 		switch {
 		case errors.As(err, &ru):
 			if s.versionTaken(ctx, rec, key, l.WriteTag) {

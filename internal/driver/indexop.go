@@ -283,15 +283,50 @@ func (x *indexOp) completeSync(ctx context.Context, ver rgw.EntryVer, m rgw.DirE
 }
 
 // sendSync is guardedWrite of c, an ADD or a DEL, which follows the
-// completions of its name but not the cancels (awaitCompleted).
-func (x *indexOp) sendSync(ctx context.Context, c rgw.CompleteOp) error {
+// completions of its name but not the cancels (awaitCompleted), and compares
+// cmps as completeComparing does.
+func (x *indexOp) sendSync(ctx context.Context, c rgw.CompleteOp, cmps ...rgw.BIEntry) error {
 	return x.guardReshard(ctx, func(sh indexShard) error {
 		if _, err := x.s.w.completions.awaitCompleted(ctx, x.waitKey()); err != nil {
 			return err
 		}
-		_, err := sh.pool.Write(ctx, sh.oid, x.completeOp(c), radosclient.OpFlagNone)
+		_, err := sh.pool.Write(ctx, sh.oid, x.guardedOp(func(w *radosclient.WriteOp) {
+			for _, e := range cmps {
+				w.OmapCmp(e.Idx, radosclient.CmpEQ, e.Data)
+			}
+			rgw.BucketCompleteOp(w, c, x.s.release)
+		}), radosclient.OpFlagNone)
 		return err
 	})
+}
+
+// completeUnmarked is completeSync of a write to a key that had no OLH: its op
+// compares that the key has none still, and no null delete marker. A delete's or
+// another write's link since the prepare put the write's op on the entries it
+// wrote (clearMarker, clearList), and the ADD is decided on the entries as read
+// (settle).
+func (x *indexOp) completeUnmarked(ctx context.Context, ver rgw.EntryVer, m rgw.DirEntryMeta) error {
+	if x.blind() || x.inPlace {
+		return x.completeSync(ctx, ver, m)
+	}
+	c := x.completion(rgw.OpAdd, ver, m)
+	k := x.clsKey()
+	err := x.sendSync(ctx, c, rgw.BIEntry{Idx: rgw.InstanceIndexKey(k, true)}, rgw.BIEntry{Idx: rgw.OLHDataKey(k.Name)})
+	if errors.Is(err, radosclient.ErrCanceled) {
+		return x.settleSync(ctx, c, false)
+	}
+	return err
+}
+
+// leaveMarker takes x's op, already completed, from a null delete marker that
+// was linked before the completion (clearMarker). It runs past the end of ctx,
+// and a failure is logged.
+func (x *indexOp) leaveMarker(ctx context.Context) {
+	err := x.settleSync(context.WithoutCancel(ctx), x.cancellation(), false)
+	if err != nil && !errors.Is(err, errNotPending) {
+		slog.WarnContext(ctx, "clearing a write's op from the delete marker that replaced it failed; the entry stays pending",
+			slog.String("bucket", x.rec.Info.Bucket.Name), slog.String("key", x.obj.Key.Name), slog.Any("error", err))
+	}
 }
 
 // completeDelSync is completeDel's request sent and awaited as completeSync

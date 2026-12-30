@@ -27524,7 +27524,12 @@ Every new entry adds its row to this table, in document order.
     keeps the two in order, so the trigger takes two gateways, one whose
     completion is slow, or a writer that died between its head write and
     its completion, unless the bucket reshards meanwhile; then one gateway
-    suffices. `handle_completion` queues a completion the reshard guard
+    suffices. It does for a conditional PutObject as well: a DeleteObject
+    that lands after the write's prepare refuses its head write, and the
+    write's cancel comes after the marker's link. Run on 2026-12-29 on
+    v19.2.7 and v20.2.4, a radosgw's `If-Match` over a null version, held
+    before its head write: both entries of the marker stay pending.
+    `handle_completion` queues a completion the reshard guard
     refused, and the manager's thread sends it again in its own
     `guard_reshard`, unordered against the request's link
     ([rgw_rados.cc:1011-1020](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L1011-L1020) and
@@ -27630,7 +27635,11 @@ Every new entry adds its row to this table, in document order.
   marker only once the retry of a completion a reshard refused has landed"
   and "follows a completion the marker's link waits for into its retry when
   a reshard refuses it meanwhile" (`internal/driver/put_versioned_test.go`)
-  pin. The exception is a class: any completion the gateway drops leaves
+  pin. A write that a delete of the key beat, whose op the marker then holds,
+  takes it from the marker's two entries (`clearMarker`,
+  `internal/driver/entry_turn.go`;
+  `internal/s3/beatenwrite_integration_test.go`). The exception is a class:
+  any completion the gateway drops leaves
   its pending op, and so the marker linked after it pending, as radosgw's
   dropped one does, and an OLH call waits for it no longer. Its members are
   a first send that fails other than busy, a retry whose bucket instance
