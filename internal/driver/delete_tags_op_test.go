@@ -600,24 +600,24 @@ func deleteCosts(d func() *taggedDeletes) []TableEntry {
 		Entry("the current version on an enabled bucket", below(enabled), "", "head reads 1, head writes 2, index 3", "head reads 3, head writes 2, index 3"),
 		Entry("the null version named on an enabled bucket", below(enabled), meta.NullInstance, "head reads 2, head writes 3, index 11", "head reads 5, head writes 3, index 11"),
 		Entry("a version named on an enabled bucket", below(enabled), "v1", "head reads 3, head writes 3, index 7", "head reads 5, head writes 3, index 7"),
-		Entry("the null version below another on a suspended bucket", below(suspended), "", "head reads 2, head writes 3, index 8", "head reads 6, head writes 3, index 8"),
+		Entry("the null version below another on a suspended bucket", below(suspended), "", "head reads 2, head writes 3, index 8", "head reads 6, head writes 3, index 9"),
 		Entry("the null version current on a suspended bucket", func(ctx context.Context) {
 			d().enable(ctx)
 			d().put(ctx, "v1", "")
 			d().suspend(ctx)
 			d().put(ctx, "", "")
-		}, "", "head reads 2, head writes 3, index 8", "head reads 4, head writes 3, index 8"),
+		}, "", "head reads 2, head writes 3, index 8", "head reads 4, head writes 3, index 9"),
 		Entry("a null delete marker current on a suspended bucket", func(ctx context.Context) {
 			d().enable(ctx)
 			d().put(ctx, "v1", "")
 			d().suspend(ctx)
 			Expect(d().del(ctx, d().alice, false, "", nil)).To(Succeed())
-		}, "", "head reads 1, head writes 2, index 3", "head reads 5, head writes 2, index 6"),
+		}, "", "head reads 1, head writes 2, index 3", "head reads 5, head writes 2, index 7"),
 		Entry("a version current, and no null version, on a suspended bucket", func(ctx context.Context) {
 			d().enable(ctx)
 			d().put(ctx, "v1", "")
 			d().suspend(ctx)
-		}, "", "head reads 1, head writes 2, index 3", "head reads 6, head writes 2, index 6"),
+		}, "", "head reads 1, head writes 2, index 3", "head reads 6, head writes 2, index 7"),
 		Entry("the null version named on a suspended bucket", below(suspended), meta.NullInstance, "head reads 2, head writes 3, index 11", "head reads 5, head writes 3, index 11"),
 		Entry("a version named on a suspended bucket", below(suspended), "v1", "head reads 3, head writes 3, index 7", "head reads 5, head writes 3, index 7"),
 	}

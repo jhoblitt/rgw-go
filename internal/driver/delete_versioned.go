@@ -73,7 +73,8 @@ func (s *Store) deleteVersioned(ctx context.Context, rec *op.BucketRecord, key m
 // data judged. was is that of the last round, nil when it judged none, and
 // refusal stands when another write has replaced its data, one of the same bytes
 // too: its client may have found the version gone, which any round before may have
-// taken off the list.
+// taken off the list. A delete marker that another delete has put over the data is
+// what a removal of the null version by its id takes then, and no data below it.
 func (s *Store) nextVersioned(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, p op.DeleteParams, was *op.ObjectState, refusal error) (*op.BucketRecord, op.DeleteParams, *op.ObjectState, error) {
 	var st *op.ObjectState
 	var err error
@@ -93,7 +94,8 @@ func (s *Store) nextVersioned(ctx context.Context, rec *op.BucketRecord, key met
 		if now, err = s.readOLHHead(ctx, rec, olhHeadKey(key)); err != nil {
 			return nil, p, nil, fmt.Errorf("reading the head of %s again: %w", versionName(rec, key), err)
 		}
-		if was != nil && (otherData(was, now) || storesNull(now) && !sameNullData(was, now)) {
+		marked := key.Instance != "" && st != nil && st.DeleteMarker && errors.As(refusal, new(*movedNull))
+		if was != nil && !marked && (otherData(was, now) || storesNull(now) && !sameNullData(was, now)) {
 			return nil, p, nil, refusal
 		}
 	}
@@ -247,6 +249,7 @@ func (s *Store) writeDeleteMarker(ctx context.Context, rec *op.BucketRecord, key
 		SkipUpdate:   p.SkipOLHUpdate,
 		Cond:         s.deleteMarkerCondition(p, current),
 		Unchecked:    suspended && lockUnchecked(rec, p),
+		Judged:       suspended && !p.Unjudged,
 	}
 	switch {
 	case suspended && p.Expect != nil:
@@ -501,7 +504,8 @@ func headNullData(head *op.ObjectState, p op.DeleteParams) bool {
 // data since the read, which the class's unlink would take in its place
 // (read_key_entry order), refuses the unlink. Either refusal of a delete
 // without p.Expect starts it again from a fresh read, which finds what is
-// then the null version and takes it, up to olhAttempts times, then SlowDown:
+// then the null version and takes it, but for data that another write has
+// stored since (olhUnlink.Judged), up to olhAttempts times, then SlowDown:
 // here when p is Unjudged, and otherwise by its caller, which has that version
 // judged first (movedNull);
 // one given p.Expect, which a replaced version no longer matches, answers the
@@ -617,6 +621,7 @@ func (s *Store) removeVersionOnce(ctx context.Context, rec *op.BucketRecord, key
 		u.SkipUpdate = false
 	}
 	u.NoMarker = null && !u.Marker && u.ExpectTag == nil
+	u.Judged = null && !u.Marker && !p.Unjudged
 	_, olhTag, err := s.unlinkVersion(ctx, rec, v, u)
 	switch {
 	case err == nil && p.Expect != nil && !u.Marker:

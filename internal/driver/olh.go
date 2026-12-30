@@ -85,7 +85,13 @@ const (
 // which the link's op tag tells to a retry of the completion (showLinked).
 // Unchecked, for a null delete marker whose caller checked no lock of the null
 // data it removes, ends an attempt that reads one on the OLH head
-// (errLockUnchecked).
+// (errLockUnchecked). Judged, for a null delete marker of a delete that somebody
+// judges, keeps the marker from data written once the key has read as gone: from the
+// init of an attempt over a plain object, whose OLH has no version yet, and from the
+// first round of a delete that began again, which is held to a write tag
+// (ExpectTag). There the link compares the name's OLH entry as read before the init,
+// or, at the first attempt over a head without an OLH, as missing unread, so that it lands after no link of a write that the init did not see, and an attempt
+// that finds another write's data ends the link with errNullReplaced.
 type olhLink struct {
 	DeleteMarker  bool
 	Meta          rgw.DirEntryMeta
@@ -108,6 +114,7 @@ type olhLink struct {
 	Refused       *bool
 	Writer        string
 	Unchecked     bool
+	Judged        bool
 }
 
 // keepsNewer reports whether the class links nothing, and answers success, over a
@@ -224,7 +231,12 @@ type olhInited struct {
 // checked no lock of the null version, data or a marker over it: an attempt that
 // reads one on the OLH head, which holds the data, ends the unlink with
 // errLockUnchecked, and any other of an unlink without ExpectTag that is no
-// marker's holds the data's removal to the write tag it read there.
+// marker's holds the data's removal to the write tag it read there. Judged, for a
+// removal that somebody judges, says that the unlink of the null version's data is
+// over, with errNullReplaced, once another write has replaced the data that its first
+// init landed on: that init gives a plain object an OLH without a version, so the
+// write's client may have found the key gone. An error that ends such an unlink for
+// another version found in its place carries that data (keptRemoval).
 type olhUnlink struct {
 	Epoch       uint64
 	NullVersion bool
@@ -237,6 +249,7 @@ type olhUnlink struct {
 	Held        []rgw.BIEntry
 	Plain       bool
 	Unchecked   bool
+	Judged      bool
 }
 
 // errOLHEntryMoved ends an unlink whose name's OLH entry is no longer the one
@@ -258,6 +271,11 @@ type olhMarkerCmp struct {
 // errHeadTagMoved ends an unlink of the null version, with nothing written,
 // whose head no longer carries the write tag expected (olhUnlink.ExpectTag).
 var errHeadTagMoved = fmt.Errorf("%w: the head's write tag is not the one expected", op.ErrConcurrentModification)
+
+// errNullReplaced ends an unlink of the null version, with nothing unlinked, whose
+// head holds another write's data than an earlier attempt's init landed on
+// (olhUnlink.Judged, olhLink.Judged).
+var errNullReplaced = fmt.Errorf("%w: another write replaced the null version since the unlink began", op.ErrConcurrentModification)
 
 // errUnlinkContended ends an unlink that carries a compare of the null delete
 // marker and was refused at every attempt, with nothing unlinked.
@@ -457,10 +475,17 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 	defer done()
 	var wait olhCondWait
 	held := f.cmps
+	// begun is the plain object that the first init over one landed on, and noOLH set
+	// once a link has compared that the name has no OLH entry (p.Judged).
+	var begun *op.ObjectState
+	noOLH := false
 	for range olhAttempts {
 		head, err := s.readOLHHead(ctx, rec, olhHeadKey(key))
 		if err != nil {
 			return beforeInit(err)
+		}
+		if begun != nil && storesNull(head) && !sameNullData(begun, head) {
+			return beforeInit(&keptRemoval{judged: begun, err: errNullReplaced})
 		}
 		if p.Stored && !storesNull(head) {
 			if inited != nil {
@@ -494,12 +519,25 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 			if p.Relink != nil && p.Relink.finish && ctx.Err() != nil {
 				return beforeInit(ctx.Err())
 			}
+			plain := !tagged && storesNull(head)
+			switch {
+			case !p.Judged || a.entry != nil:
+			case !tagged && !noOLH && (p.ExpectTag != nil || plain):
+				a.entry, noOLH = idx.missingOLH(), true
+			case p.ExpectTag != nil || plain || begun != nil:
+				if a.entry, err = idx.olhAsRead(ctx, head); err != nil {
+					return beforeInit(err)
+				}
+			}
 			opTag, _, err = s.olhInitModification(after, head, a.guard, expect, p.Writer)
 			switch {
 			case errors.Is(err, radosclient.ErrCanceled), found && errors.Is(err, radosclient.ErrNotFound):
 				continue
 			case err != nil:
 				return unlinked(fmt.Errorf("linking %s: %w", what, err))
+			}
+			if p.Judged && plain && begun == nil {
+				begun = judgedNull(key, head)
 			}
 		}
 		f.cmps = held
@@ -592,6 +630,24 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 		return unlinked(fmt.Errorf("linking %s: %w", what, err))
 	}
 	return unlinked(fmt.Errorf("%w: linking %s: every one of %d attempts lost to another writer", op.ErrUnknown, what, olhAttempts))
+}
+
+// missingOLH is the OLH entry of b's name for an op to compare as missing: its key
+// with no value.
+func (b *bucketOLHIndex) missingOLH() *rgw.BIEntry {
+	return &rgw.BIEntry{Type: rgw.BIIndexOLH, Idx: rgw.OLHDataKey(b.olhKey().Name)}
+}
+
+// olhAsRead is the OLH entry of head's name for a link's op to compare.
+func (b *bucketOLHIndex) olhAsRead(ctx context.Context, head *op.ObjectState) (*rgw.BIEntry, error) {
+	_, bi, err := b.getOLHBI(ctx, head)
+	switch {
+	case errors.Is(err, radosclient.ErrNotFound):
+		return b.missingOLH(), nil
+	case err != nil:
+		return nil, fmt.Errorf("reading the olh entry before the link: %w", err)
+	}
+	return &bi, nil
 }
 
 // repairRefused repairs head, on which opTag's link was refused with ECANCELED,
@@ -773,6 +829,8 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 	cmp := p.MarkerCmp
 	f.hasOLH = key.Instance != "" && p.OLH == nil
 	lost, noOLH := false, false
+	// begun is the head as the first init of the null version's unlink left it.
+	var begun *op.ObjectState
 	for range olhAttempts {
 		f.cmps = held
 		if cmp != nil {
@@ -781,6 +839,9 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 		head, err := s.readOLHHead(ctx, rec, olhHeadKey(key))
 		if err != nil {
 			return unlinkNotSent, nil, fmt.Errorf("unlinking %s: %w", what, err)
+		}
+		if begun != nil && storesNull(head) && !sameNullData(begun, head) {
+			return unlinkNotSent, nil, &keptRemoval{judged: begun, err: fmt.Errorf("unlinking %s: %w", what, errNullReplaced)}
 		}
 		var initTag []byte
 		if key.Instance == "" && p.ExpectTag != nil && !p.Marker {
@@ -813,6 +874,9 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 			continue
 		case err != nil:
 			return unlinkNotSent, nil, unlinkError(what, err)
+		}
+		if p.Judged && begun == nil && storesNull(head) {
+			begun = judgedNull(key, head)
 		}
 		err = idx.unlinkInstance(ctx, head, key, opTag, f)
 		if f.hasOLH && errors.Is(err, radosclient.ErrCanceled) {
@@ -874,7 +938,11 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 			}
 			if p.NoMarker {
 				if err = s.nullMarkerLinked(ctx, rec, key); err != nil {
-					return unlinkNotSent, nil, fmt.Errorf("unlinking %s: %w", what, err)
+					err = fmt.Errorf("unlinking %s: %w", what, err)
+					if begun != nil && errors.Is(err, errMarkerLinked) {
+						err = &keptRemoval{judged: begun, err: err}
+					}
+					return unlinkNotSent, nil, err
 				}
 			}
 			continue

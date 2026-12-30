@@ -3416,12 +3416,11 @@ var _ = Describe("DeleteObject with an expected state", cephtest.CheckCluster, f
 		It("a second null write during the fallback keeps the key current, resetting and re-linking nothing", func(ctx SpecContext) {
 			nullCurrent(ctx)
 			expect := head(ctx, "")
-			at(inits, 1, func() { nullPut(ctx, "tag-p1", "p1") })
-			// The inits are the marker's, then the epoch-0 re-link's: P1's
-			// rides in its head write. The delete of v1 moves the OLH entry's
-			// epoch past P2's, so a reset of P2's record and a link at its
-			// epoch would leave it non-current.
-			before(inits, 1, func() {
+			at(calls("bucket_link_olh"), 1, func() { attrWrite(ctx, "") })
+			// The inits are the marker's, then the epoch-0 re-link's. The delete
+			// of v1 moves the OLH entry's epoch past P2's, so a reset of P2's
+			// record and a link at its epoch would leave it non-current.
+			before(inits, 2, func() {
 				nullPut(ctx, "tag-p2", "p2")
 				Expect(del(ctx, "v1", op.DeleteParams{})).To(Equal(&op.DeleteObjectResult{VersionID: "v1"}))
 			})

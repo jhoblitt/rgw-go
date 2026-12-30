@@ -22516,6 +22516,32 @@ does the following.
   ([rgw_rados.cc:5227-5228](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5227-L5228),
   [rgw_rados.cc:5460-5461](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5460-L5461);
   `transitionAttrs`, `internal/driver/lc_transition.go`).
+- **A DELETE leaves a write that came once the key read as gone.** Two steps of a
+  DELETE on a bucket whose versioning is suspended have a GET answer 404 while the
+  DELETE still runs. An object written before its bucket's versioning has no OLH, and
+  the DELETE's first op on its head gives it one that names no version yet
+  ([rgw_rados.cc:7799-7910](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7799-L7910),
+  [rgw_rados.cc:8462-8573](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8462-L8573)).
+  And a DELETE that begins again has taken the version off the list already. A client
+  can then send a PUT, which counts as the later of the two and stays, with the bytes
+  of what the DELETE removes too. The DELETE answers 204 and removes nothing of it.
+  radosgw's DELETE compares nothing there, and its replay removes whatever the null
+  version is by then
+  ([cls_rgw.cc:1885-1916](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1885-L1916),
+  [cls_rgw.cc:2028-2063](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2028-L2063)).
+  - Each round of a DELETE asks whether the head holds the data that the round before
+    judged, or a rewrite of it (`nextVersioned`,
+    `internal/driver/delete_versioned.go`), and each try of one that began on a plain
+    object whether it holds the data its first op landed on (`olhUnlink.Judged`,
+    `internal/driver/olh.go`).
+  - The link of a plain DELETE's null delete marker compares the key's OLH entry there,
+    as read before the DELETE's op on the head (`olhLink.Judged`), one read of the
+    index more, or as missing where the head has no OLH. A marker linked after the PUT would have any replay take the PUT's
+    data for what the marker replaced. A DELETE that is held to a state it read from
+    its first round, under a policy that names a tag or on a bucket with object lock,
+    makes that read too.
+  - A removal that nobody judges, `radosgw-admin object rm` and a purge, takes what it
+    finds, as radosgw's does.
 - **An attr write of an emptied OLH head is 404.** On a bucket whose versioning is
   suspended, a DELETE of the null version takes its data and later clears the
   key's OLH. A PutObjectTagging, PutObjectAcl, PutObjectRetention or
