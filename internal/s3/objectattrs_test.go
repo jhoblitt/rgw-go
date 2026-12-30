@@ -36,14 +36,23 @@ func taggingDoc(n int) string {
 	return b.String()
 }
 
-// otherRoots are Tagging documents under another root, which radosgw reads as
-// an empty tag set.
-var otherRoots = map[string]string{
+// undefinedTaggings are Tagging documents that hold what S3 does not define.
+// radosgw drops it, so it reads those under another root, and those whose only
+// Tag is misspelled or misplaced, as an empty tag set.
+var undefinedTaggings = map[string]string{
 	"a misspelled root":         "<Taging><TagSet><Tag><Key>b</Key><Value>2</Value></Tag></TagSet></Taging>",
 	"a bare TagSet":             "<TagSet><Tag><Key>b</Key><Value>2</Value></Tag></TagSet>",
 	"a prefixed root":           `<s3:Tagging xmlns:s3="http://s3.amazonaws.com/doc/2006-03-01/"><s3:TagSet/></s3:Tagging>`,
 	"a Tagging inside the root": "<Foo><Tagging><TagSet/></Tagging></Foo>",
 	"another root, empty":       "<Foo/>",
+
+	"a misspelled Tag alone":          "<Tagging><TagSet><Tg><Key>b</Key><Value>2</Value></Tg></TagSet></Tagging>",
+	"a misspelled Tag beside a Tag":   "<Tagging><TagSet><Tag><Key>b</Key><Value>2</Value></Tag><Tg><Key>c</Key><Value>3</Value></Tg></TagSet></Tagging>",
+	"a Tag beside the TagSet":         "<Tagging><TagSet/><Tag><Key>b</Key><Value>2</Value></Tag></Tagging>",
+	"a second TagSet":                 "<Tagging><TagSet/><TagSet><Tag><Key>b</Key><Value>2</Value></Tag></TagSet></Tagging>",
+	"a second Value":                  "<Tagging><TagSet><Tag><Key>b</Key><Value>2</Value><Value>3</Value></Tag></TagSet></Tagging>",
+	"an unknown element beside a Key": "<Tagging><TagSet><Tag><Key>b</Key><Value>2</Value><Other/></Tag></TagSet></Tagging>",
+	"text in the TagSet":              "<Tagging><TagSet>b=2</TagSet></Tagging>",
 }
 
 var _ = Describe("object put_acls", cephtest.CheckCluster, func() {
@@ -170,18 +179,18 @@ var _ = Describe("put_obj_tags and delete_obj_tags", cephtest.CheckCluster, func
 	It("refuses a document that does not parse with MalformedXML", func() {
 		expectError(w.send(w.alice, http.MethodPut, "/plain/src?tagging", "<Tagging><TagSet>"), 400, "MalformedXML")
 	})
-	It("refuses a document whose root is not Tagging with MalformedXML and leaves the object as it was, where radosgw clears its tags", func(ctx SpecContext) {
+	It("refuses a document with anything S3 does not define with MalformedXML and leaves the object as it was, where radosgw drops it", func(ctx SpecContext) {
 		expectEmptyXML(w.send(w.alice, http.MethodPut, "/plain/src?tagging", taggingDoc(2)), 200)
 		pool, ns, oid := w.store.Head(w.bucket(ctx), meta.ObjKey{Name: "src"})
 		before := w.store.Site.Object(pool, ns, oid)
 		Expect(before.Xattrs).To(HaveKey(tags.Attr))
-		for name, doc := range otherRoots {
+		for name, doc := range undefinedTaggings {
 			By(name)
 			expectError(w.send(w.alice, http.MethodPut, "/plain/src?tagging", doc), 400, "MalformedXML")
 			Expect(w.store.Site.Object(pool, ns, oid)).To(Equal(before))
 		}
 	})
-	It("refuses a document whose root is not Tagging for a version, named or current, and leaves the versions and the index as they were", func(ctx SpecContext) {
+	It("refuses a document with anything S3 does not define for a version, named or current, and leaves the versions and the index as they were", func(ctx SpecContext) {
 		w.setVersioning(ctx, meta.BucketVersioned)
 		var versions []string
 		for i := range 2 {
@@ -200,7 +209,7 @@ var _ = Describe("put_obj_tags and delete_obj_tags", cephtest.CheckCluster, func
 			Expect(data).To(HaveKeyWithValue(oid, HaveField("Xattrs", HaveKey(tags.Attr))))
 		}
 		Expect(index).To(HaveKeyWithValue(shard, HaveField("Omap", Not(BeEmpty()))))
-		for name, doc := range otherRoots {
+		for name, doc := range undefinedTaggings {
 			for _, version := range []string{"", "&versionId=" + versions[0], "&versionId=" + versions[1]} {
 				By(name + ", with the query ?tagging" + version)
 				expectError(w.send(w.alice, http.MethodPut, "/plain/v?tagging"+version, doc), 400, "MalformedXML")

@@ -394,7 +394,8 @@ releases. `get_encryption_defaults` makes these checks in this order
   ignores KMS names sent without either.
   A copy sets no encryption condition key on either release, so under a
   Deny on the `Null` of `s3:x-amz-server-side-encryption` it is 403 even
-  when it names an algorithm.
+  when it names an algorithm. rgw-go's copy sets them (docs/differences.md, "A
+  copy's encryption headers are condition keys").
 - **SSE-C** needs no key server. A PutObject, CreateMultipartUpload or
   POST object that sends its names alone takes nothing of the default: it
   is encrypted over TLS, and 400 InvalidRequest, with no message, over

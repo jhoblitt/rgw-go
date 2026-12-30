@@ -6725,6 +6725,27 @@ v20.2.4 tags, rgw-go does the following.
   [api.go:10041](https://github.com/aws/aws-sdk-go/blob/v1.55.8/service/s3/api.go#L10041)).
   Whether it takes a prefixed root bound to its own namespace was not
   checked; rgw-go, like Ceph's fix, refuses one.
+- **A tagging document with anything S3 does not define is refused.** Below the
+  root radosgw takes what its lookups find in the same three documents and drops
+  the rest, on every release and at main 2eb25b53f82
+  ([rgw_tag_s3.cc:32-57](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_tag_s3.cc#L32-L57),
+  [rgw_tag_s3.cc:32-57](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_tag_s3.cc#L32-L57);
+  `docs/ceph-upstream-bugs.md`, "[radosgw drops the elements of a tagging
+  document that it does not know, and clears the
+  tags](ceph-upstream-bugs.md#radosgw-drops-the-elements-of-a-tagging-document-that-it-does-not-know-and-clears-the-tags)"):
+  a misspelt `Tag` that is the only one clears every tag with a 200. rgw-go takes
+  one `TagSet` in `Tagging`, any number of `Tag`s in it, and one `Key` and one
+  `Value` in each, in either order, and refuses any other element, a repeated
+  `TagSet`, `Key` or `Value`, an element in a `Key` or a `Value`, and text other
+  than white space anywhere else (`tags.ParseXML`, `internal/tags/xml.go`). The
+  PUTs answer 400 MalformedXML, as Amazon S3 documents for a body that "does not
+  match the schema" (the entry above), and leave the tags as they were; a POST
+  object answers 400 InvalidArgument and stores nothing. So a client that writes
+  such an element beside valid tags, and that every radosgw serves, is refused.
+  An empty `TagSet` still clears the tags; attributes, a default namespace,
+  comments and processing instructions are read as before; and a document wrong
+  in its form and past a limit is MalformedXML. Tags already stored are read as
+  before. The rule is the owner's (2026-12-26).
 
 ### Request authentication differences
 
@@ -8282,12 +8303,11 @@ rgw-go does the following.
   `s3:ResourceTag/<key>`, or a bucket's, under `s3:ResourceTag/<key>`. The
   writes that take a tag set from the request refuse one that names a key
   twice ("A tag set that names a key twice is refused"), but a CopyObject
-  that keeps its source's metadata copies its source's set as it is, and a
+  that keeps its source's tags copies its source's set as it is, and a
   CompleteMultipartUpload stores the set of the upload it completes, so a
-  set radosgw stored with a repeated key survives them. A request's
-  `x-amz-tagging` repeats a key only in the s3:PutObjectTagging check of a
-  CopyObject that keeps its source's metadata, which does not store the
-  header. An Allow reads that one value; a Deny's typed or negated
+  set radosgw stored with a repeated key survives them, and the copy is judged
+  with it, under `s3:RequestObjectTag/<key>` ("A copy is judged with the tags it
+  stores", below). An Allow reads that one value; a Deny's typed or negated
   condition holds where one value alone makes it hold (below).
 - **A Deny's typed condition on a repeated key holds where any of its
   values makes it hold, and so does its negated string or ARN condition.**
@@ -10178,16 +10198,13 @@ rgw-go does the following.
   [rgw_op.cc:888-889](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L888-L889);
   docs/ceph-upstream-bugs.md, "[radosgw swaps aws:CurrentTime and
   aws:EpochTime](ceph-upstream-bugs.md#radosgw-swaps-awscurrenttime-and-awsepochtime)"),
-  and rgw-go's environment holds what radosgw sets. So an Allow's Numeric
-  operator on `aws:EpochTime`, a key AWS says "Works with date operators or
-  numeric operators"
+  so a Numeric operator on `aws:EpochTime`, a key AWS says "Works with date
+  operators or numeric operators"
   ([reference_policies_condition-keys.md:234](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L234)),
-  meets a value that is no number and is false, as on radosgw. A Deny reads
-  the two keys in Amazon S3's forms too ("A Deny reads the condition keys
-  Amazon S3 sets", below), so its Numeric operator on `aws:EpochTime`, in any
-  case, compares the request's time in seconds, and holds where Amazon S3's
-  does. A Date operator on either key, in any case, compares the request's
-  time.
+  meets a value that is no number there and is false. rgw-go sets both as AWS
+  defines them ("The request's time is in the forms AWS defines", below), so
+  the operator compares the request's time in seconds, for the key in any case,
+  and a Date operator on either key compares the request's time.
 
   The s3-tests `test_bucket_policy_deny_stringlike_key_other_case` and
   `test_bucket_policy_deny_stringnotlike_key_other_case` check the Deny with
@@ -10214,8 +10231,7 @@ rgw-go does the following.
   spelling the request sends does too (`policy.Condition.EvalFor`). Amazon S3's
   answer is the one "A Deny's condition key names match whatever their case",
   above, gives. Any key the request's environment holds is found so, a tag's
-  included, with the value it has there, so `aws:CurrentTime` and
-  `aws:EpochTime` have the forms radosgw gives them.
+  included, with the value it has there.
 
   Where the guide gives no answer, rgw-go chooses that the Allow does not hold:
   - each case in which that entry finds Amazon S3's answer undefined, among them
@@ -10241,8 +10257,10 @@ rgw-go does the following.
   Tentacle's radosgw holds a negated operator over a variable whose key it does
   not find, so an Allow on `StringNotEquals` `aws:Referer` `${AWS:username}`
   grants there whatever the two hold. rgw-go's needs Amazon S3's answer as well.
-  `${S3:ExistingObjectTag/env}`, in any case, is the exception. rgw-go loads an
-  object's tags, as radosgw does, only where a condition's key names them
+  `${S3:ExistingObjectTag/env}`, in any case, is the exception. For an Allow
+  rgw-go loads an object's tags, as radosgw does, only where a condition's key
+  names them, and those a Deny's variable names reach the Deny alone ("A Deny
+  reads the tags its policy variables name", below)
   (docs/ceph-upstream-bugs.md, "[radosgw does not load an object's tags for a
   policy variable that names
   one](ceph-upstream-bugs.md#radosgw-does-not-load-an-objects-tags-for-a-policy-variable-that-names-one)").
@@ -10317,6 +10335,40 @@ rgw-go does the following.
   aws:userid](ceph-upstream-bugs.md#radosgw-gives-an-anonymous-request-no-awsuserid)"),
   so a Deny on `StringEquals` `aws:userid` `anonymous` refuses nobody. Plan task
   S36 has a Deny read it.
+- **The request's time is in the forms AWS defines.** Both releases' radosgw
+  sets `aws:CurrentTime` to a count of seconds and `aws:EpochTime` to an ISO 8601
+  date and time, the reverse of AWS's
+  ([rgw_op.cc:853-854](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L853-L854),
+  [rgw_op.cc:888-889](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L888-L889);
+  `docs/ceph-upstream-bugs.md`, "[radosgw swaps aws:CurrentTime and
+  aws:EpochTime](ceph-upstream-bugs.md#radosgw-swaps-awscurrenttime-and-awsepochtime)").
+  Ceph's main sets each to its own
+  ([rgw_op.cc:994-996](https://github.com/ceph/ceph/blob/40ae264f6cd91bbee4cbaaaf28178bd610635f58/src/rgw/rgw_op.cc#L994-L996)),
+  and rgw-go does on both releases, for an Allow and for a Deny, bucket and
+  identity policies alike (`baseKeys`, `internal/authz/env.go`):
+
+  - `aws:CurrentTime` is the request's date and time in UTC, to the second, as
+    `2026-11-20T12:00:00Z`. "Use this key to compare the date and time of the
+    request" with the date operators
+    ([reference_policies_condition-keys.md:128-134](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L128-L134)
+    in the IAM User Guide's archived source), which take "one of the W3C
+    implementations of the ISO 8601 date formats"
+    ([reference_policies_elements_condition_operators.md:131](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L131)).
+    The guide gives no precision, and rgw-go writes the whole seconds
+    `aws:EpochTime` counts.
+  - `aws:EpochTime` is the request's time in whole seconds since the epoch, "the
+    date and time of the request in epoch or Unix time", which works "with date
+    operators or numeric operators"
+    ([reference_policies_condition-keys.md:232-238](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L232-L238)).
+
+  So an Allow of `NumericLessThan` `aws:EpochTime` a time to come grants, where
+  radosgw grants nobody, and a Deny of `NumericGreaterThan` `aws:EpochTime` a
+  past one refuses every request, where radosgw's refuses none. A Date operator
+  answers as radosgw's does. A policy written to radosgw's swapped forms, such as
+  one of `NumericGreaterThan` or of `StringLike` `aws:CurrentTime` a count of
+  seconds, no longer holds, in an Allow or in a Deny: its owner names the other
+  key, or uses a Date operator, which both gateways answer alike.
+
 - **A Deny reads the condition keys Amazon S3 sets.** radosgw's request
   environment holds few of the condition keys Amazon S3's request context
   holds for an S3 request, and holds some of them with other values
@@ -10328,13 +10380,7 @@ rgw-go does the following.
   ([rgw_op.cc:865-867](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L865-L867),
   [rgw_op.cc:900-902](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L900-L902);
   "[radosgw never sets aws:SecureTransport to
-  false](ceph-upstream-bugs.md#radosgw-never-sets-awssecuretransport-to-false)"),
-  and it sets `aws:CurrentTime` to a count of seconds and `aws:EpochTime` to an
-  ISO 8601 date and time, the reverse of AWS's
-  ([rgw_op.cc:853-854](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L853-L854),
-  [rgw_op.cc:888-889](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L888-L889);
-  "[radosgw swaps aws:CurrentTime and
-  aws:EpochTime](ceph-upstream-bugs.md#radosgw-swaps-awscurrenttime-and-awsepochtime)").
+  false](ceph-upstream-bugs.md#radosgw-never-sets-awssecuretransport-to-false)").
   A Deny's negated operator holds on a key the request lacks ("A Deny's
   condition holds where Amazon S3's evaluation or radosgw's holds", above), so
   on radosgw's environment alone a Deny whose negated operator names one of the
@@ -10349,8 +10395,8 @@ rgw-go does the following.
   holds where Amazon S3's evaluation or radosgw's holds" gives a Deny, on
   Amazon S3's request context and with a negated operator over several values
   read as Amazon S3 reads it (below); and by radosgw's evaluation, on
-  radosgw's environment. Amazon S3's request context is radosgw's environment
-  with each key below holding the value Amazon S3 gives it, alone
+  radosgw's environment, with the request's time as the entry above has it.
+  Amazon S3's request context is that environment with each key below holding the value Amazon S3 gives it, alone
   (`amazonKeys`, `internal/authz/env.go`). A
   statement that allows reads none of these values, so that rgw-go never
   grants what a radosgw serving the same zone refuses: an Allow conditioned on
@@ -10360,19 +10406,6 @@ rgw-go does the following.
 
   The keys, each with the value Amazon's documentation of it gives:
 
-  - `aws:CurrentTime`: the request's date and time in UTC, to the second, as
-    `2026-11-20T12:00:00Z`. "Use this key to compare the date and time of the
-    request" with the date operators
-    ([reference_policies_condition-keys.md:128-134](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L128-L134)
-    in the IAM User Guide's archived source), which take "one of the W3C
-    implementations of the ISO 8601 date formats"
-    ([reference_policies_elements_condition_operators.md:131](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L131)).
-    The guide gives no precision; rgw-go writes the whole seconds
-    `aws:EpochTime` counts.
-  - `aws:EpochTime`: the request's time in whole seconds since the epoch, "the
-    date and time of the request in epoch or Unix time", which works "with date
-    operators or numeric operators"
-    ([reference_policies_condition-keys.md:232-238](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L232-L238)).
   - `aws:SecureTransport`: `false` for a request that is not secure and `true`
     for one that is, secure as rgw-go judges it for radosgw's key, over TLS or
     from a trusted proxy that says so: "The request context returns `true` or
@@ -10586,9 +10619,7 @@ rgw-go does the following.
   That includes one from a proxy that terminates TLS, unless
   `rgw_trust_forwarded_https` is set and the proxy sends `Forwarded` with
   `proto=https` or `X-Forwarded-Proto: https` ("A trusted proxy's scheme is read
-  as RFC 7239 writes it", below); radosgw serves all of them. One
-  of `NumericGreaterThan` `aws:EpochTime` a past count of seconds refuses every
-  request, where radosgw's `aws:EpochTime` is no number. One of `StringEquals`
+  as RFC 7239 writes it", below); radosgw serves all of them. One of `StringEquals`
   `s3:signatureversion` `AWS` refuses every request signed by Signature
   Version 2, a browser upload's form included. One of `StringEquals`
   `s3:authType` `REST-QUERY-STRING` refuses presigned URLs. One of
@@ -10628,9 +10659,7 @@ rgw-go does the following.
   it: `StringNotEquals` `s3:authType` `REST-HEADER`
   refuses presigned URLs and serves requests signed in the header, both of
   which radosgw serves. The Deny still holds where radosgw's evaluation of its
-  environment holds: one written to radosgw's times, such as
-  `NumericGreaterThan` `aws:CurrentTime` a count of seconds, refuses as
-  radosgw's does, and an `IfExists` form or `Null` on a key radosgw lacks holds
+  environment holds: an `IfExists` form or `Null` on a key radosgw lacks holds
   as radosgw judges it, so a Deny of `StringNotEqualsIfExists` `s3:authType`
   `REST-HEADER` refuses every request, as radosgw's does. Each condition is
   judged on its own, as "A Deny's condition holds where Amazon S3's evaluation
@@ -15069,10 +15098,9 @@ does the following.
     context without an algorithm only says how, so it is ignored, as radosgw
     ignores it, and stored as the attr radosgw stores.
 
-  All of these come once the requester is authorized, and a copy names no
-  encryption to the policies, as radosgw's does not, so under a `Deny` on
-  the `Null` of `s3:x-amz-server-side-encryption` a copy that sends the
-  header is 403. A default that does not decode is refused first, then names
+  All of these come once the requester is authorized, and the policies see
+  what the copy's headers ask for ("A copy's encryption headers are condition
+  keys", below), so a `Deny` of that encryption answers 403 first. A default that does not decode is refused first, then names
   that do not go together and a default that holds a KMS setting beside
   another algorithm, and the algorithm just before the copy, after the size,
   the quota, the source's conditions and the refusal of an encrypted source,
@@ -15096,6 +15124,29 @@ does the following.
   algorithm. A default that does not decode refuses the copy whatever it
   names, and one that names neither an algorithm nor a key id refuses none.
   The policies see nothing of the default, as radosgw's do not.
+- **A copy's encryption headers are condition keys.** Neither release's
+  CopyObject adds what the request asks for to its policies' environment, as the
+  other writes do (`docs/ceph-upstream-bugs.md`, "[radosgw's CopyObject ignores
+  the destination's default encryption, and Squid's every encryption
+  header](ceph-upstream-bugs.md#radosgws-copyobject-ignores-the-destinations-default-encryption-and-squids-every-encryption-header)"),
+  so a policy that denies s3:PutObject without the header refuses every copy, and
+  one that denies an algorithm or a key refuses none. Ceph's main adds the keys
+  before it checks the source and the destination
+  ([rgw_op.cc:6469-6475](https://github.com/ceph/ceph/blob/dcb688afe01d61a7119b5d17ee03aa1585ef4227/src/rgw/rgw_op.cc#L6469-L6475)),
+  and rgw-go does on both releases, for an Allow and for a Deny (`opKeys`,
+  `internal/authz/env.go`): the copy's s3:PutObject check, and the
+  s3:GetObject or s3:GetObjectVersion check of its source, hold
+  `s3:x-amz-server-side-encryption` and its `-aws-kms-key-id`, and on Tentacle
+  its `-customer-algorithm`, from the request's headers. Its query is not read
+  for them, and the destination's default is not among them, so a `Null` on one
+  reads what the client sent, where a PutObject's finds the default. Under a Deny
+  of s3:PutObject on a `Null` of `s3:x-amz-server-side-encryption`, a copy that
+  names `AES256` is so 403 AccessDenied on both releases' radosgw. rgw-go's policies
+  let it through, and it gets the 400 that a PutObject and a CreateMultipartUpload
+  which name `AES256` get under that Deny on all three, for want of a key ("A
+  CopyObject that names an encryption is refused as a PutObject is", above). Main
+  asks for the copy's key after that check too
+  ([rgw_op.cc:6320](https://github.com/ceph/ceph/blob/dcb688afe01d61a7119b5d17ee03aa1585ef4227/src/rgw/rgw_op.cc#L6320)).
 - **A part that names an algorithm is refused when its upload is not
   encrypted.** radosgw encrypts a part as its upload began and compares the
   part's own names with nothing, so a part that asks for `AES256` or
@@ -15296,8 +15347,9 @@ does the following.
     sends the header empty, which radosgw then stores unencrypted. rgw-go's
     policy environment adds the same keys for the same writes, a
     PutObject, its parts, a CreateMultipartUpload and a
-    CompleteMultipartUpload, and none for a CopyObject, as radosgw's does
-    not (`cryptKeys`, `internal/authz/env.go`);
+    CompleteMultipartUpload, and, where radosgw's adds none, for a CopyObject,
+    whose keys an Allow and a Deny both read ("A copy's encryption headers are
+    condition keys", above; `cryptKeys` and `opKeys`, `internal/authz/env.go`);
   - v20.2.5 refuses an empty `x-amz-server-side-encryption` in
     `rgw_s3_prepare_encrypt` alone, which gates on the header's presence
     and answers an empty one 400 InvalidArgument, "Server Side Encryption
@@ -16240,7 +16292,9 @@ does the following.
   passes, as through any permission check. The PutObjectAcl check carries
   `s3:x-amz-acl` and the grant headers' keys, and the PutObjectTagging check
   `s3:RequestObjectTag/<key>` for each tag the header sets, so a policy that
-  conditions an action on them judges the write's own.
+  conditions an action on them judges the write's own. A copy that stores or
+  clears tags needs more of a requester who is not of the bucket's account ("A copy
+  is judged with the tags it stores", below).
 
   An `x-amz-acl` of `private`, or an empty one, builds the ACL a write
   without it gets, so it needs s3:PutObject alone, as CreateBucket's
@@ -16284,49 +16338,9 @@ does the following.
   it there unless a tag set replaces it
   ([rgw_op.h:2175-2237](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.h#L2175-L2237),
   [rgw_op.h:2338-2408](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.h#L2338-L2408)).
-  A CopyObject's header names its tags only under
-  `x-amz-tagging-directive: REPLACE`, whatever its metadata directive, the
-  one directive under which the copy stores the header's tags, an empty one
-  replacing its source's tags with none ("CopyObject honours
-  x-amz-tagging-directive", below). Under COPY, the default, the copy
-  carries its source's tag set and stores nothing of its header, and it needs
-  s3:PutObject alone, whatever its `x-amz-tagging` holds. Amazon's table
-  lists s3:PutObjectTagging "if you want to put the copied object with object
-  tagging", and no Amazon text rgw-go could read says whether a tag set the
-  copy carries from its source counts: the archived user guide says only
-  that the directive has Amazon S3 "either copy (default behavior) the tags
-  or replace tags by a new set of tags provided in the request"
-  ([object-tagging.md:92](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/object-tagging.md?plain=1#L92)),
-  and the SDK's CopyObject reference asks s3:GetObject of the source and
-  s3:PutObject of the destination alone
-  ([api_op_CopyObject.go:71-82](https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.114.7/service/s3/api_op_CopyObject.go#L71-L82)).
-  If Amazon S3 does ask for s3:PutObjectTagging there, rgw-go serves a copy
-  that it refuses, which a Deny of s3:PutObjectTagging does not reach
-  either. The same SDK reference does count a COPY from a tagged source as a
-  request that writes tags, where it refuses non-empty tags on a directory
-  bucket "When you attempt to COPY the tag-set from an S3 source object that
-  has non-empty tags" and "When you don't set the x-amz-tagging-directive
-  header and the source object has non-empty tags"
-  ([api_op_CopyObject.go:825-839](https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.114.7/service/s3/api_op_CopyObject.go#L825-L839)),
-  which names no permission and so settles nothing on its own. radosgw's fix
-  of the directive, at main
-  e82ccd0873677ffd0cac1d081ecdea512dbc05bd and in v21.1.2, asks for it of a
-  copy under COPY whose source has tags, and of every copy
-  under REPLACE, an empty or absent header included, and adds a COPY's
-  source tags to its s3:PutObject check as `s3:RequestObjectTag/<key>` keys
-  (`docs/ceph-upstream-bugs.md`, "[radosgw's CopyObject ignores
-  x-amz-tagging-directive](ceph-upstream-bugs.md#radosgws-copyobject-ignores-x-amz-tagging-directive)");
-  v19.2.7 and v20.2.4 ask for it of no copy, and rgw-go only of a copy under
-  REPLACE that sends the header, with no key for a source's tags. Two copies
-  the fix judges are therefore served here: a Deny of s3:PutObject
-  conditioned on `s3:RequestObjectTag/<key>` does not refuse a copy that
-  keeps a source carrying that tag, and a copy under REPLACE that sends no
-  header clears its destination's tags under a Deny of s3:PutObjectTagging.
-  Those two, and the tag header rgw-go refuses where the fix stores it
-  ("CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys
-  of the ACL and the tags they set", below), are the three places rgw-go's
-  copy differs from the fix. Plan task F45 has rgw-go do as the fix does in
-  the two copies, and keeps the refusal. An
+  A CopyObject needs s3:PutObjectTagging where it stores a tag set or clears
+  one, whichever its directive ("A copy is judged with the tags it stores",
+  below). An
   UploadPart's tag header, which only its part's head stores and nothing
   enforces, needs s3:PutObject alone, and its ACL headers are refused
   ("UploadPart and UploadPartCopy take no ACL header").
@@ -16383,13 +16397,12 @@ does the following.
   CopyObject adds the tag keys only under `x-amz-tagging-directive: REPLACE`,
   in any case, the one directive under which it stores its header's tags,
   whatever its `x-amz-metadata-directive` says ("CopyObject honours
-  x-amz-tagging-directive", below): under COPY it keeps its source's tag
-  set, and an Allow conditioned on a tag must not grant a copy that does not
-  set it, nor a Deny miss one that does. The copy and its check read the
+  x-amz-tagging-directive", below): an Allow conditioned on a tag must not
+  grant a copy that does not set it, nor a Deny miss one that does. The copy and its check read the
   directive through one function (`op.CopyTaggingDirective`), so the keys the
-  check holds are those of the tags the copy stores. The header needs
-  s3:PutObjectTagging under the same directive alone ("A write's ACL and tag
-  headers need s3:PutObjectAcl and s3:PutObjectTagging", above).
+  check holds are those of the tags the copy stores. Under COPY those are its
+  source's, and their keys are the ones the check holds ("A copy is judged with
+  the tags it stores", below).
   A POST object's keys, `s3:x-amz-storage-class` among them, come from its
   form's fields alone (`op.PostFormConditions`): no signature covers the
   headers or the query of the request that carries the form, so one there
@@ -16676,9 +16689,9 @@ does the following.
     ([rgw_op.cc:6302](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L6302),
     [rgw_op.cc:6968](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6968));
   - PutObjectTagging's body, 400 InvalidTag once authorized, as it refuses
-    an eleven-tag body. Its tags add no `s3:RequestObjectTag` key on either
-    gateway, so no condition reads them, repeated or not; the refusal
-    follows Amazon's rule about the set an object holds;
+    an eleven-tag body. A Deny on a tag of the request refuses it first, 403,
+    whichever tag it names ("PutObjectTagging is judged with the tags its body
+    sets", below);
   - PutBucketTagging's body, 400 InvalidTag once authorized, as it refuses
     a body of 51 tags. Its tags add no condition key to its own check
     either; a bucket's set reaches later checks as `s3:ResourceTag/<key>`.
@@ -16754,19 +16767,9 @@ does the following.
   ([rgw_rest_s3.cc:3570-3577](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L3570-L3577),
   [rgw_rest_s3.cc:3821-3828](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L3821-L3828)).
 
-  The copy's checks follow the same directive: its s3:PutObject check
-  carries the header's `s3:RequestObjectTag/<key>` keys, its header is
-  validated before it is authorized, and it needs s3:PutObjectTagging, only
-  under REPLACE ("A write's ACL and tag headers need s3:PutObjectAcl and
-  s3:PutObjectTagging" and "CopyObject and CreateMultipartUpload evaluate
-  s3:PutObject with the keys of the ACL and the tags they set", above). No
-  condition key names the tagging directive, so where rgw-go's earlier rule
-  let a policy confine a copy's tags by refusing every copy that does not
-  name `x-amz-metadata-directive: REPLACE`, since only such a copy stored
-  its header's tags, such a policy now leaves a copy under metadata REPLACE
-  free to carry its source's tags with no request-tag key and no
-  s3:PutObjectTagging check, as radosgw's copy under that directive stores
-  its header's tags with neither. The
+  The copy's checks follow the same directive ("A copy is judged with the tags
+  it stores", below), and its header is validated before it is authorized only
+  under REPLACE. No condition key names the tagging directive. The
   s3-tests `test_object_copy_replacing_tagging`,
   `test_object_copy_replacing_tagging_with_none` and
   `test_object_copy_replacing_metadata_and_copying_tagging`, which radosgw
@@ -16775,6 +16778,311 @@ does the following.
   `test_object_copy_tagging_directive_deny_request_tag` and
   `test_object_copy_tagging_directive_allow_request_tag` check the refusals
   and the mixed directives.
+- **A copy is judged with the tags it stores.** v19.2.7's and v20.2.4's
+  CopyObject adds no `s3:RequestObjectTag/<key>` key to its s3:PutObject check
+  and asks s3:PutObjectTagging of no copy
+  ([rgw_op.cc:5477-5494](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5477-L5494),
+  [rgw_op.cc:6043-6060](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6043-L6060);
+  `docs/ceph-upstream-bugs.md`, "[radosgw's CopyObject ignores
+  x-amz-tagging-directive](ceph-upstream-bugs.md#radosgws-copyobject-ignores-x-amz-tagging-directive)").
+  rgw-go does, on both releases, as radosgw's fix does at main
+  e82ccd0873677ffd0cac1d081ecdea512dbc05bd and in v21.1.2
+  ([rgw_op.cc:6327-6371](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_op.cc#L6327-L6371)):
+  - Its s3:PutObject and s3:PutObjectTagging checks hold a key for each tag the
+    copy stores: those of its `x-amz-tagging` header under
+    `x-amz-tagging-directive: REPLACE`, and those of the source version it reads
+    otherwise, whatever its header says.
+  - It needs s3:PutObjectTagging under REPLACE, with a tag header or without
+    one, since without one it clears its destination's tags, and otherwise
+    where the source has a tag set, an empty one included. A copy of a source
+    that has none needs s3:PutObject alone.
+  - A requester outside an account, an anonymous one and one of another account
+    than the bucket's need the bucket policy's Allow of s3:PutObjectTagging, or
+    WRITE on the destination's bucket ACL, to which radosgw's check of the action
+    falls back
+    ([rgw_op.cc:6366-6371](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_op.cc#L6366-L6371)).
+    A bucket policy that lets everyone write and read objects, and no more, serves
+    their copy of an untagged object and refuses that of a tagged one, as it
+    refuses their PutObjectTagging.
+  - Under COPY a source whose tag set does not decode is 500 UnknownError, once
+    the source allows its read, to an admin too. Under REPLACE it is copied.
+
+  Where the fix differs. The fix asks s3:PutObjectTagging of a copy alone. rgw-go
+  asks it of a PutObject, a CreateMultipartUpload and a browser upload that set
+  tags too, where of the bucket's side only a Deny refuses such a requester ("A write's
+  ACL and tag headers need s3:PutObjectAcl and s3:PutObjectTagging", above). So
+  under a bucket policy that lets everyone write objects they may
+  still store tags with an upload, as on radosgw, and not with a copy.
+
+  The fix reads the source before it checks the
+  destination. rgw-go checks the destination first, and answers at once a
+  requester whom no tags would have allowed. Where some tags would, it reads the
+  source, and until the destination allows the copy it answers whatever is wrong
+  with the source, or with the request's storage class, with the destination's
+  403 AccessDenied, so that a requester who may not write learns nothing of a
+  source (`CopyObject.VerifyPermission`, `internal/op/copyobject.go`). A source
+  whose tag attribute is the text of an empty header, one NUL byte, as a PutObject
+  with an empty `x-amz-tagging` leaves it on both gateways, has an empty tag set
+  here, where the fix does not decode it and refuses the copy. A tag header that a copy under REPLACE cannot store is 400
+  here ("CopyObject and CreateMultipartUpload evaluate s3:PutObject with the keys
+  of the ACL and the tags they set", above).
+
+  The fix judges both actions on one environment, which holds
+  `s3:x-amz-copy-source` and `s3:x-amz-metadata-directive`
+  ([rgw_op.cc:6322-6371](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_op.cc#L6322-L6371)),
+  so by its source a Deny of s3:PutObjectTagging conditioned on the copy's source
+  refuses the copy there, and an Allow so conditioned grants it (read, not run). AWS's service reference lists no
+  `s3:x-amz-copy-source` for s3:PutObjectTagging
+  (https://servicereference.us-east-1.amazonaws.com/v1/s3/s3.json, read on
+  2026-12-28), and where the two differ AWS decides: rgw-go's
+  s3:PutObjectTagging check holds neither key, so the Deny serves the copy and the
+  Allow does not grant it. A Deny of s3:PutObject on the source refuses it.
+
+  Amazon S3 asks for both ends' tag permissions. Its table of permissions lists
+  s3:PutObjectTagging for CopyObject "if you want to put the copied object with
+  object tagging"
+  (https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html,
+  retrieved 2026-11-14), and AWS's Knowledge Center, in its article on copies
+  between buckets
+  (https://repost.aws/knowledge-center/s3-troubleshoot-copy-between-buckets), asks
+  s3:GetObjectTagging on the source of a copy that takes its tags and
+  s3:PutObjectTagging on the destination. That article was read on 2026-12-27
+  through a search engine's extracts alone, since the page answers a program 403.
+  The SDK's reference names s3:GetObject and s3:PutObject only
+  ([api_op_CopyObject.go:71-82](https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.114.7/service/s3/api_op_CopyObject.go#L71-L82)).
+  So an account's user whose policies allow s3:GetObject and s3:PutObject alone
+  may not copy a tagged object here, where v19.2.7 and v20.2.4 serve the copy.
+  Differs from AWS: rgw-go asks no s3:GetObjectTagging on the source, as neither radosgw nor its fix
+  does: a requester refused GetObjectTagging of an object it may read can still
+  copy the object with its tags.
+- **A Deny reads a copy's source however the request spells it.** On both
+  gateways a CopyObject's `s3:x-amz-copy-source` is its `x-amz-copy-source` as
+  sent
+  ([rgw_op.cc:5477-5485](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5477-L5485),
+  [rgw_op.cc:6043-6051](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6043-L6051)),
+  while the copy reads its source through a decode that takes many spellings of
+  one source, so on radosgw a Deny that names a source holds for the policy's
+  spelling alone (`docs/ceph-upstream-bugs.md`, "[radosgw's CopyObject evaluates
+  s3:x-amz-copy-source as the request spells
+  it](ceph-upstream-bugs.md#radosgws-copyobject-evaluates-s3x-amz-copy-source-as-the-request-spells-it)").
+  rgw-go judges a condition on the key on the source the copy reads too
+  (`policy.Env.SetSource`, `internal/policy/source.go`; `copySource`,
+  `internal/authz/env.go`). Its names are `<tenant>:<bucket>/<key>`, and
+  `<bucket>/<key>` where the source's tenant is the requester's or the request's
+  bucket's, each alone and with `?versionId=` and the version the copy reads:
+  - **A Deny's condition also holds where it holds on one of the names.** A
+    policy that names a source refuses it in every spelling, one that names no
+    version refuses each version, and one that names a version refuses the copy
+    that reads it, whether the request names the version or it is the current one;
+    an object without a version ID is version `null`. A value is read as the header
+    is, so one written with a leading slash or percent-encoded names its source too.
+  - **A Deny's negated operator exempts only a source its values name.** A
+    `StringNotLike` `<bucket>/*.jpg` refuses `<bucket>/secret?x=.jpg`: a query
+    parameter other than `versionId`, an escape and the text `versionId=` are no
+    part of a name and satisfy no pattern. A value is read as the header is, so it
+    may name the source in any spelling the header may. One that holds
+    `versionId=` is matched with the version the copy reads, and any other with
+    the name alone. The condition holds on the source as sent too, as on radosgw, but
+    for a leading slash. So under a Deny of `StringNotLike`, the form Amazon's own
+    example takes
+    ([amazon-s3-policy-keys.md:171](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L171)),
+    a client must percent-encode the source as the policy does.
+  - **A leading slash decides nothing in a Deny.** `/<bucket>/<key>` and
+    `<bucket>/<key>` are one source, in the policy's value and in the request's
+    header, for every operator, the negated ones and patterns included. Amazon's
+    example names one prefix both ways, `/awsexamplebucket1/public/*` in its text and
+    `awsexamplebucket1/public/*` in its policy
+    ([:146](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L146),
+    [:171](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/amazon-s3-policy-keys.md?plain=1#L171)).
+    On radosgw a Deny holds for the spelling it is written in alone, and a negated
+    one refuses the other.
+  - **An Allow's condition holds where radosgw's does and the source meets it.**
+    One that text beside the name satisfies grants nothing, nor does a negated one
+    that a name of the source, or of the version read, fails.
+
+  An UploadPartCopy carries the key for a Deny, judged in the same way. radosgw
+  gives its check none
+  ([rgw_op.cc:3966-3987](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3966-L3987),
+  [rgw_op.cc:4175-4196](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4175-L4196)),
+  so an Allow that needs it grants a part copy nothing here either, and one that
+  its absence satisfies, by an IfExists operator, must hold on the source as well.
+  Differs from AWS: its service reference lists the key for s3:PutObject, the action
+  of a part copy too, so an Allow on a source would grant a part copy of it there.
+
+  Where a policy reads the key and the request names no version, the destination
+  is authorized once before the source is read and again once its version is known.
+  No Amazon text found says which form Amazon S3 compares.
+- **A Deny reads the tags its policy variables name.** radosgw reads an object's
+  tags for a policy only where some condition's key starts with
+  `s3:ExistingObjectTag` or `s3:ResourceTag`, or a value starts with
+  `${s3:ResourceTag`
+  ([rgw_op.cc:776-821](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L776-L821),
+  [rgw_op.cc:812-857](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L812-L857);
+  `docs/ceph-upstream-bugs.md`, "[radosgw does not load an object's tags for a
+  policy variable that names
+  one](ceph-upstream-bugs.md#radosgw-does-not-load-an-objects-tags-for-a-policy-variable-that-names-one)").
+  Elsewhere the variable `${s3:ExistingObjectTag/owner}` has no value, and a Deny
+  on `StringEquals` `aws:username` of it refuses nobody. In rgw-go a Deny of a
+  bucket or an identity policy that covers the action and names either variable
+  anywhere in a value, in any case, is judged with the tags (`denyNamesTags`,
+  `internal/authz/load.go`). They are those the operation adds for a condition's
+  key: the object's for a read or a delete, each key's own in a DeleteObjects, the
+  bucket's `s3:ResourceTag` for a PutObject, and both for an upload's creation and
+  completion. An operation that adds no such tag still adds none. Tags that do not
+  read or decode refuse the request, 500, as they do for a condition's key. An
+  object stored with an empty `x-amz-tagging`, whose tag attribute is one NUL byte
+  on both gateways, has no tags: radosgw fails to decode the attribute and goes on
+  without them
+  ([rgw_op.cc:708-725](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L708-L725),
+  [rgw_op.cc:738-755](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L738-L755)).
+
+  A Deny's negated operator is judged by the tag's value too, and still refuses
+  where radosgw's own evaluation holds: Tentacle's holds with the variable absent,
+  so there `StringNotEquals` refuses the user the tag names as well, as radosgw
+  does. An Allow reads no tag radosgw would not, so that rgw-go never grants what a
+  radosgw serving the same zone refuses. A policy without such a Deny costs no read
+  more; with one, a delete reads its object first.
+- **PutObjectTagging is judged with the tags its body sets.** radosgw's checks
+  s3:PutObjectTagging, or s3:PutObjectVersionTagging of a version, before it
+  reads its body and adds no `s3:RequestObjectTag/<key>` key
+  ([rgw_op.cc:1076-1097](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L1076-L1097),
+  [rgw_op.cc:1275-1296](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L1275-L1296);
+  `docs/ceph-upstream-bugs.md`, "[radosgw's PutObjectTagging evaluates
+  s3:PutObjectTagging without the tags it
+  sets](ceph-upstream-bugs.md#radosgws-putobjecttagging-evaluates-s3putobjecttagging-without-the-tags-it-sets)").
+  Amazon documents the key for this operation, and its example is an Allow of
+  s3:PutObjectTagging under `StringEquals` on `s3:RequestObjectTag/Project`
+  ([tagging-and-policies.md:12](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/tagging-and-policies.md?plain=1#L12),
+  [tagging-and-policies.md:72-89](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/tagging-and-policies.md?plain=1#L72-L89)).
+  rgw-go's check holds a key for each tag of the body, for an Allow and for a
+  Deny, after radosgw's own keys (`writeKeys`, `internal/authz/env.go`). So
+  Amazon's example grants a request that sets the tag, which radosgw refuses, and
+  a Deny on a tag refuses one, which radosgw serves; an Allow under an IfExists
+  or a ForAllValues operator no longer grants a request whose body sets a tag it
+  leaves out.
+
+  The body is read before the answer only where it decides: a policy that covers
+  the action has a condition on a tag of the request, and the request would be
+  allowed for some tags (`Evaluator.judge`, `internal/authz/evaluator.go`). A
+  request refused whatever its tags are, one no policy or ACL allows among them,
+  is refused with its body unread, as on radosgw, so that a caller without the
+  permission cannot have the gateway wait for a slow body or hold a large one.
+  A body that does not read, passes rgw_max_put_param_size, does not parse or
+  names a key twice has tags that cannot be told: every condition of a Deny on
+  a request tag holds for it, whatever its operator, and an Allow finds no such
+  key. Where the request is allowed all the same, the body's own error is the
+  answer, as before, and a missing object is NoSuchKey with the body unread.
+- **`s3:RequestObjectTagKeys` holds the keys of the tags a request sets.** Amazon
+  documents it "to restrict the tag keys that you want to allow on objects"
+  ([tagging-and-policies.md:11](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/tagging-and-policies.md?plain=1#L11)).
+  No radosgw sets it (`docs/ceph-upstream-bugs.md`, "[radosgw never sets
+  s3:RequestObjectTagKeys](ceph-upstream-bugs.md#radosgw-never-sets-s3requestobjecttagkeys)"),
+  so a condition on it is judged there on an absent key. rgw-go adds it, for an
+  Allow and for a Deny, to each check that has `s3:RequestObjectTag/<key>` keys:
+  those of a PutObject, a browser upload, a CreateMultipartUpload, a
+  PutObjectTagging and a CopyObject, whether it keeps its source's tags or
+  replaces them (`buildEnv`, `internal/authz/env.go`). It is absent where the
+  request sets no tag. So, on both releases, Squid's own rules for a negated
+  operator and for `Null` left aside ("On Squid a condition on
+  `s3:RequestObjectTagKeys` has Amazon's answer alone", below):
+  - `ForAnyValue`: a Deny refuses a request that sets a tag of a key it names, which
+    radosgw serves. An Allow grants one, as Amazon's example does
+    ([tagging-and-policies.md:42-60](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/tagging-and-policies.md?plain=1#L42-L60)),
+    which radosgw refuses.
+  - `ForAllValues`: the condition holds "if every key value in the request matches
+    at least one value in the policy" and "also returns true if there are no keys in
+    the request"
+    ([reference_policies_multi-value-conditions.md:49](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_multi-value-conditions.md?plain=1#L49)).
+    A Deny so refuses a request without tags and one whose keys are all in its
+    list, and serves one with a key outside it; radosgw refuses all three. An Allow
+    grants the first two alone; radosgw grants all three.
+  - An operator who moves such a policy from radosgw therefore sees a Deny under
+    `ForAllValues`, which refused every request there, serve those that set a key
+    outside its list, and one under `ForAnyValue`, which refused nothing, take effect.
+  - `Null` with `true` holds for a request that sets no tag alone, where radosgw's
+    holds for every one, and with `false` for one that sets a tag, where Squid's
+    radosgw holds it for every request and Tentacle's for none. So the Allow the
+    guide recommends, `ForAllValues` with a `Null` of `false` "to check if the
+    context key exists and its value is not null"
+    (https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_condition-single-vs-multi-valued-context-keys.html,
+    read on 2026-12-28), grants the requests that set tags, all of keys in its list.
+  - Without a set operator the guide gives a key of several values no meaning:
+    "Multivalued condition keys require a set operator"
+    ([:46](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_multi-value-conditions.md?plain=1#L46)).
+    A request that sets one tag is judged by its key. For one that sets several, a
+    Deny holds where it holds for any of the keys, and an Allow grants nothing. AWS's
+    policy checks report such a condition: "The request context key ${key} has
+    multiple values. Use the ForAllValues or ForAnyValue condition key qualifiers in
+    your policy"
+    ([access-analyzer-reference-policy-checks.md:795](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/access-analyzer-reference-policy-checks.md?plain=1#L795)).
+  - "You can't use a multivalued condition key as a variable"
+    ([reference_policies_variables.md:56](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_variables.md?plain=1#L56)).
+    On a request that sets a tag, a Deny's condition that names it as one holds, and
+    an Allow's does not (`Env.namesTagKeys`, `internal/policy/env.go`).
+  - Differs from AWS: `ForAnyValue:StringNotEquals`, which would deny a request that
+    sets any key outside a list, is not supported, nor are the other negated
+    operators under `ForAnyValue` or `ForAllValues`. Neither release's radosgw has
+    them, and a policy that uses one does not parse.
+
+  The s3-tests tests are `test_bucket_policy_deny_request_tag_keys`,
+  `test_bucket_policy_deny_request_tag_keys_copy_and_multipart` and
+  `test_bucket_policy_request_tag_keys_for_all_values`.
+- **On Squid a condition on `s3:RequestObjectTagKeys` has Amazon's answer alone.**
+  On v19.2.7 a negated operator holds where any of the
+  listed values differs, and `Null` holds on an absent key whatever its value
+  (`docs/ceph-upstream-bugs.md`, "[Squid's negated condition operators hold when any
+  pair differs, and its Null ignores its
+  values](ceph-upstream-bugs.md#squids-negated-condition-operators-hold-when-any-pair-differs-and-its-null-ignores-its-values)").
+  rgw-go keeps both on Squid, beside Amazon's answer for a Deny ("A Deny's condition
+  holds where Amazon S3's evaluation or radosgw's holds", above), for the keys
+  its radosgw gives a check and for those listed below.
+  `s3:RequestObjectTagKeys` no radosgw sets on any request, so
+  there is no answer to keep: on it an operator holds on Squid as on Tentacle, for an
+  Allow and for a Deny, a negated one where the key is none of the listed values, and
+  `Null` by its value (`policy.Condition.semantics`, `internal/policy/env.go`). Under
+  an Allow on `StringNotEquals` of it and `["a", "secret"]` a write that sets either
+  tag is refused, and a Deny on it serves them. Where one of an Allow's listed values
+  names a policy variable, which makes radosgw compare the key with that variable
+  alone, the key must differ from the others too, on both releases.
+
+  These keys, which rgw-go sets on routes where radosgw does not, have on them the
+  rules of the routes where radosgw does, and the object-lock keys the release's too,
+  so on Squid Squid's:
+  - `s3:x-amz-server-side-encryption` and its `-aws-kms-key-id` on a CopyObject and
+    on the read of its source;
+  - `s3:RequestObjectTag/<key>` on a CopyObject, a CreateMultipartUpload, a browser
+    upload, a PutObjectTagging and a write's s3:PutObjectTagging;
+  - `s3:x-amz-acl` and the `s3:x-amz-grant-*` keys on a CopyObject, a
+    CreateMultipartUpload and a browser upload;
+  - the object-lock keys on every write that sets a lock.
+
+  An UploadPartCopy's `s3:x-amz-copy-source` is not among them, since radosgw
+  authorizes a part copy without it. A Deny's condition on it holds where Amazon's
+  answer for the source holds, or where radosgw's does, which finds no such key; not
+  where Squid's rule for a list alone would. So on Squid a Deny of s3:PutObject on
+  `{"StringNotEquals": {"s3:x-amz-copy-source": ["acctbkt/o", "acctbkt/x"]}}`
+  refuses a CopyObject of either source, as Squid's radosgw does, and serves an
+  UploadPartCopy of either: the policy exempts both, Amazon serves them, and radosgw
+  serves every part copy. It refuses a part copy of any other source. An Allow's
+  condition must hold without the key, as on radosgw, and also on the source, by the
+  release's rules, so an Allow that needs the key grants no part copy.
+
+  Judged by Amazon's rules on a copy alone, an encryption key would have two answers
+  on one cluster, and a policy that enforces encryption on v19.2.7 would let copies store
+  objects without it. That policy is a Deny of s3:PutObject on
+  `{"Null": {"s3:x-amz-server-side-encryption": "false"}}`. An operator who moves it
+  from a v19.2.7 radosgw sees:
+  - An upload without the header is 403 AccessDenied on both. One with it, which
+    radosgw's policy lets through, is 403 here too, since for Amazon the key's
+    presence meets the `Null`.
+  - A copy without the header is 403 on both. One with it is 403 on both as well: on
+    radosgw because its copy never has the key, and here as for an upload.
+
+  On Tentacle `Null` goes by its value on both gateways: the policy refuses the
+  uploads that send the header and serves those that do not, and rgw-go's copies are
+  judged so too, where radosgw's v20.2.4 finds no key on any copy and lets them all
+  through. Written with `true`, the policy enforces encryption on every gateway and
+  release.
 - **A date whose time names a conversion rgw-go does not run is refused.**
   radosgw reads DeleteObject's `x-amz-delete-if-unmodified-since` and the
   admin API's date arguments, such as the usage API's `start` and `end`,

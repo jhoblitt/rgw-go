@@ -154,8 +154,8 @@ func (wr *objectWrites) copyObjectParams(r *op.Request, o *op.CopyObject) error 
 // algorithm (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5728-L5892 at v20.2.4).
 // A KMS key id with a value and no algorithm goes to the op, which refuses it
 // once the requester is authorized, where radosgw's copy ignores it too
-// (docs/differences.md). r.CryptAttrs stays nil, as RGWCopyObj sets no
-// encryption key in the policies' environment.
+// (docs/differences.md). r.CryptAttrs stays nil: the policies read what the
+// copy's headers ask for, and nothing of the bucket's default.
 //
 // It refuses what the request alone shows: an SSE-C name, whatever stands
 // beside it, or a value of a copy source's key (op.CustomerKeyRefusal); an

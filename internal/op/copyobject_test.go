@@ -378,6 +378,28 @@ var _ = Describe("CopyObject", cephtest.CheckCluster, func() {
 		Entry("no version", "", policy.S3GetObject),
 		Entry("a version", "null", policy.S3GetObjectVersion),
 	)
+	It("gives no check of the source the tags the copy sets, nor a way to read them", func(ctx SpecContext) {
+		f.putAttrs(ctx, "src", "hello", map[string][]byte{tags.Attr: encodeTags(tags.Set{Tags: []tags.Tag{{Key: "k", Value: "9"}}})})
+		var source, dest []op.TagConditions
+		fake := &opfakes.FakeAuthorizer{}
+		fake.VerifyBucketStub = func(_ context.Context, r *op.Request, _ policy.Action, _ acl.Permission) error {
+			dest = append(dest, *r.Tags)
+			return nil
+		}
+		fake.VerifyBucketInStub = func(_ context.Context, r *op.Request, _ policy.Action, _ acl.Permission, _ *op.BucketRecord, _ meta.ObjKey) error {
+			source = append(source, *r.Tags)
+			return nil
+		}
+		fake.VerifyObjectInStub = func(_ context.Context, r *op.Request, _ policy.Action, _ acl.Permission, _ *op.BucketRecord, _ *op.ObjectState) error {
+			source = append(source, *r.Tags)
+			return nil
+		}
+		f.env.Authz = fake
+		Expect(op.Run(ctx, f.copyOf("src"), f.req(http.MethodPut, "plain", "dst"))).To(Succeed())
+		Expect(source).To(Equal([]op.TagConditions{{}, {}}))
+		Expect(dest[0].Read).NotTo(BeNil(), "the destination's first check may ask for them")
+		Expect(dest[len(dest)-1].Set.Tags).To(Equal([]tags.Tag{{Key: "k", Value: "9"}}), "its last holds them")
+	})
 	Describe("paths that must not write", func() {
 		It("does not copy a missing source for an admin let through a refusal", func(ctx SpecContext) {
 			fake := &opfakes.FakeAuthorizer{}

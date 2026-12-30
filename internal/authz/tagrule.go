@@ -233,6 +233,9 @@ var bucketTagActions = map[policy.Action]bool{
 // policies name; when none needs them, a tag set they cannot read adds nothing
 // and refuses nothing, as in radosgw.
 //
+// Tags that only a variable of a Deny names, which radosgw does not look for, are
+// loaded by the same rule and given to the Deny alone (denyNamesTags).
+//
 // Where a rule names both the object's tags and the bucket's under
 // s3:ResourceTag, the key is the bucket's, and a Deny is judged on the object's
 // as well (withObjectForDeny).
@@ -240,20 +243,27 @@ func (e *Evaluator) tagAdder(ctx context.Context, r *op.Request, a policy.Action
 	obj *op.ObjectState, ids []*policy.Policy, f form,
 ) (envTags, error) {
 	objRule, bucketRule := tagRule(f, r, a)
-	existing, resource := needsTags(append([]*policy.Policy{b.policy}, ids...)...)
-	var existingObj, resourceObj bool
+	policies := append([]*policy.Policy{b.policy}, ids...)
+	existing, resource := needsTags(policies...)
+	denyExisting, denyResource := denyNamesTags(a, policies...)
+	var existingObj, resourceObj, ofBucket tagReach
 	switch objRule {
 	case objectTagsAsNeeded:
-		existingObj, resourceObj = existing, resource
+		existingObj, resourceObj = reach(existing, denyExisting), reach(resource, denyResource)
 	case objectTagsExisting:
-		existingObj = existing
+		existingObj = reach(existing, denyExisting)
 	case objectTagsAlways:
-		existingObj, resourceObj = true, true
+		existingObj, resourceObj = toAll, toAll
 	}
-	withBucket := bucketRule == bucketTagsAlways || bucketRule == bucketTagsAsNeeded && resource
-	needed := existing || resource
+	switch bucketRule {
+	case bucketTagsAsNeeded:
+		ofBucket = reach(resource, denyResource)
+	case bucketTagsAlways:
+		ofBucket = toAll
+	}
+	needed := existing || resource || denyExisting || denyResource
 	var objSet, bucketSet *tags.Set
-	if existingObj || resourceObj {
+	if existingObj != toNone || resourceObj != toNone {
 		st, err := e.objectFor(ctx, r, a, b.rec, key, obj, f)
 		if err == nil && st != nil && st.Exists {
 			objSet, err = tagSet(st.Attrs)
@@ -262,7 +272,7 @@ func (e *Evaluator) tagAdder(ctx context.Context, r *op.Request, a policy.Action
 			return envTags{}, fmt.Errorf("reading the tags of %.256s: %w", key.Name, err)
 		}
 	}
-	if withBucket {
+	if ofBucket != toNone {
 		var err error
 		if bucketSet, err = tagSet(b.rec.Attrs); err != nil && needed {
 			return envTags{}, fmt.Errorf("reading the tags of bucket %s: %w", b.rec.Info.Bucket.Name, err)
@@ -271,12 +281,12 @@ func (e *Evaluator) tagAdder(ctx context.Context, r *op.Request, a policy.Action
 	switch {
 	case objSet == nil && bucketSet == nil:
 		return envTags{}, nil
-	case objSet != nil && resourceObj && withBucket:
-		return withObjectForDeny(objSet, bucketSet, existingObj), nil
+	case objSet != nil && resourceObj != toNone && ofBucket != toNone:
+		return withObjectForDeny(objSet, bucketSet, existingObj, ofBucket), nil
 	}
 	return envTags{add: func(env *policy.Env) {
 		addTags(env, objSet, existingObj, resourceObj)
-		addTags(env, bucketSet, false, true)
+		addTags(env, bucketSet, toNone, ofBucket)
 	}}, nil
 }
 
@@ -288,28 +298,33 @@ func (e *Evaluator) tagAdder(ctx context.Context, r *op.Request, a policy.Action
 // or a ForAllValues condition may hold on the object's alone and not on both. A
 // key the object holds in another ASCII case is not lacking, as a Deny's
 // condition finds a key whatever its case. The object's tags go under
-// s3:ExistingObjectTag in both when existing.
-func withObjectForDeny(obj, bucket *tags.Set, existing bool) envTags {
+// s3:ExistingObjectTag in both as existing has it, and s3:ResourceTag's reach is
+// resource.
+func withObjectForDeny(obj, bucket *tags.Set, existing, resource tagReach) envTags {
 	return envTags{
 		add: func(env *policy.Env) {
 			// The object's s3:ResourceTag keys are added and removed, so that
 			// the values of a repeated s3:ExistingObjectTag keep the order they
 			// have in radosgw's environment, which holds both (policy.Env).
-			addTags(env, obj, existing, true)
-			for _, t := range obj.Tags {
-				env.Remove(resourceTagPrefix+"/"+t.Key, t.Value)
+			if resource == toAll {
+				addTags(env, obj, existing, toAll)
+				for _, t := range obj.Tags {
+					env.Remove(resourceTagPrefix+"/"+t.Key, t.Value)
+				}
+			} else {
+				addTags(env, obj, existing, toNone)
 			}
-			addTags(env, bucket, false, true)
+			addTags(env, bucket, toNone, resource)
 		},
 		addForDeny: func(env *policy.Env) {
-			addTags(env, obj, existing, true)
+			addTags(env, obj, existing, resource)
 			if bucket == nil {
 				return
 			}
 			lacking := slices.DeleteFunc(slices.Clone(bucket.Tags), func(b tags.Tag) bool {
 				return slices.ContainsFunc(obj.Tags, func(o tags.Tag) bool { return rgwtext.EqualFold(o.Key, b.Key) })
 			})
-			addTags(env, &tags.Set{Tags: lacking}, false, true)
+			addTags(env, &tags.Set{Tags: lacking}, toNone, resource)
 		},
 	}
 }

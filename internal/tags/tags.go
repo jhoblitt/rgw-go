@@ -166,6 +166,18 @@ func Decode(d *denc.Decoder) Set {
 	return Set{}
 }
 
+// DecodeAttr is the set an object's or a bucket's Attr holds. The text of an empty
+// x-amz-tagging, one NUL byte, which a write that sends one leaves as its attr on
+// both gateways, is an empty set, as is an empty attr; Decode fails on either.
+func DecodeAttr(b []byte) (Set, error) {
+	if len(b) == 0 || string(b) == "\x00" {
+		return Set{}, nil
+	}
+	d := denc.NewDecoder(b)
+	s := Decode(d)
+	return s, d.Err()
+}
+
 // decodeBinary reads DECODE_START_LEGACY_COMPAT_LEN(1, 1, 1), whose struct_v
 // 0 carries neither compat nor length, the multimap and DECODE_FINISH
 // (src/include/encoding.h, the same at v19.2.6 and v20.2.4).

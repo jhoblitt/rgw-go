@@ -360,6 +360,31 @@ var _ = Describe("a CopyObject of a key onto itself whose source changes while i
 			Entry("which denies the tags of the request", "s3:PutObjectTagging", false, op.ErrAccessDenied),
 			Entry("which denies what the copy does not do", "s3:DeleteObject", false, nil),
 		)
+		DescribeTable("its policy, on the tags the source has by then",
+			func(ctx SpecContext, instance, action, cond string, admin bool, want error) {
+				f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
+				f.setBucketAttrs(ctx, policyOf(allow, strings.TrimSuffix(fmt.Sprintf(deny, action), "}")+cond+"}"))
+				f.putAttrs(ctx, "k", "hello", nil)
+				r := f.req(http.MethodPut, "plain", "k")
+				r.Identity = f.bob
+				r.Identity.Admin = admin
+				err := loses(ctx, itself(instance), r, 1, tagsRound)
+				st := f.stat(ctx, "k")
+				if want == nil {
+					Expect(err).NotTo(HaveOccurred())
+					Expect(st.Attrs).To(HaveKey(newMeta))
+					return
+				}
+				Expect(op.AsError(err)).To(Equal(want))
+				Expect(st.Attrs).NotTo(HaveKey(newMeta))
+			},
+			Entry("which it denies", "", "s3:PutObject", `,"Condition":{"StringEquals":{"s3:RequestObjectTag/round":"1"}}`, false, op.ErrAccessDenied),
+			Entry("which it denies, named versionId=null", meta.NullInstance, "s3:PutObject",
+				`,"Condition":{"StringEquals":{"s3:RequestObjectTag/round":"1"}}`, false, op.ErrAccessDenied),
+			Entry("which it denies any but an admin", "", "s3:PutObject", `,"Condition":{"StringEquals":{"s3:RequestObjectTag/round":"1"}}`, true, nil),
+			Entry("which it does not name", "", "s3:PutObject", `,"Condition":{"StringEquals":{"s3:RequestObjectTag/round":"2"}}`, false, nil),
+			Entry("which the requester may not set", "", "s3:PutObjectTagging", "", false, op.ErrAccessDenied),
+		)
 		DescribeTable("its settings",
 			func(ctx SpecContext, set func(ctx context.Context), want error) {
 				f.putAttrs(ctx, "k", "hello", nil)
@@ -563,5 +588,25 @@ var _ = Describe("a CopyObject of a key onto itself whose source changes while i
 			Expect(st.Key.Instance).To(BeEmpty(), "the null version is current")
 			Expect(st.Attrs).To(HaveKey(newMeta))
 		})
+		DescribeTable("judges the write by the version it copies by then",
+			func(ctx SpecContext, named string, want error) {
+				f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
+				f.setBucketAttrs(ctx, policyOf(allow, `{"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::plain/*",`+
+					`"Condition":{"StringEquals":{"s3:x-amz-copy-source":"plain/k?versionId=`+named+`"}}}`))
+				r := f.req(http.MethodPut, "plain", "k")
+				r.Identity = f.bob
+				r.Header.Set("X-Amz-Copy-Source", "plain/k")
+				err := loses(ctx, itself(""), r, 1, deletesNull)
+				if want == nil {
+					Expect(err).NotTo(HaveOccurred())
+					return
+				}
+				Expect(op.AsError(err)).To(Equal(want))
+				_, st := stored(ctx)
+				Expect(st.Key.Instance).To(Equal("v1"), "the version current again")
+			},
+			Entry("which a Deny names", "v1", op.ErrAccessDenied),
+			Entry("which it does not", "v2", nil),
+		)
 	})
 })

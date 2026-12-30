@@ -565,8 +565,8 @@ var _ = Describe("the encryption a CopyObject or a part asks for", cephtest.Chec
 		// through is one that takes an unencrypted write. radosgw's get_params
 		// fills a part's keys from the default all the same, and so stores the
 		// part under a policy that requires encryption. RGWCopyObj sets no
-		// encryption key at all.
-		DescribeTable("shows a part the settings its request sends and not its bucket's default, and a CopyObject none",
+		// encryption key at all, and rgw-go those of the copy's headers.
+		DescribeTable("shows a part or a CopyObject the settings its request sends and not its bucket's default",
 			func(ctx SpecContext, stored []byte, hdr []string, bucketPolicy []byte, part, copied writeAnswer) {
 				rel := cephlink.Release()
 				for _, a := range followingWrites {
@@ -595,9 +595,9 @@ var _ = Describe("the encryption a CopyObject or a part asks for", cephtest.Chec
 			// These refuse an encryption, and the part has none.
 			Entry("a default of AES256 under a Deny of AES256", aes(), nil, deny("StringEquals", algorithmKey, "AES256"), storedInClear, badArgument("")),
 			Entry("a default of aws:kms with a key id under a Deny of the id", kms(), nil, deny("StringEquals", keyIDKey, "kid"), storedInClear, badArgument(msgRetrieve+"kid")),
-			Entry("a request's AES256 under a Null Deny on the algorithm", nil, []string{sseHeaderName, "AES256"}, null(algorithmKey), badArgument(""), accessDenied),
-			Entry("a request's aws:kms under a Null Deny on the algorithm", nil, []string{sseHeaderName, "aws:kms"}, null(algorithmKey), badArgument(msgKeyIDMissing), accessDenied),
-			Entry("a request's AES256 under a Deny of AES256", nil, []string{sseHeaderName, "AES256"}, deny("StringEquals", algorithmKey, "AES256"), accessDenied, badArgument("")),
+			Entry("a request's AES256 under a Null Deny on the algorithm", nil, []string{sseHeaderName, "AES256"}, null(algorithmKey), badArgument(""), badArgument("")),
+			Entry("a request's aws:kms under a Null Deny on the algorithm", nil, []string{sseHeaderName, "aws:kms"}, null(algorithmKey), badArgument(msgKeyIDMissing), badArgument(msgKeyIDMissing)),
+			Entry("a request's AES256 under a Deny of AES256", nil, []string{sseHeaderName, "AES256"}, deny("StringEquals", algorithmKey, "AES256"), accessDenied, accessDenied),
 			Entry("a request's algorithm over the default's", kms(), []string{sseHeaderName, "AES256"}, deny("StringEquals", algorithmKey, "aws:kms"), badArgument(""), badArgument("")),
 			Entry("a request's name that asks for nothing under a Null Deny on the algorithm", aes(), []string{sseOtherHeader, "v"}, null(algorithmKey), accessDenied, accessDenied),
 		)

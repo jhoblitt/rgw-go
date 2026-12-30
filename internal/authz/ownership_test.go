@@ -238,9 +238,11 @@ var _ = Describe("a bucket's object ownership", cephtest.CheckCluster, func() {
 
 			// A write's tag and ACL headers ask for an action of their own, which
 			// only a policy's Deny refuses a requester outside an account. An ACL
-			// the policies let through is one BucketOwnerEnforced refuses.
+			// the policies let through is one BucketOwnerEnforced refuses. A copy that
+			// sets tags needs an Allow or WRITE on the bucket, which the shared bucket's ACL
+			// grants bob alone, and grants nobody under BucketOwnerEnforced.
 			DescribeTable("leaves the actions a write's headers need to the policies, whatever the setting",
-				func(ctx SpecContext, who func() op.Identity, add func(f *fixture, bucket string), policies []string, plain, tags, acls int) {
+				func(ctx SpecContext, who func() op.Identity, add func(f *fixture, bucket string), policies []string, plain, tags, acls, copiedTags int) {
 					f.underEach(func(o storedOwnership, bucket string) {
 						add(f, bucket)
 						f.object(bucket, "src", nil, nil)
@@ -263,27 +265,33 @@ var _ = Describe("a bucket's object ownership", cephtest.CheckCluster, func() {
 								if o.enforced && want == ok && hdr.kv != nil && hdr.kv[0] != "X-Amz-Tagging" {
 									want = http.StatusBadRequest
 								}
+								if w.name == "CopyObject" && hdr.kv != nil && hdr.kv[0] == "X-Amz-Tagging" {
+									want = copiedTags
+									if o.enforced {
+										want = refused
+									}
+								}
 								Expect(w.send(ctx, h, bucket, "src", hdr.kv...)).To(Equal(want), "%s with %q under %s", w.name, hdr.kv, o.name)
 							}
 						}
 					})
 				},
-				Entry("a user a bucket policy allows s3:PutObject", bob, (*fixture).addSharedBucket, []string{mayWrite}, ok, ok, ok),
-				Entry("the anonymous user a bucket policy allows s3:PutObject", anon, (*fixture).addSharedBucket, []string{mayWrite}, ok, ok, ok),
+				Entry("a user a bucket policy allows s3:PutObject, whom the ACL grants WRITE", bob, (*fixture).addSharedBucket, []string{mayWrite}, ok, ok, ok, ok),
+				Entry("the anonymous user a bucket policy allows s3:PutObject", anon, (*fixture).addSharedBucket, []string{mayWrite}, ok, ok, ok, refused),
 				Entry("another account's root a bucket policy allows s3:PutObject", func() op.Identity {
 					return accountIdentity(otherAcct, "r2", meta.IdentityRoot)
-				}, (*fixture).addSharedBucket, []string{mayWrite}, ok, ok, ok),
+				}, (*fixture).addSharedBucket, []string{mayWrite}, ok, ok, ok, refused),
 				Entry("another account's user its own policy allows every action", func() op.Identity {
 					return withUserPolicy(accountIdentity(otherAcct, "u2", meta.IdentityRGW), doc(policyStmt("Allow", "Action", "*", "s3:*")))
-				}, (*fixture).addSharedBucket, []string{mayWrite}, ok, ok, ok),
+				}, (*fixture).addSharedBucket, []string{mayWrite}, ok, ok, ok, refused),
 				Entry("another account's user its own policy allows s3:PutObject alone", func() op.Identity {
 					return withUserPolicy(accountIdentity(otherAcct, "u2", meta.IdentityRGW), doc(policyStmt("Allow", "Action", "*", "s3:PutObject", "s3:GetObject")))
-				}, (*fixture).addSharedBucket, []string{mayWrite}, ok, refused, refused),
+				}, (*fixture).addSharedBucket, []string{mayWrite}, ok, refused, refused, refused),
 				Entry("a user a bucket policy denies both actions", bob, (*fixture).addSharedBucket,
-					[]string{mayWrite, stmt("Deny", `"*"`, "s3:PutObjectTagging", "arn:aws:s3:::*", ""), stmt("Deny", `"*"`, "s3:PutObjectAcl", "arn:aws:s3:::*", "")}, ok, refused, refused),
+					[]string{mayWrite, stmt("Deny", `"*"`, "s3:PutObjectTagging", "arn:aws:s3:::*", ""), stmt("Deny", `"*"`, "s3:PutObjectAcl", "arn:aws:s3:::*", "")}, ok, refused, refused, refused),
 				Entry("a user of the bucket's account a bucket policy allows s3:PutObject alone", func() op.Identity {
 					return accountIdentity(ownAcct, "u1", meta.IdentityRGW)
-				}, (*fixture).addAccountBucket, []string{mayWrite}, ok, refused, refused),
+				}, (*fixture).addAccountBucket, []string{mayWrite}, ok, refused, refused, refused),
 			)
 
 			It("reads an object ACL that does not decode while the ACLs decide, and never under BucketOwnerEnforced", func(ctx SpecContext) {

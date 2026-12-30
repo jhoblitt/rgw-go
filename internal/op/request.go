@@ -1,6 +1,7 @@
 package op
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"net/http"
@@ -162,6 +163,13 @@ type Request struct {
 	// PostForm is set by a POST object once it has read its form, before it
 	// authorizes; nil for every other request.
 	PostForm *PostFormConditions
+	// Tags is set, before it authorizes, by an op whose request sets tags
+	// elsewhere than in its x-amz-tagging header or its form, or sets none
+	// whatever they hold; nil for every other request.
+	Tags *TagConditions
+	// CopySource is set by a CopyObject and an UploadPartCopy before they
+	// authorize, the source they read; nil for every other request.
+	CopySource *CopySource
 	// Redirect is s->redirect
 	// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.h#L1291 at v19.2.7,
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.h#L1334 at v20.2.4):
@@ -275,6 +283,48 @@ type PostFormConditions struct {
 	StorageClass string
 	// Tags is the tagging field's tag set, nil without the field.
 	Tags *tags.Set
+}
+
+// CopySource is a copy's source as the copy decodes it: Tenant is the
+// requester's where x-amz-copy-source names none, and Key.Instance is the version
+// it names, "" for none.
+type CopySource struct {
+	Tenant, Bucket string
+	Key            meta.ObjKey
+	// JudgeAgain is set by the authorizer where a policy reads the source and the
+	// request names no version of it: the version read decides, so the op has the
+	// destination authorized again once it has read the source (found).
+	JudgeAgain bool
+	// version is the version the op found, "" before.
+	version string
+}
+
+// ReadVersion is the version the copy reads, "null" for one without an id: the one
+// the request names, or the current one once the op has found it, "" until then.
+func (s *CopySource) ReadVersion() string { return cmp.Or(s.Key.Instance, s.version) }
+
+// found records st, the source as the op read it, and returns whether the
+// destination is to be authorized again.
+func (s *CopySource) found(st *ObjectState) bool {
+	s.version = cmp.Or(st.Key.Instance, "null")
+	return s.JudgeAgain
+}
+
+// TagConditions are the tags a request sets, which the IAM environment's
+// s3:RequestObjectTag keys are taken from.
+type TagConditions struct {
+	// Set is the tags, nil for none.
+	Set *tags.Set
+	// Unknown is that the request sets tags that cannot be told, as those of a
+	// document that does not parse. A Deny on any of them holds.
+	Unknown bool
+	// Read, when set, finds the tags, and whether they can be told. The
+	// authorizer calls it at most once, in
+	// place of taking Set as it is, and only where the tags decide a check: a
+	// policy asks for them, and one set of them or another would have the
+	// request allowed. So a request that is refused whatever its tags are is
+	// refused before they are looked for.
+	Read func() (set *tags.Set, known bool)
 }
 
 // HeaderValue is a request header as radosgw's RGWEnv holds it: beast sets

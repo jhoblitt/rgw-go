@@ -41,15 +41,22 @@ type Env struct {
 	absent []string
 	// also are the keys and values SetAlso sets.
 	also map[string]string
-	// deny are the keys and values SetForDeny sets.
-	deny map[string]string
+	// deny are the keys SetForDeny and AddForDeny name, with the values they
+	// give them.
+	deny map[string]*envValues
 	// denyOr are the second readings SetForDenyOr and SetForDenyOrAbsent
 	// record, by key.
 	denyOr map[string][]reading
 	// denyUnknown are the keys SetForDenyUnknown names.
 	denyUnknown []string
+	// denyUnknownUnder are the prefixes SetForDenyUnknownUnder names.
+	denyUnknownUnder []string
+	// open is the prefix LeaveOpen names, "" for none.
+	open string
 	// other is what SetOtherForDeny sets, nil when it set nothing.
 	other *otherEnv
+	// source is what SetSource sets, nil when it set nothing.
+	source *Source
 	// budget is what SetBudget sets.
 	budget *Budget
 }
@@ -82,6 +89,34 @@ type envValues struct {
 // pairs, emplace links a value after the first one of its key.
 const smallSizeThreshold = 20
 
+// RequestObjectTagKeys is the condition key that holds the key of each tag a
+// request sets, which no radosgw sets. It is the one key a request may hold
+// several values of by its meaning, which take a set operator: "Multivalued
+// condition keys require a set operator"
+// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_multi-value-conditions.md?plain=1#L46).
+const RequestObjectTagKeys = "s3:RequestObjectTagKeys"
+
+// semantics is sem for c. A radosgw that sets RequestObjectTagKeys on no request
+// gives no answer to keep on it, so a condition on it has Amazon S3's on either
+// release: Null reads its values, and a negated operator holds only when the key
+// matches none of them (onAmazon). Any other key has sem, the release's rules; a
+// Deny on an UploadPartCopy's source is judged otherwise, by denies.
+func (c Condition) semantics(sem Semantics) Semantics {
+	if !rgwtext.EqualFold(c.Key, RequestObjectTagKeys) {
+		return sem
+	}
+	sem.NullTestsValues = true
+	return c.onAmazon(sem)
+}
+
+// namesTagKeys is whether one of c's values names, as a variable, the
+// RequestObjectTagKeys that e holds, which has no meaning: "You can't use a
+// multivalued condition key as a variable"
+// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_variables.md?plain=1#L56).
+func (e *Env) namesTagKeys(c Condition) bool {
+	return e.keys[RequestObjectTagKeys] != nil && c.valueNames([]string{RequestObjectTagKeys})
+}
+
 // SetBudget makes the evaluations of the environment share budget, that of
 // their request. Without it an evaluation costs whatever its policy makes it
 // cost.
@@ -93,9 +128,15 @@ func (e *Env) Add(key, value string) {
 	if e.keys == nil {
 		e.keys = make(map[string]*envValues)
 	}
-	v := e.keys[key]
+	addValue(e.keys, key, value, held)
+}
+
+// addValue links value to key's in keys as emplace does in a table that holds
+// held pairs.
+func addValue(keys map[string]*envValues, key, value string, held int) {
+	v := keys[key]
 	if v == nil {
-		e.keys[key] = &envValues{added: []string{value}, linked: []string{value}}
+		keys[key] = &envValues{added: []string{value}, linked: []string{value}}
 		return
 	}
 	v.added = append(v.added, value)
@@ -191,14 +232,21 @@ func (e *Env) Clone() Env {
 		unsent: slices.Clone(e.unsent),
 		absent: slices.Clone(e.absent),
 		also:   maps.Clone(e.also),
-		deny:   maps.Clone(e.deny),
+		deny:   make(map[string]*envValues, len(e.deny)),
 		denyOr: make(map[string][]reading, len(e.denyOr)),
 		budget: e.budget,
 
 		denyUnknown: slices.Clone(e.denyUnknown),
+		open:        e.open,
+
+		denyUnknownUnder: slices.Clone(e.denyUnknownUnder),
+		source:           e.source,
 	}
 	for key, v := range e.keys {
 		c.keys[key] = &envValues{added: slices.Clone(v.added), linked: slices.Clone(v.linked)}
+	}
+	for key, v := range e.deny {
+		c.deny[key] = &envValues{added: slices.Clone(v.added), linked: slices.Clone(v.linked)}
 	}
 	for key, rs := range e.denyOr {
 		c.denyOr[key] = slices.Clone(rs)
@@ -337,13 +385,22 @@ func (e *Env) sent() Env {
 // (Statement.EvalConditions).
 func (e *Env) SetForDeny(key, value string) {
 	if e.deny == nil {
-		e.deny = make(map[string]string)
+		e.deny = make(map[string]*envValues)
 	}
-	e.deny[key] = value
+	e.deny[key] = &envValues{added: []string{value}, linked: []string{value}}
 }
 
-// forDeny is e with each key SetForDeny names holding the value it was set
-// to, alone: the request context a Deny's conditions read. It shares the
+// AddForDeny is SetForDeny for a key that may hold several values: it adds value
+// to those the calls before it gave key.
+func (e *Env) AddForDeny(key, value string) {
+	if e.deny == nil {
+		e.deny = make(map[string]*envValues)
+	}
+	addValue(e.deny, key, value, 0)
+}
+
+// forDeny is e with each key SetForDeny and AddForDeny name holding the values
+// they gave it, alone: the request context a Deny's conditions read. It shares the
 // other keys' values with e, which no evaluation changes.
 func (e *Env) forDeny() Env {
 	if len(e.deny) == 0 {
@@ -351,9 +408,7 @@ func (e *Env) forDeny() Env {
 	}
 	keys := make(map[string]*envValues, len(e.keys)+len(e.deny))
 	maps.Copy(keys, e.keys)
-	for key, value := range e.deny {
-		keys[key] = &envValues{added: []string{value}, linked: []string{value}}
-	}
+	maps.Copy(keys, e.deny)
 	return Env{keys: keys}
 }
 
@@ -381,6 +436,21 @@ func (e *Env) SetForDenyOrAbsent(key string) {
 func (e *Env) SetForDenyUnknown(key string) {
 	e.denyUnknown = append(e.denyUnknown, key)
 }
+
+// SetForDenyUnknownUnder is SetForDenyUnknown for every key that begins with
+// prefix, whatever the case of ASCII's letters: which of them the request has is
+// not known either.
+func (e *Env) SetForDenyUnknownUnder(prefix string) {
+	e.denyUnknownUnder = append(e.denyUnknownUnder, prefix)
+}
+
+// LeaveOpen makes the evaluations of e those most in the requester's favor that
+// any values of the keys that begin with prefix, whatever the case of ASCII's
+// letters, could give: a condition that reads one, as its own key or as a
+// variable, holds in a statement that allows and does not hold in one that
+// denies. What is refused so is refused whatever the values are, and needs none
+// of them found. What is allowed so is not decided.
+func (e *Env) LeaveOpen(prefix string) { e.open = prefix }
 
 func (e *Env) addDenyOr(key string, r reading) {
 	if e.denyOr == nil {
@@ -414,7 +484,8 @@ type denyReading struct {
 
 // forDenyOr is the request contexts a Deny reads beside forDeny: every
 // combination of Amazon S3's reading of the keys set apart with the second
-// readings SetForDenyOr and SetForDenyOrAbsent record, but the one forDeny is.
+// readings SetForDenyOr and SetForDenyOrAbsent record, but
+// the one forDeny is.
 func (e *Env) forDenyOr() []denyReading {
 	all := []denyReading{{env: e.forDeny()}}
 	if apart := e.setApart(); len(apart) > 0 {
@@ -513,7 +584,11 @@ type readings struct {
 	// other is the readings of the environment env.SetOtherForDeny set, nil
 	// when it set none.
 	other func() *readings
-	// budget is what the evaluation may cost: own, which bare and other share.
+	// respelled is the readings of env.respelled, nil when env has no
+	// source.
+	respelled func() *readings
+	// budget is what the evaluation may cost: own, which bare, other and
+	// respelled share.
 	budget *meter
 	own    meter
 }
@@ -533,6 +608,13 @@ func newReadings(env Env) *readings {
 		b.budget = r.budget
 		return b
 	})
+	if env.source != nil {
+		r.respelled = sync.OnceValue(func() *readings {
+			s := newReadings(r.env.respelled())
+			s.budget = r.budget
+			return s
+		})
+	}
 	if env.other != nil {
 		r.other = sync.OnceValue(func() *readings {
 			o := newReadings(r.env.other.env)

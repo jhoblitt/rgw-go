@@ -5194,15 +5194,15 @@ Found on 2026-12-26 by the review of F84, run on both gateways and both releases
   [api.go:10041](https://github.com/aws/aws-sdk-go/blob/v1.55.8/service/s3/api.go#L10041)).
   [ceph/ceph#23486](https://github.com/ceph/ceph/pull/23486) quotes Amazon S3's 400 MalformedXML of 2018 to an
   unknown element beside a `Tag`. Nothing is documented for a POST object's field.
-- **Decision: the owner's,** open. No merged Ceph fix settles it, so the rule of design spec §8 does not.
-  - **Refuse:** 400 MalformedXML, as AWS's schema implies. Ceph's main does so for PutPublicAccessBlock
-    ([rgw_public_access.cc:4-18](https://github.com/ceph/ceph/blob/e76c7627c1cbfa3c298f11168a26685add1aa5da/src/rgw/rgw_public_access.cc#L4-L18))
-    and PutBucketEncryption, and rgw-go does for both on both releases. A client that sends an unknown element beside
-    valid tags, and is served by every radosgw today, is refused; beside a radosgw its answer depends on the gateway
-    it meets.
-  - **Keep radosgw's reading:** no client that radosgw serves is refused. A misspelt `Tag` goes on clearing the tags
-    with a 200, and the registry's entry is the only record.
-- **Behaviour,** if it is refused:
+- **Decision: refuse them all, as AWS** (owner, 2026-12-26). Anything S3's schema does not define is 400
+  MalformedXML with nothing changed: an unknown or misspelt element anywhere, a second `TagSet`, a repeated `Key` or
+  `Value`, and text other than white space outside `Key` and `Value`. No merged Ceph fix settles it. Ceph's main
+  refuses unknown elements so for PutPublicAccessBlock
+  ([rgw_public_access.cc:4-18](https://github.com/ceph/ceph/blob/e76c7627c1cbfa3c298f11168a26685add1aa5da/src/rgw/rgw_public_access.cc#L4-L18))
+  and PutBucketEncryption, and rgw-go does for both on both releases. A client that sends an unknown element beside
+  valid tags, and is served by every radosgw today, is refused; beside a radosgw its answer depends on the gateway it
+  meets.
+- **Behaviour:**
   1. An element is taken only by its name and in its place: one `TagSet` in `Tagging`, any number of `Tag`s in it, one
      `Key` and one `Value` in each, in any order, and no element in those two. Any other element, a repeated one, or
      text other than whitespace outside `Key` and `Value` is refused.
@@ -5212,19 +5212,17 @@ Found on 2026-12-26 by the review of F84, run on both gateways and both releases
      are read as today, and so are the limits and what they answer: a document wrong in both ways is MalformedXML.
   4. The reader of stored tags is untouched: tags stored today stay readable.
 - **Seams:** none new.
-- **Specs,** if it is refused. For the parser, without a store: every row of the table, each beside its valid
-  neighbour; the documents of the AWS SDKs; an empty set. On a cluster of each release, for each of the three
+- **Specs.** For the parser, without a store: every row of the table, each beside its valid neighbour; the documents of the AWS SDKs; an empty set. On a cluster of each release, for each of the three
   requests: a misspelt `Tag` alone, and one beside a valid `Tag`, refused with the tags, the versions and the index as
   they were.
 
   Deliberate breaks: the check made in `TagSet` alone; a second `TagSet` taken; an unknown element refused only when
   no valid `Tag` stands beside it; the refusal of a PUT after its write.
-- **s3-tests (PP-19),** if it is refused: a misspelt `Tag` on each of the three requests, `fails_on_rgw`, and a known
-  difference on both releases. If it is kept: none.
+- **s3-tests (PP-19):** a misspelt `Tag` on each of the three requests, `fails_on_rgw`, and a known
+  difference on both releases.
 - **Exclusions and registry:** the registry's "radosgw drops the elements of a tagging document that it does not
-  know, and clears the tags": its rgw-go line, whichever way the owner decides. If it is refused,
-  `docs/differences.md` gains an entry beside "A tagging document whose root is not `Tagging` is refused", with what
-  a client meets.
+  know, and clears the tags": its rgw-go line. `docs/differences.md` gains an entry beside "A tagging document
+  whose root is not `Tagging` is refused", with what a client meets.
 - **PR:** one. **Brief:** about 12 lines.
 
 ### Task F98: an empty aws-chunked upload sent with a chunked Transfer-Encoding and a decoded length of 0 is taken

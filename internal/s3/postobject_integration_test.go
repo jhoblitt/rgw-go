@@ -340,7 +340,7 @@ var _ = Describe("the POST object routes", cephtest.CheckCluster, func() {
 		Expect(st.Exists).To(BeFalse())
 	})
 
-	It("refuses a form whose tagging document has another root, and stores nothing of it, where radosgw stores its file without tags", func(ctx SpecContext) {
+	It("refuses a form whose tagging document holds anything S3 does not define, and stores nothing of it, where radosgw stores its file", func(ctx SpecContext) {
 		g := newPostGateway(ctx, driver.Options{})
 		post := func(key, tagging, data string) postAnswer {
 			return g.send(ctx, "/plain", strings.NewReader(signedPostFields("alice", "plain", nil, "key", key, "tagging", tagging)+postFileHead("f")+data+postFileEnd))
@@ -351,7 +351,7 @@ var _ = Describe("the POST object routes", cephtest.CheckCluster, func() {
 		before := g.store.Site.Objects(pool, ns)
 		Expect(before).To(HaveKey(oid))
 		Expect(before[oid].Xattrs).To(HaveKey(tags.Attr))
-		for name, doc := range otherRoots {
+		for name, doc := range undefinedTaggings {
 			for _, key := range []string{"old", "new"} {
 				By(name + ", to the key " + key)
 				got := post(key, doc, "new data")
@@ -366,7 +366,7 @@ var _ = Describe("the POST object routes", cephtest.CheckCluster, func() {
 		Expect(listed.Entries).To(HaveExactElements(HaveField("Key.Name", "old")))
 	})
 
-	It("refuses a form whose tagging document has another root on a versioned bucket, and adds no version and no index entry", func(ctx SpecContext) {
+	It("refuses a form whose tagging document holds anything S3 does not define on a versioned bucket, and adds no version and no index entry", func(ctx SpecContext) {
 		g := newPostGateway(ctx, driver.Options{})
 		g.plain.Info.Flags |= meta.BucketVersioned
 		Expect(g.store.PutBucketInfo(ctx, g.plain)).To(Succeed())
@@ -382,7 +382,7 @@ var _ = Describe("the POST object routes", cephtest.CheckCluster, func() {
 		dataPool, dataNS, _ := g.store.Head(g.plain, meta.ObjKey{Name: "old"})
 		indexPool, indexNS, _ := g.store.Shard(g.plain, "old")
 		data, index := g.store.Site.Objects(dataPool, dataNS), g.store.Site.Objects(indexPool, indexNS)
-		for name, doc := range otherRoots {
+		for name, doc := range undefinedTaggings {
 			for _, key := range []string{"old", "new"} {
 				By(name + ", to the key " + key)
 				got := post(key, doc, "new data")

@@ -194,8 +194,18 @@ func (o *UploadPart) Init(ctx context.Context, r *Request) error {
 // either ACL, as for CopyObject (docs/differences.md). A source naming a
 // delete marker's version is refused ahead of the missing source's rule
 // (copySourceMarker).
+//
+// Where a policy reads the source and the request names no version of it, the
+// destination is checked again once the version read is known
+// (CopySource.JudgeAgain).
 func (o *UploadPart) VerifyPermission(ctx context.Context, r *Request) error {
-	destErr := VerifyBucketPermission(ctx, r, policy.S3PutObject, acl.PermFor(policy.S3PutObject))
+	if o.CopySource {
+		r.CopySource = &CopySource{Tenant: o.SrcTenant, Bucket: o.SrcBucket, Key: o.SrcKey}
+	}
+	verifyDest := func() error {
+		return VerifyBucketPermission(ctx, r, policy.S3PutObject, acl.PermFor(policy.S3PutObject))
+	}
+	destErr := verifyDest()
 	if !o.CopySource || IsBeforeVerify(destErr) {
 		return destErr
 	}
@@ -240,6 +250,9 @@ func (o *UploadPart) VerifyPermission(ctx context.Context, r *Request) error {
 	}
 	if err := VerifyObjectPermissionIn(ctx, r, a, perm, o.srcRec, o.src); err != nil {
 		return err
+	}
+	if r.CopySource.found(o.src) {
+		return verifyDest()
 	}
 	return destErr
 }

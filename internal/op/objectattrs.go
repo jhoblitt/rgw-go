@@ -182,8 +182,12 @@ type PutObjectTagging struct {
 	// the body into Set: Execute calls it first, once the requester is
 	// authorized, as RGWPutObjTags::execute calls get_params
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L1095 at v19.2.6,
-	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L1294 at v20.2.4).
+	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L1294 at v20.2.4),
+	// unless the authorizer has asked for the tags. It is called once.
 	Params func(ctx context.Context, o *PutObjectTagging) error
+
+	paramsRead bool
+	paramsErr  error
 }
 
 var _ Op = (*PutObjectTagging)(nil)
@@ -209,9 +213,31 @@ func (o *PutObjectTagging) Init(ctx context.Context, r *Request) error {
 	return statHead(ctx, r)
 }
 
-// VerifyPermission is RGWPutObjTags::verify_permission.
+// params calls Params the first time, and answers what it answered from then on.
+func (o *PutObjectTagging) params(ctx context.Context) error {
+	if !o.paramsRead && o.Params != nil {
+		o.paramsErr = o.Params(ctx, o)
+	}
+	o.paramsRead = true
+	return o.paramsErr
+}
+
+// VerifyPermission is RGWPutObjTags::verify_permission, with the tags the
+// request sets, which radosgw leaves out (docs/differences.md,
+// "PutObjectTagging is judged with the tags its body sets"). They are in its
+// body, and an x-amz-tagging header it sends sets none. The body is read here
+// only where a policy asks for them and some tags would have the request allowed
+// (TagConditions.Read), so that no other refusal waits for it. One that does not
+// read or parse has tags that cannot be told, and its error is Execute's to
+// answer.
 func (o *PutObjectTagging) VerifyPermission(ctx context.Context, r *Request) error {
 	a := o.Action()
+	r.Tags = &TagConditions{Read: func() (*tags.Set, bool) {
+		if err := o.params(ctx); err != nil {
+			return nil, false
+		}
+		return &o.Set, true
+	}}
 	return VerifyObjectPermission(ctx, r, a, acl.PermFor(a))
 }
 
@@ -226,10 +252,8 @@ func (o *PutObjectTagging) Execute(ctx context.Context, r *Request) error {
 	if r.ObjState == nil || !r.ObjState.Exists {
 		return fmt.Errorf("%w: %s", ErrNoSuchKey, r.Object.Name)
 	}
-	if o.Params != nil {
-		if err := o.Params(ctx, o); err != nil {
-			return err
-		}
+	if err := o.params(ctx); err != nil {
+		return err
 	}
 	err := modifyObjAttr(ctx, r, tags.Attr, encodeAt(o.Set, r.Env.Zone.Release()))
 	if errors.Is(err, ErrConcurrentModification) {

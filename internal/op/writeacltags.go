@@ -70,9 +70,8 @@ func namesCannedACL(canned string) bool {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.h#L2338-L2408 at v20.2.4),
 // where a write that stores them leaves it unless a tag set replaces it, so
 // PutObject and CreateMultipartUpload leave an empty one, which no reader
-// decodes, and still change what is stored. A copy's header names its tags
-// only under x-amz-tagging-directive REPLACE, which replaces its source's
-// tags with the header's, none for an empty one (CopyObject.VerifyPermission).
+// decodes, and still change what is stored. A copy goes by what it stores
+// instead (CopyObject.VerifyPermission).
 func namesTags(h http.Header) bool {
 	_, ok := HeaderValue(h, "X-Amz-Tagging")
 	return ok
@@ -102,16 +101,27 @@ func namesTags(h http.Header) bool {
 //
 // The headers of a write name what it sets (namesACL, namesTags); a write
 // that takes them from a form passes what its fields name.
-func verifyACLAndTags(ctx context.Context, r *Request, setsACL, setsTags bool) error {
+//
+// tagPerm is the ACL permission that grants s3:PutObjectTagging where no policy
+// decides: acl.PermNone for a write judged as above, and the action's own for a
+// copy, whose requester outside an account needs an Allow or WRITE on the bucket, as
+// radosgw's own check of a copy needs it since main e82ccd08
+// (https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_op.cc#L6366-L6371;
+// docs/differences.md, "A copy is judged with the tags it stores").
+func verifyACLAndTags(ctx context.Context, r *Request, setsACL, setsTags bool, tagPerm acl.Permission) error {
 	for _, c := range []struct {
 		sets bool
 		a    policy.Action
+		perm acl.Permission
 		what string
-	}{{setsACL, policy.S3PutObjectAcl, "the request's ACL needs"}, {setsTags, policy.S3PutObjectTagging, "the request's tags need"}} {
+	}{
+		{setsACL, policy.S3PutObjectAcl, acl.PermNone, "the request's ACL needs"},
+		{setsTags, policy.S3PutObjectTagging, tagPerm, "the request's tags need"},
+	} {
 		if !c.sets {
 			continue
 		}
-		if err := VerifyBucketPermission(ctx, r, c.a, acl.PermNone); err != nil {
+		if err := VerifyBucketPermission(ctx, r, c.a, c.perm); err != nil {
 			return fmt.Errorf("%w: %s %s", err, c.what, c.a)
 		}
 	}
@@ -121,10 +131,10 @@ func verifyACLAndTags(ctx context.Context, r *Request, setsACL, setsTags bool) e
 // verifyWriteHeaders is what a write's headers need beside s3:PutObject: the
 // permissions its object-lock headers need (verifyLockHeaders), then those
 // its ACL headers need and, when setsTags, those its tag header needs
-// (verifyACLAndTags).
-func verifyWriteHeaders(ctx context.Context, r *Request, setsTags bool) error {
+// (verifyACLAndTags, with tagPerm).
+func verifyWriteHeaders(ctx context.Context, r *Request, setsTags bool, tagPerm acl.Permission) error {
 	if err := verifyLockHeaders(ctx, r); err != nil {
 		return err
 	}
-	return verifyACLAndTags(ctx, r, namesACL(r.Header), setsTags)
+	return verifyACLAndTags(ctx, r, namesACL(r.Header), setsTags, tagPerm)
 }

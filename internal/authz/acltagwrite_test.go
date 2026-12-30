@@ -72,6 +72,17 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", cephtes
 				allUsers = `uri="http://acs.amazonaws.com/groups/global/AllUsers"`
 			)
 
+			// tagged is the answer to a write that sets tags, by a requester outside
+			// the bucket's account whom its policy lets write and does not name
+			// s3:PutObjectTagging to: a copy needs an Allow of it, as radosgw's fix
+			// has it (docs/differences.md, "A copy is judged with the tags it stores").
+			tagged := func(name string) int {
+				if name == "CopyObject" {
+					return 403
+				}
+				return 200
+			}
+
 			// An account's user needs a policy that allows each action.
 			DescribeTable("authorizes an account user's writes by the policies that allow or deny the actions their headers set",
 				func(ctx SpecContext, policies []string, wantPlain, wantACL, wantTags, wantBoth int) {
@@ -256,7 +267,7 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", cephtes
 					each(func(name string, write func(context.Context, string, string, ...string) int) {
 						Expect(write(ctx, "polbkt", "o")).To(Equal(200), name+" without the headers")
 						Expect(write(ctx, "polbkt", "o", setACL, "public-read")).To(Equal(200), name+" setting an ACL")
-						Expect(write(ctx, "polbkt", "o", setTags, "k=v")).To(Equal(200), name+" setting tags")
+						Expect(write(ctx, "polbkt", "o", setTags, "k=v")).To(Equal(tagged(name)), name+" setting tags")
 					})
 					f.setPolicy("polbkt", doc(allowBobWrites,
 						`{"Effect": "Deny", "Principal": `+bobP+`, "NotAction": ["s3:PutObject", "s3:GetObject", "s3:PutObjectAcl"],`+
@@ -284,7 +295,7 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", cephtes
 				})
 				who = other("s3:PutObject", "s3:GetObject", "s3:PutObjectAcl", "s3:PutObjectTagging")
 				each(func(name string, write func(context.Context, string, string, ...string) int) {
-					Expect(write(ctx, "acctbkt", "o", setACL, "public-read", setTags, "k=v")).To(Equal(200), name+" setting both")
+					Expect(write(ctx, "acctbkt", "o", setACL, "public-read", setTags, "k=v")).To(Equal(tagged(name)), name+" setting both")
 				})
 				f.setPolicy("acctbkt", doc(allowOther,
 					`{"Effect": "Deny", "Principal": `+otherRoot+`, "Action": "s3:PutObjectTagging", "Resource": "arn:aws:s3:::acctbkt/*"}`))
@@ -300,13 +311,13 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", cephtes
 				f.setPolicy("acctbkt", doc(allowOther))
 				who = accountIdentity(otherAcct, "root2", meta.IdentityRoot)
 				each(func(name string, write func(context.Context, string, string, ...string) int) {
-					Expect(write(ctx, "acctbkt", "o", setACL, "public-read", setTags, "k=v")).To(Equal(200), name+" setting both")
+					Expect(write(ctx, "acctbkt", "o", setACL, "public-read", setTags, "k=v")).To(Equal(tagged(name)), name+" setting both")
 				})
 				f.setPolicy("acctbkt", doc(allowOther,
 					`{"Effect": "Deny", "Principal": `+otherRoot+`, "Action": "s3:PutObjectAcl", "Resource": "arn:aws:s3:::acctbkt/*"}`))
 				each(func(name string, write func(context.Context, string, string, ...string) int) {
 					Expect(write(ctx, "acctbkt", "o", setACL, "public-read")).To(Equal(403), name+" setting an ACL")
-					Expect(write(ctx, "acctbkt", "o", setTags, "k=v")).To(Equal(200), name+" setting tags")
+					Expect(write(ctx, "acctbkt", "o", setTags, "k=v")).To(Equal(tagged(name)), name+" setting tags")
 				})
 			})
 
@@ -432,7 +443,7 @@ var _ = Describe("an object write's ACL and tags behind the S3 handler", cephtes
 					func(ctx SpecContext, allow string, cases []writeCase) {
 						who = bob()
 						f.setPolicy("polbkt", doc(allow,
-							`{"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::polbkt/*"}`))
+							`{"Effect": "Allow", "Principal": "*", "Action": ["s3:GetObject", "s3:PutObjectTagging"], "Resource": "arn:aws:s3:::polbkt/*"}`))
 						eachCase(ctx, "polbkt", cases)
 					},
 					Entry("on bucket-owner-full-control",

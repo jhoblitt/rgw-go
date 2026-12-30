@@ -8,6 +8,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/policy"
+	"github.com/jhoblitt/rgw-go/internal/tags"
 )
 
 // View is the applier view of an identity the evaluator decides with.
@@ -20,7 +21,6 @@ func ViewOf(id *op.Identity) View { return identity{id: id} }
 var (
 	IdentityPolicies = identityPolicies
 	PublicAccess     = publicAccess
-	AddTags          = addTags
 	TagSet           = tagSet
 	NeedsTags        = needsTags
 	BaseEnv          = baseEnv
@@ -104,4 +104,30 @@ func AmazonOthers(cfg Config, r *op.Request, a policy.Action) []AmazonOther {
 // tag keys.
 func BuildEnvWithTags(cfg Config, r *op.Request, a policy.Action, addTags func(*policy.Env)) policy.Env {
 	return buildEnv(cfg, r, a, envTags{add: addTags}, requestVersion(r))
+}
+
+// CheckKeys is what a check of a that r makes takes from the request's shape:
+// the keys its op adds, whether after its tags, and the tags its op adds in a
+// check of the request's bucket and of its object.
+type CheckKeys struct {
+	Op                    []envPair
+	TagsFirst             bool
+	Write                 []envPair
+	OfBucket, OfObject    objectTags
+	BucketsOf, BucketsObj bucketTags
+}
+
+// CheckKeysOf returns the CheckKeys of r and a.
+func CheckKeysOf(cfg Config, r *op.Request, a policy.Action) CheckKeys {
+	var k CheckKeys
+	k.Op, k.TagsFirst = opKeys(cfg, r, a)
+	k.Write = writeKeys(r, a)
+	k.OfBucket, k.BucketsOf = tagRule(formBucket, r, a)
+	k.OfObject, k.BucketsObj = tagRule(formObject, r, a)
+	return k
+}
+
+// AddTags is addTags with the keys radosgw adds.
+func AddTags(env *policy.Env, set *tags.Set, existing, resource bool) {
+	addTags(env, set, reach(existing, false), reach(resource, false))
 }

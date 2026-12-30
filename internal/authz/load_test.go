@@ -296,10 +296,17 @@ var _ = Describe("tagSet and addTags", func() {
 
 	It("fails on a tag set that does not decode", func() {
 		// Neither the binary form nor, as text, a valid x-amz-tagging string.
-		for _, b := range [][]byte{{}, {0xff, '&'}} {
+		attrs[tags.Attr] = []byte{0xff, '&'}
+		_, err := authz.TagSet(attrs)
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("reads the attr of an empty x-amz-tagging as no tags", func() {
+		for _, b := range [][]byte{{}, {0}} {
 			attrs[tags.Attr] = b
-			_, err := authz.TagSet(attrs)
-			Expect(err).To(HaveOccurred(), "%q", b)
+			set, err := authz.TagSet(attrs)
+			Expect(err).NotTo(HaveOccurred(), "%q", b)
+			Expect(set.Tags).To(BeEmpty(), "%q", b)
 		}
 	})
 })

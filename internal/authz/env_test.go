@@ -50,8 +50,8 @@ func envRequest(method, bucket, key, query string, hdr ...string) *op.Request {
 // baseFor is the base keys of an alice request with no optional header.
 func baseFor(subuser string) [][2]string {
 	return [][2]string{
-		{"aws:CurrentTime", "1790510400"},
-		{"aws:EpochTime", "2026-09-27T12:00:00.500000000Z"},
+		{"aws:CurrentTime", "2026-09-27T12:00:00Z"},
+		{"aws:EpochTime", "1790510400"},
 		{"aws:PrincipalType", "User"},
 		{"aws:SourceIp", "10.1.2.3"},
 		{"aws:username", "alice"},
@@ -104,8 +104,8 @@ var _ = Describe("BuildEnv", func() {
 			r.TLS = true
 			r.Identity.SubUser = "ro"
 			Expect(pairsOf(cfg, r, policy.S3GetObject)).To(Equal([][2]string{
-				{"aws:CurrentTime", "1790510400"},
-				{"aws:EpochTime", "2026-09-27T12:00:00.500000000Z"},
+				{"aws:CurrentTime", "2026-09-27T12:00:00Z"},
+				{"aws:EpochTime", "1790510400"},
 				{"aws:PrincipalType", "User"},
 				{"aws:Referer", "http://example.com/"},
 				{"aws:SecureTransport", "true"},
@@ -148,7 +148,7 @@ var _ = Describe("BuildEnv", func() {
 			cfg.Now = nil
 			before := time.Now().Unix()
 			env := authz.BuildEnv(cfg, envRequest(http.MethodGet, "b", "o", ""), policy.S3GetObject)
-			got := env.Lookup("aws:CurrentTime")
+			got := env.Lookup("aws:EpochTime")
 			Expect(got).To(HaveLen(1))
 			secs, err := strconv.ParseInt(got[0], 10, 64)
 			Expect(err).NotTo(HaveOccurred())
@@ -470,6 +470,40 @@ var _ = Describe("BuildEnv", func() {
 				"s3:x-amz-copy-source", "/src/k")), "no directive and no canned ACL")
 		})
 
+		It("adds the encryption a copy's headers ask for to its source's and its destination's checks, and nothing of its query or the bucket's default", func() {
+			const customer = "s3:x-amz-server-side-encryption-customer-algorithm"
+			for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
+				cfg = envConfig(rel)
+				r := envRequest(http.MethodPut, "b", "o", "x-amz-server-side-encryption=aws:kms", "X-Amz-Copy-Source", "/src/k",
+					"X-Amz-Server-Side-Encryption", "AES256", "X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id", "id",
+					"X-Amz-Server-Side-Encryption-Customer-Algorithm", "alg")
+				r.AuthRoute = op.RouteSigV4Header
+				want := with(baseFor(""), "s3:x-amz-server-side-encryption", "AES256")
+				if rel >= denc.Tentacle {
+					want = with(want, customer, "alg")
+				}
+				want = with(want, "s3:x-amz-server-side-encryption-aws-kms-key-id", "id")
+				for _, a := range []policy.Action{policy.S3GetObject, policy.S3GetObjectVersion} {
+					Expect(pairsOf(cfg, r, a)).To(Equal(want), "%s on %s", a, rel)
+				}
+				Expect(pairsOf(cfg, r, policy.S3PutObject)).To(Equal(with(want, "s3:x-amz-copy-source", "/src/k")), rel.String())
+				for _, a := range []policy.Action{policy.S3PutObjectTagging, policy.S3PutObjectAcl} {
+					env := authz.BuildEnv(cfg, r, a)
+					Expect(env.Lookup("s3:x-amz-server-side-encryption")).To(BeNil(), "%s on %s", a, rel)
+				}
+
+				r = envRequest(http.MethodPut, "b", "o", "x-amz-server-side-encryption=aws:kms", "X-Amz-Copy-Source", "/src/k")
+				r.AuthRoute = op.RouteSigV4Header
+				Expect(pairsOf(cfg, r, policy.S3GetObject)).To(Equal(baseFor("")), "a query's names")
+				Expect(pairsOf(cfg, r, policy.S3PutObject)).To(Equal(with(baseFor(""), "s3:x-amz-copy-source", "/src/k")), "a query's names")
+
+				r = envRequest(http.MethodGet, "b", "o", "", "X-Amz-Server-Side-Encryption", "AES256")
+				Expect(pairsOf(cfg, r, policy.S3GetObject)).To(Equal(baseFor("")), "a GetObject")
+				r = envRequest(http.MethodPut, "b", "o", "partNumber=1&uploadId=u", "X-Amz-Copy-Source", "/src/k", "X-Amz-Server-Side-Encryption", "AES256")
+				Expect(pairsOf(cfg, r, policy.S3GetObject)).To(Equal(baseFor("")), "the source of an UploadPartCopy")
+			}
+		})
+
 		It("takes a copy source with an empty bucket as RGWPutObj's, as the dispatch does", func() {
 			for _, src := range []string{"//k", "/%2Fk", "%2Fk"} {
 				r := envRequest(http.MethodPut, "b", "o", "", "X-Amz-Copy-Source", src, "X-Amz-Metadata-Directive", "REPLACE")
@@ -610,6 +644,7 @@ var _ = Describe("BuildEnv", func() {
 			r := envRequest(http.MethodPut, "b", "o", "", "X-Amz-Tagging", "k=v&")
 			Expect(pairsOf(cfg, r, policy.S3PutObjectTagging)).To(Equal(baseFor("")), "tags that do not parse")
 			r = envRequest(http.MethodPut, "b", "o", "tagging", "X-Amz-Tagging", "k=v")
+			r.Tags = &op.TagConditions{}
 			Expect(pairsOf(cfg, r, policy.S3PutObjectTagging)).To(Equal(baseFor("")),
 				"RGWPutObjTags adds none, whatever header the request carries")
 		})
@@ -703,11 +738,9 @@ var _ = Describe("BuildEnv", func() {
 			return p.Eval(env, nil, a, &res, policy.SemanticsFor(denc.Squid))
 		}
 
-		It("are the request's time in Amazon S3's two forms and whether it is secure", func() {
+		It("are whether the request is secure", func() {
 			r := envRequest(http.MethodGet, "b", "o", "")
 			Expect(authz.AmazonPairs(cfg, r, policy.S3GetObject)).To(Equal([][2]string{
-				{"aws:CurrentTime", "2026-09-27T12:00:00Z"},
-				{"aws:EpochTime", "1790510400"},
 				{"aws:SecureTransport", "false"},
 			}), "a plain request on no route")
 			r.TLS = true
@@ -721,7 +754,7 @@ var _ = Describe("BuildEnv", func() {
 			func(route op.AuthRoute, formSigV4 bool, want [][2]string) {
 				r := envRequest(http.MethodGet, "b", "o", "", "X-Amz-Content-Sha256", "e3b0c442")
 				r.AuthRoute, r.FormSigV4 = route, formSigV4
-				Expect(authz.AmazonPairs(cfg, r, policy.S3GetObject)[3:]).To(Equal(want))
+				Expect(authz.AmazonPairs(cfg, r, policy.S3GetObject)[1:]).To(Equal(want))
 			},
 			Entry("SigV4 in the Authorization header", op.RouteSigV4Header, false, [][2]string{
 				{"s3:signatureversion", "AWS4-HMAC-SHA256"}, {"s3:authType", "REST-HEADER"}, {"s3:x-amz-content-sha256", "e3b0c442"},
@@ -995,8 +1028,8 @@ var _ = Describe("BuildEnv", func() {
 		It("set the S3 keys for S3's actions alone", func() {
 			r := envRequest(http.MethodPut, "b", "o", "versionId=v1", "X-Amz-Storage-Class", "STANDARD_IA")
 			r.AuthRoute = op.RouteSigV4Header
-			Expect(authz.AmazonPairs(cfg, r, policy.IAMGetUser)).To(HaveLen(3))
-			Expect(authz.AmazonPairs(cfg, r, policy.S3ObjectLambdaGetObject)).To(HaveLen(3))
+			Expect(authz.AmazonPairs(cfg, r, policy.IAMGetUser)).To(HaveLen(1))
+			Expect(authz.AmazonPairs(cfg, r, policy.S3ObjectLambdaGetObject)).To(HaveLen(1))
 		})
 
 		It("reach a Deny, and leave the environment radosgw's", func() {
@@ -1007,7 +1040,7 @@ var _ = Describe("BuildEnv", func() {
 			Expect(denies(env, policy.S3GetObject, `{"StringEquals": {"s3:authType": "REST-QUERY-STRING"}}`)).To(Equal(policy.Deny))
 			Expect(env.Lookup("aws:SecureTransport")).To(BeNil())
 			Expect(env.Lookup("s3:authType")).To(BeNil())
-			Expect(env.Lookup("aws:CurrentTime")).To(Equal([]string{"1790510400"}))
+			Expect(env.Lookup("aws:CurrentTime")).To(Equal([]string{"2026-09-27T12:00:00Z"}))
 		})
 
 		It("reach the missing-object check's Deny", func() {

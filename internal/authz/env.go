@@ -66,6 +66,14 @@ func buildEnv(cfg Config, r *op.Request, a policy.Action, ts envTags, v objectVe
 	env := baseEnvFor(cfg, r, a, v)
 	keys, tagsFirst := opKeys(cfg, r, a)
 	added := append(writeKeys(r, a), lockKeys(cfg, r, a)...)
+	if r.Tags != nil && r.Tags.Unknown && holdsRequestTags(a) {
+		env.SetForDenyUnknownUnder(anyRequestTagKey)
+	}
+	for _, p := range slices.Concat(keys, added) {
+		if key, ok := strings.CutPrefix(p.key, requestObjectTagPrefix); ok {
+			added = append(added, envPair{policy.RequestObjectTagKeys, key})
+		}
+	}
 	fill := func(env *policy.Env, addTags func(*policy.Env)) {
 		if tagsFirst && addTags != nil {
 			addTags(env)
@@ -118,9 +126,20 @@ func markUnsent(env *policy.Env, r *op.Request) {
 	}
 }
 
-// writeKeys are, for the s3:PutObject check of a CopyObject, a
-// CreateMultipartUpload or a POST object, the keys RGWPutObj adds for the ACL
-// and the tags a write sets, in its order (putObjectKeys). radosgw adds them
+// writeKeys are the keys radosgw does not add for what a write sets.
+//
+// The s3:PutObjectTagging check of a write that sets tags, which radosgw does
+// not make, holds the s3:RequestObjectTag keys RGWPutObj adds for them. Nothing
+// in the request's shape tells that check from PutObjectTagging's own, whose op
+// says in r.Tags what tags it sets: a CreateMultipartUpload may send a tagging
+// query key, which the dispatch does not read there. PutObjectTagging's own holds
+// the keys of the tags its body sets, of the object or of a version, which
+// radosgw leaves out too (docs/differences.md, "PutObjectTagging is judged with
+// the tags its body sets").
+//
+// For the s3:PutObject check of a CopyObject, a
+// CreateMultipartUpload or a POST object, they are the keys RGWPutObj adds for the
+// ACL and the tags a write sets, in its order (putObjectKeys). radosgw adds them
 // for none of the three (docs/ceph-upstream-bugs.md, "radosgw's CopyObject and
 // CreateMultipartUpload evaluate s3:PutObject without the request's ACL and
 // tag condition keys"), so a policy on s3:PutObject that names one, such as
@@ -128,18 +147,24 @@ func markUnsent(env *policy.Env, r *op.Request) {
 // (docs/differences.md). A copy sets
 // the tags of its x-amz-tagging header only under x-amz-tagging-directive
 // REPLACE, whatever its x-amz-metadata-directive says, and keeps the
-// source's otherwise, so only then does it add their keys, reading the
-// directive as the copy does (op.CopyTaggingDirective): a Deny conditioned
+// source's otherwise. Its op says which tags those are, once it knows them
+// (r.Tags), and where it does not, the directive is read as the copy reads it
+// (op.CopyTaggingDirective): a Deny conditioned
 // on a tag must judge every copy that sets it, and an Allow conditioned on
 // one must not grant a copy that does not.
 func writeKeys(r *op.Request, a policy.Action) []envPair {
-	if a != policy.S3PutObject {
+	switch a {
+	case policy.S3PutObject:
+	case policy.S3PutObjectTagging, policy.S3PutObjectVersionTagging:
+		return requestTagKeys(r)
+	default:
 		return nil
 	}
 	var withTags bool
 	switch {
-	case r.Method == http.MethodPut && isCopyObject(r):
+	case isCopyObject(r):
 		withTags, _ = op.CopyTaggingDirective(r.Header)
+		withTags = withTags || r.Tags != nil
 	case r.PostForm != nil, isCreateMultipartUpload(r):
 		withTags = true
 	default:
@@ -242,6 +267,9 @@ func baseEnvFor(cfg Config, r *op.Request, a policy.Action, v objectVersion) pol
 			env.SetForDenyOr(o.key, o.value)
 		}
 	}
+	if s, ok := copySource(r, a); ok {
+		env.SetSource(s)
+	}
 	markAnonymous(&env, r)
 	return env
 }
@@ -294,9 +322,8 @@ func stateVersion(st *op.ObjectState) objectVersion {
 // action a on version v where radosgw's holds none or another value, each
 // with the value Amazon's documentation of it gives
 // (docs/ceph-upstream-bugs.md, "radosgw sets few of the condition keys
-// Amazon S3 sets on S3 requests", "radosgw never sets aws:SecureTransport to
-// false" and "radosgw swaps aws:CurrentTime and aws:EpochTime";
-// docs/differences.md, "A Deny reads the condition keys Amazon S3 sets").
+// Amazon S3 sets on S3 requests" and "radosgw never sets aws:SecureTransport to
+// false"; docs/differences.md, "A Deny reads the condition keys Amazon S3 sets").
 // A Deny reads them in place of radosgw's values, and an Allow never does.
 // Keys whose value no Amazon text cited there gives, and those whose value
 // rgw-go does not hold when it authorizes, are left as radosgw leaves them:
@@ -305,18 +332,7 @@ func stateVersion(st *op.ObjectState) objectVersion {
 // request leaves untold, which meet every condition of a Deny.
 func amazonKeys(cfg Config, r *op.Request, a policy.Action, v objectVersion, now time.Time) (ps []envPair, others []otherReading) {
 	// The capacity is room for every key below, so appending allocates once.
-	ps = append(make([]envPair, 0, 11),
-		// "Use this key to compare the date and time of the request" with
-		// "date operators"
-		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L128-L134),
-		// which take "one of the W3C implementations of the ISO 8601 date
-		// formats"
-		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L131).
-		envPair{"aws:CurrentTime", now.Format(time.RFC3339)},
-		// "the date and time of the request in epoch or Unix time", "the
-		// number of seconds since January 1, 1970"
-		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L232-L238).
-		envPair{"aws:EpochTime", strconv.FormatInt(now.Unix(), 10)},
+	ps = append(make([]envPair, 0, 10),
 		// "The request context returns true or false", and "This key is
 		// always included in the request context"
 		// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L984-L990).
@@ -354,6 +370,11 @@ func amazonKeys(cfg Config, r *op.Request, a policy.Action, v objectVersion, now
 	if v, ok := payloadHash(r); ok && !unsignedContentUnlisted[a] {
 		ps = append(ps, envPair{"s3:x-amz-content-sha256", v})
 		others = append(others, payloadHashOthers(r)...)
+	}
+	if a == policy.S3PutObject {
+		if s, ok := copySource(r, a); ok && !isCopyObject(r) {
+			ps = append(ps, envPair{copySourceKey, s.Sent})
+		}
 	}
 	if v, ok := storageClass(r); ok && storageClassActions[a] {
 		ps = append(ps, envPair{"s3:x-amz-storage-class", v})
@@ -596,12 +617,23 @@ var versionActions = map[policy.Action]bool{
 }
 
 // baseKeys are rgw_build_iam_environment's keys in its order, at now.
-// aws:CurrentTime is the epoch in seconds and aws:EpochTime the ISO 8601
-// time, the reverse of AWS's names, as radosgw sets them.
+// aws:CurrentTime is the ISO 8601 date and time and aws:EpochTime the whole
+// seconds since the epoch, as Ceph's main sets them
+// (https://github.com/ceph/ceph/blob/40ae264f6cd91bbee4cbaaaf28178bd610635f58/src/rgw/rgw_op.cc#L994-L996)
+// and AWS defines them: "Use this key to compare the date and time of the
+// request" with "date operators"
+// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L128-L134),
+// which take "one of the W3C implementations of the ISO 8601 date formats"
+// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L131),
+// and "the number of seconds since January 1, 1970"
+// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L232-L238).
+// Both releases' radosgw sets the two the other way round
+// (docs/ceph-upstream-bugs.md, "radosgw swaps aws:CurrentTime and
+// aws:EpochTime").
 func baseKeys(cfg Config, r *op.Request, now time.Time) []envPair {
 	ps := []envPair{
-		{"aws:CurrentTime", strconv.FormatInt(now.Unix(), 10)},
-		{"aws:EpochTime", now.Format("2006-01-02T15:04:05.000000000Z")},
+		{"aws:CurrentTime", now.Format(time.RFC3339)},
+		{"aws:EpochTime", strconv.FormatInt(now.Unix(), 10)},
 		{"aws:PrincipalType", "User"},
 	}
 	if v, ok := op.HeaderValue(r.Header, "Referer"); ok {
@@ -728,8 +760,11 @@ func opKeys(cfg Config, r *op.Request, a policy.Action) (keys []envPair, tagsFir
 			if isCopyObject(r) {
 				// RGWCopyObj's destination check
 				// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5477-L5485,
-				// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6043-L6051).
-				return copyKeys(r), true
+				// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6043-L6051),
+				// and the encryption its headers ask for, as main adds it. The
+				// destination's default is not among it: radosgw fills it in
+				// for no copy.
+				return append(cryptKeys(cfg, r, false), copyKeys(r)...), true
 			}
 			// RGWPutObj, which serves UploadPart and UploadPartCopy too
 			// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L3966-L3980,
@@ -753,6 +788,13 @@ func opKeys(cfg Config, r *op.Request, a policy.Action) (keys []envPair, tagsFir
 				return cryptKeys(cfg, r, false), true
 			}
 		}
+	case policy.S3GetObject, policy.S3GetObjectVersion:
+		// RGWCopyObj's source check, to which main adds what the copy asks for
+		// (https://github.com/ceph/ceph/blob/dcb688afe01d61a7119b5d17ee03aa1585ef4227/src/rgw/rgw_op.cc#L6469-L6475),
+		// and neither release does.
+		if isCopyObject(r) {
+			return cryptKeys(cfg, r, false), false
+		}
 	case policy.S3PutBucketAcl, policy.S3PutObjectAcl, policy.S3PutObjectVersionAcl:
 		// RGWPutACLs
 		// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L5742-L5744,
@@ -760,13 +802,6 @@ func opKeys(cfg Config, r *op.Request, a policy.Action) (keys []envPair, tagsFir
 		// An object write that sets an ACL checks s3:PutObjectAcl with the
 		// same keys, from the headers or the form field it sets the ACL with.
 		return append([]envPair{{"s3:x-amz-acl", cannedACL(r)}}, grantKeys(r)...), false
-	case policy.S3PutObjectTagging:
-		// RGWPutObjTags adds no key: its tags are in its body. An object
-		// write that sets tags checks s3:PutObjectTagging with the
-		// s3:RequestObjectTag keys RGWPutObj adds for the tags it sets.
-		if r.PostForm != nil || !hasQuery(r, "tagging") {
-			return requestTagKeys(r), false
-		}
 	}
 	return nil, false
 }
@@ -805,8 +840,8 @@ func listKeys(cfg Config, r *op.Request) []envPair {
 	return ps
 }
 
-// isCopyObject reports whether a PUT is routed to RGWCopyObj: it names a
-// copy source, and neither a source range nor an upload id
+// isCopyObject reports whether a request is routed to RGWCopyObj: a PUT that
+// names a copy source, and neither a source range nor an upload id
 // (RGWHandler_REST_S3::init,
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_rest_s3.cc#L5026-L5029 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5586-L5589 at v20.2.4),
@@ -815,6 +850,9 @@ func listKeys(cfg Config, r *op.Request) []envPair {
 // RGWPutObj for a source such as //k, whose parse sets no source bucket. Any
 // other PUT that checks s3:PutObject is RGWPutObj.
 func isCopyObject(r *op.Request) bool {
+	if r.Method != http.MethodPut {
+		return false
+	}
 	v, src := op.HeaderValue(r.Header, "X-Amz-Copy-Source")
 	_, ranged := op.HeaderValue(r.Header, "X-Amz-Copy-Source-Range")
 	if !src || ranged || hasQuery(r, "uploadId") {
@@ -841,11 +879,35 @@ func isCreateMultipartUpload(r *op.Request) bool {
 	return r.Method == http.MethodPost && hasQuery(r, "uploads") && !hasQuery(r, "uploadId")
 }
 
+// copySourceKey is the condition key of a copy's source.
+const copySourceKey = "s3:x-amz-copy-source"
+
+// copySource is the source the check of a judges s3:x-amz-copy-source on, for the
+// s3:PutObject check of a CopyObject or an UploadPartCopy, whose
+// x-amz-copy-source has many spellings for one source (docs/differences.md, "A
+// Deny reads a copy's source however the request spells it"). Its names are
+// tenant:bucket/key, and bucket/key where the bucket is of the requester's tenant
+// or of the request's bucket's. They are of the source the op decoded
+// (op.Request.CopySource), so what a policy judges is what the copy reads.
+func copySource(r *op.Request, a policy.Action) (policy.Source, bool) {
+	src := r.CopySource
+	if src == nil || a != policy.S3PutObject {
+		return policy.Source{}, false
+	}
+	sent, _ := op.HeaderValue(r.Header, "X-Amz-Copy-Source")
+	named := src.Bucket + "/" + src.Key.Name
+	names := []string{src.Tenant + ":" + named}
+	if src.Tenant == r.Identity.Tenant || r.BucketRec != nil && src.Tenant == r.BucketRec.Info.Bucket.Tenant {
+		names = append(names, named)
+	}
+	return policy.Source{Key: copySourceKey, Sent: sent, Names: names, Version: src.ReadVersion()}, true
+}
+
 // copyKeys are RGWCopyObj's: the copy source header as sent, and the
 // metadata directive when present.
 func copyKeys(r *op.Request) []envPair {
 	src, _ := op.HeaderValue(r.Header, "X-Amz-Copy-Source")
-	ps := []envPair{{"s3:x-amz-copy-source", src}}
+	ps := []envPair{{copySourceKey, src}}
 	if v, ok := op.HeaderValue(r.Header, "X-Amz-Metadata-Directive"); ok {
 		ps = append(ps, envPair{"s3:x-amz-metadata-directive", v})
 	}
@@ -871,6 +933,23 @@ func partKeys(cfg Config, r *op.Request) []envPair {
 	return append(ps, cryptKeys(cfg, r, true)...)
 }
 
+// requestObjectTagPrefix is what the condition keys of a request's own tags
+// begin with.
+const requestObjectTagPrefix = "s3:RequestObjectTag/"
+
+// anyRequestTagKey is what policy.RequestObjectTagKeys and each key under
+// requestObjectTagPrefix begin with.
+const anyRequestTagKey = "s3:RequestObjectTag"
+
+// holdsRequestTags is whether a check of a may hold the tags its request sets.
+func holdsRequestTags(a policy.Action) bool {
+	switch a {
+	case policy.S3PutObject, policy.S3PutObjectTagging, policy.S3PutObjectVersionTagging:
+		return true
+	}
+	return false
+}
+
 // requestTagKeys are the s3:RequestObjectTag/<key> keys of the tags the
 // request sets (requestTags).
 func requestTagKeys(r *op.Request) []envPair {
@@ -880,15 +959,18 @@ func requestTagKeys(r *op.Request) []envPair {
 	}
 	ps := make([]envPair, 0, len(set.Tags))
 	for _, t := range set.Tags {
-		ps = append(ps, envPair{"s3:RequestObjectTag/" + t.Key, t.Value})
+		ps = append(ps, envPair{requestObjectTagPrefix + t.Key, t.Value})
 	}
 	return ps
 }
 
-// requestTags is the tag set a request sets, a POST object's in its form's
-// tagging field and any other's in x-amz-tagging, nil for none or for one that
-// does not parse.
+// requestTags is the tag set a request sets: the one its op says it sets, a
+// POST object's in its form's tagging field, and any other's in x-amz-tagging,
+// nil for none or for one that does not parse.
 func requestTags(r *op.Request) *tags.Set {
+	if r.Tags != nil {
+		return r.Tags.Set
+	}
 	if r.PostForm != nil {
 		return r.PostForm.Tags
 	}

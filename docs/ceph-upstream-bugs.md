@@ -625,6 +625,7 @@ its checks against the source at a named tag.
 | [radosgw's replay of an OLH log removes a version that a later entry of the same log links](#radosgws-replay-of-an-olh-log-removes-a-version-that-a-later-entry-of-the-same-log-links) | pending | [ceph/ceph#67661](https://github.com/ceph/ceph/pull/67661) (partial) |  |
 | [radosgw never sets aws:SecureTransport to false](#radosgw-never-sets-awssecuretransport-to-false) | [#84126](https://tracker.ceph.com/issues/84126); [#42521](https://tracker.ceph.com/issues/42521) is related | [ceph/ceph#74922](https://github.com/ceph/ceph/pull/74922) |  |
 | [radosgw sets few of the condition keys Amazon S3 sets on S3 requests](#radosgw-sets-few-of-the-condition-keys-amazon-s3-sets-on-s3-requests) | pending | pending | ✓ |
+| [radosgw never sets s3:RequestObjectTagKeys](#radosgw-never-sets-s3requestobjecttagkeys) | none | [ceph/ceph#16901](https://github.com/ceph/ceph/pull/16901) (closed, names it as to do) | ✓ |
 | [radosgw refuses a condition value that starts with a policy variable and goes on after it](#radosgw-refuses-a-condition-value-that-starts-with-a-policy-variable-and-goes-on-after-it) | none | none | ✓ |
 | [radosgw-admin olh get decodes olh.ver on Squid](#radosgw-admin-olh-get-decodes-olhver-on-squid) | [#69536](https://tracker.ceph.com/issues/69536), [#69578](https://tracker.ceph.com/issues/69578) | [ceph/ceph#61370](https://github.com/ceph/ceph/pull/61370) |  |
 | [librados registers a service daemon again while it shuts down](#librados-registers-a-service-daemon-again-while-it-shuts-down) | none | none | ✓ |
@@ -712,6 +713,7 @@ its checks against the source at a named tag.
 | [Ceph's main swaps the meaning of a max_buckets of 0 and of a negative one and converts no stored value](#cephs-main-swaps-the-meaning-of-a-max_buckets-of-0-and-of-a-negative-one-and-converts-no-stored-value) | [#82622](https://tracker.ceph.com/issues/82622) | [ceph/ceph#73449](https://github.com/ceph/ceph/pull/73449) | ✓ |
 | [radosgw refuses to complete a compressed upload whose last part is empty](#radosgw-refuses-to-complete-a-compressed-upload-whose-last-part-is-empty) | none | none | ✓ |
 | [radosgw forgets an empty last part of a completed upload](#radosgw-forgets-an-empty-last-part-of-a-completed-upload) | none | none | ✓ |
+| [radosgw's CopyObject evaluates s3:x-amz-copy-source as the request spells it](#radosgws-copyobject-evaluates-s3x-amz-copy-source-as-the-request-spells-it) | none | none |  |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -5261,7 +5263,7 @@ Every new entry adds its row to this table, in document order.
     POST, sent each document below to PutObjectTagging, PutBucketTagging and a
     POST object's `tagging` field, and read back with GetObjectTagging and
     GetBucketTagging. Both releases gave the same answers, and rgw-go gave
-    them too.
+    them too, until task F97.
 
     | Document | PUTs, POST | Tags afterwards |
     | --- | --- | --- |
@@ -5289,8 +5291,10 @@ Every new entry adds its row to this table, in document order.
   `Tag` is taken since v17.1.0 and v16.2.12, which made `Tag` optional so that
   an empty tag set is accepted
   ([ceph/ceph#38532](https://github.com/ceph/ceph/pull/38532)).
-- **rgw-go:** mirrors it (`tags.ParseXML`, `internal/tags/xml.go`). Whether it
-  refuses such a document is the owner's decision, in plan task F97.
+- **rgw-go:** does not reproduce it since task F97: it refuses such a document
+  and changes nothing (`tags.ParseXML`, `internal/tags/xml.go`;
+  `docs/differences.md`, "A tagging document with anything S3 does not define is
+  refused").
 - **Upstream:** none of its own, searched on 2026-12-26 in the tracker's full
   text (`TagSet`, `RGWObjTagSet_S3`, `RGWXMLDecoder mandatory`, and `tagging`
   with `MalformedXML`, `misspelled`, `schema` and `empty tag set`) and in
@@ -6846,6 +6850,9 @@ Every new entry adds its row to this table, in document order.
   every value is `true`, so it does not grant the requests that lack the key
   its `false` asks for, as Squid's radosgw does (`docs/differences.md`, "On
   Squid an Allow's Null holds only when its values ask for the key's absence").
+  On `s3:RequestObjectTagKeys`, which no radosgw sets on any request, both
+  operators have Tentacle's evaluation on Squid too (`docs/differences.md`, "On
+  Squid a condition on `s3:RequestObjectTagKeys` has Amazon's answer alone").
   Plan task S41 gives Squid Tentacle's evaluation for both effects.
 - **Upstream:** fixed upstream and tracked; both first shipped in a stable
   release in v20.2.3, and main carries them, still at 8aa24c51928
@@ -6973,13 +6980,9 @@ Every new entry adds its row to this table, in document order.
   `2026-10-*` never holds.
 - **Releases:** v19.2.6, v20.2.4 and main (8aa24c51928, 2026-10-30); older
   releases not checked.
-- **rgw-go:** reproduces it for an Allow, and not for a Deny.
-  `internal/authz/env.go` sets both keys as radosgw does, and an Allow reads
-  them alone. A Deny reads them in Amazon S3's forms too, `aws:CurrentTime` as
-  an ISO 8601 date and time and `aws:EpochTime` as seconds, so a numeric
-  condition on `aws:EpochTime` applies to it, and it also holds where
-  radosgw's values meet it (`docs/differences.md`, "A Deny reads the
-  condition keys Amazon S3 sets"). Plan task S42 sets both keys as the fix does.
+- **rgw-go:** does not reproduce it since task S42: both keys have AWS's forms,
+  for an Allow and for a Deny (`baseKeys`, `internal/authz/env.go`;
+  `docs/differences.md`, "The request's time is in the forms AWS defines").
 - **Upstream:** [#82377](https://tracker.ceph.com/issues/82377), whose fix,
   [ceph/ceph#73317](https://github.com/ceph/ceph/pull/73317), "rgw: Fix
   reversed time assignments in IAM policy environment", merged to main on
@@ -20794,7 +20797,9 @@ Every new entry adds its row to this table, in document order.
   since ed51c91a068, which no tag held on 2026-12-23. The copy's own
   algorithm is read on Tentacle since v20.2.3. The squid branch has neither
   half.
-- **rgw-go:** does not reproduce either half. A CopyObject that names an
+- **rgw-go:** does not reproduce either half, nor since task S42 the copy's
+  empty policy environment (docs/differences.md, "A copy's encryption headers
+  are condition keys"). A CopyObject that names an
   encryption, or whose destination's default does, is refused as a PutObject
   is, on both releases (`copyEncryption`, `internal/s3/copyobject.go`;
   docs/differences.md, "A CopyObject that names an encryption is refused as a
@@ -39097,8 +39102,9 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw's PutObject sets the object ACL and tags its headers name under s3:PutObject alone
 
-- **Kind:** defect, possibly security-relevant. Unreproduced: derived from
-  the source.
+- **Kind:** defect, possibly security-relevant. The tagging half is reproduced
+  for PutObject on v20.2.6 and on a build of main at 5bbea4fe4ffa, where an explicit
+  Deny of s3:PutObjectTagging does not refuse it; the rest is derived from the source.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `RGWPutObj::verify_permission` evaluates s3:PutObject on the object it
     writes and, when a copy source is named, s3:GetObject or
@@ -39184,19 +39190,17 @@ Every new entry adds its row to this table, in document order.
   user needs its own identity policy's Allow, and another account's root
   needs none; the account's own root passes. Where none decides, no ACL
   permission is asked of a requester outside an account, a role outside one
-  included, nor of the anonymous user. A denial is 403 AccessDenied with
+  included, nor of the anonymous user, but for a copy's tags (`docs/differences.md`,
+  "A copy is judged with the tags it stores"). A denial is 403 AccessDenied with
   nothing written (`verifyACLAndTags`,
   `internal/op/writeacltags.go`; `docs/differences.md`, "A write's ACL and
   tag headers need s3:PutObjectAcl and s3:PutObjectTagging", which records
   why `bucket-owner-full-control` needs s3:PutObject alone). A POST object's
-  `acl` and `tagging` fields need the same. One request shape escapes the tag
-  half today:
-  `opKeys` gives an s3:PutObjectTagging check the request's
-  `s3:RequestObjectTag/<key>` keys only when the query has no `tagging`
-  key, a test meant to tell PutObjectTagging's own op from a write's
-  header check, and a CreateMultipartUpload's query may carry that key, so
-  its s3:PutObjectTagging check is then evaluated without them
-  (`internal/authz/env.go`). A numbered plan task will decide by the op.
+  `acl` and `tagging` fields need the same. One request shape escaped the tag
+  half until task S19, a CreateMultipartUpload whose query also carried a
+  `tagging` key: its s3:PutObjectTagging check was evaluated without the
+  `s3:RequestObjectTag/<key>` keys. The op now names the tags its write sets
+  (`requestTags`, `internal/authz/env.go`).
 - **Upstream:** [#24131](https://tracker.ceph.com/issues/24131), Fix Under
   Review since 2018, covers the tagging half; the ACL half: pending: sent
   for reproduction and disclosure. Its triage of the sweep of 2026-11-21
@@ -40166,13 +40170,12 @@ Every new entry adds its row to this table, in document order.
   names a key twice before it is authorized, 400 InvalidArgument
   (`requestTags`, `internal/s3/putobject.go`; `docs/differences.md`, "A tag
   set that names a key twice is refused"), so its checks hold no
-  `s3:RequestObjectTag` key with several values; a CopyObject that keeps its
-  source's tags, under `x-amz-tagging-directive: COPY` or with no tagging
-  directive, parses its header for neither check and stores no tags from it
-  (`docs/differences.md`, "CopyObject honours x-amz-tagging-directive"). A
+  `s3:RequestObjectTag` key with several values from a header. A
   key with several values still reaches a check from a stored tag set, an
   object's that radosgw stored, under `s3:ExistingObjectTag/<key>` and
-  `s3:ResourceTag/<key>`, or a bucket's, under `s3:ResourceTag/<key>`.
+  `s3:ResourceTag/<key>`, and under `s3:RequestObjectTag/<key>` where a
+  CopyObject keeps that object's tags (`docs/differences.md`, "A copy is judged
+  with the tags it stores"), or a bucket's, under `s3:ResourceTag/<key>`.
   There a Deny's negated string or ARN operator holds where
   one value alone makes it hold, on both releases
   (`policy.Condition.EvalFor`, `internal/policy/condition.go`;
@@ -40550,7 +40553,8 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw's CopyObject ignores x-amz-tagging-directive
 
-- **Kind:** defect, S3-correctness, not security-relevant: radosgw reads no
+- **Kind:** defect, S3-correctness, and possibly security-relevant: a copy stores
+  its source's tags without asking for s3:PutObjectTagging. radosgw reads no
   `x-amz-tagging-directive`, so a CopyObject's tags follow its metadata
   directive alone. Under the default metadata directive the copy keeps the
   source's tags, whatever the request's tagging directive and `x-amz-tagging`
@@ -40596,42 +40600,53 @@ Every new entry adds its row to this table, in document order.
     test_object_copy_retaining_tagging, test_object_copy_tagging_directive_copy
     and test_object_copy_tagging_ignored_without_directive, are recorded
     passed.
-- **Releases:** v19.2.7 and v20.2.4; the baseline also holds v19.2.6.
+  - `RGWCopyObj::verify_permission` evaluates s3:PutObject alone on the
+    destination
+    ([rgw_op.cc:5491-5493](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5491-L5493),
+    [rgw_op.cc:6054-6056](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6054-L6056)).
+    Run on v20.2.6: a second user's copy of a tagged object, and an anonymous
+    one, store its tags, with an explicit Deny of s3:PutObjectTagging as
+    without one, and `x-amz-tagging-directive: REPLACE` changes nothing. A build of
+    main at 5bbea4fe4ffa refuses the copy.
+- **Releases:** v19.2.7 and v20.2.4; the baseline also holds v19.2.6. v20.2.6 was
+  run, and v19.2.8, by `git grep`, reads no such header either.
 - **rgw-go:** does not reproduce it. rgw-go reads `x-amz-tagging-directive`,
   COPY or REPLACE in any case and anything else 400 InvalidArgument, and a
   copy's tags follow it whatever the metadata directive: the source's under
   COPY, the `x-amz-tagging` header's set under REPLACE, stored in RGWObjTags'
   encoding (`op.CopyTaggingDirective`, `internal/op/request.go`;
-  `copyObjectParams`, `internal/s3/copyobject.go`). The copy's request-tag
-  keys, its header's validation and its s3:PutObjectTagging check follow the
-  same directive (`docs/differences.md`, "CopyObject honours
-  x-amz-tagging-directive").
+  `copyObjectParams`, `internal/s3/copyobject.go`). The copy is authorized as the
+  fix below authorizes it (`docs/differences.md`, "CopyObject honours
+  x-amz-tagging-directive" and "A copy is judged with the tags it stores").
 - **Upstream:** [#72646](https://tracker.ceph.com/issues/72646), fixed on main by
   [ceph/ceph#70051](https://github.com/ceph/ceph/pull/70051), at main
   e82ccd0873677ffd0cac1d081ecdea512dbc05bd ("rgw: honor CopyObject
   tagging-directive"), and backported in
   [ceph/ceph#70681](https://github.com/ceph/ceph/pull/70681), which v21.1.2
-  carries; the issue is named by the pull request, not by its commits. It
+  carries; no squid or tentacle backport was found. The issue is named by the
+  pull request, not by its commits. It
   reads the directive as
   rgw-go does, with the same message for another value
   ([rgw_rest_s3.cc:3977-4001](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_rest_s3.cc#L3977-L4001)),
   and stores a replaced tag set in RGWObjTags' encoding
   ([rgw_op.cc:6410-6412](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_op.cc#L6410-L6412)).
-  Its authorization goes further than rgw-go's: under COPY it adds the
+  It authorizes the tags too: under COPY it adds the
   source's tags as `s3:RequestObjectTag/<key>` keys to the s3:PutObject
   check, and it requires s3:PutObjectTagging of a copy under REPLACE, an
   empty or absent header included, and of one under COPY whose source has
   tags
   ([rgw_op.cc:6327-6371](https://github.com/ceph/ceph/blob/e82ccd0873677ffd0cac1d081ecdea512dbc05bd/src/rgw/rgw_op.cc#L6327-L6371)).
-  Neither v19.2.7 nor v20.2.4 has the fix.
+  None of v19.2.7, v19.2.8, v20.2.4 and v20.2.6 has the fix.
 - **Found:** phase 2 task S12's review, 2026-11-14, while checking which
   headers a CopyObject takes its tags from; derived from the source and the
   pinned baselines.
 
 ## radosgw's CopyObject and CreateMultipartUpload evaluate s3:PutObject without the request's ACL and tag condition keys
 
-- **Kind:** defect, possibly security-relevant. Unreproduced on a cluster:
-  derived from the source, and seen in rgw-go, which mirrors it.
+- **Kind:** defect, possibly security-relevant. The tag keys are reproduced on
+  v20.2.6 and on a build of main at 5bbea4fe4ffa: a Deny on
+  `s3:RequestObjectTag/<key>` refuses a PutObject on both, a multipart upload on
+  neither, and a copy on main alone. The ACL keys are derived from the source.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
   - `RGWPutObj::verify_permission` adds `s3:x-amz-acl`, the five
     `s3:x-amz-grant-*` keys and an `s3:RequestObjectTag/<key>` for each tag
@@ -40686,11 +40701,7 @@ Every new entry adds its row to this table, in document order.
   the tags they set"). Its s3:PutObjectAcl and s3:PutObjectTagging checks
   carry their keys on all three writes too (`docs/differences.md`, "A
   write's ACL and tag headers need s3:PutObjectAcl and
-  s3:PutObjectTagging"), but for one request shape: a
-  CreateMultipartUpload whose query names `tagging` has its
-  s3:PutObjectTagging check evaluated without the tag keys, which
-  "[radosgw's PutObject sets the object ACL and tags its headers name under s3:PutObject alone](#radosgws-putobject-sets-the-object-acl-and-tags-its-headers-name-under-s3putobject-alone)"
-  records with its plan task.
+  s3:PutObjectTagging").
 - **Upstream:** in part: [ceph/ceph#70051](https://github.com/ceph/ceph/pull/70051) ([#72646](https://tracker.ceph.com/issues/72646)), at main e82ccd0873677ffd0cac1d081ecdea512dbc05bd, backported in
   [ceph/ceph#70681](https://github.com/ceph/ceph/pull/70681) for v21.1.2, adds an `s3:RequestObjectTag/<key>` for each
   tag a copy stores, its header's or its source's, and requires
@@ -40708,7 +40719,7 @@ Every new entry adds its row to this table, in document order.
   reproduction and disclosure.
 - **Found:** phase 2 task S12's adversarial review, 2026-11-15, probing which
   condition keys the s3:PutObject check of each write carries; derived from
-  the source and seen in rgw-go, not reproduced on a cluster.
+  the source and seen in rgw-go. The tag keys were run on radosgw on 2026-12-27.
 
 ## radosgw adds an empty s3:x-amz-acl key to a PutObject that sends no x-amz-acl
 
@@ -41307,6 +41318,46 @@ Every new entry adds its row to this table, in document order.
 - **Found:** phase 2 task S9's implementation, 2026-11-15, listing the keys a
   Deny's negated operator meets; derived from the source. `s3:authType` run on
   radosgw in task S46, 2026-12-26.
+
+## radosgw never sets s3:RequestObjectTagKeys
+
+- **Kind:** defect, possibly security-relevant (authorization). Reproduced on
+  v20.2.6 and on a build of main at 5bbea4fe4ffa; v19.2.7, v19.2.8 and v20.2.4 are
+  derived from the source.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `s3:RequestObjectTag/<key>` is the only key radosgw sets for the tags of a
+    request, in one place
+    ([rgw_op.cc:3970-3972](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3970-L3972),
+    [rgw_op.cc:4179-4181](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4179-L4181)),
+    and at main 5bbea4fe4ffa in a copy's check too
+    ([rgw_op.cc:6693](https://github.com/ceph/ceph/blob/5bbea4fe4ffa/src/rgw/rgw_op.cc#L6693)).
+    A `git grep RequestObjectTag` under `src/rgw` finds no other line at
+    v19.2.7, v19.2.8, v20.2.4, v20.2.6 or main 5bbea4fe4ffa.
+  - A condition on a key the environment lacks answers true for the three
+    `ForAllValues` operators, and its `IfExists` flag for every other operator but
+    `Null`
+    ([rgw_iam_policy.cc:861-869](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L861-L869),
+    [rgw_iam_policy.cc:881-889](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L881-L889)).
+  - Amazon documents the key for PutObjectTagging, PutObject and POST object
+    ([tagging-and-policies.md:11](https://github.com/awsdocs/amazon-s3-userguide/blob/1b918e0a0da664a139aad2ceb5d2ef10187c272f/doc_source/tagging-and-policies.md?plain=1#L11)).
+  - Run on v20.2.6 and on main at 5bbea4fe4ffa, for PutObject, PutObjectTagging,
+    CopyObject and a multipart upload: a Deny on the key under
+    `ForAnyValue:StringEquals`, or under `StringEquals`, refuses none of them; one
+    under `ForAllValues:StringEquals` refuses every request, tagged or not; and
+    an Allow under `ForAllValues:StringEquals` grants every one, whatever its keys.
+- **Impact:** a statement that restricts the tag keys a requester may set restricts
+  none.
+- **Releases:** v19.2.7, v19.2.8, v20.2.4, v20.2.6 and main at 5bbea4fe4ffa
+  (2026-12-26).
+- **rgw-go:** does not reproduce it: each check that holds
+  `s3:RequestObjectTag/<key>` keys holds this one too (`docs/differences.md`,
+  "[`s3:RequestObjectTagKeys` holds the keys of the tags a request
+  sets](differences.md#object-write-differences)").
+- **Upstream:** no tracker issue found.
+  [ceph/ceph#16901](https://github.com/ceph/ceph/pull/16901) of 2017, closed
+  unmerged, which proposed `s3:RequestObjectTag/<key>`, names this key as still to do.
+- **Found:** the review of task S19, 2026-12-27, comparing the keys of a request's
+  tags with Amazon's.
 
 ## radosgw refuses a condition value that starts with a policy variable and goes on after it
 
@@ -42239,9 +42290,9 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw's PutObjectTagging evaluates s3:PutObjectTagging without the tags it sets
 
-- **Kind:** defect, possibly security-relevant (authorization).
-  Unreproduced on a cluster: derived from the source, and seen in rgw-go,
-  which mirrors it.
+- **Kind:** defect, possibly security-relevant (authorization). Reproduced on
+  v20.2.6 and on a build of main at 5bbea4fe4ffa: a Deny on
+  `s3:RequestObjectTag/<key>` refuses no PutObjectTagging.
 - **Evidence:** paths are under `src/rgw/`; each pair of links is
   v19.2.7's, then v20.2.4's.
   - `RGWPutObjTags::verify_permission` evaluates s3:PutObjectTagging, or
@@ -42264,21 +42315,16 @@ Every new entry adds its row to this table, in document order.
     whose action it is
     ("[radosgw's negated condition operators are false on an absent key](#radosgws-negated-condition-operators-are-false-on-an-absent-key)").
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it. `opKeys` adds no request-tag key to
-  PutObjectTagging's own check, whose tags are in its body
-  (`internal/authz/env.go`; `PutObjectTagging.VerifyPermission`,
-  `internal/op/objectattrs.go`), while the s3:PutObjectTagging checks its
-  three writes make for an `x-amz-tagging` header carry that header's keys
-  (`docs/differences.md`, "A write's ACL and tag headers need
-  s3:PutObjectAcl and s3:PutObjectTagging"). A numbered plan task will
-  change it.
+- **rgw-go:** does not reproduce it since task S24. PutObjectTagging's check
+  holds the keys of the tags its body sets (`docs/differences.md`,
+  "PutObjectTagging is judged with the tags its body sets").
 - **Upstream:** triage of the sweep names
   [#82944](https://tracker.ceph.com/issues/82944) as overlapping. The
   tracker's own state is not checked here.
 - **Found:** the adversarial sweep of authorization, 2026-11-21, probing
   which condition keys each s3:PutObjectTagging check carries; seen on
-  rgw-go on both releases, and derived from the source for radosgw, not
-  reproduced.
+  rgw-go on both releases, and derived from the source for radosgw; run on
+  radosgw on 2026-12-27.
 
 ## radosgw's DeleteObjects evaluates each key's delete permission without the key's tags
 
@@ -44731,10 +44777,10 @@ Every new entry adds its row to this table, in document order.
   v19.2.7 and everybody, that user included, on v20.2.4. There an Allow on
   `StringNotEquals` grants whatever the tag holds.
 - **Releases:** v19.2.7 and v20.2.4; older releases not checked.
-- **rgw-go:** reproduces it (`needsTags`, `internal/authz/load.go`): on an
-  in-memory stand-in for RADOS since removed, bob's GetObject of an object
-  tagged `owner=bob` is served under the `StringEquals` Deny on both releases.
-  Plan task S33 loads the tags for a Deny.
+- **rgw-go:** reproduces it for an Allow alone (`needsTags`,
+  `internal/authz/load.go`). Since task S33 a Deny is judged with the tags its
+  variables name (`docs/differences.md`, "A Deny reads the tags its policy
+  variables name").
 - **Upstream:** none found on 2026-12-23, by a search of the tracker's full
   text and of ceph/ceph's pull requests for `ExistingObjectTag` and
   `rgw_check_policy_condition`. [#83760](https://tracker.ceph.com/issues/83760)
@@ -46657,3 +46703,36 @@ Every new entry adds its row to this table, in document order.
 - **Found:** phase 2 task WP-62, 2026-12-26, reading by part number an object
   with an empty last part, written through rgw-go and radosgw on v19.2.7 and
   v20.2.4.
+
+## radosgw's CopyObject evaluates s3:x-amz-copy-source as the request spells it
+
+- **Kind:** defect, possibly security-relevant (authorization). Unreproduced on
+  radosgw: derived from the source, and seen in rgw-go, which mirrored it.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - The destination's check adds the request's `x-amz-copy-source` header as
+    sent as the condition key `s3:x-amz-copy-source`
+    ([rgw_op.cc:5477-5485](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5477-L5485),
+    [rgw_op.cc:6043-6051](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L6043-L6051)).
+  - The copy finds its source by `RGWCopyObj::parse_copy_location`, which
+    decodes the header
+    ([rgw_op.cc:5329-5374](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L5329-L5374),
+    [rgw_op.cc:5895-5940](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L5895-L5940)),
+    so several headers name one source, and a condition compares each as it is.
+    The header may hold text that is no part of the source, a query parameter
+    other than `versionId`, and may leave out the version, which is then the
+    current one.
+  - An UploadPartCopy's check has no such key
+    ([rgw_op.cc:3966-3987](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3966-L3987),
+    [rgw_op.cc:4175-4196](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4175-L4196)).
+- **Impact:** a condition on the key judges how the request spells its source and
+  not which source it is. The source's own permission is checked all the same.
+- **Releases:** v19.2.7 and v20.2.4; older releases not checked.
+- **rgw-go:** does not reproduce it for a Deny since task S26
+  (`docs/differences.md`, "A Deny reads a copy's source however the request
+  spells it"). There a Deny is also judged on the source and the version the copy
+  reads, a part copy's among them, and an Allow must hold on the source as well as
+  on the header as sent.
+- **Upstream:** none found on 2026-12-27, by a search of the tracker's full text
+  for `copy-source`, and with `policy`, and of ceph/ceph's pull requests for
+  `x-amz-copy-source policy`. We have filed nothing.
+- **Found:** the sweep of authorization, 2026-11-21; plan task S26.

@@ -323,8 +323,8 @@ var _ = Describe("a multipart upload under a policy on s3:ResourceTag", cephtest
 					`{"Null": {"s3:ResourceTag/K": "true"}}`, []string{"K", "9"}, []string{"k", "9"}),
 				Entry("by a variable they hold in another case than the bucket", policy.S3PutObject,
 					`{"StringEquals": {"s3:ResourceTag/j": "${s3:ResourceTag/K}"}, "Null": {"s3:ResourceTag/K": "true"}}`, []string{"K", "9"}, []string{"j", "1", "k", "1"}),
-				Entry("by radosgw's own aws:EpochTime, which is a date", policy.S3PutObject,
-					`{"StringLike": {"aws:EpochTime": "${s3:ResourceTag/k}"}}`, []string{"k", "1"}, []string{"k", "*T*Z"}),
+				Entry("by the request's aws:CurrentTime, which is a date", policy.S3PutObject,
+					`{"StringLike": {"aws:CurrentTime": "${s3:ResourceTag/k}"}}`, []string{"k", "1"}, []string{"k", "*T*Z"}),
 				Entry("beside the absence of an ACL header the request does not send", policy.S3PutObjectAcl,
 					`{"StringEquals": {"s3:ResourceTag/k": "9"}, "Null": {"s3:x-amz-acl": "true"}}`, []string{"k", "1"}, []string{"k", "9"}),
 			)
