@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -1075,6 +1076,153 @@ var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster,
 		Expect([]any{en.Exists, en.Tag, len(en.PendingMap)}).To(Equal([]any{true, headTag(), 0}))
 	}, inTime)
 
+	// changed has each link of the null version find the entry changed since it was
+	// read, by a write of g's, until stop, and links is how many those were.
+	changed := func(ctx SpecContext, g **driver.Store) (links *atomic.Int64, stop func()) {
+		start(ctx, meta.BucketVersioned|meta.BucketVersionsSuspended, "")
+		put(ctx, one, meta.ObjKey{Name: "k", Instance: "v1"}, "v1") // has each PUT link the null version
+		put(ctx, one, key, "before")
+		settle(one)
+		var prepared sync.WaitGroup
+		links = new(atomic.Int64)
+		end := c.Before(func(within context.Context, _ cephtap.Op) {
+			x, done := (*g).NewIndexOpForTest(rec, key, fmt.Sprint("other", links.Add(1))), make(chan struct{})
+			prepared.Go(func() {
+				defer GinkgoRecover()
+				defer close(done)
+				Expect(x.Prepare(context.WithoutCancel(ctx), rgwcls.OpAdd)).To(Succeed())
+			})
+			select {
+			case <-done:
+			case <-time.After(300 * time.Millisecond): // held
+			}
+		}, cephtap.Calls("bucket_link_olh"))
+		stop = sync.OnceFunc(func() {
+			end()
+			prepared.Wait()
+		})
+		DeferCleanup(stop)
+		return links, stop
+	}
+	It("is linked however many writes of its own gateway keep changing it", func(ctx SpecContext) {
+		links, _ := changed(ctx, &one)
+		put(ctx, one, key, "mine")
+		Expect(links.Load()).To(BeNumerically("<=", 5))
+		settle(one)
+		Expect(listed()).To(ConsistOf(HaveField("Tag", "mine")))
+	}, inTime)
+	It("is linked by a link that prepares an op on it itself while it holds others", func(ctx SpecContext) {
+		start(ctx, meta.BucketVersioned|meta.BucketVersionsSuspended, "")
+		put(ctx, one, meta.ObjKey{Name: "k", Instance: "v1"}, "v1") // has each PUT link the null version
+		settle(one)
+		c.On(cephtap.Calls("bucket_link_olh")).Times(5).Before(func(within context.Context, _ cephtap.Op) {
+			Expect(one.NewIndexOpForTest(rec, key, "").Prepare(within, rgwcls.OpAdd)).To(Succeed())
+		}).Send()
+		put(ctx, one, key, "mine")
+		settle(one)
+		Expect(listed()).To(ConsistOf(HaveField("Tag", "mine")))
+	}, inTime)
+	It("is linked by the retry of a PUT that another gateway's writes had answered SlowDown", func(ctx SpecContext) {
+		links, stop := changed(ctx, &two)
+		waits := 0
+		driver.SetCondSleepForTest(one, func(_ context.Context, d time.Duration) error {
+			if d > 0 {
+				waits++
+			}
+			return nil
+		})
+		p := op.PutParams{Attrs: map[string][]byte{meta.AttrACL: encode(acl.DefaultPolicy(alice, "Alice"))}, Size: 4, Tag: "mine"}
+		Expect(one.PutObject(ctx, rec, key, strings.NewReader("mine"), p)).Error().To(MatchError(op.ErrSlowDown))
+		Expect([]any{links.Load(), waits}).To(Equal([]any{int64(driver.OLHAttempts), driver.OLHAttempts - 3}), "links, and waits after the third round lost in a turn")
+		stop()
+		put(ctx, one, key, "again")
+		settle(one)
+		Expect(listed()).To(ConsistOf(HaveField("Tag", "again")))
+	}, inTime)
+
+	It("leaves no modification pending on the head of a link that waits for its turn", func(ctx SpecContext) {
+		start(ctx, meta.BucketVersioned|meta.BucketVersionsSuspended, "")
+		put(ctx, one, meta.ObjKey{Name: "k", Instance: "v1"}, "v1") // has each PUT link the null version
+		settle(one)
+		links := c.On(cephtap.Calls("bucket_link_olh")).Every().Hold()
+		DeferCleanup(links.Open)
+		var done sync.WaitGroup
+		write := func(tag string) {
+			done.Go(func() {
+				defer GinkgoRecover()
+				put(ctx, one, key, tag)
+			})
+		}
+		write("a")
+		first := links.Next(ctx)
+		Expect(two.NewIndexOpForTest(rec, key, "other").Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+		first.Send()
+		links.Next(ctx)
+		Expect(one.LinksInTurnForTest()).To(Equal(1))
+		write("b")
+		Eventually(one.LinksInTurnForTest).WithTimeout(soon).Should(Equal(2))
+		pending := 0
+		for name := range c.Object(testDataPool, "", putBucketID+"_k").Xattrs {
+			if strings.HasPrefix(name, meta.AttrOLHPendingPrefix) {
+				pending++
+			}
+		}
+		Expect(pending).To(Equal(1), "that of the link which has the turn")
+		links.Open()
+		done.Wait()
+	}, inTime)
+
+	It("is linked by one link of a gateway at a time once a round outlasts the turn", func(ctx SpecContext) {
+		start(ctx, meta.BucketVersioned|meta.BucketVersionsSuspended, "")
+		put(ctx, one, meta.ObjKey{Name: "k", Instance: "v1"}, "v1") // has each PUT link the null version
+		settle(one)
+		links := c.On(cephtap.Calls("bucket_link_olh")).Every().Hold()
+		DeferCleanup(links.Open)
+		var done sync.WaitGroup
+		write := func(tag string) {
+			done.Go(func() {
+				defer GinkgoRecover()
+				put(ctx, one, key, tag)
+			})
+		}
+		refused := func(link *cephtap.Held, tag string) {
+			GinkgoHelper()
+			Expect(two.NewIndexOpForTest(rec, key, tag).Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
+			link.Send()
+		}
+		write("a")
+		refused(links.Next(ctx), "other")
+		slow := links.Next(ctx)
+		write("b")
+		links.Next(ctx) // b's, which has taken the turn over
+		refused(slow, "another")
+		Consistently(links.Held).WithTimeout(300 * time.Millisecond).Should(HaveLen(1))
+		links.Open()
+		done.Wait()
+	}, inTime)
+
+	// The DELETE has marked the key's head as an OLH's, and the index has no OLH entry
+	// of the name before its link.
+	It("is linked by a PUT that lost a round beside the name's first delete marker", func(ctx SpecContext) {
+		start(ctx, meta.BucketVersioned|meta.BucketVersionsSuspended, "")
+		put(ctx, one, key, "before")
+		settle(one)
+		marker := c.On(cephtap.Calls("bucket_link_olh")).Hold()
+		var deleted sync.WaitGroup
+		deleted.Go(func() {
+			defer GinkgoRecover()
+			Expect(two.DeleteObject(ctx, rec, key, op.DeleteParams{LockDecided: true, Again: permitted})).Error().NotTo(HaveOccurred())
+		})
+		held := marker.Next(ctx)
+		c.On(cephtap.Calls("bucket_link_olh")).Before(func(within context.Context, _ cephtap.Op) {
+			Expect(two.NewIndexOpForTest(rec, key, "other").Prepare(within, rgwcls.OpAdd)).To(Succeed())
+		}).Send()
+		put(ctx, one, key, "mine")
+		Expect(listed()).To(ConsistOf(HaveField("Tag", "mine")))
+		held.Send()
+		deleted.Wait()
+	}, inTime)
+
 	It("does not outlast a null version unlinked as the last op on it is canceled", func(ctx SpecContext) {
 		start(ctx, meta.BucketVersioned, "")
 		put(ctx, one, meta.ObjKey{Name: "k", Instance: "v1"}, "v1")
@@ -1137,7 +1285,13 @@ var _ = Describe("the index entry of an attribute write", cephtest.CheckCluster,
 			Expect([]any{en.Exists, en.Tag}).To(Equal([]any{true, headTag()}))
 			Expect(prepares.Ops()).To(HaveLen(writers * times))
 			Expect(len(ends.Ops())).To(BeNumerically("<=", writers*times), "the refused ones too")
-			Expect(len(links.Ops())).To(BeNumerically("<=", writers*times), "the refused ones too")
+			landed := 0
+			for _, l := range links.Ops() {
+				if l.Err == nil {
+					landed++
+				}
+			}
+			Expect(len(links.Ops())).To(BeNumerically("<=", writers+4*landed), "one of each writer before any has a turn, and three refused in the turn of each")
 		},
 		Entry("PUTs, on a bucket never versioned", SpecTimeout(10*time.Minute), 0, func(ctx context.Context, tag string) { put(ctx, one, key, tag) }),
 		Entry("PUTs, on a suspended bucket", SpecTimeout(10*time.Minute), 2, func(ctx context.Context, tag string) { put(ctx, one, key, tag) }),

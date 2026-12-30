@@ -483,7 +483,7 @@ var _ = Describe("the versioned link and unlink", cephtest.CheckCluster, func() 
 			settled(shard, "v2", "v1", "v2")
 		})
 
-		It("answers EIO after 100 attempts another writer's guard refused, and removes the version it wrote", func(ctx SpecContext) {
+		DescribeTable("fails after 100 attempts another writer's guard refused, and removes the version it wrote", func(ctx SpecContext, l driver.OLHLink, want error) {
 			put(ctx, "v1")
 			v := write(ctx, "v2")
 			n := 0
@@ -492,16 +492,19 @@ var _ = Describe("the versioned link and unlink", cephtest.CheckCluster, func() 
 				o.Xattrs[meta.AttrOLHIDTag] = fmt.Appendf(nil, "racer%027d", n)
 			})
 			c.ResetCounters()
-			err := s.SetOLHForTest(ctx, rec, v, driver.OLHLink{})
+			err := s.SetOLHForTest(ctx, rec, v, l)
 			c.BeforeWrite(testDataPool, "", olhHeadOID(version("")), nil)
-			Expect(err).To(MatchError(op.ErrUnknown), "radosgw's EIO, rgw_rados.cc:8741-8744 at v19.2.7")
+			Expect(err).To(MatchError(want))
 			Expect(n).To(Equal(driver.OLHAttempts), "one init an attempt")
 			Expect(c.Reads(testDataPool, "", olhHeadOID(version("")))).To(Equal(driver.OLHAttempts), "one head read an attempt")
 			settle(s)
 			Expect(versionHead("v2")).To(BeNil(), "no link landed, so the version's head is removed")
 			Expect(hasInstanceEntry(shard, "v2")).To(BeFalse(), "and its instance entry")
 			Expect(listed(shard)).To(Equal([]string{"v1"}))
-		})
+		},
+			Entry("with radosgw's EIO, rgw_rados.cc:8741-8744 at v19.2.7", driver.OLHLink{}, op.ErrUnknown),
+			Entry("with SlowDown, when it compares the entry as a null version's does", driver.OLHLink{Entry: &rgwcls.BIEntry{Idx: "k"}}, op.ErrSlowDown),
+		)
 
 		It("cancels, runs a best-effort update and removes its version after a link the class refused", func(ctx SpecContext) {
 			put(ctx, "v1")

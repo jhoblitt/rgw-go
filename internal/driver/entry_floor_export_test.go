@@ -70,6 +70,18 @@ func (s *Store) WaitingToSettleForTest() (n int) {
 	return n
 }
 
+// LinksInTurnForTest is the number of links of null versions that have or wait for
+// a turn.
+func (s *Store) LinksInTurnForTest() (n int) {
+	m := s.w.completions
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, t := range m.links {
+		n += t.users
+	}
+	return n
+}
+
 // InPlaceForTest marks the op as one of a write that rewrites a version in place.
 func (x *IndexOp) InPlaceForTest() *IndexOp {
 	x.inPlace = true

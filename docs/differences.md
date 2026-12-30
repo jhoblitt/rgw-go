@@ -20311,8 +20311,8 @@ does the following.
   being no removal to name: the write's data stays on the head unlisted, a
   stat of the key answers the previous write's entry and a read its bytes,
   and a later write or delete of the key clears it. Rounds that keep losing
-  their compare to other writers of the entry end at 100 with UnknownError,
-  500, as a relink's rounds do. A conditional write of the null version
+  their compare to other writers of the entry end at 100 with 503 SlowDown
+  (entry "A cancel leaves an index entry its version"). A conditional write of the null version
   follows the same rule, its link carrying no condition (above). A named
   version's first link is unchanged.
 
@@ -22649,23 +22649,48 @@ rgw-go does the following.
     of that key at their prepare until one lands. No ADD and no DEL that a
     request awaits waits for the cancels (`awaitCompleted`).
   - The link of a null version compares the entry too, so that each op that
-    lands there refuses the links under way. One that has lost a round goes on
-    in turn with the others of its gateway (`linkTurn`), as all at once they
-    refuse one another, and fail the writes that lose every round.
+    lands there refuses the links under way. Once one has lost a round, the links
+    of its name go in turn in its gateway (`linkTurn`), as all at once they
+    refuse one another. One that loses three rounds in its turn holds the
+    gateway's new writes of that version at their prepare until it ends, as the
+    cancels do, for those writes would go on refusing it.
 
-    That trades time for writes that succeed. Where clients write one key of a
-    suspended bucket all at once, the turns make their PUTs slower on a fast
-    cluster and faster on a slow one. Where a PUT takes 5 ms, 20 clients took
-    2.3 times as long as without turns (0.56 s for 0.24 s), and 200 clients
-    between a third of the time and 2.8 times, by the run and the time added to
-    each op. Where a PUT takes 80 ms, 800 PUTs by 200 clients took 34 to 54 s for
-    over 310 s. None failed, where up to 39 had with UnknownError. One PUT can
-    wait long: the slowest there took 50 s, and 96 s through two gateways, for
-    283 s without turns. Those that wait have no order among them. What bounds
-    the wait is the writers ahead: each link ends within `olhAttempts` rounds,
-    100, and one that makes no progress for a second (`turnWait`) loses its
-    turn. No time limit does, and the client's leaving does not end it, as the
-    data is stored by then. A key that one client writes waits for nothing.
+    A link loses its rounds then to another gateway alone. Past `olhAttempts` of
+    them, 100, the write is 503 SlowDown, its data stored and not listed, and the
+    client's retry lists it. Amazon S3 answers such a PUT 200, as of simultaneous
+    writes of a key it keeps the last
+    ([PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html)).
+    It has that code for a client that is to send a request again, "Reduce your
+    request rate" ([the S3 API's list of error
+    codes](https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html)),
+    and its SDKs retry it as throttling. Both are read in the AWS SDK for Go v2's
+    copy at `service/s3` v1.99.0.
+
+    The turns trade time for writes that succeed. Against links that take none,
+    and before a turn held anything, 20 clients of a key whose PUT takes 5 ms
+    took 2.3 times as long (0.56 s for 0.24 s), and 800 PUTs by 200 clients took
+    34 to 54 s for over 310 s where a PUT takes 80 ms, with none failed for up
+    to 39. 2,000 PUTs of one key by 200 clients, on a busy host:
+
+    | release | gateways | took | slowest PUT | failed |
+    |---|---|---|---|---|
+    | v19.2.7, turns in no order that held nothing | 1 | 2,151 s | 879 s | 224 |
+    | v19.2.7 | 1 | 137 and 157 s | 37 and 27 s | 0 |
+    | v19.2.7 | 2 | 271 and 296 s | 48 and 44 s | 0 |
+    | v20.2.4 | 1 | 86 and 95 s | 25 and 22 s | 0 |
+    | v20.2.4 | 2 | 140 and 159 s | 26 and 24 s | 0 |
+
+    Those that wait for a turn have it in the order they came. What bounds a wait
+    is then the writers ahead, each of whose links lands a few rounds into its
+    turn, and one that makes no progress for a second (`turnWait`) loses its turn,
+    and waits for the next before it goes on. No time limit does, and the client's
+    leaving does not end it, as the data is stored by then. The request of a client
+    that has left keeps its place, and its slot of `rgw_max_concurrent_requests`,
+    beside the slot of the client's retry. That option, 1024 by default, bounds how
+    many there are, and a gateway whose slots one key's writers have filled answers
+    every further request 503 SlowDown ("The request cap is fixed at startup"). At
+    0 nothing bounds them. A key that one client writes waits for nothing, and costs
+    no request more.
   - A cancel does not remove the entry of a version with data that a link has
     listed, whose list entry no delete would find again
     (`docs/ceph-upstream-bugs.md`, "[radosgw lists an empty null version when a

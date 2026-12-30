@@ -428,7 +428,7 @@ func (x *indexOp) prepare(ctx context.Context, mod rgw.ModifyOp) error {
 	if x.blind() {
 		return nil
 	}
-	if err := x.s.w.completions.admit(ctx, x.entryKey()); err != nil {
+	if err := x.s.w.completions.admit(ctx, x, mod); err != nil {
 		return err
 	}
 	err := x.guardReshard(ctx, func(sh indexShard) error {

@@ -6844,6 +6844,51 @@ branch and one PR.
   version", with its rate, and in the #80894 entry.
 - **PR:** one, with V64 and V60. **Brief:** about 25 lines.
 
+### Task V91: a PUT of a null key that many writers contend for is not answered 500, and its spec holds under load
+
+Found on main (2026-12-29) by the many-writers spec that V26 added, which fails about once in a whole driver suite on
+each release. It joins V64, V60 and V85: one branch and one PR.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/entry_turn.go`, `internal/driver/indexop.go`, `internal/driver/put_versioned.go`,
+  `internal/driver/olh.go`, specs; `docs/differences.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:**
+  - The link of a null version compares the index entry it read (V26). With 200 writers of one key of a suspended
+    bucket on a loaded cluster, a PUT is answered 500 UnknownError, "every one of 100 rounds lost to another writer".
+  - V26's turn puts the links of one gateway in line only against one another, and only once each has lost a round.
+    The prepares and completions of the PUTs still coming in, and the first links of others, change the entry too. A
+    slow cluster fits several of them between a link's read and its write, a hundred rounds running.
+  - AWS never answers 500 for contention. Its error for a client that is to send a request again is 503 SlowDown,
+    "Reduce your request rate" (the S3 API reference's list of error codes, which the AWS SDK for Go carries on
+    `types.Error`), and its SDKs retry it as throttling.
+- **Decision:** the writer is given its turn, by the means V26 already has for the ops it ends on an entry: a turn
+  refused three times holds this gateway's writes of the key at their prepare until it lands. What another gateway's
+  writers refuse a hundred times is 503 SlowDown. Rejected: more rounds, or a longer limit in the spec, which only move
+  the odds, and a lock across gateways, which radosgw would not take.
+- **Behaviour:**
+  1. A link that has lost three rounds in its turn holds this gateway's prepares of a write of the null version until
+     it ends, and waits up to 32 ms after each round that it loses from then on.
+  2. It holds no removal, whose pending op a link waits for, and nothing that its own replay prepares.
+  3. A link whose name has others taking turns takes one before its first round, after it has cancelled the
+     modification its head write left on the OLH head. One whose name has none goes as before, at no cost.
+  4. A link whose round outlasts the turn's second, so that another has taken the turn over, takes one again before its
+     next round. Otherwise links on a slow shard come to be many at once again.
+  5. Those that wait for a turn, of links and of the ops that V26 ends on an entry, have it in the order they came. V26's
+     woke each second and went to the end of the queue, so that with more of them than turns in a second a late comer
+     passed the others, and a PUT of a key that many write without a pause was never answered. Only the end of the link
+     whose turn it is lets the writes go on that it holds, and not that of one which gives up waiting.
+  6. A link that loses 100 rounds all the same, or 100 inits of its OLH head, is 503 SlowDown. The data is stored, and
+     the retry links it. Amazon S3 answers such a PUT 200, which `docs/differences.md` says.
+- **Seams:** none new.
+- **Specs:** the order of those that wait; the hold and what it lets by; a PUT that its own gateway's writes would refuse for ever is linked within
+  five links; one that another gateway's refuse is SlowDown and its retry lists the key; the many-writers spec, whose
+  bounds are the product's.
+- **s3-tests (PP-19):** none: one client cannot refuse a hundred rounds.
+- **Exclusions and registry:** `docs/differences.md`, "A cancel leaves an index entry its version", the item on the
+  link's turn.
+- **PR:** one, with V64, V60 and V85. **Brief:** about 25 lines.
+
 ## Defects
 
 The report's §6 table, then from row 18 the defects V4 and its review found, with the task that

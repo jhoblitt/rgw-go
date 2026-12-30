@@ -58,46 +58,59 @@ type entryTurn struct {
 	waiting []*settling
 	// adds is set when the last op sent was no cancel, for the cancels to go next.
 	adds bool
-	// refused counts the tries refused since an op last landed, and shut is
-	// closed once the prepares it holds up may go on (admit).
-	refused int
-	shut    chan struct{}
 }
 
 // turn is whose turn it is among users. Its fields are the manager's lock's.
 type turn struct {
 	users int
 	// holder is the one whose turn it is, which began its last try at since, and
-	// free holds a value while it is nobody's.
-	holder any
-	since  time.Time
-	free   chan struct{}
+	// waiters are those that wait, in the order they came. While there is no
+	// holder nobody waits.
+	holder  any
+	since   time.Time
+	waiters []*turnWaiter
+	// refused counts the tries refused since one last landed, and shut is
+	// closed once the prepares it holds up may go on (admit).
+	refused int
+	shut    chan struct{}
 }
 
-func newTurn() turn {
-	t := turn{free: make(chan struct{}, 1)}
-	t.free <- struct{}{}
-	return t
+// turnWaiter is a user of a turn that waits for it. given closes once it is its.
+type turnWaiter struct {
+	who   any
+	given chan struct{}
+}
+
+// pass gives t to the first of those that wait, or to nobody. The manager's lock is
+// held.
+func (t *turn) pass() {
+	t.holder = nil
+	if len(t.waiters) == 0 {
+		return
+	}
+	next := t.waiters[0]
+	t.waiters = slices.Delete(t.waiters, 0, 1)
+	t.holder, t.since = next.who, time.Now()
+	close(next.given)
 }
 
 // leave takes who from t's users, with its turn if it has it. The manager's lock
 // is held.
 func (t *turn) leave(who any) {
 	if t.holder == who {
-		t.holder = nil
-		t.free <- struct{}{}
+		t.pass()
 	}
 	t.users--
 }
 
 const (
-	// turnWait is how long a try may take before one of those that wait takes the
-	// turn over: one, whose own tries then hold off the next.
+	// turnWait is how long a try may take before the first of those that wait has
+	// the turn, whose own tries then hold off the next.
 	turnWait = time.Second
 	// A turn refused shutAfter times in a row has this gateway's prepares of the
-	// entry wait, so that writers who never pause cannot keep it from ending
-	// their ops, and waits longer after each try, up to retryWaitMax, for those
-	// under way and for another gateway's.
+	// entry wait, so that writers who never pause cannot keep it from landing,
+	// and waits longer after each try, up to retryWaitMax, for those under way
+	// and for another gateway's.
 	shutAfter    = 3
 	retryWaitMax = 32 * time.Millisecond
 )
@@ -110,7 +123,7 @@ func (m *completionManager) enter(k entryKey, it *settling) *entryTurn {
 	defer m.mu.Unlock()
 	t := m.turns[k]
 	if t == nil {
-		t = &entryTurn{turn: newTurn()}
+		t = new(entryTurn)
 		m.turns[k] = t
 	}
 	t.users++
@@ -132,7 +145,7 @@ func (m *completionManager) exit(k entryKey, t *entryTurn, it *settling) {
 }
 
 // open lets the prepares go on that wait. The manager's lock is held.
-func (t *entryTurn) open() {
+func (t *turn) open() {
 	t.refused = 0
 	if t.shut != nil {
 		close(t.shut)
@@ -161,48 +174,63 @@ func (it *settling) hasEnded() bool {
 	}
 }
 
-// admit holds up a prepare on the entry k while this gateway's writes of it keep
-// its ops from ending.
-func (m *completionManager) admit(ctx context.Context, k entryKey) error {
+// admit holds up x's prepare of mod while a turn on its entry that others keep
+// refusing has yet to land: of the ops to end there, or of the links of the null
+// version. A link holds up no DEL, as it waits for one that has part of its
+// prepares behind it (linkEntry).
+func (m *completionManager) admit(ctx context.Context, x *indexOp, mod rgw.ModifyOp) error {
+	var shut []chan struct{}
 	m.mu.Lock()
-	var shut chan struct{}
-	if t := m.turns[k]; t != nil {
-		shut = t.shut
+	if t := m.turns[x.entryKey()]; t != nil && t.shut != nil {
+		shut = append(shut, t.shut)
+	}
+	if t := m.links[x.waitKey()]; t != nil && t.shut != nil && mod == rgw.OpAdd && x.obj.Key.Instance == "" && ctx.Value(linking{}) == nil {
+		shut = append(shut, t.shut)
 	}
 	m.mu.Unlock()
-	if shut == nil {
-		return nil
+	for _, c := range shut {
+		select {
+		case <-c:
+		case <-ctx.Done():
+			return fmt.Errorf("waiting to prepare an index op: %w", context.Cause(ctx))
+		}
 	}
-	select {
-	case <-shut:
-		return nil
-	case <-ctx.Done():
-		return fmt.Errorf("waiting to prepare an index op: %w", context.Cause(ctx))
-	}
+	return nil
 }
 
-// takeTurn waits for who, one of its users, to have its turn on t, and reports
-// false when ended closes before, or with an error when ctx ends.
+// takeTurn waits for who, one of its users, to have its turn on t, behind those that
+// wait already, and reports false when ended closes before, or with an error when ctx
+// ends. Who may have the turn then all the same, until it leaves t.
 func (m *completionManager) takeTurn(ctx context.Context, t *turn, who any, ended <-chan struct{}) (bool, error) {
+	w := &turnWaiter{who: who, given: make(chan struct{})}
+	m.mu.Lock()
+	t.waiters = append(t.waiters, w)
+	if t.holder == nil {
+		t.pass()
+	}
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		t.waiters = slices.DeleteFunc(t.waiters, func(o *turnWaiter) bool { return o == w })
+	}()
 	late := time.NewTimer(turnWait)
 	defer late.Stop()
 	for {
-		free := false
 		select {
 		case <-ended:
 			return false, nil
-		case <-t.free:
-			free = true
-		case <-late.C:
+		case <-w.given:
+			return true, nil
 		case <-ctx.Done():
 			return false, fmt.Errorf("waiting for the other index ops of a key: %w", context.Cause(ctx))
+		case <-late.C:
 		}
 		m.mu.Lock()
 		took := time.Since(t.since)
-		if free || t.holder != nil && took >= turnWait {
-			t.holder, t.since = who, time.Now()
-			m.mu.Unlock()
-			return true, nil
+		if t.holder != nil && took >= turnWait {
+			t.pass()
+			took = 0
 		}
 		m.mu.Unlock()
 		late.Reset(max(turnWait-took, time.Millisecond))
@@ -210,8 +238,8 @@ func (m *completionManager) takeTurn(ctx context.Context, t *turn, who any, ende
 }
 
 // linkTurn is the turn that a link of a null version takes among those of its name
-// that this gateway sends, once it has lost a round. Such a link compares the
-// entry it read, so each that lands refuses all that read the entry before it:
+// that this gateway sends, once one of them has lost a round. Such a link compares
+// the entry it read, so each that lands refuses all that read the entry before it:
 // those of n writers, all at once, cost some n*n/2 refusals and fail the writers
 // that lose every round.
 type linkTurn struct {
@@ -220,12 +248,23 @@ type linkTurn struct {
 	t *turn
 }
 
+// linking marks the context of a link of a null version, whose replay may prepare
+// an op on the entry that its turn holds others from (admit).
+type linking struct{}
+
+// linksInTurn reports whether links of the name k take turns.
+func (m *completionManager) linksInTurn(k waitKey) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.links[k] != nil
+}
+
 // linkTurn waits for a turn of the name k, which the caller ends with done.
 func (m *completionManager) linkTurn(ctx context.Context, k waitKey) (*linkTurn, error) {
 	m.mu.Lock()
 	l := &linkTurn{m: m, k: k, t: m.links[k]}
 	if l.t == nil {
-		l.t = new(newTurn())
+		l.t = new(turn)
 		m.links[k] = l.t
 	}
 	l.t.users++
@@ -237,22 +276,40 @@ func (m *completionManager) linkTurn(ctx context.Context, k waitKey) (*linkTurn,
 	return l, nil
 }
 
-// again keeps the turn for one more round.
-func (l *linkTurn) again() {
+// again keeps the turn for one more round after a refused one, and is how long to
+// wait for it.
+func (l *linkTurn) again() time.Duration {
 	l.m.mu.Lock()
 	defer l.m.mu.Unlock()
-	if l.t.holder == l {
-		l.t.since = time.Now()
-	}
+	return l.t.tried(l, false)
 }
 
-// done ends the turn, if there is one.
+// retake waits for a turn once more where another link has taken this one over, a
+// round having outlasted turnWait. On a slow shard, links that went on without one
+// would come to be many at once, and refuse one another.
+func (l *linkTurn) retake(ctx context.Context) error {
+	l.m.mu.Lock()
+	mine := l.t.holder == l
+	l.m.mu.Unlock()
+	if mine {
+		return nil
+	}
+	_, err := l.m.takeTurn(ctx, l.t, l, nil)
+	return err
+}
+
+// done ends the turn, if there is one. The prepares that the turn holds up go on
+// with its holder's end. One that only waited, or that has lost it to another, leaves
+// them held for that one, unless it is the last there is.
 func (l *linkTurn) done() {
 	if l == nil {
 		return
 	}
 	l.m.mu.Lock()
 	defer l.m.mu.Unlock()
+	if l.t.holder == l || l.t.users == 1 {
+		l.t.open()
+	}
 	l.t.leave(l)
 	if l.t.users == 0 {
 		delete(l.m.links, l.k)
@@ -296,7 +353,10 @@ func (x *indexOp) settle(ctx context.Context, c rgw.CompleteOp, landing bool) er
 		if err != nil && !errors.Is(err, radosclient.ErrCanceled) {
 			return err
 		}
-		if wait := m.tried(t, it, err); wait > 0 {
+		m.mu.Lock()
+		wait := t.tried(it, err == nil)
+		m.mu.Unlock()
+		if wait > 0 {
 			if err := x.s.condBackoff(ctx, wait); err != nil {
 				return err
 			}
@@ -308,15 +368,13 @@ func (x *indexOp) settle(ctx context.Context, c rgw.CompleteOp, landing bool) er
 	return fmt.Errorf("%w: the index entry changed under each of %d tries to end an op on it", radosclient.ErrCanceled, olhAttempts)
 }
 
-// tried records how a try of it went, nil or a refusal, and is how long to wait for
-// the next.
-func (m *completionManager) tried(t *entryTurn, it *settling, err error) time.Duration {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if t.holder == it {
+// tried records how a try of who's went, and is how long to wait for the next. The
+// manager's lock is held.
+func (t *turn) tried(who any, landed bool) time.Duration {
+	if t.holder == who {
 		t.since = time.Now()
 	}
-	if err == nil {
+	if landed {
 		t.open()
 		return 0
 	}
