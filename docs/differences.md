@@ -8499,6 +8499,48 @@ rgw-go does the following.
   with DELETE `?policy`, both of which rgw-go serves an administrator on such a
   bucket. The s3-tests `test_bucket_policy_allow_notprincipal` and
   `test_bucket_policy_deny_notprincipal` check the refusal and the pair S3 takes.
+- **A bucket policy that allows the account does not let its users in by
+  itself.** Both releases' radosgw let a bucket policy's Allow of an account,
+  `arn:aws:iam::RGW00000000000000001:root` or the bare id, grant every user of
+  that account at once, one whom no identity policy allows anything among them
+  ([rgw_common.cc:1230-1234](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L1230-L1234),
+  [rgw_common.cc:1243-1247](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1243-L1247);
+  docs/ceph-upstream-bugs.md, "[radosgw lets a bucket policy that allows an
+  account grant each of its
+  users](ceph-upstream-bugs.md#radosgw-lets-a-bucket-policy-that-allows-an-account-grant-each-of-its-users)").
+  To name the account "delegates authority to the account"
+  ([reference_policies_elements_principal.md:56](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_principal.md?plain=1#L56)).
+  Ceph's main asks for more since 2026-09-25
+  ([rgw_common.cc:1254-1265](https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_common.cc#L1254-L1265)),
+  and rgw-go does on both releases (`policy.Policy.EvalGrant`,
+  `internal/authz/evaluator.go`). These lose access, 403 AccessDenied, where such
+  an Allow alone let them in:
+  - A user of the account that owns the bucket, unless an identity policy allows
+    the request too. The account's root user keeps it.
+  - A user outside any account, where the policy allows their tenant,
+    `arn:aws:iam::t1:root`. radosgw takes a tenant for an account there, and does
+    not tell the two apart at main 82e171eb7a8 either. The user's own policy, an ACL or the bucket's
+    ownership still lets them in.
+  - An anonymous request, and a user of the empty tenant, where it allows
+    `arn:aws:iam:::root`.
+
+  To give the access back, attach an identity policy that allows the action, or
+  name the users in the bucket policy, `arn:aws:iam::ID:user/NAME`, or everyone,
+  `*`. An Allow of the user or of `*` suffices wherever it stands, in another
+  statement or beside the account in one. main keeps the first matching principal
+  of the last statement that allows
+  ([rgw_iam_policy.cc:2099-2111](https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_iam_policy.cc#L2099-L2111)),
+  so there an Allow of the account after one of the user takes the user's access
+  away; the order changes nothing on rgw-go, nor on AWS. A requester of another
+  account needs an Allow on both sides, as before, and no Deny changes. The
+  s3-tests `test_same_account_bucket_policy_allow_user_arn`,
+  `test_same_account_bucket_policy_allow_account_arn` and
+  `test_same_account_bucket_policy_allow_account_id` check the first rule, and
+  `test_restrict_public_anonymous_user_principal` that an anonymous request gets
+  nothing by `arn:aws:iam:::root`, and what `arn:aws:iam:::user/anonymous` allows.
+  `test_restrict_public_anonymous_root_principal` wants the first served, so it
+  fails on rgw-go as it does, for another reason, on both releases' radosgw, and is no
+  known difference.
 - **A bucket policy is public as Amazon S3 judges it.** radosgw's
   `is_public` evaluates a statement granting every principal against three
   fixed keys, aws:SourceIp `1.1.1.1`, aws:UserId `anonymous` and a KMS key
@@ -8557,7 +8599,10 @@ rgw-go does the following.
     alice, or `arn:aws:iam:::user/${aws:username}`. Squid's radosgw refuses
     it too, through its count of every named principal, and Tentacle's
     stores it.
-  - It refuses a grant to a principal that admits the anonymous requester.
+  - It refuses a grant to a principal that admits the anonymous requester, the
+    default tenant's account among them, though that one alone now lets nobody in
+    ("A bucket policy that allows the account does not let its users in by
+    itself", above).
     Squid's radosgw refuses it too, for the same reason, and Tentacle's
     stores it.
   - It stores a grant to everyone limited to fixed values of a listed key

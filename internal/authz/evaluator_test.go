@@ -1062,9 +1062,11 @@ var _ = Describe("Evaluator", func() {
 						f.setAttr("", "polbkt", attrPublicAccess, pabAttr(acl.PublicAccessBlock{RestrictPublicBuckets: true}))
 						Expect(f.getObject(anon(), "polbkt", "o")).To(MatchError(op.ErrAccessDenied), "anonymous through %s", principal)
 					}
-					Expect(admitted).To(ConsistOf(`"*"`, `{"AWS": "*"}`, `{"AWS": ""}`, `{"AWS": "arn:aws:iam:::root"}`,
-						`{"AWS": "arn:aws:iam:::user/anonymous"}`, `{"AWS": "arn:aws:iam:::user/anonymous:*"}`,
-						`{"Federated": "arn:aws:iam:::root"}`),
+					// The default tenant's account admits no requester by itself
+					// (docs/differences.md, "A bucket policy that allows the
+					// account does not let its users in by itself").
+					Expect(admitted).To(ConsistOf(`"*"`, `{"AWS": "*"}`,
+						`{"AWS": "arn:aws:iam:::user/anonymous"}`, `{"AWS": "arn:aws:iam:::user/anonymous:*"}`),
 						"the principals that admit the anonymous requester without the block")
 				})
 			})

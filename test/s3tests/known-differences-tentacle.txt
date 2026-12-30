@@ -135,9 +135,8 @@
 # GetBucketPolicyStatus's IsPublic false for a grant to everyone from 1.1.1.1/32 alone; radosgw reports it public, judging it against its fixed 1.1.1.1 (differences: "A bucket policy is public as Amazon S3 judges it")
 ^s3tests\.functional\.test_s3::test_get_fixed_source_ip_bucket_policy_status$
 
-# A bucket policy granting arn:aws:iam:::root, which admits the anonymous requester, judged public: refused 403 AccessDenied under BlockPublicPolicy, and its anonymous GetObject refused under RestrictPublicBuckets; v20.2.4's is_public misses the principal, so radosgw stores the policy and serves the GetObject (differences: "A bucket policy is public as Amazon S3 judges it"; docs/ceph-upstream-bugs.md, "Tentacle's is_public misses a fixed principal that admits the anonymous requester")
+# A bucket policy granting arn:aws:iam:::root, which admits the anonymous requester, judged public: refused 403 AccessDenied under BlockPublicPolicy; v20.2.4's is_public misses the principal, so radosgw stores the policy (differences: "A bucket policy is public as Amazon S3 judges it"; docs/ceph-upstream-bugs.md, "Tentacle's is_public misses a fixed principal that admits the anonymous requester")
 ^s3tests\.functional\.test_s3::test_block_public_anonymous_root_principal$
-^s3tests\.functional\.test_s3::test_restrict_public_anonymous_root_principal$
 
 # IgnorePublicAcls setting aside the user anonymous's grant and ownership on an object an anonymous request wrote, so that its anonymous GetObject and GetObjectAcl are refused 403 AccessDenied; radosgw still serves them (differences: "IgnorePublicAcls sets aside grants to the user anonymous and its ownership")
 ^s3tests\.functional\.test_s3::test_anon_canned_write_ignore_public_acls$

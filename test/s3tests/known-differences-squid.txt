@@ -160,8 +160,7 @@
 ^s3tests\.functional\.test_s3::test_get_fixed_source_ip_bucket_policy_status$
 ^s3tests\.functional\.test_s3::test_get_nonpublicpolicy_principal_bucket_policy_status$
 
-# RestrictPublicBuckets enforced on Squid too, so that an anonymous GetObject a public bucket policy grants, to everyone or to arn:aws:iam:::root, is refused 403 AccessDenied; Squid's radosgw never enforces the setting and serves it (differences: "Squid clusters get Tentacle's checks outside the policy language")
-^s3tests\.functional\.test_s3::test_restrict_public_anonymous_root_principal$
+# RestrictPublicBuckets enforced on Squid too, so that an anonymous GetObject a public bucket policy grants to everyone is refused 403 AccessDenied; Squid's radosgw never enforces the setting and serves it (differences: "Squid clusters get Tentacle's checks outside the policy language")
 ^s3tests\.functional\.test_s3::test_block_public_restrict_public_buckets$
 
 # IgnorePublicAcls setting aside the user anonymous's grant and ownership on an object an anonymous request wrote, so that its anonymous GetObject and GetObjectAcl are refused 403 AccessDenied; radosgw still serves them (differences: "IgnorePublicAcls sets aside grants to the user anonymous and its ownership")

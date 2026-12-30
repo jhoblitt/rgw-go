@@ -183,8 +183,8 @@ func (s *Statement) coversAction(a Action) bool {
 // NotPrincipal applies to any other. An identity must be named by a
 // non-empty Principal and must not be named by NotPrincipal, except that a
 // role named by a non-empty Principal is not checked against NotPrincipal at
-// all. The principal type radosgw reports alongside, for session policies,
-// is not computed.
+// all. The principal radosgw reports alongside is not computed; namesOwn tells
+// what an Allow needs of it.
 func (s *Statement) EvalPrincipal(id Identity) Effect {
 	if id == nil {
 		return Allow
@@ -202,6 +202,12 @@ func (s *Statement) EvalPrincipal(id Identity) Effect {
 		return Deny
 	}
 	return Allow
+}
+
+// namesOwn is whether s, a statement that applies to id, names it otherwise than
+// through its account or tenant.
+func (s *Statement) namesOwn(id Identity) bool {
+	return id == nil || slices.ContainsFunc(s.Principals, func(p Principal) bool { return !p.IsAccount() && id.IsIdentity(p) })
 }
 
 // EvalConditions is Statement::eval_conditions

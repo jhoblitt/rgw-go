@@ -125,8 +125,10 @@ var _ = Describe("an ARN's account in another case than the resource's tenant", 
 					}
 					return ts
 				}
+				Expect(readers("Allow", "Principal", "user/dana")).To(Equal([]string{own}), "Allow Principal user/dana")
+				// A tenant alone lets none of its users in.
+				Expect(readers("Allow", "Principal", "root")).To(BeEmpty(), "Allow Principal root")
 				for _, p := range []string{"user/dana", "root"} {
-					Expect(readers("Allow", "Principal", p)).To(Equal([]string{own}), "Allow Principal %s", p)
 					Expect(readers("Deny", "Principal", p)).To(Equal([]string{otherCase}), "Deny Principal %s", p)
 					Expect(readers("Deny", "NotPrincipal", p)).To(Equal([]string{own}), "Deny NotPrincipal %s", p)
 				}

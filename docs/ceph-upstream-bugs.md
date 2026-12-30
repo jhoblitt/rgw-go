@@ -689,6 +689,7 @@ its checks against the source at a named tag.
 | [radosgw gives an anonymous request the aws:username anonymous and the aws:PrincipalType User](#radosgw-gives-an-anonymous-request-the-awsusername-anonymous-and-the-awsprincipaltype-user) | [#82061](https://tracker.ceph.com/issues/82061) | [ceph/ceph#73053](https://github.com/ceph/ceph/pull/73053) | ✓ |
 | [radosgw's delete of a null version on a bucket never versioned leaves it listed and served empty](#radosgws-delete-of-a-null-version-on-a-bucket-never-versioned-leaves-it-listed-and-served-empty) | [#83184](https://tracker.ceph.com/issues/83184) | [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901) | ✓ |
 | [radosgw answers 404 to a write naming versionId=null over a key with no null version](#radosgw-answers-404-to-a-write-naming-versionidnull-over-a-key-with-no-null-version) | [#83184](https://tracker.ceph.com/issues/83184) | [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901) | ✓ |
+| [radosgw lets a bucket policy that allows an account grant each of its users](#radosgw-lets-a-bucket-policy-that-allows-an-account-grant-each-of-its-users) | [#74471](https://tracker.ceph.com/issues/74471) | [ceph/ceph#66999](https://github.com/ceph/ceph/pull/66999) |  |
 | [radosgw gives an anonymous request no aws:userid](#radosgw-gives-an-anonymous-request-no-awsuserid) | none | [ceph/ceph#63672](https://github.com/ceph/ceph/pull/63672) |  |
 | [radosgw gives users of one id in two tenants the same aws:userid](#radosgw-gives-users-of-one-id-in-two-tenants-the-same-awsuserid) | none | none | ✓ |
 | [radosgw since 19.2.3 aborts an upload without comparing its version](#radosgw-since-1923-aborts-an-upload-without-comparing-its-version) | none | none | ✓ |
@@ -45156,6 +45157,45 @@ Every new entry adds its row to this table, in document order.
   with another cause.
 - **Found:** plan task V42, 2026-12-22, by a cluster spec whose setup it
   refused.
+
+## radosgw lets a bucket policy that allows an account grant each of its users
+
+- **Kind:** defect, security-relevant; fixed at main 82e171eb7a8, in no release
+  of the squid or tentacle lines. Reproduced on v19.2.7 and v20.2.4 on 2026-12-30
+  by Ceph's own s3-tests, `test_same_account_bucket_policy_allow_account_arn` and
+  `test_same_account_bucket_policy_allow_account_id`, which fail on both.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `evaluate_iam_policies` returns the resource policy's Allow whatever principal
+    matched
+    ([rgw_common.cc:1230-1234](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L1230-L1234),
+    [rgw_common.cc:1243-1247](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1243-L1247)),
+    so a bucket policy that allows `arn:aws:iam::ID:root` or the bare id lets in
+    every user of the account that owns the bucket, one with no identity policy
+    among them. An account principal "delegates authority to the account"
+    ([reference_policies_elements_principal.md:56](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_principal.md?plain=1#L56)).
+  - main asks an identity policy to allow too, but for the account's root
+    ([rgw_common.cc:1254-1265](https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_common.cc#L1254-L1265)).
+  - main's fix depends on the order of the statements. Of several that allow it
+    keeps the principal of the last, and of one statement's principals the first
+    that matches
+    ([rgw_iam_policy.cc:2099-2111](https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_iam_policy.cc#L2099-L2111),
+    [:1381-1387](https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_iam_policy.cc#L1381-L1387)).
+    So a user whom one statement allows by name is refused where a later one
+    allows the account. Derived from the source, not run.
+  - At main 82e171eb7a8, radosgw takes a tenant's principal, `arn:aws:iam::TENANT:root`, for an account's,
+    so the change reaches the users outside any account too, whom the release note
+    does not name.
+- **Releases:** v19.2.7 and v20.2.4; the order of the statements, main at
+  82e171eb7a8.
+- **rgw-go:** reproduces neither, on either release: such an Allow needs an
+  identity policy's too, and an Allow of the user or of `*` suffices wherever it
+  stands (`policy.Policy.EvalGrant`; `docs/differences.md`, "A bucket policy that
+  allows the account does not let its users in by itself").
+- **Upstream:** [#74471](https://tracker.ceph.com/issues/74471), fixed by
+  [ceph/ceph#66999](https://github.com/ceph/ceph/pull/66999), merged on
+  2026-09-25. We have filed nothing on the order of the statements.
+- **Found:** 2026-12-25, by a comparison of rgw-go with the fixes Ceph has merged;
+  plan task S43.
 
 ## radosgw gives an anonymous request no aws:userid
 

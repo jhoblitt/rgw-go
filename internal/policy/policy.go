@@ -52,22 +52,38 @@ type Policy struct {
 // also Deny when the evaluation costs more than ownSteps for each byte of the
 // policy and what env's Budget holds.
 func (p *Policy) Eval(env Env, id Identity, a Action, res *ARN, sem Semantics) Effect {
-	allowed := false
+	effect, _ := p.EvalGrant(env, id, a, res, sem)
+	return effect
+}
+
+// EvalGrant is Eval, and whether an Allow reaches id through its account or
+// tenant alone: no statement that allows names id's own principal or "*". Such a
+// grant lets the account hand the access on, and within the account does not let
+// the user in by itself, as Ceph's main judges it
+// (https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_common.cc#L1254-L1265).
+// main keeps the first principal of the last statement that allows
+// (https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_iam_policy.cc#L2100-L2111),
+// so its answer changes with their order; EvalGrant's does not
+// (docs/differences.md, "A bucket policy that allows the account does not let its
+// users in by itself").
+func (p *Policy) EvalGrant(env Env, id Identity, a Action, res *ARN, sem Semantics) (effect Effect, throughAccount bool) {
+	allowed, own := false, false
 	ctxs := newReadings(env)
 	ctxs.budget.open(len(p.Text))
 	defer ctxs.budget.close()
 	for i := range p.Statements {
 		switch p.Statements[i].eval(ctxs, id, a, res, sem) {
 		case Deny:
-			return Deny
+			return Deny, false
 		case Allow:
 			allowed = true
+			own = own || p.Statements[i].namesOwn(id)
 		}
 	}
 	if allowed {
-		return Allow
+		return Allow, !own
 	}
-	return Pass
+	return Pass, false
 }
 
 // IsPublic reports whether the policy is public as Amazon S3 judges a bucket
@@ -130,7 +146,9 @@ const anonymousUser = "anonymous"
 // an account principal for the default tenant, which holds every user of
 // that tenant, or a user principal for anonymousUser in it. The requester has
 // no subuser, so of the subuser forms only ":*" matches it, and that holds a
-// wildcard. Such a principal grants every unauthenticated request.
+// wildcard. A user principal grants every unauthenticated request. An account
+// principal alone grants none (EvalGrant), and counts all the same, as the
+// tenant may have more users than the policy's author knows of.
 func admitsAnonymous(p Principal) bool {
 	switch {
 	case p.IsAccount():
