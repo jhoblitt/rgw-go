@@ -495,3 +495,14 @@
 
 # A Deny whose policy variable names an object's tag; radosgw reads the tags only for a condition key (differences: "A Deny reads the tags its policy variables name")
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_existing_tag_variable$
+
+# An If-Match and an If-None-Match on a copy's destination; radosgw ignores both (differences: "A copy honors If-Match and If-None-Match on its destination")
+^s3tests\.functional\.test_s3::test_copy_object_dest_if_match$
+^s3tests\.functional\.test_s3::test_copy_object_dest_if_none_match$
+^s3tests\.functional\.test_s3::test_copy_object_dest_if_match_needs_get_object$
+^s3tests\.functional\.test_s3::test_copy_object_dest_if_none_match_takes_star_only$
+
+# A copy of an object onto itself beside a DELETE, which plan task V86 closes; radosgw's copy puts the deleted object back (differences: "A copy onto itself is guarded on the head it read")
+# Its large_copy test has no line: the ledger has it unstable, as radosgw failed it twice and once left its bucket not empty too, and the comparison skips it.
+^s3tests\.functional\.test_s3::test_versioning_suspended_copy_to_itself_beside_delete$
+^s3tests\.functional\.test_s3::test_versioning_suspended_copy_to_itself_beside_delete_null_version$
