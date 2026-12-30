@@ -95,12 +95,8 @@ var _ = Describe("a policy variable that names a tag", cephtest.CheckCluster, fu
 			It("leaves a negated Deny to the tag's value, and to radosgw's own answer where that holds", func(ctx SpecContext) {
 				f.setPolicy("acctbkt", doc(on("Deny", `"*"`, "s3:GetObject", "StringNotEquals", ownerVar)))
 				Expect(send(ctx, http.MethodGet, "/acctbkt/theirs", "")).To(Equal(403))
-				want := 200
-				if rel >= denc.Tentacle {
-					// Its radosgw's operator holds with the variable absent.
-					want = 403
-				}
-				Expect(send(ctx, http.MethodGet, "/acctbkt/mine", "")).To(Equal(want))
+				// v20.2.4's operator holds with the variable absent.
+				Expect(send(ctx, http.MethodGet, "/acctbkt/mine", "")).To(Equal(403))
 			})
 
 			It("refuses where the tags do not decode, as for a condition's key", func(ctx SpecContext) {

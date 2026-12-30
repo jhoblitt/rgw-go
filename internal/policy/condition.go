@@ -179,10 +179,12 @@ type Condition struct {
 // gives, Env.Find, and are false when it does not convert; they compare it
 // with each of Values that converts and skip the rest. Either way the
 // environment's value is on the left: NumericLessThan holds when it is less
-// than a condition value. Null ignores IfExists: on Squid it holds when Key
-// is absent, and on Tentacle (sem.NullTestsValues) it compares Key's
-// absence, "true" when absent and "false" when present, with Values through
-// as_bool.
+// than a condition value. A negated operator holds when no pair of an
+// environment value and a condition value matches, and Null, which ignores
+// IfExists, compares Key's absence, "true" when absent and "false" when
+// present, with Values through as_bool. Both are v20.2.4's on either release
+// (docs/differences.md, "On Squid a negated condition holds only when none of
+// its values matches, and Null reads its value").
 //
 // Eval stays as radosgw's evaluation, which the specs pin on both releases;
 // requests reach conditions through EvalFor, but for a Deny's reading of
@@ -198,15 +200,14 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 // refuses (docs/differences.md, "A Deny's condition holds where Amazon S3's
 // evaluation or radosgw's holds"), and holds only where two readings of it by
 // Amazon S3 hold as well, so that it grants no request its condition leaves out:
-// Null on Squid, only where its values ask for the key's absence too
-// (nullAllows); a condition on a key radosgw adds empty for a header the
+// a condition on a key radosgw adds empty for a header the
 // request does not send, only where it holds on the key's absence too; and one
 // on a key the request sends in another case, only where it holds on that key's
 // values too (amazonAllows; docs/differences.md, "An Allow's condition on an
 // ACL header the request does not send holds only where it holds without the
 // key" and "An Allow's condition on a key the request sends in another case
 // holds only where Amazon S3's answer for that key does"). The two evaluations
-// differ in five places:
+// differ in four places:
 //
 //   - The case of the key's name. Amazon S3 finds the key whatever its case:
 //     "Condition key names are not case-sensitive. For example, including the
@@ -245,12 +246,6 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 //     (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L861-L869,
 //     https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L881-L889).
 //
-//   - Null on Squid, whose Null ignores Values
-//     (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L857-L859).
-//     Amazon S3's holds for "true" when the key is absent and for "false" when
-//     it is present, as Tentacle's does
-//     (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L876-L879).
-//
 //   - A string or ARN operator whose values name policy variables, which
 //     Amazon S3 allows in "string comparisons in the Condition element"
 //     (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_variables.md?plain=1#L128),
@@ -267,16 +262,13 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 //     radosgw reads a policy variable only as a whole value, and once a value
 //     starts with a "$" it takes a key from the last value, whatever it is,
 //     and compares the key's values with that key's values in place of every
-//     value of the condition; no value at all holds on Tentacle's
-//     multimap_none and not on Squid's orrible
-//     (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.h#L514-L525,
-//     https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.h#L482-L493).
+//     value of the condition; a negated operator over no value at all holds
+//     (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.h#L514-L525).
 //
 //   - A typed or negated operator over a key holding several values.
 //     radosgw's typed operators convert the one value env.find gives
 //     (Env.Find), and the releases find different ones; its negated string
-//     and ARN operators hold on Squid where some value differs from a
-//     condition value, and on Tentacle only where no value matches one
+//     and ARN operators hold only where no value matches a condition value
 //     (notPair). Amazon S3 holds no such key: the keys a request holds more
 //     than once are tag keys of a tag set that names a key twice, and "Tags
 //     that are associated with an object must have unique tag keys"
@@ -292,9 +284,6 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 // values under a typed or negated operator. An effect other than Allow and
 // Deny, Pass included, gets radosgw's evaluation.
 func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
-	if effect == Allow && c.Op == OpNull && !sem.NullTestsValues && !c.nullAllows() {
-		return false
-	}
 	if effect != Deny {
 		return c.eval(env, sem, false) && (effect != Allow || c.amazonAllows(env))
 	}
@@ -437,9 +426,7 @@ func (c Condition) absentAllows() bool {
 }
 
 // nullAllows is whether c, a Null, asks for its key's absence in every reading
-// of it. Squid's Null holds on an absent key whatever its values say, so there
-// an Allow that asks for the key's presence, "false", would grant exactly the
-// requests its author left out. Amazon S3's takes "either true (the key
+// of it. Amazon S3's takes "either true (the key
 // doesn't exist — it is null) or false (the key exists and its value is not
 // null)"
 // (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L394).
@@ -472,11 +459,7 @@ func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
 		if !present {
 			absent = "true"
 		}
-		byValues := typedAny(c.budget, absent, c.Values, asBool, equal[bool])
-		if sem.NullTestsValues {
-			return byValues
-		}
-		return !present || (deny && byValues)
+		return typedAny(c.budget, absent, c.Values, asBool, equal[bool])
 	}
 	if !present {
 		return c.Op.forAllValues() || c.IfExists || (deny && c.Op.negated())
@@ -484,9 +467,9 @@ func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
 
 	if c.Op.typed() {
 		if deny {
-			return slices.ContainsFunc(vs, func(v string) bool { return c.evalTyped(v, sem) })
+			return slices.ContainsFunc(vs, c.evalTyped)
 		}
-		return c.evalTyped(s, sem)
+		return c.evalTyped(s)
 	}
 	if deny && c.holdsOverVariables(env, vs) {
 		return true
@@ -499,9 +482,9 @@ func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
 	// it hold, as a typed one does (EvalFor).
 	not := func(f func(v, d string) bool) bool {
 		if deny {
-			return slices.ContainsFunc(vs, func(v string) bool { return notPair(sem, []string{v}, ds, f) })
+			return slices.ContainsFunc(vs, func(v string) bool { return notPair([]string{v}, ds, f) })
 		}
-		return notPair(sem, vs, ds, f)
+		return notPair(vs, ds, f)
 	}
 	switch c.Op {
 	case OpStringEquals, OpForAnyValueStringEquals:
@@ -536,12 +519,12 @@ func (o Operator) typed() bool { return o >= OpNumericEquals && o <= OpNotIPAddr
 
 // evalTyped is radosgw's evaluation of c, a typed operator, over s, one value
 // of the key.
-func (c Condition) evalTyped(s string, sem Semantics) bool {
+func (c Condition) evalTyped(s string) bool {
 	switch c.Op {
 	case OpNumericEquals:
 		return typedAny(c.budget, s, c.Values, AsNumber, equal[float64])
 	case OpNumericNotEquals:
-		return typedNot(c.budget, sem, s, c.Values, AsNumber, equal[float64])
+		return typedNone(c.budget, s, c.Values, AsNumber, equal[float64])
 	case OpNumericLessThan:
 		return typedAny(c.budget, s, c.Values, AsNumber, less[float64])
 	case OpNumericLessThanEquals:
@@ -554,7 +537,7 @@ func (c Condition) evalTyped(s string, sem Semantics) bool {
 	case OpDateEquals:
 		return typedAny(c.budget, s, c.Values, asDate, equal[uint64])
 	case OpDateNotEquals:
-		return typedNot(c.budget, sem, s, c.Values, asDate, equal[uint64])
+		return typedNone(c.budget, s, c.Values, asDate, equal[uint64])
 	case OpDateLessThan:
 		return typedAny(c.budget, s, c.Values, asDate, less[uint64])
 	case OpDateLessThanEquals:
@@ -571,8 +554,6 @@ func (c Condition) evalTyped(s string, sem Semantics) bool {
 	case OpIPAddress:
 		return typedAny(c.budget, s, c.Values, ParseMaskedIP, MaskedIP.Equal)
 	case OpNotIPAddress:
-		// Both releases: v19.2.6 spells typed_none out
-		// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_iam_policy.cc#L974-L992).
 		return typedNone(c.budget, s, c.Values, ParseMaskedIP, MaskedIP.Equal)
 	}
 	return false
@@ -1586,14 +1567,10 @@ func allPairs(vs, ds []string, f func(v, d string) bool) bool {
 	return true
 }
 
-// notPair is a negated string or ARN operator: multimap_none(f) when
-// sem.NotMeansNone, otherwise orrible(std::not_fn(f)).
-func notPair(sem Semantics, vs, ds []string, f func(v, d string) bool) bool {
-	if sem.NotMeansNone {
-		return !anyPair(vs, ds, f)
-	}
-	return anyPair(vs, ds, func(v, d string) bool { return !f(v, d) })
-}
+// notPair is multimap_none, a negated string or ARN operator: f holds for no
+// environment value v and condition value d
+// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.h#L514-L525).
+func notPair(vs, ds []string, f func(v, d string) bool) bool { return !anyPair(vs, ds, f) }
 
 // convert is x of s within m.
 func convert[T any](m *meter, s string, x func(string) (T, bool)) (v T, ok bool) {
@@ -1619,8 +1596,9 @@ func typedAny[T any](m *meter, s string, ds []string, x func(string) (T, bool), 
 	return false
 }
 
-// typedNone is typed_none: x converts s, and f holds for it and no condition
-// value that converts.
+// typedNone is typed_none, NumericNotEquals, DateNotEquals and NotIpAddress: x
+// converts s, and f holds for it and no condition value that converts
+// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.h#L548-L567).
 func typedNone[T any](m *meter, s string, ds []string, x func(string) (T, bool), f func(a, b T) bool) bool {
 	xs, ok := convert(m, s, x)
 	if !ok {
@@ -1632,15 +1610,6 @@ func typedNone[T any](m *meter, s string, ds []string, x func(string) (T, bool),
 		}
 	}
 	return true
-}
-
-// typedNot is NumericNotEquals and DateNotEquals: typed_none(eq) when
-// sem.NotMeansNone, otherwise shortible(std::not_fn(eq)).
-func typedNot[T any](m *meter, sem Semantics, s string, ds []string, x func(string) (T, bool), eq func(a, b T) bool) bool {
-	if sem.NotMeansNone {
-		return typedNone(m, s, ds, x, eq)
-	}
-	return typedAny(m, s, ds, x, func(a, b T) bool { return !eq(a, b) })
 }
 
 type ordered interface{ ~float64 | ~uint64 }

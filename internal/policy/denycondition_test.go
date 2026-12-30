@@ -20,13 +20,9 @@ import (
 // radosgw's Condition::eval answers its IfExists flag instead, for every
 // operator but Null and the ForAllValues ones
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L861-L869,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L881-L889),
-// and Squid's Null ignores its values
-// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L857-L859).
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L881-L889).
 // A Deny statement's condition holds where either answer does, and an Allow
-// statement's keeps radosgw's, so that rgw-go never grants what a radosgw
-// serving the same zone refuses, but for Squid's Null, which there holds only
-// when its values ask for the key's absence. The specs name each effect's answer on each release.
+// statement's keeps radosgw's. The specs name each effect's answer on each release.
 
 // negatedOperator is a negated condition operator, with a key it can test and
 // the values to test it against.
@@ -38,11 +34,6 @@ type negatedOperator struct {
 	// matching is a key value that one of values matches, and differing one
 	// that none does.
 	matching, differing string
-	// squidHoldsOnMatching is whether the operator holds on Squid for the
-	// key's matching value: Squid's holds when any pair of the key's value
-	// and a condition value differs, so the other of values makes it hold;
-	// NotIpAddress alone holds only when no pair matches on both releases.
-	squidHoldsOnMatching bool
 	// stringOrARN: the operator compares the key's values with the values of
 	// a policy variable's key, and holds Amazon S3's way when the variable
 	// has no value.
@@ -57,24 +48,24 @@ func (n negatedOperator) cond(vals ...string) policy.Condition {
 var negatedOperators = []negatedOperator{
 	{
 		op: policy.OpStringNotEquals, key: "s3:x-amz-server-side-encryption",
-		values: []string{"aws:kms", "AES256"}, matching: "aws:kms", differing: "aws:kms:dsse", squidHoldsOnMatching: true, stringOrARN: true,
+		values: []string{"aws:kms", "AES256"}, matching: "aws:kms", differing: "aws:kms:dsse", stringOrARN: true,
 	},
 	{
 		op: policy.OpStringNotEqualsIgnoreCase, key: "aws:username",
-		values: []string{"alice", "bob"}, matching: "ALICE", differing: "carol", squidHoldsOnMatching: true, stringOrARN: true,
+		values: []string{"alice", "bob"}, matching: "ALICE", differing: "carol", stringOrARN: true,
 	},
 	{
 		op: policy.OpStringNotLike, key: "s3:prefix",
-		values: []string{"home/*", "tmp/*"}, matching: "home/a", differing: "other/a", squidHoldsOnMatching: true, stringOrARN: true,
+		values: []string{"home/*", "tmp/*"}, matching: "home/a", differing: "other/a", stringOrARN: true,
 	},
 	{
 		op: policy.OpNumericNotEquals, key: "s3:max-keys",
-		values: []string{"5", "6"}, matching: "5", differing: "7", squidHoldsOnMatching: true,
+		values: []string{"5", "6"}, matching: "5", differing: "7",
 	},
 	{
 		op: policy.OpDateNotEquals, key: "aws:CurrentTime",
 		values:   []string{"2024-01-01T00:00:00Z", "2025-01-01T00:00:00Z"},
-		matching: "2024-01-01T00:00:00Z", differing: "2026-01-01T00:00:00Z", squidHoldsOnMatching: true,
+		matching: "2024-01-01T00:00:00Z", differing: "2026-01-01T00:00:00Z",
 	},
 	{
 		op: policy.OpNotIPAddress, key: "aws:SourceIp",
@@ -83,12 +74,12 @@ var negatedOperators = []negatedOperator{
 	{
 		op: policy.OpArnNotEquals, key: "aws:SourceArn",
 		values:   []string{"arn:aws:s3:::b/*", "arn:aws:s3:::c/*"},
-		matching: "arn:aws:s3:::b/k", differing: "arn:aws:s3:::d/k", squidHoldsOnMatching: true, stringOrARN: true,
+		matching: "arn:aws:s3:::b/k", differing: "arn:aws:s3:::d/k", stringOrARN: true,
 	},
 	{
 		op: policy.OpArnNotLike, key: "aws:SourceArn",
 		values:   []string{"arn:aws:s3:::b/*", "arn:aws:s3:::c/*"},
-		matching: "arn:aws:s3:::b/k", differing: "arn:aws:s3:::d/k", squidHoldsOnMatching: true, stringOrARN: true,
+		matching: "arn:aws:s3:::b/k", differing: "arn:aws:s3:::d/k", stringOrARN: true,
 	},
 }
 
@@ -100,10 +91,6 @@ type verdict struct {
 
 // same is a condition that holds, or does not, however it is evaluated.
 func same(holds bool) verdict { return verdict{holds, holds, holds, holds} }
-
-// radosgwWhere is the verdict of a condition radosgw evaluates as squid and
-// tentacle say, in any statement.
-func radosgwWhere(squid, tentacle bool) verdict { return verdict{squid, tentacle, squid, tentacle} }
 
 var _ = Describe("a condition under its statement's effect", func() {
 	var (
@@ -177,25 +164,24 @@ var _ = Describe("a condition under its statement's effect", func() {
 				expectVerdict(n.cond(n.values[0]), []string{n.key, n.matching}, same(false))
 			})
 
-			It("evaluates a key value that one of two values matches as the release does, in either effect", func() {
-				expectVerdict(n.cond(n.values...), []string{n.key, n.matching}, radosgwWhere(n.squidHoldsOnMatching, false))
+			It("holds for no key value that one of two values matches, in either effect", func() {
+				expectVerdict(n.cond(n.values...), []string{n.key, n.matching}, same(false))
 			})
 
 			It("evaluates IfExists on a key the request holds as the operator does, in either effect", func() {
 				c := n.cond(n.values...)
 				c.IfExists = true
 				expectVerdict(c, []string{n.key, n.differing}, same(true))
-				expectVerdict(c, []string{n.key, n.matching}, radosgwWhere(n.squidHoldsOnMatching, false))
+				expectVerdict(c, []string{n.key, n.matching}, same(false))
 			})
 
 			if n.stringOrARN {
-				It("holds in a Deny, and on Tentacle in an Allow, for a policy variable the request has no value for", func() {
+				It("holds in either effect for a policy variable the request has no value for", func() {
 					c := runtime(n.cond("${missing}"))
-					expectVerdict(c, []string{n.key, n.matching},
-						verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true})
+					expectVerdict(c, []string{n.key, n.matching}, same(true))
 				})
 
-				It("evaluates a policy variable the request has a value for as the release does, in either effect", func() {
+				It("evaluates a policy variable the request has a value for, in either effect", func() {
 					c := runtime(n.cond("${other}"))
 					expectVerdict(c, []string{n.key, n.matching, "other", n.matching}, same(false))
 					expectVerdict(c, []string{n.key, n.matching, "other", n.differing}, same(true))
@@ -247,8 +233,8 @@ var _ = Describe("a condition under its statement's effect", func() {
 	// The typed operators read the condition's own values and take no policy
 	// variable: "${missing}" converts to nothing and is skipped.
 	It("evaluates a typed negated operator whose value names a policy variable as radosgw does, in either effect", func() {
-		expectVerdict(runtime(cond(policy.OpNumericNotEquals, "k", "${missing}")), []string{"k", "5"}, radosgwWhere(false, true))
-		expectVerdict(runtime(cond(policy.OpDateNotEquals, "k", "${missing}")), []string{"k", "2024-01-01T00:00:00Z"}, radosgwWhere(false, true))
+		expectVerdict(runtime(cond(policy.OpNumericNotEquals, "k", "${missing}")), []string{"k", "5"}, same(true))
+		expectVerdict(runtime(cond(policy.OpDateNotEquals, "k", "${missing}")), []string{"k", "2024-01-01T00:00:00Z"}, same(true))
 		expectVerdict(runtime(cond(policy.OpNotIPAddress, "k", "${missing}")), []string{"k", "192.168.1.5"}, same(true))
 		expectVerdict(runtime(cond(policy.OpNumericEquals, "k", "${n}")), []string{"k", "5", "n", "5"}, same(false))
 	})
@@ -282,37 +268,37 @@ var _ = Describe("a condition under its statement's effect", func() {
 		},
 		// A mixed list: radosgw's variable is the last value's alone.
 		Entry("a variable then the key's own value, the variable unset", "StringNotEquals", "aws:username",
-			[]string{"${aws:userid}", "alice"}, []string{"aws:username", "alice"}, radosgwWhere(false, true)),
+			[]string{"${aws:userid}", "alice"}, []string{"aws:username", "alice"}, same(true)),
 		Entry("the key's own value then a variable, the variable unset", "StringNotEquals", "aws:username",
-			[]string{"alice", "${missing}"}, []string{"aws:username", "alice"}, radosgwWhere(false, true)),
+			[]string{"alice", "${missing}"}, []string{"aws:username", "alice"}, same(true)),
 		Entry("a variable then another value, the variable unset and the key another", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid}", "alice"}, []string{"aws:username", "bob"},
-			verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			same(true)),
 		Entry("another value then a variable, the variable unset and the key another", "StringNotEquals", "aws:username",
 			[]string{"alice", "${missing}"}, []string{"aws:username", "bob"},
-			verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			same(true)),
 		Entry("a variable then the key's own value, the variable set to another", "StringNotEquals", "aws:username",
-			[]string{"${aws:userid}", "alice"}, []string{"aws:username", "alice", "aws:userid", "carol"}, radosgwWhere(false, true)),
+			[]string{"${aws:userid}", "alice"}, []string{"aws:username", "alice", "aws:userid", "carol"}, same(true)),
 		Entry("a variable then another value, the variable set to a third and the key another", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid}", "alice"}, []string{"aws:username", "bob", "aws:userid", "carol"},
-			verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			same(true)),
 		// A variable alone.
 		Entry("a variable alone, unset, and the key an empty value", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid}"}, []string{"aws:username", ""},
-			verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			same(true)),
 		Entry("a variable alone, set to the key's value", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid}"}, []string{"aws:username", "alice", "aws:userid", "alice"}, same(false)),
 		Entry("a variable alone, unset", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid}"}, []string{"aws:username", "alice"},
-			verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			same(true)),
 		Entry("a variable alone, holding two values, which Amazon S3 takes for no value", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid}"}, []string{"aws:username", "carol", "aws:userid", "carol", "aws:userid", "dave"},
-			verdict{allowSquid: true, allowTentacle: false, denySquid: true, denyTentacle: true}),
+			verdict{denySquid: true, denyTentacle: true}),
 		Entry("a variable alone under StringNotEqualsIgnoreCase, set to the key's value in another case", "StringNotEqualsIgnoreCase", "aws:username",
 			[]string{"${aws:userid}"}, []string{"aws:username", "ALICE", "aws:userid", "alice"}, same(false)),
 		Entry("a variable alone under StringNotEqualsIgnoreCase, unset", "StringNotEqualsIgnoreCase", "aws:username",
 			[]string{"${aws:userid}"}, []string{"aws:username", "ALICE"},
-			verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			same(true)),
 		// A variable inside a value, which radosgw's parser does not read as one.
 		Entry("a variable inside a value, set, and the key that value written out", "StringNotEquals", "s3:prefix",
 			[]string{"home/${aws:username}/x"}, []string{"s3:prefix", "home/${aws:username}/x", "aws:username", "alice"},
@@ -361,13 +347,13 @@ var _ = Describe("a condition under its statement's effect", func() {
 			[]string{"home/${v}/*"}, nil, same(true)),
 		// A variable's key name is found in any case.
 		Entry("a variable written in upper case, the request's key in lower, and the key its value", "StringNotEquals", "k",
-			[]string{"${V}"}, []string{"k", "x", "v", "x"}, verdict{denyTentacle: true}),
+			[]string{"${V}"}, []string{"k", "x", "v", "x"}, verdict{denySquid: true, denyTentacle: true}),
 		Entry("a variable written in upper case, the request's key in lower, and the key another value", "StringNotEquals", "k",
-			[]string{"${V}"}, []string{"k", "x", "v", "y"}, verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			[]string{"${V}"}, []string{"k", "x", "v", "y"}, same(true)),
 		Entry("a default, the request's key in upper case and the default the key's value", "StringNotEquals", "k",
-			[]string{"${v, 'x'}"}, []string{"k", "x", "V", "y"}, verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			[]string{"${v, 'x'}"}, []string{"k", "x", "V", "y"}, same(true)),
 		Entry("a default, the request holding no key in any case and the default the key's value", "StringNotEquals", "k",
-			[]string{"${V, 'x'}"}, []string{"k", "x"}, radosgwWhere(false, true)),
+			[]string{"${V, 'x'}"}, []string{"k", "x"}, same(true)),
 		Entry("a variable the request holds under two keys that differ in case, which is no value", "StringNotEquals", "k",
 			[]string{"${v}"}, []string{"k", "x", "v", "x", "V", "x"}, verdict{denySquid: true, denyTentacle: true}),
 		Entry("StringEquals, a variable inside a value written in upper case, the request's key in lower", "StringEquals", "k",
@@ -383,20 +369,20 @@ var _ = Describe("a condition under its statement's effect", func() {
 		// key replaces, and which stands otherwise.
 		Entry("a default, the variable set to another value than the key's", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid, 'anon'}"}, []string{"aws:username", "alice", "aws:userid", "carol"},
-			verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			same(true)),
 		Entry("a default, the variable set to the key's value", "StringNotEquals", "aws:username",
-			[]string{"${aws:userid, 'anon'}"}, []string{"aws:username", "alice", "aws:userid", "alice"}, radosgwWhere(false, true)),
+			[]string{"${aws:userid, 'anon'}"}, []string{"aws:username", "alice", "aws:userid", "alice"}, same(true)),
 		Entry("a default, the variable unset and the default another value than the key's", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid, 'anon'}"}, []string{"aws:username", "alice"},
-			verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			same(true)),
 		Entry("a default, the variable unset and the default the key's value", "StringNotEquals", "aws:username",
-			[]string{"${aws:userid, 'anon'}"}, []string{"aws:username", "anon"}, radosgwWhere(false, true)),
+			[]string{"${aws:userid, 'anon'}"}, []string{"aws:username", "anon"}, same(true)),
 		Entry("a default, the variable holding two values and the default the key's value", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid, 'anon'}"}, []string{"aws:username", "anon", "aws:userid", "carol", "aws:userid", "dave"},
-			radosgwWhere(false, true)),
+			same(true)),
 		Entry("a default, the variable holding two values and the default another value than the key's", "StringNotEquals", "aws:username",
 			[]string{"${aws:userid, 'anon'}"}, []string{"aws:username", "alice", "aws:userid", "carol", "aws:userid", "dave"},
-			verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			same(true)),
 		Entry("a default inside a value, the variable unset, and the key that value written out", "StringNotEquals", "s3:prefix",
 			[]string{"home/${aws:userid, 'anon'}/x"}, []string{"s3:prefix", "home/${aws:userid, 'anon'}/x"},
 			verdict{denySquid: true, denyTentacle: true}),
@@ -414,10 +400,10 @@ var _ = Describe("a condition under its statement's effect", func() {
 			[]string{"arn:aws:s3:::b/${*}"}, []string{"aws:SourceArn", "arn:aws:s3:::b/${*}"}, verdict{denySquid: true, denyTentacle: true}),
 		Entry("${*} after a variable the request has no value for", "StringNotEquals", "s3:prefix",
 			[]string{"${missing}${*}"}, []string{"s3:prefix", "${missing}${*}"},
-			verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+			same(true)),
 		Entry("${*} beside a value that matches", "StringNotEquals", "aws:username",
 			[]string{"alice", "a${*}b"}, []string{"aws:username", "alice"},
-			verdict{allowSquid: true, allowTentacle: false, denySquid: true, denyTentacle: true}),
+			verdict{denySquid: true, denyTentacle: true}),
 	)
 
 	// A statement holds when each of its conditions holds, and each takes its
@@ -465,17 +451,17 @@ var _ = Describe("a condition under its statement's effect", func() {
 		})
 	})
 
-	// What neither Amazon S3 text nor Squid's answer decides stays as radosgw
-	// answers it, in either effect.
+	// What no Amazon S3 text decides stays as radosgw answers it, in either
+	// effect.
 	DescribeTable("keeps radosgw's answer where there is no Amazon S3 answer to take",
 		func(c policy.Condition, kv []string, want verdict) {
 			expectVerdict(c, kv, want)
 		},
-		Entry("an empty value list, on a key the request holds", cond(policy.OpStringNotEquals, "k"), []string{"k", "a"}, radosgwWhere(false, true)),
+		Entry("an empty value list, on a key the request holds", cond(policy.OpStringNotEquals, "k"), []string{"k", "a"}, same(true)),
 		Entry("a Numeric environment value that does not convert", cond(policy.OpNumericNotEquals, "k", "5"), []string{"k", "abc"}, same(false)),
 		Entry("a Date environment value that does not convert", cond(policy.OpDateNotEquals, "k", "2024-01-01T00:00:00Z"), []string{"k", "abc"}, same(false)),
-		Entry("Numeric values none of which converts", cond(policy.OpNumericNotEquals, "k", "x"), []string{"k", "5"}, radosgwWhere(false, true)),
-		Entry("Date values none of which converts", cond(policy.OpDateNotEquals, "k", "x"), []string{"k", "2024-01-01T00:00:00Z"}, radosgwWhere(false, true)),
+		Entry("Numeric values none of which converts", cond(policy.OpNumericNotEquals, "k", "x"), []string{"k", "5"}, same(true)),
+		Entry("Date values none of which converts", cond(policy.OpDateNotEquals, "k", "x"), []string{"k", "2024-01-01T00:00:00Z"}, same(true)),
 	)
 
 	Describe("Null", func() {
@@ -484,46 +470,44 @@ var _ = Describe("a condition under its statement's effect", func() {
 		// Amazon S3's Null holds for "true" when the key is absent and for
 		// "false" when it is present, as v20.2.4's does
 		// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L876-L879),
-		// so Squid's, which holds exactly when the key is absent whatever
-		// the values say, differs from it. An Allow's holds on Squid only
-		// where every reading of the values asks for the key's absence.
-		DescribeTable("holds in a Deny where Amazon S3's or Squid's does, and in an Allow on Squid only for true",
+		// on either release here.
+		DescribeTable("compares its values with whether the key is absent, in either effect",
 			func(c policy.Condition, kv []string, want verdict) {
 				expectVerdict(c, kv, want)
 			},
 			Entry("true, on an absent key", null("true"), nil, same(true)),
 			Entry("true, on a present key", null("true"), []string{"k", "v"}, same(false)),
-			Entry("false, on an absent key", null("false"), nil, verdict{denySquid: true}),
+			Entry("false, on an absent key", null("false"), nil, same(false)),
 			Entry("false, on a present key", null("false"), []string{"k", "v"},
-				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+				same(true)),
 			Entry("true and false, on an absent key", null("true", "false"), nil,
-				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+				same(true)),
 			Entry("false and true, on an absent key", null("false", "true"), nil,
-				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+				same(true)),
 			Entry("true twice, on an absent key", null("true", "true"), nil, same(true)),
 			Entry("true and false, on a present key", null("true", "false"), []string{"k", "v"},
-				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+				same(true)),
 			Entry("a number as_bool takes for true, on an absent key", null("1"), nil,
-				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+				same(true)),
 			Entry("true in another case, on an absent key", null("True"), nil,
-				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+				same(true)),
 			Entry("a word that is no Boolean, on an absent key", null("no"), nil,
-				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
-			Entry("an empty value, on an absent key", null(""), nil, verdict{denySquid: true}),
+				same(true)),
+			Entry("an empty value, on an absent key", null(""), nil, same(false)),
 			Entry("a number as_bool takes for true, on a present key", null("1"), []string{"k", "v"}, same(false)),
-			Entry("no value, on an absent key", null(), nil, verdict{denySquid: true}),
+			Entry("no value, on an absent key", null(), nil, same(false)),
 			Entry("no value, on a present key", null(), []string{"k", "v"}, same(false)),
 			Entry("false, on a key holding two values", null("false"), []string{"k", "a", "k", "b"},
-				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
-			Entry("false with IfExists, on an absent key", ifExists(null("false")), nil, verdict{denySquid: true}),
+				same(true)),
+			Entry("false with IfExists, on an absent key", ifExists(null("false")), nil, same(false)),
 			Entry("true with IfExists, which Amazon S3's Null cannot take, on an absent key", ifExists(null("true")), nil,
-				verdict{allowSquid: false, allowTentacle: true, denySquid: true, denyTentacle: true}),
+				same(true)),
 			Entry("true with IfExists, on a present key", ifExists(null("true")), []string{"k", "v"}, same(false)),
 		)
 	})
 
 	Describe("EvalFor", func() {
-		It("is Eval, radosgw's evaluation, for an Allow and for Pass, and widens a Deny alone, but narrows an Allow's Null on Squid", func() {
+		It("is Eval, radosgw's evaluation, for an Allow and for Pass, and widens a Deny alone", func() {
 			c := cond(policy.OpStringNotEquals, "k", "x")
 			for _, sem := range []policy.Semantics{squid, tentacle} {
 				Expect(c.Eval(policy.Env{}, sem)).To(BeFalse())
@@ -531,17 +515,12 @@ var _ = Describe("a condition under its statement's effect", func() {
 				Expect(c.EvalFor(policy.Env{}, sem, policy.Pass)).To(BeFalse())
 				Expect(c.EvalFor(policy.Env{}, sem, policy.Deny)).To(BeTrue())
 			}
-			null := cond(policy.OpNull, "k", "false")
-			Expect(null.Eval(policy.Env{}, squid)).To(BeTrue(), "Squid's radosgw")
-			Expect(null.EvalFor(policy.Env{}, squid, policy.Pass)).To(BeTrue(), "Pass")
-			Expect(null.EvalFor(policy.Env{}, squid, policy.Allow)).To(BeFalse(), "an Allow")
-			Expect(null.EvalFor(policy.Env{}, squid, policy.Deny)).To(BeTrue(), "a Deny")
 		})
 
 		It("takes an Effect no statement names as radosgw's evaluation, a Deny's alone being wider", func() {
-			c := cond(policy.OpNull, "k", "false")
-			Expect(c.EvalFor(envOf("k", "v"), squid, policy.Effect(200))).To(BeFalse())
-			Expect(c.EvalFor(envOf("k", "v"), squid, policy.Deny)).To(BeTrue())
+			c := cond(policy.OpStringNotEquals, "k", "x")
+			Expect(c.EvalFor(policy.Env{}, squid, policy.Effect(200))).To(BeFalse())
+			Expect(c.EvalFor(policy.Env{}, squid, policy.Deny)).To(BeTrue())
 		})
 	})
 

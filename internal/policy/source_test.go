@@ -82,12 +82,12 @@ var _ = Describe("a condition on a key whose value names an object", func() {
 			Entry("by a negated operator with the version read", "b/secret", "StringNotEquals", "b/secret?versionId=v1", refused),
 			Entry("by a negated operator with the version named", "b/secret?versionId=v1", "StringNotEquals", "b/secret?versionId=v1", notNamed),
 			Entry("by a negated operator without regard to case", "B/SECRET", "StringNotEqualsIgnoreCase", "b/secret", notNamed),
-			Entry("by its presence", "b/secret", "Null", "false", nullEffects(rel)),
+			Entry("by its presence", "b/secret", "Null", "false", named),
 		)
 
 		It("holds of several values where any names the object, and leaves other keys alone, on "+rel.String(), func() {
 			Expect(both("b/secret?x=.jpg", `{"StringNotLike": {"`+key+`": ["b/*.jpg", "b/*.png"]}}`)[0]).To(Equal(policy.Deny))
-			Expect(both("b/secret", `{"StringNotLike": {"`+key+`": ["b/*.jpg", "b/sec*"]}}`)[0]).To(Equal(negatedList(rel)))
+			Expect(both("b/secret", `{"StringNotLike": {"`+key+`": ["b/*.jpg", "b/sec*"]}}`)[0]).To(Equal(policy.Pass))
 			Expect(both("/b/secret", `{"StringEquals": {"`+key+`": ["b/x", "b/secret"]}}`)).To(Equal(refused))
 			Expect(both("/b/secret", `{"StringEquals": {"aws:username": "alice"}}`)).To(Equal(named))
 		})
@@ -110,21 +110,3 @@ var _ = Describe("a condition on a key whose value names an object", func() {
 		})
 	}
 })
-
-// negatedList is a Deny's answer where one of a negated operator's values names
-// the object, which Squid's radosgw refuses for the value that does not.
-func negatedList(rel denc.Release) policy.Effect {
-	if rel == denc.Squid {
-		return policy.Deny
-	}
-	return policy.Pass
-}
-
-// nullEffects are a Deny's and an Allow's answers to Null "false" on a key the
-// request sends, for which Squid's Null grants nothing.
-func nullEffects(rel denc.Release) []policy.Effect {
-	if rel == denc.Squid {
-		return []policy.Effect{policy.Deny, policy.Pass}
-	}
-	return []policy.Effect{policy.Deny, policy.Allow}
-}

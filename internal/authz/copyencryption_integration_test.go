@@ -76,14 +76,7 @@ var _ = Describe("the encryption a copy asks for", cephtest.CheckCluster, func()
 					"AES256": {sse, "AES256"},
 					"kms":    {sse, "aws:kms", sse + "-Aws-Kms-Key-Id", "id"},
 				}
-				// Squid's rules for a list of values and for Null's are those of
-				// an upload's keys, by which a Deny that asks for the key's presence
-				// refuses a copy without it.
-				all, sent := holds{"none": true, "AES256": true, "kms": true}, holds{"AES256": true, "kms": true}
-				noneDeny, noneAllow, presentDeny, presentAllow := holds{"none": true}, holds{}, sent, sent
-				if rel == denc.Squid {
-					noneDeny, noneAllow, presentDeny, presentAllow = all, sent, all, holds{}
-				}
+				sent := holds{"AES256": true, "kms": true}
 				conditions = []struct {
 					cond        string
 					deny, allow holds
@@ -91,8 +84,8 @@ var _ = Describe("the encryption a copy asks for", cephtest.CheckCluster, func()
 					{`{"Null": {"` + key + `": "true"}}`, holds{"none": true}, holds{"none": true}},
 					{`{"StringEquals": {"` + key + `": "AES256"}}`, holds{"AES256": true}, holds{"AES256": true}},
 					{`{"StringNotEquals": {"` + key + `": "AES256"}}`, holds{"none": true, "kms": true}, holds{"kms": true}},
-					{`{"StringNotEquals": {"` + key + `": ["AES256", "aws:kms"]}}`, noneDeny, noneAllow},
-					{`{"Null": {"` + key + `": "false"}}`, presentDeny, presentAllow},
+					{`{"StringNotEquals": {"` + key + `": ["AES256", "aws:kms"]}}`, holds{"none": true}, holds{}},
+					{`{"Null": {"` + key + `": "false"}}`, sent, sent},
 					{`{"StringEqualsIfExists": {"` + key + `": "AES256"}}`, holds{"none": true, "AES256": true}, holds{"none": true, "AES256": true}},
 					{`{"ForAllValues:StringLike": {"` + key + `": "aws:*"}}`, holds{"none": true, "kms": true}, holds{"none": true, "kms": true}},
 					{`{"StringEquals": {"` + key + `-aws-kms-key-id": "id"}}`, holds{"kms": true}, holds{"kms": true}},

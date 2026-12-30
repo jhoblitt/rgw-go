@@ -33,24 +33,15 @@ type tagOperator struct {
 	deny, allow     tagHolds
 }
 
-// tagOperators are a condition of each kind. Squid's Null holds on an absent key
-// alone, whatever its value: there a Deny holds where that or Amazon S3's answer
-// does, and an Allow where both do.
-func tagOperators(rel denc.Release) []tagOperator {
-	is, isNot, always := tagHolds{nine: true}, tagHolds{one: true, absent: true}, tagHolds{true, true, true}
+// tagOperators are a condition of each kind.
+func tagOperators() []tagOperator {
+	is, isNot := tagHolds{nine: true}, tagHolds{one: true, absent: true}
 	same := func(operator, value string, holds tagHolds) tagOperator {
 		return tagOperator{operator, value, holds, holds}
 	}
 	// An Allow's negated condition needs the key, as on radosgw.
 	negated := func(operator, value string) tagOperator {
 		return tagOperator{operator, value, isNot, tagHolds{one: true}}
-	}
-	present := same("Null", `"false"`, tagHolds{nine: true, one: true})
-	noneOf := tagOperator{"StringNotEquals", `["9", "1"]`, tagHolds{absent: true}, tagHolds{}}
-	if rel == denc.Squid {
-		present = tagOperator{"Null", `"false"`, always, tagHolds{}}
-		// There a negated condition holds where any of its values differs.
-		noneOf = tagOperator{"StringNotEquals", `["9", "1"]`, always, tagHolds{nine: true, one: true}}
 	}
 	return []tagOperator{
 		same("StringEquals", `"9"`, is),
@@ -69,8 +60,8 @@ func tagOperators(rel denc.Release) []tagOperator {
 		same("NumericGreaterThan", `"5"`, is),
 		same("NumericLessThanIfExists", `"5"`, isNot),
 		same("Null", `"true"`, tagHolds{absent: true}),
-		present,
-		noneOf,
+		same("Null", `"false"`, tagHolds{nine: true, one: true}),
+		{"StringNotEquals", `["9", "1"]`, tagHolds{absent: true}, tagHolds{}},
 	}
 }
 
@@ -115,7 +106,7 @@ var _ = Describe("a CreateMultipartUpload's s3:PutObjectTagging check", cephtest
 
 			It("carries its header's tags under a Deny, whatever keys its query holds", func(ctx SpecContext) {
 				who = withUserPolicy(accountIdentity(ownAcct, "u1", meta.IdentityRGW), doc(policyStmt("Allow", "Action", "*", "s3:*")))
-				for _, c := range tagOperators(rel) {
+				for _, c := range tagOperators() {
 					f.setPolicy("acctbkt", doc(onTag("Deny", "s3:PutObjectTagging", c.operator, c.value)))
 					for _, q := range queries {
 						Expect(create(ctx, "acctbkt", q, "k=9")).To(Equal(!c.deny.nine), "%s %s, k=9, query %q", c.operator, c.value, q)
@@ -126,7 +117,7 @@ var _ = Describe("a CreateMultipartUpload's s3:PutObjectTagging check", cephtest
 			})
 
 			It("carries them under an Allow that alone grants the action, whatever keys its query holds", func(ctx SpecContext) {
-				for _, c := range tagOperators(rel) {
+				for _, c := range tagOperators() {
 					// An account's user needs a policy that allows the action.
 					who = withUserPolicy(accountIdentity(ownAcct, "u1", meta.IdentityRGW), doc(policyStmt("Allow", "Action", "*", "s3:PutObject"),
 						stmt("Allow", "", "s3:PutObjectTagging", "arn:aws:s3:::*", `{"`+c.operator+`": {"s3:RequestObjectTag/k": `+c.value+`}}`)))

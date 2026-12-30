@@ -602,15 +602,11 @@ var _ = Describe("the encryption a CopyObject or a part asks for", cephtest.Chec
 			Entry("a request's name that asks for nothing under a Null Deny on the algorithm", aes(), []string{sseOtherHeader, "v"}, null(algorithmKey), accessDenied, accessDenied),
 		)
 
-		// Squid's Null holds for an absent key whatever its value says.
-		It("leaves a Deny of any algorithm to what Null makes of an absent key, whatever the default", func(ctx SpecContext) {
+		It("refuses nothing under a Deny of any algorithm, which the request names none of, whatever the default", func(ctx SpecContext) {
 			rel := cephlink.Release()
 			for _, a := range followingWrites {
 				want := storedInClear
-				switch {
-				case rel < denc.Tentacle:
-					want = accessDenied
-				case a.name == copyWrite.name:
+				if a.name == copyWrite.name {
 					want = badArgument("")
 				}
 				w, id := followingWorld(ctx, rel, aes())

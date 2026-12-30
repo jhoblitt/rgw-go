@@ -216,8 +216,7 @@ func (s *Statement) EvalPrincipal(id Identity) Effect {
 // the condition needs to hold there as well. One that denies judges each as
 // Condition.EvalFor judges a Deny's, where Amazon S3's evaluation or
 // radosgw's holds, on Amazon S3's request context, env with the values
-// env.SetForDeny and env.AddForDeny give, and with Amazon S3's reading of a negated operator
-// over several values (onAmazon); likewise on each second reading of a key
+// env.SetForDeny and env.AddForDeny give; likewise on each second reading of a key
 // Amazon's texts leave open (env.SetForDenyOr, env.SetForDenyOrAbsent) and on
 // Amazon S3's reading of the keys env.MarkAbsent and env.SetAlso name, in every
 // combination; and as radosgw does on env as built; and the condition holds
@@ -256,7 +255,7 @@ func (s *Statement) conditionsHold(env *readings, sem Semantics) bool {
 			return false
 		}
 		c.budget = env.budget
-		if !c.holdsIn(s.Effect, env, c.semantics(sem)) {
+		if !c.holdsIn(s.Effect, env, sem) {
 			return false
 		}
 	}
@@ -282,7 +281,7 @@ func (c Condition) denies(env *readings, sem Semantics) bool {
 	if c.readsAny(env.env.denyUnknown) || env.env.namesTagKeys(c) || slices.ContainsFunc(env.env.denyUnknownUnder, c.readsUnder) {
 		return true
 	}
-	if c.deniesSource(env, c.onAmazon(sem)) {
+	if c.deniesSource(env, sem) {
 		return true
 	}
 	return c.deniesSent(env, sem) && (!c.excludesSource(env) || c.deniesSent(env.respelled(), sem))
@@ -290,27 +289,9 @@ func (c Condition) denies(env *readings, sem Semantics) bool {
 
 // deniesSent is denies on what the request sends alone.
 func (c Condition) deniesSent(env *readings, sem Semantics) bool {
-	onAmazon := c.onAmazon(sem)
-	holds := func(ctx Env) bool { return c.EvalFor(ctx, onAmazon, Deny) }
+	holds := func(ctx Env) bool { return c.EvalFor(ctx, sem, Deny) }
 	return holds(env.forDeny()) || c.Eval(env.env, sem) ||
 		slices.ContainsFunc(env.others(), func(r denyReading) bool { return r.answers(c) && holds(r.env) })
-}
-
-// onAmazon is sem for c judged on Amazon S3's request context, where a
-// negated operator over several values holds only when the key matches none
-// of them, on either release: "When multiple values are listed in a policy
-// for negated matching condition operators such as StringNotEquals and
-// DateNotEquals, the effective permissions work like a logical AND"
-// (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_multi-value-conditions.md?plain=1#L36).
-// Squid's radosgw holds one where some value differs, and its judgement of
-// its own environment still does. Values that name policy variables keep
-// sem: EvalFor reads them as Amazon S3 does already, and radosgw's reading of
-// them compares the key with another key's values, not with the list.
-func (c Condition) onAmazon(sem Semantics) Semantics {
-	if len(c.Values) > 1 && !c.IsRuntime {
-		sem.NotMeansNone = true
-	}
-	return sem
 }
 
 func matchesAny(patterns []ARN, res ARN, m AccountMatch, budget *meter) bool {

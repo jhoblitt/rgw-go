@@ -118,7 +118,7 @@ var _ = Describe("PutObjectTagging's check", cephtest.CheckCluster, func() {
 						return code == 200
 					}
 					It("carries its body's tags in a Deny", func(ctx SpecContext) {
-						for _, c := range tagOperators(rel) {
+						for _, c := range tagOperators() {
 							f.setPolicy("acctbkt", doc(onTag("Deny", at.action, c.operator, c.value)))
 							Expect(serves(ctx, "k", "9")).To(Equal(!c.deny.nine), "%s %s, k=9", c.operator, c.value)
 							Expect(serves(ctx, "k", "1")).To(Equal(!c.deny.one), "%s %s, k=1", c.operator, c.value)
@@ -126,7 +126,7 @@ var _ = Describe("PutObjectTagging's check", cephtest.CheckCluster, func() {
 						}
 					})
 					It("carries its body's tags in an Allow that alone grants it", func(ctx SpecContext) {
-						for _, c := range tagOperators(rel) {
+						for _, c := range tagOperators() {
 							who = user(stmt("Allow", "", at.action, "arn:aws:s3:::*", `{"`+c.operator+`": {"s3:RequestObjectTag/k": `+c.value+`}}`))
 							Expect(serves(ctx, "k", "9")).To(Equal(c.allow.nine), "%s %s, k=9", c.operator, c.value)
 							Expect(serves(ctx, "k", "1")).To(Equal(c.allow.one), "%s %s, k=1", c.operator, c.value)
@@ -163,7 +163,7 @@ var _ = Describe("PutObjectTagging's check", cephtest.CheckCluster, func() {
 						Expect(stored(ctx, meta.ObjKey{Name: "o"})).To(Equal(before))
 						return code, name
 					}
-					for _, o := range tagOperators(rel) {
+					for _, o := range tagOperators() {
 						f.setPolicy("acctbkt", doc(onTag("Deny", "s3:PutObjectTagging", o.operator, o.value)))
 						code, name := try()
 						Expect([]any{code, name}).To(Equal([]any{403, "AccessDenied"}), "%s %s", o.operator, o.value)

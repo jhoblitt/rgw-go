@@ -205,7 +205,7 @@
 # A bucket policy Deny under StringNotLike aws:Referer, evaluated for a GetObject that sends no Referer header; radosgw answers a condition on a key the request lacks with its IfExists flag (differences: "A Deny's condition holds where Amazon S3's evaluation or radosgw's holds")
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_stringnotlike_key_absent$
 
-# A bucket policy Deny under Null aws:Referer false, evaluated for a GetObject that sends a Referer header; Squid's radosgw Null ignores its values (differences: "A Deny's condition holds where Amazon S3's evaluation or radosgw's holds")
+# A bucket policy Deny under Null aws:Referer false, evaluated for a GetObject that sends a Referer header; Squid's radosgw Null ignores its values (differences: "On Squid a negated condition holds only when none of its values matches, and Null reads its value")
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_null_false_key_present$
 
 # Lifecycle current expiration on a versioning-suspended bucket, writing the null delete marker, which replaces the null version and keeps any other as noncurrent; radosgw removes the current version outright, and an older version becomes current (differences: "Lifecycle expiration on a versioning-suspended bucket writes the null delete marker")
@@ -331,7 +331,7 @@
 # UploadPart and UploadPartCopy refuse x-amz-acl and the x-amz-grant-* headers with 400 InvalidArgument, storing no part; radosgw takes them, stores the ACL on the part's head and judges the part's s3:PutObject check by them (differences: "UploadPart and UploadPartCopy take no ACL header")
 ^s3tests\.functional\.test_s3::test_multipart_upload_part_acl_header$
 
-# An Allow under Null aws:Referer false does not grant a GetObject that sends no Referer; Squid's radosgw Null ignores its value and grants it (differences: "On Squid an Allow's Null holds only when its values ask for the key's absence")
+# An Allow under Null aws:Referer false does not grant a GetObject that sends no Referer; Squid's radosgw Null ignores its value and grants it (differences: "On Squid a negated condition holds only when none of its values matches, and Null reads its value")
 ^s3tests\.functional\.test_s3::test_bucket_policy_allow_null_false_key_absent$
 
 # A PutBucketPolicy, PutBucketTagging or DeleteObjects whose Content-MD5 is another body's answers 400 BadDigest and changes nothing; radosgw compares no digest of such a body and acts on it (differences: "A body read whole is held to its Content-MD5")

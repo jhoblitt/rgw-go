@@ -96,19 +96,6 @@ const smallSizeThreshold = 20
 // (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_multi-value-conditions.md?plain=1#L46).
 const RequestObjectTagKeys = "s3:RequestObjectTagKeys"
 
-// semantics is sem for c. A radosgw that sets RequestObjectTagKeys on no request
-// gives no answer to keep on it, so a condition on it has Amazon S3's on either
-// release: Null reads its values, and a negated operator holds only when the key
-// matches none of them (onAmazon). Any other key has sem, the release's rules; a
-// Deny on an UploadPartCopy's source is judged otherwise, by denies.
-func (c Condition) semantics(sem Semantics) Semantics {
-	if !rgwtext.EqualFold(c.Key, RequestObjectTagKeys) {
-		return sem
-	}
-	sem.NullTestsValues = true
-	return c.onAmazon(sem)
-}
-
 // namesTagKeys is whether one of c's values names, as a variable, the
 // RequestObjectTagKeys that e holds, which has no meaning: "You can't use a
 // multivalued condition key as a variable"

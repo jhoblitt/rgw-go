@@ -6793,8 +6793,10 @@ Every new entry adds its row to this table, in document order.
   is reproduced on v19.2.7 on 2026-11-16 by
   `test_bucket_policy_deny_null_false_key_present` in jhoblitt/ceph
   3bce2b8b90e, merged into `rgw-go-s3tests` by [jhoblitt/ceph#47](https://github.com/jhoblitt/ceph/pull/47),
-  which passes on v20.2.4; its negated-operator half is unreproduced,
-  derived from the source.
+  which passes on v20.2.4. Its negated-operator half is reproduced on v19.2.7
+  on 2026-12-30: under `StringNotEquals` with the values `s3tests-alt` and `x`
+  on `aws:username`, an Allow grants s3tests-alt, whom it lists, and a Deny
+  refuses them; v20.2.4 does neither.
 - **Evidence:** paths are under `src/rgw/`.
   - At v19.2.6, `StringNotEquals`, `StringNotEqualsIgnoreCase`,
     `StringNotLike`, `ArnNotEquals` and `ArnNotLike` evaluate
@@ -6846,24 +6848,10 @@ Every new entry adds its row to this table, in document order.
   ([rgw_iam_policy.cc:890-892](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L890-L892),
   [rgw_iam_policy.cc:857-859](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L857-L859)), and v20.2.0 through v20.2.2;
   v20.2.3 and v20.2.4 carry both changes. Older squid releases not checked.
-- **rgw-go:** follows the zone's release: `policy.Semantics`'s
-  `NotMeansNone` and `NullTestsValues` select v19.2.6's rule on Squid and
-  v20.2.4's on Tentacle (`internal/policy/condition.go`).
-  A Deny statement's conditions hold where Amazon S3's or radosgw's does
-  (`policy.Condition.EvalFor`; `docs/differences.md`, "A Deny's condition
-  holds where Amazon S3's evaluation or radosgw's holds"): on Squid a `Null`
-  holds when the key is absent, as Squid's does, or when its values say so, as
-  Amazon S3's and Tentacle's do, and a string or ARN operator whose values
-  name policy variables also holds where Amazon S3's answer over the values
-  with their variables replaced does.
-  An Allow statement's `Null` holds on Squid only when the key is absent and
-  every value is `true`, so it does not grant the requests that lack the key
-  its `false` asks for, as Squid's radosgw does (`docs/differences.md`, "On
-  Squid an Allow's Null holds only when its values ask for the key's absence").
-  On `s3:RequestObjectTagKeys`, which no radosgw sets on any request, both
-  operators have Tentacle's evaluation on Squid too (`docs/differences.md`, "On
-  Squid a condition on `s3:RequestObjectTagKeys` has Amazon's answer alone").
-  Plan task S41 gives Squid Tentacle's evaluation for both effects.
+- **rgw-go:** evaluates both as v20.2.4 does on either release
+  (`policy.Condition.Eval`, `internal/policy/condition.go`;
+  `docs/differences.md`, "On Squid a negated condition holds only when none of
+  its values matches, and Null reads its value").
 - **Upstream:** fixed upstream and tracked; both first shipped in a stable
   release in v20.2.3, and main carries them, still at 8aa24c51928
   (2026-10-30), from the development tags v21.0.0 (NotEquals) and v21.0.1
@@ -6881,7 +6869,7 @@ Every new entry adds its row to this table, in document order.
     backport [ceph/ceph#68445](https://github.com/ceph/ceph/pull/68445) merged on
     2026-12-03 (9c4ebe3d7e9). v19.2.8 contains neither squid backport.
 - **Found:** phase 1 unit Z, Task 3, 2026-10-02, transcribing
-  `Condition::eval` at both tags; derived from the source. Its Null half
+  `Condition::eval` at both tags. Its Null half
   reproduced by phase 2 task S9's s3-test
   `test_bucket_policy_deny_null_false_key_present`, 2026-11-16, on
   v19.2.7, and for an Allow, which serves a GetObject that lacks the key, by

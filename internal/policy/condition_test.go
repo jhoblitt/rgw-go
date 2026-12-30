@@ -378,139 +378,139 @@ var _ = Describe("Condition", func() {
 		tentacle = policy.SemanticsFor(denc.Tentacle)
 	})
 
-	DescribeTable("evaluates as each release's Condition::eval does",
-		func(c policy.Condition, kv []string, wantSquid, wantTentacle bool) {
+	DescribeTable("evaluates as v20.2.4's Condition::eval does, on either release",
+		func(c policy.Condition, kv []string, want bool) {
 			env := envOf(kv...)
-			Expect(c.Eval(env, squid)).To(Equal(wantSquid), "squid: %+v", c)
-			Expect(c.Eval(env, tentacle)).To(Equal(wantTentacle), "tentacle: %+v", c)
+			Expect(c.Eval(env, squid)).To(Equal(want), "squid: %+v", c)
+			Expect(c.Eval(env, tentacle)).To(Equal(want), "tentacle: %+v", c)
 		},
 		// The absent key.
-		Entry("absent key, StringEquals", cond(policy.OpStringEquals, "k", "x"), nil, false, false),
-		Entry("absent key, IfExists", ifExists(cond(policy.OpStringEquals, "k", "x")), nil, true, true),
-		Entry("absent key, ForAllValues:StringEquals", cond(policy.OpForAllValuesStringEquals, "k", "x"), nil, true, true),
-		Entry("absent key, ForAllValues:StringLike", cond(policy.OpForAllValuesStringLike, "k", "x"), nil, true, true),
-		Entry("absent key, ForAllValues:StringEqualsIgnoreCase", cond(policy.OpForAllValuesStringEqualsIgnoreCase, "k", "x"), nil, true, true),
-		Entry("absent key, ForAnyValue:StringEquals", cond(policy.OpForAnyValueStringEquals, "k", "x"), nil, false, false),
-		Entry("absent key, a Not operator", cond(policy.OpStringNotEquals, "k", "x"), nil, false, false),
-		Entry("present key, IfExists", ifExists(cond(policy.OpStringEquals, "k", "x")), []string{"k", "y"}, false, false),
+		Entry("absent key, StringEquals", cond(policy.OpStringEquals, "k", "x"), nil, false),
+		Entry("absent key, IfExists", ifExists(cond(policy.OpStringEquals, "k", "x")), nil, true),
+		Entry("absent key, ForAllValues:StringEquals", cond(policy.OpForAllValuesStringEquals, "k", "x"), nil, true),
+		Entry("absent key, ForAllValues:StringLike", cond(policy.OpForAllValuesStringLike, "k", "x"), nil, true),
+		Entry("absent key, ForAllValues:StringEqualsIgnoreCase", cond(policy.OpForAllValuesStringEqualsIgnoreCase, "k", "x"), nil, true),
+		Entry("absent key, ForAnyValue:StringEquals", cond(policy.OpForAnyValueStringEquals, "k", "x"), nil, false),
+		Entry("absent key, a Not operator", cond(policy.OpStringNotEquals, "k", "x"), nil, false),
+		Entry("present key, IfExists", ifExists(cond(policy.OpStringEquals, "k", "x")), []string{"k", "y"}, false),
 
 		// Null.
-		Entry("Null, present", cond(policy.OpNull, "k", "true"), []string{"k", "a"}, false, false),
-		Entry("Null, absent", cond(policy.OpNull, "k", "true"), nil, true, true),
-		Entry("Null, absent, values false", cond(policy.OpNull, "k", "false"), nil, true, false),
-		Entry("Null, present, values false", cond(policy.OpNull, "k", "false"), []string{"k", "a"}, false, true),
-		Entry("Null, absent, values converted by as_bool", cond(policy.OpNull, "k", "1"), nil, true, true),
-		Entry("Null, absent, no values", cond(policy.OpNull, "k"), nil, true, false),
-		Entry("Null, absent, IfExists", ifExists(cond(policy.OpNull, "k", "false")), nil, true, false),
+		Entry("Null, present", cond(policy.OpNull, "k", "true"), []string{"k", "a"}, false),
+		Entry("Null, absent", cond(policy.OpNull, "k", "true"), nil, true),
+		Entry("Null, absent, values false", cond(policy.OpNull, "k", "false"), nil, false),
+		Entry("Null, present, values false", cond(policy.OpNull, "k", "false"), []string{"k", "a"}, true),
+		Entry("Null, absent, values converted by as_bool", cond(policy.OpNull, "k", "1"), nil, true),
+		Entry("Null, absent, no values", cond(policy.OpNull, "k"), nil, false),
+		Entry("Null, absent, IfExists", ifExists(cond(policy.OpNull, "k", "false")), nil, false),
 
 		// The string operators.
-		Entry("StringEquals", cond(policy.OpStringEquals, "k", "a", "b"), []string{"k", "b"}, true, true),
-		Entry("StringEquals, no value equal", cond(policy.OpStringEquals, "k", "a", "b"), []string{"k", "c"}, false, false),
-		Entry("StringNotEquals, one of two env values differs", cond(policy.OpStringNotEquals, "k", "a"), []string{"k", "a", "k", "b"}, true, false),
-		Entry("StringNotEquals, all differ", cond(policy.OpStringNotEquals, "k", "a"), []string{"k", "c"}, true, true),
-		Entry("StringNotEquals, equal", cond(policy.OpStringNotEquals, "k", "a"), []string{"k", "a"}, false, false),
+		Entry("StringEquals", cond(policy.OpStringEquals, "k", "a", "b"), []string{"k", "b"}, true),
+		Entry("StringEquals, no value equal", cond(policy.OpStringEquals, "k", "a", "b"), []string{"k", "c"}, false),
+		Entry("StringNotEquals, one of two env values differs", cond(policy.OpStringNotEquals, "k", "a"), []string{"k", "a", "k", "b"}, false),
+		Entry("StringNotEquals, all differ", cond(policy.OpStringNotEquals, "k", "a"), []string{"k", "c"}, true),
+		Entry("StringNotEquals, equal", cond(policy.OpStringNotEquals, "k", "a"), []string{"k", "a"}, false),
 		Entry("StringNotEquals, one of three condition values equal",
-			cond(policy.OpStringNotEquals, "aws:UserName", "alice", "bob", "charlie"), []string{"aws:UserName", "bob"}, true, false),
-		Entry("StringEqualsIgnoreCase", cond(policy.OpStringEqualsIgnoreCase, "k", "a"), []string{"k", "A"}, true, true),
-		Entry("StringEqualsIgnoreCase folds ASCII only", cond(policy.OpStringEqualsIgnoreCase, "k", "k", "é"), []string{"k", "K", "k", "É"}, false, false),
-		Entry("ForAnyValue:StringEqualsIgnoreCase", cond(policy.OpForAnyValueStringEqualsIgnoreCase, "k", "ABC"), []string{"k", "x", "k", "abc"}, true, true),
-		Entry("StringNotEqualsIgnoreCase, equal but for case", cond(policy.OpStringNotEqualsIgnoreCase, "k", "a", "b"), []string{"k", "B"}, true, false),
-		Entry("StringLike", cond(policy.OpStringLike, "k", "a*"), []string{"k", "abc"}, true, true),
-		Entry("StringLike is case-sensitive", cond(policy.OpStringLike, "k", "a*"), []string{"k", "ABC"}, false, false),
-		Entry("ForAnyValue:StringLike", cond(policy.OpForAnyValueStringLike, "k", "x?"), []string{"k", "abc", "k", "xy"}, true, true),
+			cond(policy.OpStringNotEquals, "aws:UserName", "alice", "bob", "charlie"), []string{"aws:UserName", "bob"}, false),
+		Entry("StringEqualsIgnoreCase", cond(policy.OpStringEqualsIgnoreCase, "k", "a"), []string{"k", "A"}, true),
+		Entry("StringEqualsIgnoreCase folds ASCII only", cond(policy.OpStringEqualsIgnoreCase, "k", "k", "é"), []string{"k", "K", "k", "É"}, false),
+		Entry("ForAnyValue:StringEqualsIgnoreCase", cond(policy.OpForAnyValueStringEqualsIgnoreCase, "k", "ABC"), []string{"k", "x", "k", "abc"}, true),
+		Entry("StringNotEqualsIgnoreCase, equal but for case", cond(policy.OpStringNotEqualsIgnoreCase, "k", "a", "b"), []string{"k", "B"}, false),
+		Entry("StringLike", cond(policy.OpStringLike, "k", "a*"), []string{"k", "abc"}, true),
+		Entry("StringLike is case-sensitive", cond(policy.OpStringLike, "k", "a*"), []string{"k", "ABC"}, false),
+		Entry("ForAnyValue:StringLike", cond(policy.OpForAnyValueStringLike, "k", "x?"), []string{"k", "abc", "k", "xy"}, true),
 		Entry("StringNotLike, one pattern matches",
-			cond(policy.OpStringNotLike, "s3:prefix", "user/*", "admin/*", "temp/*"), []string{"s3:prefix", "admin/config.txt"}, true, false),
+			cond(policy.OpStringNotLike, "s3:prefix", "user/*", "admin/*", "temp/*"), []string{"s3:prefix", "admin/config.txt"}, false),
 		Entry("StringNotLike, no pattern matches",
-			cond(policy.OpStringNotLike, "s3:prefix", "user/*", "admin/*", "temp/*"), []string{"s3:prefix", "public/document.pdf"}, true, true),
+			cond(policy.OpStringNotLike, "s3:prefix", "user/*", "admin/*", "temp/*"), []string{"s3:prefix", "public/document.pdf"}, true),
 		Entry("ForAllValues:StringEquals, every env value equal to some value",
-			cond(policy.OpForAllValuesStringEquals, "k", "a", "b"), []string{"k", "b", "k", "a"}, true, true),
-		Entry("ForAllValues:StringLike, one env value unmatched", cond(policy.OpForAllValuesStringLike, "k", "a*"), []string{"k", "ab", "k", "zz"}, false, false),
-		Entry("ForAllValues:StringEqualsIgnoreCase", cond(policy.OpForAllValuesStringEqualsIgnoreCase, "k", "a", "b"), []string{"k", "A", "k", "B"}, true, true),
+			cond(policy.OpForAllValuesStringEquals, "k", "a", "b"), []string{"k", "b", "k", "a"}, true),
+		Entry("ForAllValues:StringLike, one env value unmatched", cond(policy.OpForAllValuesStringLike, "k", "a*"), []string{"k", "ab", "k", "zz"}, false),
+		Entry("ForAllValues:StringEqualsIgnoreCase", cond(policy.OpForAllValuesStringEqualsIgnoreCase, "k", "a", "b"), []string{"k", "A", "k", "B"}, true),
 
 		// The numeric operators.
-		Entry("NumericEquals", cond(policy.OpNumericEquals, "k", "x", "5.0"), []string{"k", "5"}, true, true),
-		Entry("NumericEquals, unconvertible env", cond(policy.OpNumericEquals, "k", "5"), []string{"k", "x"}, false, false),
-		Entry("NumericNotEquals, one value equal one not", cond(policy.OpNumericNotEquals, "k", "5", "6"), []string{"k", "5"}, true, false),
-		Entry("NumericNotEquals, no value convertible", cond(policy.OpNumericNotEquals, "k", "x"), []string{"k", "5"}, false, true),
-		Entry("NumericNotEquals, unconvertible env", cond(policy.OpNumericNotEquals, "k", "5"), []string{"k", "x"}, false, false),
-		Entry("NumericNotEquals, NaN", cond(policy.OpNumericNotEquals, "k", "nan"), []string{"k", "nan"}, true, true),
-		Entry("NumericLessThan", cond(policy.OpNumericLessThan, "k", "10"), []string{"k", "5"}, true, true),
-		Entry("NumericLessThan, the env value on the left", cond(policy.OpNumericLessThan, "k", "5"), []string{"k", "10"}, false, false),
-		Entry("NumericLessThanEquals", cond(policy.OpNumericLessThanEquals, "k", "5"), []string{"k", "5"}, true, true),
-		Entry("NumericGreaterThan", cond(policy.OpNumericGreaterThan, "k", "5"), []string{"k", "5"}, false, false),
-		Entry("NumericGreaterThanEquals", cond(policy.OpNumericGreaterThanEquals, "k", "5"), []string{"k", "0x5"}, true, true),
+		Entry("NumericEquals", cond(policy.OpNumericEquals, "k", "x", "5.0"), []string{"k", "5"}, true),
+		Entry("NumericEquals, unconvertible env", cond(policy.OpNumericEquals, "k", "5"), []string{"k", "x"}, false),
+		Entry("NumericNotEquals, one value equal one not", cond(policy.OpNumericNotEquals, "k", "5", "6"), []string{"k", "5"}, false),
+		Entry("NumericNotEquals, no value convertible", cond(policy.OpNumericNotEquals, "k", "x"), []string{"k", "5"}, true),
+		Entry("NumericNotEquals, unconvertible env", cond(policy.OpNumericNotEquals, "k", "5"), []string{"k", "x"}, false),
+		Entry("NumericNotEquals, NaN", cond(policy.OpNumericNotEquals, "k", "nan"), []string{"k", "nan"}, true),
+		Entry("NumericLessThan", cond(policy.OpNumericLessThan, "k", "10"), []string{"k", "5"}, true),
+		Entry("NumericLessThan, the env value on the left", cond(policy.OpNumericLessThan, "k", "5"), []string{"k", "10"}, false),
+		Entry("NumericLessThanEquals", cond(policy.OpNumericLessThanEquals, "k", "5"), []string{"k", "5"}, true),
+		Entry("NumericGreaterThan", cond(policy.OpNumericGreaterThan, "k", "5"), []string{"k", "5"}, false),
+		Entry("NumericGreaterThanEquals", cond(policy.OpNumericGreaterThanEquals, "k", "5"), []string{"k", "0x5"}, true),
 
 		// The date operators.
-		Entry("DateLessThan, epoch vs ISO", cond(policy.OpDateLessThan, "k", "2024-01-01T00:00:00Z"), []string{"k", "1700000000"}, true, true),
-		Entry("DateGreaterThan", cond(policy.OpDateGreaterThan, "k", "1700000000"), []string{"k", "2024-01-01T00:00:00Z"}, true, true),
-		Entry("DateEquals, the same instant in both forms", cond(policy.OpDateEquals, "k", "1704067200"), []string{"k", "2024-01-01"}, true, true),
-		Entry("DateLessThanEquals", cond(policy.OpDateLessThanEquals, "k", "2024-01-01T00:00:00Z"), []string{"k", "2024-01-01"}, true, true),
-		Entry("DateGreaterThanEquals, a wrapped date", cond(policy.OpDateGreaterThanEquals, "k", "2024-01-01"), []string{"k", "1970-01-00"}, true, true),
+		Entry("DateLessThan, epoch vs ISO", cond(policy.OpDateLessThan, "k", "2024-01-01T00:00:00Z"), []string{"k", "1700000000"}, true),
+		Entry("DateGreaterThan", cond(policy.OpDateGreaterThan, "k", "1700000000"), []string{"k", "2024-01-01T00:00:00Z"}, true),
+		Entry("DateEquals, the same instant in both forms", cond(policy.OpDateEquals, "k", "1704067200"), []string{"k", "2024-01-01"}, true),
+		Entry("DateLessThanEquals", cond(policy.OpDateLessThanEquals, "k", "2024-01-01T00:00:00Z"), []string{"k", "2024-01-01"}, true),
+		Entry("DateGreaterThanEquals, a wrapped date", cond(policy.OpDateGreaterThanEquals, "k", "2024-01-01"), []string{"k", "1970-01-00"}, true),
 		Entry("DateLessThan, a date past 2554 wrapping before today",
-			cond(policy.OpDateLessThan, "aws:CurrentTime", "2600-01-01T00:00:00Z"), []string{"aws:CurrentTime", "1790510400"}, false, false),
+			cond(policy.OpDateLessThan, "aws:CurrentTime", "2600-01-01T00:00:00Z"), []string{"aws:CurrentTime", "1790510400"}, false),
 		Entry("DateNotEquals, one of three equal",
 			cond(policy.OpDateNotEquals, "aws:CurrentTime", "2023-01-01T00:00:00Z", "2023-06-01T00:00:00Z", "2023-12-01T00:00:00Z"),
-			[]string{"aws:CurrentTime", "2023-06-01T00:00:00Z"}, true, false),
+			[]string{"aws:CurrentTime", "2023-06-01T00:00:00Z"}, false),
 		Entry("DateNotEquals, none equal",
 			cond(policy.OpDateNotEquals, "aws:CurrentTime", "2023-01-01T00:00:00Z", "2023-06-01T00:00:00Z", "2023-12-01T00:00:00Z"),
-			[]string{"aws:CurrentTime", "2024-01-01T00:00:00Z"}, true, true),
+			[]string{"aws:CurrentTime", "2024-01-01T00:00:00Z"}, true),
 
 		// Bool and BinaryEquals.
-		Entry("Bool", cond(policy.OpBool, "k", "true"), []string{"k", "true"}, true, true),
-		Entry("Bool, number", cond(policy.OpBool, "k", "true"), []string{"k", "1"}, true, true),
-		Entry("Bool, empty", cond(policy.OpBool, "k", "false"), []string{"k", ""}, true, true),
-		Entry("Bool, unequal", cond(policy.OpBool, "k", "false"), []string{"k", "yes"}, false, false),
-		Entry("BinaryEquals", cond(policy.OpBinaryEquals, "k", "aGk="), []string{"k", "aGk="}, true, true),
-		Entry("BinaryEquals, two encodings of one value", cond(policy.OpBinaryEquals, "k", "aGl="), []string{"k", "aGk=x"}, true, true),
-		Entry("BinaryEquals, unpadded", cond(policy.OpBinaryEquals, "k", "aGk"), []string{"k", "aGk"}, false, false),
+		Entry("Bool", cond(policy.OpBool, "k", "true"), []string{"k", "true"}, true),
+		Entry("Bool, number", cond(policy.OpBool, "k", "true"), []string{"k", "1"}, true),
+		Entry("Bool, empty", cond(policy.OpBool, "k", "false"), []string{"k", ""}, true),
+		Entry("Bool, unequal", cond(policy.OpBool, "k", "false"), []string{"k", "yes"}, false),
+		Entry("BinaryEquals", cond(policy.OpBinaryEquals, "k", "aGk="), []string{"k", "aGk="}, true),
+		Entry("BinaryEquals, two encodings of one value", cond(policy.OpBinaryEquals, "k", "aGl="), []string{"k", "aGk=x"}, true),
+		Entry("BinaryEquals, unpadded", cond(policy.OpBinaryEquals, "k", "aGk"), []string{"k", "aGk"}, false),
 
 		// IpAddress and NotIpAddress.
-		Entry("IpAddress", cond(policy.OpIPAddress, "aws:SourceIp", "192.168.1.0/24"), []string{"aws:SourceIp", "192.168.1.2"}, true, true),
-		Entry("IpAddress, out of range", cond(policy.OpIPAddress, "aws:SourceIp", "192.168.1.0/24"), []string{"aws:SourceIp", "192.168.2.2"}, false, false),
+		Entry("IpAddress", cond(policy.OpIPAddress, "aws:SourceIp", "192.168.1.0/24"), []string{"aws:SourceIp", "192.168.1.2"}, true),
+		Entry("IpAddress, out of range", cond(policy.OpIPAddress, "aws:SourceIp", "192.168.1.0/24"), []string{"aws:SourceIp", "192.168.2.2"}, false),
 		Entry("NotIpAddress, in range",
 			cond(policy.OpNotIPAddress, "aws:SourceIp", "192.168.1.1/32", "2001:0db8:85a3:0000:0000:8a2e:0370:7334"),
-			[]string{"aws:SourceIp", "192.168.1.1"}, false, false),
+			[]string{"aws:SourceIp", "192.168.1.1"}, false),
 		Entry("NotIpAddress, out of range",
 			cond(policy.OpNotIPAddress, "aws:SourceIp", "192.168.1.1/32", "2001:0db8:85a3:0000:0000:8a2e:0370:7334"),
-			[]string{"aws:SourceIp", "192.168.1.2"}, true, true),
-		Entry("NotIpAddress, unparsable env", cond(policy.OpNotIPAddress, "aws:SourceIp", "10.0.0.0/8"), []string{"aws:SourceIp", "bogus"}, false, false),
-		Entry("NotIpAddress, no value parsable", cond(policy.OpNotIPAddress, "aws:SourceIp", "bogus"), []string{"aws:SourceIp", "8.8.8.8"}, true, true),
+			[]string{"aws:SourceIp", "192.168.1.2"}, true),
+		Entry("NotIpAddress, unparsable env", cond(policy.OpNotIPAddress, "aws:SourceIp", "10.0.0.0/8"), []string{"aws:SourceIp", "bogus"}, false),
+		Entry("NotIpAddress, no value parsable", cond(policy.OpNotIPAddress, "aws:SourceIp", "bogus"), []string{"aws:SourceIp", "8.8.8.8"}, true),
 
 		// The ARN operators.
-		Entry("ArnLike", cond(policy.OpArnLike, "aws:SourceArn", "arn:aws:s3:::b/*"), []string{"aws:SourceArn", "arn:aws:s3:::b/k"}, true, true),
-		Entry("ArnLike, malformed env", cond(policy.OpArnLike, "aws:SourceArn", "arn:aws:s3:::b/*"), []string{"aws:SourceArn", "b/k"}, false, false),
-		Entry("ArnLike, case-sensitive", cond(policy.OpArnLike, "aws:SourceArn", "arn:aws:s3:::b*"), []string{"aws:SourceArn", "arn:aws:s3:::BUCKET"}, false, false),
-		Entry("ArnLike, a sixth colon in the env value", cond(policy.OpArnLike, "aws:SourceArn", "arn:aws:s3:::*"), []string{"aws:SourceArn", "arn:aws:s3:::b:k"}, false, false),
-		Entry("ArnLike, a pattern and env value matching without five colons", cond(policy.OpArnLike, "aws:SourceArn", "x:*"), []string{"aws:SourceArn", "x:y"}, false, false),
-		Entry("ArnEquals matches wildcards as ArnLike does", cond(policy.OpArnEquals, "aws:SourceArn", "arn:aws:s3:::b*"), []string{"aws:SourceArn", "arn:aws:s3:::bucket"}, true, true),
+		Entry("ArnLike", cond(policy.OpArnLike, "aws:SourceArn", "arn:aws:s3:::b/*"), []string{"aws:SourceArn", "arn:aws:s3:::b/k"}, true),
+		Entry("ArnLike, malformed env", cond(policy.OpArnLike, "aws:SourceArn", "arn:aws:s3:::b/*"), []string{"aws:SourceArn", "b/k"}, false),
+		Entry("ArnLike, case-sensitive", cond(policy.OpArnLike, "aws:SourceArn", "arn:aws:s3:::b*"), []string{"aws:SourceArn", "arn:aws:s3:::BUCKET"}, false),
+		Entry("ArnLike, a sixth colon in the env value", cond(policy.OpArnLike, "aws:SourceArn", "arn:aws:s3:::*"), []string{"aws:SourceArn", "arn:aws:s3:::b:k"}, false),
+		Entry("ArnLike, a pattern and env value matching without five colons", cond(policy.OpArnLike, "aws:SourceArn", "x:*"), []string{"aws:SourceArn", "x:y"}, false),
+		Entry("ArnEquals matches wildcards as ArnLike does", cond(policy.OpArnEquals, "aws:SourceArn", "arn:aws:s3:::b*"), []string{"aws:SourceArn", "arn:aws:s3:::bucket"}, true),
 		Entry("ArnNotEquals, one of three equal",
 			cond(policy.OpArnNotEquals, "aws:SourceArn", "arn:aws:s3:::bucket1", "arn:aws:s3:::bucket2", "arn:aws:s3:::bucket3"),
-			[]string{"aws:SourceArn", "arn:aws:s3:::bucket2"}, true, false),
-		Entry("ArnNotLike, none matching", cond(policy.OpArnNotLike, "aws:SourceArn", "arn:aws:s3:::b*"), []string{"aws:SourceArn", "arn:aws:s3:::other"}, true, true),
+			[]string{"aws:SourceArn", "arn:aws:s3:::bucket2"}, false),
+		Entry("ArnNotLike, none matching", cond(policy.OpArnNotLike, "aws:SourceArn", "arn:aws:s3:::b*"), []string{"aws:SourceArn", "arn:aws:s3:::other"}, true),
 
 		// Runtime values.
 		Entry("runtime ${s3:ResourceTag/x}",
 			runtime(cond(policy.OpStringEquals, "aws:PrincipalTag/x", "${s3:ResourceTag/x}")),
-			[]string{"aws:PrincipalTag/x", "v", "s3:ResourceTag/x", "v"}, true, true),
+			[]string{"aws:PrincipalTag/x", "v", "s3:ResourceTag/x", "v"}, true),
 		Entry("runtime, every value of the runtime key",
 			runtime(cond(policy.OpStringEquals, "aws:username", "${s3:ResourceTag/owner}")),
-			[]string{"aws:username", "bob", "s3:ResourceTag/owner", "alice", "s3:ResourceTag/owner", "bob"}, true, true),
+			[]string{"aws:username", "bob", "s3:ResourceTag/owner", "alice", "s3:ResourceTag/owner", "bob"}, true),
 		Entry("runtime, the runtime key absent",
 			runtime(cond(policy.OpStringNotEquals, "aws:username", "${s3:ResourceTag/owner}")),
-			[]string{"aws:username", "bob"}, false, true),
+			[]string{"aws:username", "bob"}, true),
 		Entry("runtime, ForAllValues against an absent runtime key",
 			runtime(cond(policy.OpForAllValuesStringEquals, "aws:username", "${x}")),
-			[]string{"aws:username", "bob"}, false, false),
+			[]string{"aws:username", "bob"}, false),
 		Entry("runtime, the last value names the key, with its first two bytes and last dropped",
 			runtime(cond(policy.OpStringEquals, "k", "${unused}", "abcd")),
-			[]string{"k", "v", "c", "v"}, true, true),
+			[]string{"k", "v", "c", "v"}, true),
 		Entry("runtime, a two-byte last value gives the empty key",
 			runtime(cond(policy.OpStringNotEquals, "k", "${x}", "ab")),
-			[]string{"k", "v", "x", "v", "ab", "v"}, false, true),
+			[]string{"k", "v", "x", "v", "ab", "v"}, true),
 		Entry("runtime, ArnLike", runtime(cond(policy.OpArnLike, "aws:SourceArn", "${k}")),
-			[]string{"aws:SourceArn", "arn:aws:s3:::b/k", "k", "arn:aws:s3:::b/*"}, true, true),
+			[]string{"aws:SourceArn", "arn:aws:s3:::b/k", "k", "arn:aws:s3:::b/*"}, true),
 		Entry("runtime, a typed operator reading the condition's own values",
-			runtime(cond(policy.OpNumericEquals, "k", "${n}")), []string{"k", "5", "n", "5"}, false, false),
+			runtime(cond(policy.OpNumericEquals, "k", "${n}")), []string{"k", "5", "n", "5"}, false),
 	)
 
 	// radosgw's typed operators read one value through env.find, and its
@@ -542,30 +542,8 @@ var _ = Describe("Condition", func() {
 		Entry("StringEquals, the last value", cond(policy.OpStringEquals, "k", "2"), []string{"k", "1", "k", "2"}, true, true),
 		Entry("ArnLike, the first value", cond(policy.OpArnLike, "aws:SourceArn", "arn:aws:s3:::b/*"),
 			[]string{"aws:SourceArn", "arn:aws:s3:::b/k", "aws:SourceArn", "b/k"}, true, true),
-		Entry("Null", cond(policy.OpNull, "k", "false"), []string{"k", "1", "k", "2"}, false, true),
+		Entry("Null", cond(policy.OpNull, "k", "false"), []string{"k", "1", "k", "2"}, true, true),
 	)
-
-	It("takes each release rule from its own Semantics field", func() {
-		env := envOf("k", "1", "k", "2")
-		null := cond(policy.OpNull, "absent", "false")
-		not := cond(policy.OpStringNotEquals, "k", "1")
-		typed := cond(policy.OpNumericEquals, "k", "1")
-
-		only := policy.Semantics{NullTestsValues: true}
-		Expect(null.Eval(env, only)).To(BeFalse(), "Null on %+v", only)
-		Expect(not.Eval(env, only)).To(BeTrue(), "StringNotEquals on %+v", only)
-		Expect(typed.Eval(env, only)).To(BeFalse(), "NumericEquals on %+v", only)
-
-		only = policy.Semantics{NotMeansNone: true}
-		Expect(null.Eval(env, only)).To(BeTrue(), "Null on %+v", only)
-		Expect(not.Eval(env, only)).To(BeFalse(), "StringNotEquals on %+v", only)
-		Expect(typed.Eval(env, only)).To(BeFalse(), "NumericEquals on %+v", only)
-
-		only = policy.Semantics{FindKeepsFirstValue: true}
-		Expect(null.Eval(env, only)).To(BeTrue(), "Null on %+v", only)
-		Expect(not.Eval(env, only)).To(BeTrue(), "StringNotEquals on %+v", only)
-		Expect(typed.Eval(env, only)).To(BeTrue(), "NumericEquals on %+v", only)
-	})
 
 	It("evaluates an operator past the table as false", func() {
 		c := policy.Condition{Op: policy.OpNull + 1, Key: "k", Values: []string{"a"}}

@@ -569,9 +569,10 @@ var _ = Describe("Statement", func() {
 		})
 
 		It("evaluates each condition under sem's rules", func() {
-			s := policy.Statement{Conditions: []policy.Condition{cond(policy.OpStringNotEquals, "k", "a", "b")}}
-			Expect(s.EvalConditions(envOf("k", "a"), squid)).To(Equal(policy.Allow), "squid")
-			Expect(s.EvalConditions(envOf("k", "a"), tentacle)).To(Equal(policy.Deny), "tentacle")
+			s := policy.Statement{Conditions: []policy.Condition{cond(policy.OpNumericEquals, "k", "2")}}
+			s.Effect = policy.Allow
+			Expect(s.EvalConditions(envOf("k", "1", "k", "2"), squid)).To(Equal(policy.Allow), "squid")
+			Expect(s.EvalConditions(envOf("k", "1", "k", "2"), tentacle)).To(Equal(policy.Deny), "tentacle")
 		})
 	})
 
@@ -769,9 +770,9 @@ var _ = Describe("Statement", func() {
 
 		It("evaluates its conditions under sem's rules", func() {
 			s := allowList()
-			s.Conditions = []policy.Condition{cond(policy.OpStringNotEquals, "k", "a", "b")}
-			Expect(s.Eval(envOf("k", "a"), nil, policy.S3ListBucket, &bucket, squid)).To(Equal(policy.Allow), "squid")
-			Expect(s.Eval(envOf("k", "a"), nil, policy.S3ListBucket, &bucket, tentacle)).To(Equal(policy.Pass), "tentacle")
+			s.Conditions = []policy.Condition{cond(policy.OpNumericEquals, "k", "2")}
+			Expect(s.Eval(envOf("k", "1", "k", "2"), nil, policy.S3ListBucket, &bucket, squid)).To(Equal(policy.Allow), "squid")
+			Expect(s.Eval(envOf("k", "1", "k", "2"), nil, policy.S3ListBucket, &bucket, tentacle)).To(Equal(policy.Pass), "tentacle")
 		})
 	})
 })

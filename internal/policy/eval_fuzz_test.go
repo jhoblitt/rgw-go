@@ -83,8 +83,7 @@ func inOtherCase(held map[string][]string, c policy.Condition) bool {
 // or Pass, and must leave the environment as it found it. Whatever the Allow
 // allows, the Deny must deny: a condition holds for a Deny wherever it holds
 // for an Allow. A Pass gets radosgw's evaluation. An Allow holds nowhere
-// radosgw's does not, and everywhere it does but for Null on Squid, which needs
-// an absent key and values that are all "true", for a key marked unsent, and
+// radosgw's does not, and everywhere it does but for a key marked unsent, and
 // for a key, or a policy variable, the request holds in another case.
 // A Deny never makes a policy public.
 func FuzzEval(f *testing.F) {
@@ -224,15 +223,10 @@ func FuzzEval(f *testing.F) {
 				if c.EvalFor(env, sem, policy.Pass) != radosgw {
 					t.Fatalf("on %s: the condition %+v holds for Eval as %t, and otherwise for Pass", rel, c, radosgw)
 				}
-				before := radosgw
-				if c.Op == policy.OpNull && rel == denc.Squid {
-					allTrue := len(c.Values) > 0 && len(slices.DeleteFunc(slices.Clone(c.Values), func(v string) bool { return v == "true" })) == 0
-					before = radosgw && allTrue && !c.IfExists
-				}
-				if asAllow && !before {
+				if asAllow && !radosgw {
 					t.Fatalf("on %s: the condition %+v holds for an Allow and not for radosgw, for the request %v", rel, c, held)
 				}
-				if before && !asAllow && flags&envUnsent == 0 && !inOtherCase(held, c) {
+				if radosgw && !asAllow && flags&envUnsent == 0 && !inOtherCase(held, c) {
 					t.Fatalf("on %s: the condition %+v holds for radosgw and not for an Allow, for the request %v", rel, c, held)
 				}
 			}
