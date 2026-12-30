@@ -196,10 +196,10 @@ func FuzzStoredRecords(f *testing.F) {
 		}
 		owner, oerr := policyOwner(b)
 		d := denc.NewDecoder(b)
-		if whole := acl.DecodePolicy(d); d.Err() == nil && (oerr != nil || owner != whole.Owner) {
+		if whole := acl.DecodePolicy(d); d.Err() == nil && (oerr != nil || !owner.Equal(whole.Owner)) {
 			t.Fatalf("%x: the ACL decodes with owner %+v, its owner alone as %+v, %v", b, whole.Owner, owner, oerr)
 		}
-		if oerr != nil && owner != (acl.Owner{}) {
+		if oerr != nil && !owner.Equal(acl.Owner{}) {
 			t.Fatalf("%x: an owner that does not decode reads as %+v", b, owner)
 		}
 

@@ -232,14 +232,6 @@ func (s *Store) RemoveIndexEntries(ctx context.Context, rec *op.BucketRecord, ke
 	return nil
 }
 
-// ownerOf is the owner an ACL's owner id names, nothing for an empty id.
-func ownerOf(id string) (meta.Owner, bool) {
-	if id == "" {
-		return meta.Owner{}, false
-	}
-	return meta.ParseOwner(id), true
-}
-
 // ChangeBucketOwner implements op.BucketAdminStore as RGWBucketAdminOp::link's
 // storage steps
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_bucket.cc#L1093-L1184;
@@ -402,8 +394,8 @@ func (s *Store) claimName(ctx context.Context, b meta.BucketID) (e *entryPoint, 
 // instance's, and the ACL's when it differs.
 func previousOwners(rec *op.BucketRecord, pol acl.Policy) []string {
 	from := []string{rec.Info.Owner.String()}
-	if o, ok := ownerOf(pol.Owner.ID); ok && o.String() != rec.Info.Owner.String() {
-		from = append(from, o.String())
+	if o := pol.Owner.ID.String(); o != "" && o != rec.Info.Owner.String() {
+		from = append(from, o)
 	}
 	return from
 }
@@ -453,7 +445,7 @@ func withOwner(rec *op.BucketRecord, owner meta.Owner, displayName string, kept 
 func ownACL(raw []byte, owner meta.Owner) bool {
 	d := denc.NewDecoder(raw)
 	pol := acl.DecodePolicy(d)
-	return d.Err() == nil && pol.Owner.ID == owner.String()
+	return d.Err() == nil && pol.Owner.ID.Equal(owner)
 }
 
 // linkEntryPoint is link_bucket with update_entrypoint: owner's list gains
@@ -1923,8 +1915,8 @@ func (s *Store) chownACL(attrs map[string][]byte, owner meta.Owner, displayName 
 		return attrs
 	}
 	pol.ACL.RemoveCanonUserGrant(pol.Owner.ID)
-	pol.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: owner.String(), Name: displayName, Permission: acl.PermFullControl})
-	pol.Owner = acl.Owner{ID: owner.String(), DisplayName: displayName}
+	pol.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: owner, Name: displayName, Permission: acl.PermFullControl})
+	pol.Owner = acl.Owner{ID: owner, DisplayName: displayName}
 	e := denc.NewEncoder()
 	pol.Encode(e, s.release)
 	attrs = maps.Clone(attrs)

@@ -125,7 +125,7 @@ var _ = Describe("bucket subresource ops", cephtest.CheckCluster, func() {
 			err := op.Run(ctx, o, f.req(http.MethodPut, "plain", ""))
 			Expect(err).To(MatchError(op.ErrAccessDenied))
 			Expect(op.AsError(err).Message).To(Equal("Cannot modify ACL Owner"), "rgw_op.cc:5859-5864 at v19.2.6")
-			Expect(storedACL(ctx).Owner.ID).To(Equal("alice"))
+			Expect(storedACL(ctx).Owner.ID.String()).To(Equal("alice"))
 		})
 		It("refuses a public ACL when the bucket blocks public ACLs, or holds a block that does not decode", func(ctx SpecContext) {
 			o := &op.PutBucketACL{Build: func(acl.Policy) (acl.Policy, error) { return publicRead(), nil }}
@@ -330,7 +330,7 @@ var _ = Describe("bucket subresource ops", cephtest.CheckCluster, func() {
 		// retried bucket write maps to, granted to bob.
 		bobCanWriteACP := func() acl.Policy {
 			p := acl.DefaultPolicy(f.alice.Owner, "Alice")
-			p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermWriteACP})
+			p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermWriteACP})
 			return p
 		}
 		// publicWriteACP is alice's ACL with WRITE_ACP granted to AllUsers,
@@ -361,7 +361,7 @@ var _ = Describe("bucket subresource ops", cephtest.CheckCluster, func() {
 		}
 		keepGrant := func() map[string][]byte {
 			p := bobCanWriteACP()
-			p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermRead})
+			p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermRead})
 			return map[string][]byte{meta.AttrACL: encodedPolicy(p)}
 		}
 		wantedACL := func() acl.Policy {
@@ -547,7 +547,7 @@ var _ = Describe("bucket subresource ops", cephtest.CheckCluster, func() {
 					Expect(bucket(ctx).Attrs).To(HaveKeyWithValue(meta.AttrACL, encodedPolicy(wantedACL())))
 				},
 				Entry("by a grant more", func(p *acl.Policy) {
-					p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermRead})
+					p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermRead})
 				}),
 				Entry("by a grant fewer", func(p *acl.Policy) {
 					*p = bobCanWriteACP()
@@ -558,14 +558,14 @@ var _ = Describe("bucket subresource ops", cephtest.CheckCluster, func() {
 				}),
 				Entry("by a grant's display name", func(p *acl.Policy) {
 					*p = acl.DefaultPolicy(f.alice.Owner, "Alice")
-					p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Robert", Permission: acl.PermWriteACP})
+					p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Robert", Permission: acl.PermWriteACP})
 					p.ACL.AddGrant(acl.Grant{Type: acl.GranteeGroup, Group: acl.GroupAllUsers, Permission: acl.PermRead})
 				}),
 				Entry("by the owner's display name", func(p *acl.Policy) {
 					p.Owner.DisplayName = "Alice Liddell"
 				}),
 				Entry("by an empty owner, which the owner check lets through", func(p *acl.Policy) {
-					p.Owner.ID = ""
+					p.Owner.ID = meta.Owner{}
 				}),
 				// The maps and referer list are what get_perm reads; a stored
 				// list can carry entries its grants do not give.

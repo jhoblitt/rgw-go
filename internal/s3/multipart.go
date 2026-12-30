@@ -707,7 +707,7 @@ func listParts(ctx context.Context, w http.ResponseWriter, r *op.Request) error 
 		Xmlns: xmlnsS3, Tenant: xmltext.Text(r.Tenant), Bucket: xmltext.Text(r.Bucket), Key: xmltext.Text(r.Object.Name),
 		UploadID: xmltext.Text(o.UploadID), StorageClass: xmltext.Text(o.StorageClass),
 		PartNumberMarker: o.Marker, MaxParts: o.MaxParts, IsTruncated: o.Result.Truncated,
-		Owner: multipartOwner{ID: xmltext.Text(o.Owner.ID), DisplayName: xmltext.Text(o.Owner.DisplayName)},
+		Owner: multipartOwner{ID: xmltext.Text(o.Owner.ID.String()), DisplayName: xmltext.Text(o.Owner.DisplayName)},
 	}
 	doc.ChecksumAlgorithm, doc.ChecksumType = listPartsChecksum(o)
 	for _, p := range o.Result.Parts {

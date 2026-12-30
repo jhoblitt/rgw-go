@@ -24,7 +24,7 @@ import (
 
 var _ = Describe("the write-side helpers", cephtest.CheckCluster, func() {
 	var (
-		// res looks up alice, bob and the account acme.
+		// res looks up alice, bob, tenant a's b and the account acme.
 		res   authz.UserResolver
 		eval  *authz.Evaluator
 		alice acl.Owner
@@ -34,11 +34,12 @@ var _ = Describe("the write-side helpers", cephtest.CheckCluster, func() {
 		store := cephsite.New(ctx, cephsite.Config{})
 		store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "alice"}, DisplayName: "Alice", Email: "alice@example.com"})
 		store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob"})
+		store.AddUser(meta.UserInfo{UserID: meta.UserID{Tenant: "a", ID: "b"}, DisplayName: "B"})
 		store.AddAccount(meta.AccountInfo{ID: acmeAcct, Name: "acme", Email: "acme@example.com"})
 		res = authz.UserResolver{Users: store, Accounts: store}
 		eval = authz.New(evalConfig(cephlink.Release()))
-		alice = acl.Owner{ID: "alice", DisplayName: "Alice"}
-		bob = acl.Owner{ID: "bob", DisplayName: "Bob"}
+		alice = acl.Owner{ID: meta.ParseOwner("alice"), DisplayName: "Alice"}
+		bob = acl.Owner{ID: meta.ParseOwner("bob"), DisplayName: "Bob"}
 	})
 
 	private := func(o acl.Owner) acl.Policy { return canned(o, o, "private") }
@@ -59,6 +60,19 @@ var _ = Describe("the write-side helpers", cephtest.CheckCluster, func() {
 			e := op.AsError(authz.ErrorFor(err))
 			Expect(e.Code).To(Equal("AccessDenied"))
 			Expect(e.Message).To(Equal("Cannot modify ACL Owner"), "rgw_op.cc:5859-5864 at v19.2.6")
+		})
+		It("refuses a body whose owner is another user of the existing owner's string form", func(ctx SpecContext) {
+			body := aclDoc("a$b", userGrantXML("alice", "FULL_CONTROL"))
+			for id, want := range map[meta.UserID]error{{ID: "a$b"}: acl.ErrOwnerMismatch, {Tenant: "a", ID: "b"}: nil} {
+				existing := private(acl.Owner{ID: meta.UserOwner(id), DisplayName: "B"})
+				Expect(existing.Owner.ID.String()).To(Equal("a$b"))
+				_, err := eval.BuildACL(ctx, bucketReq(private(alice), nil), res, existing, body, false)
+				if want == nil {
+					Expect(err).NotTo(HaveOccurred(), "%+v", id)
+				} else {
+					Expect(err).To(MatchError(want), "%+v", id)
+				}
+			}
 		})
 		It("lets any owner through when the existing policy names none", func(ctx SpecContext) {
 			_, err := eval.BuildACL(ctx, bucketReq(private(alice), nil), res, acl.Policy{}, aclDoc("bob", userGrantXML("bob", "FULL_CONTROL")), false)
@@ -129,7 +143,7 @@ var _ = Describe("the write-side helpers", cephtest.CheckCluster, func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(p.Owner).To(Equal(bob))
 			Expect(p.ACL.Grants).To(HaveLen(1))
-			Expect(p.ACL.Grants[0].Grant.ID).To(Equal(acmeAcct))
+			Expect(p.ACL.Grants[0].Grant.ID.String()).To(Equal(acmeAcct))
 			Expect(p.ACL.Grants[0].Grant.Name).To(Equal("acme"))
 		})
 		It("answers a grant to an unknown user as NoSuchKey through ErrorFor", func(ctx SpecContext) {
@@ -152,7 +166,7 @@ var _ = Describe("the write-side helpers", cephtest.CheckCluster, func() {
 		})
 		It("resolves an email to a user, or else to an account", func(ctx SpecContext) {
 			Expect(res.OwnerByEmail(ctx, "alice@example.com")).To(Equal(alice))
-			Expect(res.OwnerByEmail(ctx, "ACME@example.com")).To(Equal(acl.Owner{ID: acmeAcct, DisplayName: "acme"}))
+			Expect(res.OwnerByEmail(ctx, "ACME@example.com")).To(Equal(acl.Owner{ID: meta.ParseOwner(acmeAcct), DisplayName: "acme"}))
 		})
 		It("reports an email nothing holds as ErrUnresolvableEmail", func(ctx SpecContext) {
 			_, err := res.OwnerByEmail(ctx, "nobody@example.com")

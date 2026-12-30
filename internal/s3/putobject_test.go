@@ -53,8 +53,8 @@ var _ = Describe("put_obj", cephtest.CheckCluster, func() {
 		Expect(w.send(w.bob, http.MethodPut, "/plain/k", "x", "X-Amz-Acl", "bucket-owner-full-control").Code).To(Equal(200))
 		p, err := op.ObjectACLFor(ctx, w.stat(ctx, "k"), w.bucket(ctx))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(p.Owner.ID).To(Equal("bob"))
-		Expect(p.ACL.Grants).To(ContainElement(HaveField("Grant.ID", "alice")), "create_s3_policy's bucket owner is s->bucket_owner")
+		Expect(p.Owner.ID.String()).To(Equal("bob"))
+		Expect(p.ACL.Grants).To(ContainElement(HaveField("Grant.ID.String()", "alice")), "create_s3_policy's bucket owner is s->bucket_owner")
 	})
 	It("stores an empty object sent with its length", func(ctx SpecContext) {
 		Expect(w.send(w.alice, http.MethodPut, "/plain/e", "", "Content-Length", "0").Code).To(Equal(200))

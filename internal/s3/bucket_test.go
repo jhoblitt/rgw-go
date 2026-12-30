@@ -475,7 +475,7 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 		})
 		It("applies a canned ACL", func(ctx SpecContext) {
 			Expect(put("/plain", "", "x-amz-acl", "public-read").Code).To(Equal(200))
-			want, err := acl.Canned(acl.Owner{ID: "bob", DisplayName: "Bob"}, acl.Owner{}, "public-read")
+			want, err := acl.Canned(acl.Owner{ID: meta.ParseOwner("bob"), DisplayName: "Bob"}, acl.Owner{}, "public-read")
 			Expect(err).NotTo(HaveOccurred())
 			e := denc.NewEncoder()
 			want.Encode(e, cephlink.Release())
@@ -485,8 +485,8 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 			func(ctx SpecContext, hdr ...string) {
 				Expect(put("/plain", "", append([]string{"x-amz-acl", "bucket-owner-full-control"}, hdr...)...).Code).To(Equal(200))
 				got := bucketACL(ctx)
-				Expect(got.Owner).To(Equal(acl.Owner{ID: "bob", DisplayName: "Bob"}))
-				Expect(got.ACL.Grants).To(ContainElement(HaveField("Grant", And(HaveField("ID", "bob"), HaveField("Permission", acl.PermFullControl)))))
+				Expect(got.Owner).To(Equal(acl.Owner{ID: meta.ParseOwner("bob"), DisplayName: "Bob"}))
+				Expect(got.ACL.Grants).To(ContainElement(HaveField("Grant", And(HaveField("ID", meta.ParseOwner("bob")), HaveField("Permission", acl.PermFullControl)))))
 			},
 			Entry("naming no ownership"),
 			Entry("naming BucketOwnerPreferred", "x-amz-object-ownership", "BucketOwnerPreferred"),
@@ -500,9 +500,9 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 		It("builds the ACL from grant headers alone, without the owner's grant", func(ctx SpecContext) {
 			Expect(put("/plain", "", "x-amz-grant-read", `id="alice"`).Code).To(Equal(200))
 			got := bucketACL(ctx)
-			Expect(got.Owner).To(Equal(acl.Owner{ID: "bob", DisplayName: "Bob"}))
+			Expect(got.Owner).To(Equal(acl.Owner{ID: meta.ParseOwner("bob"), DisplayName: "Bob"}))
 			Expect(got.ACL.Grants).To(HaveLen(1), "create_policy_from_headers, rgw_acl_s3.cc:691-709")
-			Expect(got.ACL.Grants[0].Grant.ID).To(Equal("alice"))
+			Expect(got.ACL.Grants[0].Grant.ID.String()).To(Equal("alice"))
 			Expect(got.ACL.Grants[0].Grant.Name).To(Equal("Alice"))
 			Expect(got.ACL.Grants[0].Grant.Permission).To(Equal(acl.PermRead))
 		})
@@ -523,7 +523,7 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 			Entry("x-amz-grant-read: the grant to alice after one to bob", "x-amz-grant-read", []string{`id="bob"`, `id="alice"`}, func(ctx context.Context) {
 				grants := bucketACL(ctx).ACL.Grants
 				Expect(grants).To(HaveLen(1))
-				Expect(grants[0].Grant.ID).To(Equal("alice"))
+				Expect(grants[0].Grant.ID.String()).To(Equal("alice"))
 			}),
 			Entry("x-amz-storage-class: STANDARD after an unknown class", "x-amz-storage-class", []string{"COLD", "STANDARD"}, func(ctx context.Context) {
 				b, err := store.GetBucket(ctx, "", "plain")
@@ -553,7 +553,7 @@ var _ = Describe("create_bucket, delete_bucket, stat_bucket and get_bucket_locat
 				Expect(put("/plain", "", "x-amz-grant-read", value).Code).To(Equal(200))
 				grants := bucketACL(ctx).ACL.Grants
 				Expect(grants).To(HaveLen(1))
-				Expect(grants[0].Grant.ID).To(Equal(id))
+				Expect(grants[0].Grant.ID.String()).To(Equal(id))
 				Expect(grants[0].Grant.Name).To(Equal(name))
 			},
 			Entry("a user's email", `emailAddress="carol@example.com"`, "carol", "Carol"),

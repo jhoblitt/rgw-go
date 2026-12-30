@@ -205,7 +205,7 @@ func enforcedOver(p acl.Policy) error {
 // (https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_acl.cc#L22-L66 and
 // https://github.com/ceph/ceph/blob/v21.1.2/src/rgw/rgw_acl.h#L20-L26 at v21.1.2).
 func isPrivateACL(p acl.Policy) bool {
-	return samePolicy(p, acl.DefaultPolicy(meta.ParseOwner(p.Owner.ID), p.Owner.DisplayName))
+	return samePolicy(p, acl.DefaultPolicy(p.Owner.ID, p.Owner.DisplayName))
 }
 
 // ownerEnforced is whether rec's object ownership is BucketOwnerEnforced, as

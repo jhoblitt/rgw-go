@@ -498,7 +498,7 @@ var _ = Describe("a bucket's object ownership, set through its route", cephtest.
 				Expect(write("X-Amz-Acl", full)).To(Equal(ownOK), key)
 				switch own {
 				case acl.ObjectWriter:
-					Expect(w.objectACL(ctx, key).Owner.ID).To(Equal("bob"), key)
+					Expect(w.objectACL(ctx, key).Owner.ID.String()).To(Equal("bob"), key)
 				default:
 					Expect(w.objectACL(ctx, key)).To(Equal(alices), "%s: the writer keeps no grant", key)
 				}
@@ -511,7 +511,7 @@ var _ = Describe("a bucket's object ownership, set through its route", cephtest.
 						Expect(w.objectACL(ctx, key)).To(Equal(before), "%s %v: nothing written", key, hdr)
 					default:
 						Expect(write(hdr...)).To(Equal(ownOK), "%s %v", key, hdr)
-						Expect(w.objectACL(ctx, key).Owner.ID).To(Equal("bob"), "%s %v", key, hdr)
+						Expect(w.objectACL(ctx, key).Owner.ID.String()).To(Equal("bob"), "%s %v", key, hdr)
 					}
 				}
 			}
@@ -534,7 +534,7 @@ var _ = Describe("a bucket's object ownership, set through its route", cephtest.
 	It("takes nothing from a bucket ACL stored beside BucketOwnerEnforced, as a floor radosgw's PutBucketAcl leaves one", func(ctx SpecContext) {
 		set(acl.BucketOwnerEnforced)
 		open := acl.DefaultPolicy(w.alice.Owner, "ALICE")
-		open.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "BOB", Permission: acl.PermFullControl})
+		open.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "BOB", Permission: acl.PermFullControl})
 		open.ACL.AddGrant(acl.Grant{Type: acl.GranteeGroup, Group: acl.GroupAllUsers, Permission: acl.PermRead | acl.PermWrite})
 		Expect(w.store.PutBucketAttrs(ctx, w.bucket(ctx, "plain"), map[string][]byte{meta.AttrACL: encodeACL(open)}, nil)).To(Succeed())
 		asked := func(want ownAnswer) {

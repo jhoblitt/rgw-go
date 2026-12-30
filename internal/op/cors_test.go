@@ -501,7 +501,7 @@ var _ = Describe("bucket CORS ops", cephtest.CheckCluster, func() {
 			// CORS writes map to, granted to bob.
 			bobCanWriteACP := func() acl.Policy {
 				p := acl.DefaultPolicy(f.alice.Owner, "Alice")
-				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermWriteACP})
+				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermWriteACP})
 				return p
 			}
 			// keepGrant is a winning PutBucketAcl that keeps bob's grant and

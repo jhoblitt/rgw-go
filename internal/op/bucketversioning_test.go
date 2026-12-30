@@ -335,7 +335,7 @@ var _ = Describe("bucket versioning ops", cephtest.CheckCluster, func() {
 			It("authorizes the retry again against the ACL the write it lost to stored", func(ctx SpecContext) {
 				f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 				p := acl.DefaultPolicy(f.alice.Owner, "Alice")
-				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermWriteACP})
+				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermWriteACP})
 				f.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: encodedPolicy(p)})
 				raceWith(ctx, func(rec *op.BucketRecord) {
 					rec.Attrs[meta.AttrACL] = encodedPolicy(acl.DefaultPolicy(f.alice.Owner, "Alice"))

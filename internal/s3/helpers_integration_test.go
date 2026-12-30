@@ -309,7 +309,7 @@ func (w *writeWorld) setBucketInfo(ctx context.Context, edit func(*meta.BucketIn
 func (w *writeWorld) grantBob(ctx context.Context, perm acl.Permission) {
 	GinkgoHelper()
 	p := acl.DefaultPolicy(meta.UserOwner(w.alice.Info.UserID), "Alice")
-	p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: perm})
+	p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: perm})
 	w.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: encodeACL(p)})
 }
 

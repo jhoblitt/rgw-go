@@ -8,6 +8,7 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/meta"
 )
 
 // The fixtures below are built field by field from the C++ encode bodies, never
@@ -136,13 +137,13 @@ var _ = Describe("Grant", func() {
 	})
 	It("encodes a canonical user with its id and name, and the group as none", func() {
 		want := grantBytes(5, grantFields{typ: 0, id: "t$alice", name: "Alice", perm: 15})
-		g := acl.Grant{Type: acl.GranteeCanonUser, ID: "t$alice", Name: "Alice", Permission: acl.PermFullControl}
+		g := acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("t$alice"), Name: "Alice", Permission: acl.PermFullControl}
 		Expect(encodeAt(g, denc.Squid)).To(Equal(want))
 	})
 	DescribeTable("writes only the fields its grantee type holds",
 		func(typ acl.GranteeType, want grantFields) {
 			g := acl.Grant{
-				Type: typ, ID: "alice", Email: "a@example.com", Name: "Alice", URLSpec: "*",
+				Type: typ, ID: meta.ParseOwner("alice"), Email: "a@example.com", Name: "Alice", URLSpec: "*",
 				Group: acl.GroupAllUsers, Permission: acl.PermRead,
 			}
 			Expect(encodeAt(g, denc.Squid)).To(Equal(grantBytes(5, want)))
@@ -154,7 +155,7 @@ var _ = Describe("Grant", func() {
 		Entry("referer", acl.GranteeReferer, grantFields{typ: 4, urlSpec: "*", perm: 1}),
 	)
 	It("writes a type beyond the grantee variant as unknown", func() {
-		g := acl.Grant{Type: 9, ID: "x", Permission: acl.PermWrite}
+		g := acl.Grant{Type: 9, ID: meta.ParseOwner("x"), Permission: acl.PermWrite}
 		Expect(encodeAt(g, denc.Squid)).To(Equal(grantBytes(5, grantFields{typ: 3, perm: 2})))
 	})
 	DescribeTable("decodes only the fields its grantee type holds",
@@ -165,24 +166,25 @@ var _ = Describe("Grant", func() {
 			})
 			Expect(decodeWhole(b, acl.DecodeGrant)).To(Equal(want))
 		},
-		Entry("canonical user", uint32(0), acl.Grant{Type: acl.GranteeCanonUser, ID: "alice", Name: "Alice", Permission: 3}),
+		Entry("canonical user", uint32(0), acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("alice"), Name: "Alice", Permission: 3}),
 		Entry("email", uint32(1), acl.Grant{Type: acl.GranteeEmail, Email: "a@example.com", Permission: 3}),
 		Entry("group", uint32(2), acl.Grant{Type: acl.GranteeGroup, Group: acl.GroupAuthenticatedUsers, Permission: 3}),
 		Entry("unknown", uint32(3), acl.Grant{Type: acl.GranteeUnknown, Permission: 3}),
 		Entry("referer", uint32(4), acl.Grant{Type: acl.GranteeReferer, URLSpec: "*", Permission: 3}),
 		Entry("a type beyond the variant, as unknown", uint32(7), acl.Grant{Type: acl.GranteeUnknown, Permission: 3}),
 	)
-	DescribeTable("normalizes a canonical user id through parse_owner and to_string",
-		func(stored, want string) {
+	DescribeTable("holds a canonical user's id as parse_owner reads it, and writes its to_string",
+		func(stored string, want meta.Owner, written string) {
 			b := grantBytes(5, grantFields{typ: 0, id: stored})
 			Expect(decodeWhole(b, acl.DecodeGrant).ID).To(Equal(want))
+			Expect(want.String()).To(Equal(written))
 		},
-		Entry("a bare id", "alice", "alice"),
-		Entry("a tenant", "t$alice", "t$alice"),
-		Entry("a namespace", "$ns$alice", "$ns$alice"),
-		Entry("an empty tenant", "$alice", "alice"),
-		Entry("a tenant with an empty namespace", "t$$alice", "t$alice"),
-		Entry("an account", "RGW12345678901234567", "RGW12345678901234567"),
+		Entry("a bare id", "alice", meta.UserOwner(meta.UserID{ID: "alice"}), "alice"),
+		Entry("a tenant", "t$alice", meta.UserOwner(meta.UserID{Tenant: "t", ID: "alice"}), "t$alice"),
+		Entry("a namespace", "$ns$alice", meta.UserOwner(meta.UserID{NS: "ns", ID: "alice"}), "$ns$alice"),
+		Entry("an empty tenant", "$alice", meta.UserOwner(meta.UserID{ID: "alice"}), "alice"),
+		Entry("a tenant with an empty namespace", "t$$alice", meta.UserOwner(meta.UserID{Tenant: "t", ID: "alice"}), "t$alice"),
+		Entry("an account", "RGW12345678901234567", meta.AccountOwner("RGW12345678901234567"), "RGW12345678901234567"),
 	)
 	// Squid and later read a group field at every version, where Reef read it
 	// only above version 1, so this pins Squid's decode of a header without
@@ -193,7 +195,7 @@ var _ = Describe("Grant", func() {
 			acl.Grant{Type: acl.GranteeEmail, Email: "a@example.com", Permission: acl.PermWriteACP}))
 	})
 	It("encodes a canonical user id in its to_string form", func() {
-		g := acl.Grant{Type: acl.GranteeCanonUser, ID: "$alice", Permission: acl.PermRead}
+		g := acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("$alice"), Permission: acl.PermRead}
 		Expect(encodeAt(g, denc.Squid)).To(Equal(grantBytes(5, grantFields{typ: 0, id: "alice", perm: 1})))
 	})
 	It("reads version 4, which had no URL spec", func() {
@@ -219,13 +221,13 @@ var _ = Describe("Grant", func() {
 		func(g acl.Grant, want string) {
 			Expect(mustMarshal(g)).To(MatchJSON(want))
 		},
-		Entry("canonical user", acl.Grant{Type: acl.GranteeCanonUser, ID: "alice", Name: "Alice", Email: "x", Permission: 15},
+		Entry("canonical user", acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("alice"), Name: "Alice", Email: "x", Permission: 15},
 			`{"type":{"type":0},"id":"alice","name":"Alice","permission":{"flags":15}}`),
-		Entry("email", acl.Grant{Type: acl.GranteeEmail, Email: "a@example.com", ID: "x", Permission: 1},
+		Entry("email", acl.Grant{Type: acl.GranteeEmail, Email: "a@example.com", ID: meta.ParseOwner("x"), Permission: 1},
 			`{"type":{"type":1},"email":"a@example.com","permission":{"flags":1}}`),
 		Entry("group, as a signed int", acl.Grant{Type: acl.GranteeGroup, Group: 0xffffffff, Permission: 2},
 			`{"type":{"type":2},"group":-1,"permission":{"flags":2}}`),
-		Entry("unknown", acl.Grant{Type: acl.GranteeUnknown, ID: "x", Permission: 0},
+		Entry("unknown", acl.Grant{Type: acl.GranteeUnknown, ID: meta.ParseOwner("x"), Permission: 0},
 			`{"type":{"type":3},"permission":{"flags":0}}`),
 		Entry("referer", acl.Grant{Type: acl.GranteeReferer, URLSpec: "*", Permission: 1},
 			`{"type":{"type":4},"url_spec":"*","permission":{"flags":1}}`),
@@ -289,7 +291,7 @@ var _ = Describe("List", func() {
 			UserMap:     map[string]int32{"alice": 15},
 			GroupMap:    map[uint32]int32{1: 1},
 			RefererList: []acl.Referer{{URLSpec: "*", Perm: 1}, {URLSpec: ".example.com", Perm: 3}},
-			Grants:      []acl.GrantEntry{{Key: "alice", Grant: acl.Grant{ID: "alice", Permission: 15}}},
+			Grants:      []acl.GrantEntry{{Key: "alice", Grant: acl.Grant{ID: meta.ParseOwner("alice"), Permission: 15}}},
 		}
 		for _, r := range releases {
 			Expect(encodeAt(l, r)).To(Equal(e.Bytes()))
@@ -400,7 +402,7 @@ var _ = Describe("Owner", func() {
 		e.U8(1)
 		e.String("$alice")
 		e.String("Alice")
-		Expect(decodeWhole(e.Bytes(), acl.DecodeOwner)).To(Equal(acl.Owner{ID: "alice", DisplayName: "Alice"}))
+		Expect(decodeWhole(e.Bytes(), acl.DecodeOwner)).To(Equal(acl.Owner{ID: meta.ParseOwner("alice"), DisplayName: "Alice"}))
 	})
 	It("encodes ENCODE_START(3, 2) around the id and display name", func() {
 		e := denc.NewEncoder()
@@ -409,8 +411,8 @@ var _ = Describe("Owner", func() {
 		e.String("Alice")
 		e.EndStruct(f)
 		for _, r := range releases {
-			Expect(encodeAt(acl.Owner{ID: "t$alice", DisplayName: "Alice"}, r)).To(Equal(e.Bytes()))
-			Expect(encodeAt(acl.Owner{ID: "t$$alice", DisplayName: "Alice"}, r)).To(Equal(e.Bytes()),
+			Expect(encodeAt(acl.Owner{ID: meta.ParseOwner("t$alice"), DisplayName: "Alice"}, r)).To(Equal(e.Bytes()))
+			Expect(encodeAt(acl.Owner{ID: meta.ParseOwner("t$$alice"), DisplayName: "Alice"}, r)).To(Equal(e.Bytes()),
 				"the id is written in its to_string form")
 		}
 	})
@@ -427,14 +429,14 @@ var _ = Describe("Policy", func() {
 		e.U32(0)
 		e.U32(0)
 		Expect(decodeWhole(e.Bytes(), acl.DecodePolicy)).To(Equal(
-			acl.Policy{Owner: acl.Owner{ID: "alice", DisplayName: "Alice"}}))
+			acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("alice"), DisplayName: "Alice"}}))
 	})
 	It("encodes the owner before the list at every release", func() {
 		p := acl.Policy{
-			Owner: acl.Owner{ID: "alice", DisplayName: "Alice"},
+			Owner: acl.Owner{ID: meta.ParseOwner("alice"), DisplayName: "Alice"},
 			ACL: acl.List{
 				UserMap: map[string]int32{"alice": 15},
-				Grants:  []acl.GrantEntry{{"alice", acl.Grant{ID: "alice", Name: "Alice", Permission: 15}}},
+				Grants:  []acl.GrantEntry{{"alice", acl.Grant{ID: meta.ParseOwner("alice"), Name: "Alice", Permission: 15}}},
 			},
 		}
 		e := denc.NewEncoder()

@@ -64,7 +64,7 @@ func (w *writeWorld) breakGrants(ctx context.Context, key, id string) {
 	w.store.Site.Apply(pool, ns, oid, func(o *radosclient.WriteOp, rel denc.Release) {
 		e := denc.NewEncoder()
 		f := e.BeginStruct(2, 2)
-		acl.Owner{ID: up.Owner.String(), DisplayName: up.OwnerName}.Encode(e, rel)
+		acl.Owner{ID: up.Owner, DisplayName: up.OwnerName}.Encode(e, rel)
 		e.Raw([]byte{0xff, 0xff})
 		e.EndStruct(f)
 		o.SetXattr(meta.AttrACL, e.Bytes())
@@ -502,8 +502,8 @@ var _ = Describe("multipart handlers", cephtest.CheckCluster, func() {
 		Expect(err).NotTo(HaveOccurred())
 		p, err := op.ObjectACLFor(ctx, &op.ObjectState{Exists: true, Attrs: up.Attrs}, w.bucket(ctx))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(p.Owner.ID).To(Equal("bob"))
-		Expect(p.ACL.Grants).To(ContainElement(HaveField("Grant.ID", "alice")), "create_s3_policy's bucket owner is s->bucket_owner")
+		Expect(p.Owner.ID.String()).To(Equal("bob"))
+		Expect(p.ACL.Grants).To(ContainElement(HaveField("Grant.ID.String()", "alice")), "create_s3_policy's bucket owner is s->bucket_owner")
 	})
 
 	It("refuses a CreateMultipartUpload's public ACL under a block of public ACLs, and serves a part", func(ctx SpecContext) {
@@ -874,7 +874,7 @@ var _ = Describe("multipart handlers", cephtest.CheckCluster, func() {
 		It("leaves out an empty DisplayName, as dump_owner does", func(ctx SpecContext) {
 			anon := w.store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "nameless"}, OpMask: op.OpTypeAll})
 			p := acl.DefaultPolicy(meta.UserOwner(w.alice.Info.UserID), "Alice")
-			p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "nameless", Permission: acl.PermFullControl})
+			p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("nameless"), Permission: acl.PermFullControl})
 			w.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: encodeACL(p)})
 			id := w.initUpload(anon, "/plain/k")
 			Expect(w.send(anon, http.MethodGet, "/plain/k?uploadId="+id, "").Body.String()).To(ContainSubstring("<Owner><ID>nameless</ID></Owner>"))

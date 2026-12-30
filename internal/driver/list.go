@@ -788,7 +788,7 @@ func (s *Store) checkDiskState(ctx context.Context, rec *op.BucketRecord, pool r
 	m.ContentType = blStr(st.Attrs[meta.AttrContentType])
 	m.Category, m.StorageClass = s.entryCategory(st.Manifest, func(name string) []byte { return st.Attrs[name] })
 	owner := aclOwner(ctx, st.Attrs[meta.AttrACL], rec, key)
-	m.Owner, m.OwnerDisplayName = owner.ID, owner.DisplayName
+	m.Owner, m.OwnerDisplayName = owner.ID.String(), owner.DisplayName
 	_, m.AppendableValue = st.Attrs[meta.AttrAppendPartNum]
 	if st.Manifest != nil {
 		if err := s.sweepParts(rec, st); err != nil {

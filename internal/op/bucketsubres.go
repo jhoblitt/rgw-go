@@ -248,8 +248,7 @@ func aclInPlace(attrs map[string][]byte, current, want acl.Policy) bool {
 // only the fields of its grantee type and the to_string form of a canonical
 // user's id.
 func sameACL(a, b acl.Policy) bool {
-	return meta.ParseOwner(a.Owner.ID).String() == meta.ParseOwner(b.Owner.ID).String() &&
-		a.Owner.DisplayName == b.Owner.DisplayName &&
+	return a.Owner.Equal(b.Owner) &&
 		maps.Equal(a.ACL.UserMap, b.ACL.UserMap) &&
 		maps.Equal(a.ACL.GroupMap, b.ACL.GroupMap) &&
 		slices.Equal(a.ACL.RefererList, b.ACL.RefererList) &&
@@ -276,12 +275,8 @@ func (*PutBucketACL) Complete(context.Context, *Request) {}
 // that is not ACLOwner::empty
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_acl.cc#L249-L255 at v19.2.6
 // and v20.2.4) and differs from the new one, both compared as rgw_owner.
-func aclOwnerChanged(existing, next string) bool {
-	o := meta.ParseOwner(existing)
-	if o.User != nil && o.User.ID == "" || o.User == nil && o.Account == "" {
-		return false
-	}
-	return o.String() != meta.ParseOwner(next).String()
+func aclOwnerChanged(existing, next meta.Owner) bool {
+	return !existing.Empty() && !existing.Equal(next)
 }
 
 // GetBucketPolicy is RGWGetBucketPolicy

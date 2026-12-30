@@ -695,7 +695,7 @@ func (e *Evaluator) permit(ctx context.Context, r *op.Request, c *check) (ok boo
 	}
 	accountRoot := id.IdentityType() == meta.IdentityRoot
 	owner := c.bucket.acl.Owner.ID
-	if c.object != nil && c.object.Owner.ID != "" {
+	if c.object != nil && !c.object.Owner.ID.Empty() {
 		owner = c.object.Owner.ID
 	}
 	if id.IsOwnerOf(owner) {
@@ -832,7 +832,7 @@ func (e *Evaluator) evaluate(ctx context.Context, r *op.Request, env policy.Env,
 // query parameter, equal to "requester" in any ASCII case.
 func requesterPays(r *op.Request, id identity) bool {
 	rec := r.BucketRec
-	if rec == nil || !rec.Info.RequesterPays || id.IsOwnerOfOwner(rec.Info.Owner) {
+	if rec == nil || !rec.Info.RequesterPays || id.IsOwnerOf(rec.Info.Owner) {
 		return true
 	}
 	if id.IsAnonymous() {
@@ -864,7 +864,7 @@ func restricted(r *op.Request, id identity, c *check, resource *policy.Policy) b
 		rec   *op.BucketRecord
 	}{{c.reqBlock, r.BucketRec}, {c.bucket.block, c.bucket.rec}}
 	for _, b := range blocks {
-		if b.block != nil && b.rec != nil && b.block.RestrictPublicBuckets && !id.IsOwnerOfOwner(b.rec.Info.Owner) {
+		if b.block != nil && b.rec != nil && b.block.RestrictPublicBuckets && !id.IsOwnerOf(b.rec.Info.Owner) {
 			return true
 		}
 	}

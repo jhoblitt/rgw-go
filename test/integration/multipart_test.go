@@ -959,8 +959,8 @@ var _ = Describe("the multipart oracle against radosgw and radosgw-admin", Order
 		mustComplete(ctx, writer, mpBucket, enforced, ids[enforced], parts[enforced], body)
 
 		theirs, mine := rawXattrs(ctx, keyHead(rec, plain)), rawXattrs(ctx, keyHead(rec, enforced))
-		writerOwner := acl.Owner{ID: mpWriter, DisplayName: "admin gate " + mpWriter}
-		public, err := acl.Canned(writerOwner, acl.Owner{ID: alice().ID(), DisplayName: alice().UID}, "public-read")
+		writerOwner := acl.Owner{ID: meta.ParseOwner(mpWriter), DisplayName: "admin gate " + mpWriter}
+		public, err := acl.Canned(writerOwner, acl.Owner{ID: meta.ParseOwner(alice().ID()), DisplayName: alice().UID}, "public-read")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(theirs[meta.AttrACL]).To(Equal(encodeAt(public)), "the ACL of the upload completed before the setting")
 		Expect(mine[meta.AttrACL]).To(Equal(aliceACL()), "the ACL of the upload completed under it")
@@ -1057,9 +1057,9 @@ var _ = Describe("the multipart oracle against radosgw and radosgw-admin", Order
 			for who, c := range map[string]*awss3.Client{"rgw-go": viaGo, "radosgw": viaRGW} {
 				for name, id := range ids {
 					u := listedUpload(ctx, c, id)
-					Expect(acl.Owner{ID: aws.ToString(u.Initiator.ID), DisplayName: aws.ToString(u.Initiator.DisplayName)}).
+					Expect(acl.Owner{ID: meta.ParseOwner(aws.ToString(u.Initiator.ID)), DisplayName: aws.ToString(u.Initiator.DisplayName)}).
 						To(Equal(initiator), "%s's Initiator through %s", name, who)
-					Expect(acl.Owner{ID: aws.ToString(u.Owner.ID), DisplayName: aws.ToString(u.Owner.DisplayName)}).
+					Expect(acl.Owner{ID: meta.ParseOwner(aws.ToString(u.Owner.ID)), DisplayName: aws.ToString(u.Owner.DisplayName)}).
 						To(Equal(initiator), "%s's Owner through %s", name, who)
 				}
 				Expect(aws.ToString(listParts(ctx, c, key, ids[key]).Owner.ID)).To(Equal(alice().ID()), "ListParts' owner of %s through %s", key, who)
@@ -1092,7 +1092,7 @@ func asWriter(ctx context.Context) (func(string) *awss3.Client, acl.Owner) {
 	tryAdmin(ctx, "user", "rm", "--uid", mpWriter)
 	createUser(ctx, mpWriter, mpWriterKey)
 	DeferCleanup(func(ctx context.Context) { admin(ctx, "user", "rm", "--uid", mpWriter) })
-	return func(url string) *awss3.Client { return s3At(url, mpWriterKey) }, acl.Owner{ID: mpWriter, DisplayName: "admin gate " + mpWriter}
+	return func(url string) *awss3.Client { return s3At(url, mpWriterKey) }, acl.Owner{ID: meta.ParseOwner(mpWriter), DisplayName: "admin gate " + mpWriter}
 }
 
 // asAccountUser is the uploader mpWriter as the root user of an account of
@@ -1111,12 +1111,12 @@ func asAccountUser(ctx context.Context) (func(string) *awss3.Client, acl.Owner) 
 	admin(ctx, "user", "create", "--uid", mpWriter, "--display-name", mpWriter, "--account-id", account.ID, "--account-root",
 		"--access-key", mpWriterKey.access, "--secret-key", mpWriterKey.secret)
 	DeferCleanup(func(ctx context.Context) { admin(ctx, "user", "rm", "--uid", mpWriter) })
-	return func(url string) *awss3.Client { return s3At(url, mpWriterKey) }, acl.Owner{ID: account.ID, DisplayName: name}
+	return func(url string) *awss3.Client { return s3At(url, mpWriterKey) }, acl.Owner{ID: meta.ParseOwner(account.ID), DisplayName: name}
 }
 
 // asAnonymous is the uploader that signs nothing.
 func asAnonymous(context.Context) (func(string) *awss3.Client, acl.Owner) {
 	return func(url string) *awss3.Client {
 		return awss3.New(mpClient(url).Options(), func(o *awss3.Options) { o.Credentials = aws.AnonymousCredentials{} })
-	}, acl.Owner{ID: op.AnonymousUserID}
+	}, acl.Owner{ID: meta.ParseOwner(op.AnonymousUserID)}
 }

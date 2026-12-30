@@ -350,7 +350,7 @@ var _ = Describe("admin bucket ops", cephtest.CheckCluster, func() {
 			got, err := store.GetBucket(ctx, "", "test")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(got.Info.Owner).To(Equal(meta.UserOwner(l.UID)))
-			Expect(decodeACL(got.Attrs[meta.AttrACL]).Owner).To(Equal(acl.Owner{ID: "test-user2", DisplayName: "This is test-user2"}))
+			Expect(decodeACL(got.Attrs[meta.AttrACL]).Owner).To(Equal(acl.Owner{ID: meta.ParseOwner("test-user2"), DisplayName: "This is test-user2"}))
 
 			l.BucketID = "wrong"
 			Expect(run(ctx, l)).To(MatchError(op.ErrNoSuchKey), "a bucket id loads that instance, rgw_bucket.cc:196-197 and rgw_sal_rados.cc:616-629")
@@ -983,7 +983,7 @@ var _ = Describe("admin bucket ops", cephtest.CheckCluster, func() {
 			p := op.NewGetBucketPolicyAdmin()
 			p.Bucket = "test"
 			Expect(run(ctx, p)).To(Succeed())
-			Expect(p.Result.Owner.ID).To(Equal("admin"))
+			Expect(p.Result.Owner.ID.String()).To(Equal("admin"))
 			p.Bucket = "foo"
 			Expect(run(ctx, p)).To(MatchError(op.ErrNoSuchKey))
 			p = op.NewGetBucketPolicyAdmin()
@@ -999,7 +999,7 @@ var _ = Describe("admin bucket ops", cephtest.CheckCluster, func() {
 			Expect(err).NotTo(HaveOccurred())
 			p.Object = "withacl"
 			Expect(run(ctx, p)).To(Succeed())
-			Expect(p.Result.Owner).To(Equal(acl.Owner{ID: "test-user1", DisplayName: "U1"}))
+			Expect(p.Result.Owner).To(Equal(acl.Owner{ID: meta.ParseOwner("test-user1"), DisplayName: "U1"}))
 
 			_, err = store.PutObject(ctx, rec, meta.ObjKey{Name: "noacl"}, strings.NewReader("x"), op.PutParams{Size: 1})
 			Expect(err).NotTo(HaveOccurred())

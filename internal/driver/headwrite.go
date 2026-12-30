@@ -180,7 +180,7 @@ func entryOwner(attrs map[string][]byte) (id, displayName string) {
 	if err != nil {
 		return "", ""
 	}
-	return o.ID, o.DisplayName
+	return o.ID.String(), o.DisplayName
 }
 
 // rawTag is the stored user.rgw.idtag or tail_tag bytes, NUL included, as
@@ -788,7 +788,7 @@ func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, 
 	}
 	owner, display := entryOwner(attrs)
 	if hw.owner != nil {
-		owner, display = hw.owner.ID, hw.owner.DisplayName
+		owner, display = hw.owner.ID.String(), hw.owner.DisplayName
 	}
 	ver := rgw.EntryVer{Pool: ref.pool.ID(), Epoch: epoch}
 	m := rgw.DirEntryMeta{

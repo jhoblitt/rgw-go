@@ -63,7 +63,7 @@ var (
 	governanceTo1Doc = retentionDoc("GOVERNANCE", "2030-01-01T00:00:00Z")
 	legalHoldOnDoc   = legalHoldDoc("ON")
 	// bobWriteGrant is an object ACL's grant of WRITE to bob.
-	bobWriteGrant = acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermWrite}
+	bobWriteGrant = acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermWrite}
 )
 
 var _ = Describe("object retention and legal hold ops", cephtest.CheckCluster, func() {
@@ -829,7 +829,7 @@ var _ = Describe("object retention and legal hold ops", cephtest.CheckCluster, f
 					allUsers(acl.PermRead), allUsers(acl.PermWrite)),
 				Entry("bob, through a named WRITE grant", func() op.Identity { return f.bob }, bobWriteGrant),
 				Entry("bob, through a named FULL_CONTROL grant", func() op.Identity { return f.bob },
-					acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermFullControl}),
+					acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermFullControl}),
 			)
 			It("refuses bob the bypass his WRITE grant would give, when a policy allows him the retention alone", func(ctx SpecContext) {
 				grantWrite(ctx, bobWriteGrant)

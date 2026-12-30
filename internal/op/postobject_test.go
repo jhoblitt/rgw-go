@@ -153,7 +153,7 @@ func expectRefusal(err error, want *op.Error, message string) {
 }
 
 // postAlice is the bucket's owner in its ACL.
-var postAlice = acl.Owner{ID: "alice", DisplayName: "ALICE"}
+var postAlice = acl.Owner{ID: meta.ParseOwner("alice"), DisplayName: "ALICE"}
 
 func postFullControl(o acl.Owner) acl.Grant {
 	return acl.Grant{Type: acl.GranteeCanonUser, ID: o.ID, Name: o.DisplayName, Permission: acl.PermFullControl}
@@ -1049,7 +1049,7 @@ var _ = Describe("PostObject", storeless.Spec, func() {
 			Expect(u.read(ctx)).To(Succeed())
 			got, err := u.op.ChooseACLForTest(ctx, u.r)
 			Expect(err).NotTo(HaveOccurred())
-			want := acl.Policy{Owner: acl.Owner{ID: "RGW00000000000000001", DisplayName: "Acme"}}
+			want := acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("RGW00000000000000001"), DisplayName: "Acme"}}
 			want.ACL.AddGrant(postFullControl(want.Owner))
 			Expect(encodedPolicy(got)).To(Equal(encodedPolicy(want)))
 		})

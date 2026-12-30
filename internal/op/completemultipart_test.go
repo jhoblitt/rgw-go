@@ -42,7 +42,7 @@ var _ = Describe("the multipart ops", cephtest.CheckCluster, func() {
 		Expect(op.Run(ctx, lp, f.req(http.MethodGet, "plain", "k"))).To(Succeed())
 		Expect(lp.Result.Parts).To(HaveLen(2))
 		Expect(lp.Result.NextMarker).To(Equal(2))
-		Expect(lp.Owner.ID).To(Equal("alice"))
+		Expect(lp.Owner.ID.String()).To(Equal("alice"))
 		Expect(lp.StorageClass).To(Equal(meta.StorageClassStandard))
 
 		lu := &op.ListMultipartUploads{MaxUploads: 1000}

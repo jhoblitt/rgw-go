@@ -12,8 +12,8 @@ import (
 // rgw::auth::Identity
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth.h#L49-L70).
 type Identity interface {
-	// IsOwnerOf is is_owner_of for an ACLOwner id in its to_string form.
-	IsOwnerOf(ownerID string) bool
+	// IsOwnerOf is is_owner_of.
+	IsOwnerOf(owner meta.Owner) bool
 	// PermsFromACLSpec is get_perms_from_aclspec over a list's user map: the
 	// flags the map gives the requester's own ids, 0 when it names none.
 	PermsFromACLSpec(userMap map[string]int32) Permission
@@ -112,7 +112,7 @@ func (p Policy) IsPublic() bool {
 // than the anonymous user leaves p as it is.
 func (p Policy) ForOwnWrite(writer Owner) Policy {
 	switch {
-	case !sameOwner(writer.ID, anonymousUser):
+	case !writer.ID.Equal(anonymousOwner):
 	case p.anonymousOwner():
 		p.writer.owns = true
 	default:
@@ -122,7 +122,7 @@ func (p Policy) ForOwnWrite(writer Owner) Policy {
 }
 
 // anonymousOwner is whether the anonymous user owns p.
-func (p Policy) anonymousOwner() bool { return sameOwner(p.Owner.ID, anonymousUser) }
+func (p Policy) anonymousOwner() bool { return p.Owner.ID.Equal(anonymousOwner) }
 
 // withoutAnonymous is users without the anonymous user's entry, users
 // itself when it has none.
@@ -140,9 +140,8 @@ func withoutAnonymous(users map[string]int32) map[string]int32 {
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_acl.h#L430-L434):
 // owner, named displayName, with one FULL_CONTROL grant to itself.
 func DefaultPolicy(owner meta.Owner, displayName string) Policy {
-	id := owner.String()
-	p := Policy{Owner: Owner{ID: id, DisplayName: displayName}}
-	p.ACL.AddGrant(Grant{Type: GranteeCanonUser, ID: id, Name: displayName, Permission: PermFullControl})
+	p := Policy{Owner: Owner{ID: owner, DisplayName: displayName}}
+	p.ACL.AddGrant(Grant{Type: GranteeCanonUser, ID: owner, Name: displayName, Permission: PermFullControl})
 	return p
 }
 
@@ -151,15 +150,12 @@ func DefaultPolicy(owner meta.Owner, displayName string) Policy {
 // appends g under its grantee's key, which is a canonical user's id, an email
 // address, or "" for any other grantee, and registers its flags in the maps
 // as register_grant does
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_acl.cc#L71-L90). A
-// canonical user's id is kept in its to_string form, the only form the C++
-// grantee can hold.
+// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_acl.cc#L71-L90).
 func (l *List) AddGrant(g Grant) {
 	var key string
 	switch g.kind() {
 	case GranteeCanonUser:
-		g.ID = meta.ParseOwner(g.ID).String()
-		key = g.ID
+		key = g.ID.String()
 	case GranteeEmail:
 		key = g.Email
 	}
@@ -169,10 +165,10 @@ func (l *List) AddGrant(g Grant) {
 
 // RemoveCanonUserGrant is RGWAccessControlList::remove_canon_user_grant
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_acl.cc#L104-L109):
-// it drops every grant keyed by ownerID's to_string form, whatever its
+// it drops every grant keyed by owner's to_string form, whatever its
 // grantee, and that key's user map entry.
-func (l *List) RemoveCanonUserGrant(ownerID string) {
-	id := meta.ParseOwner(ownerID).String()
+func (l *List) RemoveCanonUserGrant(owner meta.Owner) {
+	id := owner.String()
 	l.Grants = slices.DeleteFunc(l.Grants, func(e GrantEntry) bool { return e.Key == id })
 	delete(l.UserMap, id)
 }

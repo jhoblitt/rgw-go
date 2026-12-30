@@ -666,6 +666,7 @@ its checks against the source at a named tag.
 | [radosgw's lifecycle never transitions a version whose attrs were written after its link](#radosgws-lifecycle-never-transitions-a-version-whose-attrs-were-written-after-its-link) | pending | pending | ✓ |
 | [JSONFormattable's decode recurses once per nesting level, and faults at about 16,000](#jsonformattables-decode-recurses-once-per-nesting-level-and-faults-at-about-16000) | pending | pending | ✓ |
 | [radosgw's user id string form and its parse are not inverses when an id holds the tenant delimiter](#radosgws-user-id-string-form-and-its-parse-are-not-inverses-when-an-id-holds-the-tenant-delimiter) | pending | pending | ✓ |
+| [radosgw lets the creation of a user take over another user's record](#radosgw-lets-the-creation-of-a-user-take-over-another-users-record) | none | none | ✓ |
 | [An OSD takes no more writes once a listing misses BlueStore's wakeup](#an-osd-takes-no-more-writes-once-a-listing-misses-bluestores-wakeup) | [#72031](https://tracker.ceph.com/issues/72031) | [ceph/ceph#70847](https://github.com/ceph/ceph/pull/70847) |  |
 | [librados segfaults in the OSD op reply path under radosgw-admin bucket list and bucket check](#librados-segfaults-in-the-osd-op-reply-path-under-radosgw-admin-bucket-list-and-bucket-check) | [#84497](https://tracker.ceph.com/issues/84497) is the likely cause | [ceph/ceph#75388](https://github.com/ceph/ceph/pull/75388) (for the likely cause) | ✓ |
 | [radosgw applies a subuser's access level only where an ACL is evaluated](#radosgw-applies-a-subusers-access-level-only-where-an-acl-is-evaluated) | [#63791](https://tracker.ceph.com/issues/63791) | [ceph/ceph#75532](https://github.com/ceph/ceph/pull/75532) |  |
@@ -43758,7 +43759,8 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's user id string form and its parse are not inverses when an id holds the tenant delimiter
 
 - **Kind:** defect; unfixed at v19.2.7 and v20.2.4. Derived from the source
-  at both tags; not reproduced on a running radosgw.
+  at both tags; what it does to a running radosgw is reproduced under
+  "[radosgw lets the creation of a user take over another user's record](#radosgw-lets-the-creation-of-a-user-take-over-another-users-record)", below.
 - **Evidence:**
   - `rgw_user::from_str` splits a uid string on `$`: the first `$` ends the
     tenant, the first `$` of the remainder ends the namespace, and the id
@@ -43808,12 +43810,69 @@ Every new entry adds its row to this table, in document order.
   and must not, since the string form is what radosgw reads. `String`'s doc
   comment claimed to be the inverse of `ParseUserID`; that claim was false
   over this id set and is corrected in the same change as this entry.
-- **Upstream:** pending: sent for reproduction and disclosure; the row is
-  held as possibly security-relevant with no reproduction scheduled.
+- **Upstream:** pending: sent for reproduction and disclosure. The harm found
+  since, and the searches made for a report, are under "[radosgw lets the creation of a user take over another user's record](#radosgw-lets-the-creation-of-a-user-take-over-another-users-record)", below.
 - **Found:** the rados-formats fuzz run, 2026-11-21 to 2026-11-28, its F2;
   the create and external-identity paths traced from the source at both
   tags on 2026-11-30
   (`.superpowers/sdd/sweep/rgw-user-dollar-sources.md`).
+
+## radosgw lets the creation of a user take over another user's record
+
+- **Kind:** defect, security-relevant: whoever may create a user takes over
+  one of another tenant. Reproduced on v19.2.7 and v20.2.4 on 2026-12-30.
+- **Evidence:**
+  - Run on a radosgw of each release: tenant a's user `b` holds a key and a
+    bucket with an object. `radosgw-admin user create --uid '$$a$b'`, which
+    names the default tenant's user `a$b`, exits 0, and so PUT
+    `/admin/user?uid=$$a$b` answers 200. The record `user:a$b` is then the new
+    user's. b's key gets 403 AccessDenied on its own bucket, and the new key
+    reads and writes that bucket. In the other order, `$$a$b` first, the create
+    of `a$b` is refused: exit 17, 409.
+  - Read at both tags: the two users have one string form, `a$b`, which is the
+    record's name ("[radosgw's user id string form and its parse are not inverses when an id holds the tenant delimiter](#radosgws-user-id-string-form-and-its-parse-are-not-inverses-when-an-id-holds-the-tenant-delimiter)").
+    The read of the record compares the user it parses from the stored string
+    with the one asked for, and answers `EIO`, "user id mismatch", where they
+    differ
+    ([svc_user_rados.cc:143-146](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_user_rados.cc#L143-L146),
+    [svc_user_rados.cc:125-128](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L125-L128)).
+    `RGWUser::init` takes any error of `load_user` for a user that does not exist
+    ([rgw_user.cc:1416-1420](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L1416-L1420),
+    [rgw_user.cc:1421-1425](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1421-L1425)),
+    so the create goes on and writes over the record.
+  - An ACL's owner and grantees are written in the same string form and parsed on
+    decode
+    ([rgw_acl.h:128-136](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_acl.h#L128-L136),
+    [rgw_acl.h:360-374](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_acl.h#L360-L374),
+    [rgw_acl.h:128-136](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_acl.h#L128-L136),
+    [rgw_acl.h:360-374](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_acl.h#L360-L374)).
+    `ceph-dencoder type ACLOwner` and `ACLGrant`, `decode encode export`, run at
+    both tags once and again over the output, so turn `$$a$b` into `a$b`; `$$t$$u`
+    into `t$$u` and then `t$u`; `t$$$u` into `t$$u` and then `t$u`; and
+    `$RGW12345678901234567`, a user, into the account's id. No gateway stores the
+    first of these: run on both releases, a radosgw writes `a$b` for the user
+    `$$a$b` the first time, and no PutObjectAcl or PutBucketAcl after it moved a
+    right.
+- **Trigger:** a create, by `radosgw-admin` or by the admin API with
+  `users=write`, of a user of the default tenant whose id is another tenant's name,
+  a `$` and the id of a user there.
+- **Impact:** the existing user loses its keys and its access, and the new one gets
+  its buckets and objects.
+- **Releases:** v19.2.7 and v20.2.4; older releases not checked.
+- **rgw-go:** does not reproduce the takeover: the same create over that user
+  answers 500 and changes nothing, on both releases. What it does otherwise with
+  a user of such an id is plan task F110. Its ACLs hold the ids as the one parse gives
+  them and write their string form once, with radosgw's bytes (`acl.Owner`,
+  `acl.Grant`).
+- **Upstream:** none found on 2026-12-30: tracker.ceph.com's issues, by full text,
+  for `ACLGrant` and its family, `rgw_user from_str`, `parse_owner`, "acl grant
+  wrong user" and "user id contains dollar sign" (the control `dir_suggest_changes`
+  finds [#54528](https://tracker.ceph.com/issues/54528)), and ceph/ceph's pull
+  requests for `ACLGrant`, `rgw_user from_str` and "tenant delimiter". No report and
+  no fix. The nearest is [#79816](https://tracker.ceph.com/issues/79816), the admin
+  API's missing tenant parameter.
+- **Found:** the rados-formats fuzz run, 2026-11-21 to 2026-11-28, its F2, for the
+  string form; the takeover by the review of plan task S28, 2026-12-30.
 
 ## librados segfaults in the OSD op reply path under radosgw-admin bucket list and bucket check
 

@@ -92,7 +92,7 @@ func (f *removalSite) linkStopped(ctx context.Context, name string, n int) bool 
 // carolsGrant is bob's ACL that lets carol read, which bob set or a chown left.
 func carolsGrant() []byte {
 	pol := acl.DefaultPolicy(bobOwner, "Bob")
-	pol.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: carolOwner.String(), Name: "Carol", Permission: acl.PermRead})
+	pol.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: carolOwner, Name: "Carol", Permission: acl.PermRead})
 	return encode(pol)
 }
 
@@ -182,7 +182,7 @@ var _ = Describe("a link that finishes a rename once radosgw gave a name of the 
 				cut = cut[:len(cut)-1]
 				binary.LittleEndian.PutUint32(cut[2:], uint32(len(cut)-6))
 				pol := acl.DecodePolicy(denc.NewDecoder(cut))
-				Expect(pol.Owner.ID).To(Equal("bob"))
+				Expect(pol.Owner.ID.String()).To(Equal("bob"))
 				f.via(ctx, "c", setACL(cut))
 				Expect(f.link(ctx, "bob", "b", "c")).To(Succeed())
 				hasACL(bobsDefaultACL)(f.finished(ctx, rec, 3))

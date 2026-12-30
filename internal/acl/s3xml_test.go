@@ -33,7 +33,7 @@ func (m mapResolver) OwnerByEmail(ctx context.Context, email string) (acl.Owner,
 	if err != nil {
 		return acl.Owner{}, err
 	}
-	return acl.Owner{ID: o.String(), DisplayName: name}, nil
+	return acl.Owner{ID: o, DisplayName: name}, nil
 }
 
 func (m mapResolver) DisplayName(_ context.Context, o meta.Owner) (string, error) {
@@ -96,7 +96,7 @@ func policyXML(grants string) string {
 const xsiGrantee = `<Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" `
 
 func namedGrant(id, name string, p acl.Permission) acl.Grant {
-	return acl.Grant{Type: acl.GranteeCanonUser, ID: id, Name: name, Permission: p}
+	return acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner(id), Name: name, Permission: p}
 }
 
 // policyOf returns the policy owner holds with grants, added in order.
@@ -109,8 +109,8 @@ func policyOf(owner acl.Owner, grants ...acl.Grant) acl.Policy {
 }
 
 var (
-	aliceOwner = acl.Owner{ID: "alice", DisplayName: "Alice"}
-	bobOwner   = acl.Owner{ID: "bob", DisplayName: "Bob"}
+	aliceOwner = acl.Owner{ID: meta.ParseOwner("alice"), DisplayName: "Alice"}
+	bobOwner   = acl.Owner{ID: meta.ParseOwner("bob"), DisplayName: "Bob"}
 )
 
 var _ = Describe("group URIs", func() {
@@ -191,7 +191,7 @@ var _ = Describe("MarshalS3XML", func() {
 	It("leaves out the Owner element for an empty owner id, and an empty display name", func() {
 		Expect(string(acl.Policy{}.MarshalS3XML())).To(Equal(
 			`<AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><AccessControlList></AccessControlList></AccessControlPolicy>`))
-		Expect(string(acl.Policy{Owner: acl.Owner{ID: "alice"}}.MarshalS3XML())).To(Equal(
+		Expect(string(acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("alice")}}.MarshalS3XML())).To(Equal(
 			`<AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>alice</ID></Owner><AccessControlList></AccessControlList></AccessControlPolicy>`))
 	})
 
@@ -207,7 +207,7 @@ var _ = Describe("MarshalS3XML", func() {
 	})
 
 	It("escapes ids and email addresses", func() {
-		p := policyOf(acl.Owner{ID: `t$a"b`}, userGrant(`t$c<d`, acl.PermRead), emailGrant("o'neil@x", acl.PermRead))
+		p := policyOf(acl.Owner{ID: meta.ParseOwner(`t$a"b`)}, userGrant(`t$c<d`, acl.PermRead), emailGrant("o'neil@x", acl.PermRead))
 		Expect(string(p.MarshalS3XML())).To(Equal(
 			`<AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>t$a&quot;b</ID></Owner><AccessControlList>` +
 				`<Grant>` + xsiGrantee + `xsi:type="AmazonCustomerByEmail"><EmailAddress>o&apos;neil@x</EmailAddress></Grantee><Permission>READ</Permission></Grant>` +
@@ -256,7 +256,7 @@ var _ = Describe("ParseS3XML", func() {
 
 	It("keeps the document's owner display name over the resolved one unless it is empty", func(ctx SpecContext) {
 		named := `<AccessControlPolicy><Owner><ID>alice</ID><DisplayName>Al</DisplayName></Owner><AccessControlList/></AccessControlPolicy>`
-		Expect(parse(ctx, named)).To(Equal(acl.Policy{Owner: acl.Owner{ID: "alice", DisplayName: "Al"}}))
+		Expect(parse(ctx, named)).To(Equal(acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("alice"), DisplayName: "Al"}}))
 
 		unnamed := `<AccessControlPolicy><Owner><ID>alice</ID><DisplayName></DisplayName></Owner><AccessControlList/></AccessControlPolicy>`
 		Expect(parse(ctx, unnamed)).To(Equal(acl.Policy{Owner: aliceOwner}))
@@ -264,7 +264,7 @@ var _ = Describe("ParseS3XML", func() {
 
 	It("reads the owner id through parse_owner", func(ctx SpecContext) {
 		doc := `<AccessControlPolicy><Owner><ID>` + account + `</ID></Owner><AccessControlList/></AccessControlPolicy>`
-		Expect(parse(ctx, doc)).To(Equal(acl.Policy{Owner: acl.Owner{ID: account, DisplayName: "Acct"}}))
+		Expect(parse(ctx, doc)).To(Equal(acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner(account), DisplayName: "Acct"}}))
 	})
 
 	DescribeTable("reads a grant's permission",
@@ -449,7 +449,7 @@ var _ = Describe("Canned", func() {
 	)
 
 	It("makes the bucket owner the owner of an anonymous user's policy, which grants the anonymous user FULL_CONTROL", func() {
-		anon := acl.Owner{ID: "anonymous"}
+		anon := acl.Owner{ID: meta.ParseOwner("anonymous")}
 		Expect(acl.Canned(anon, bobOwner, "")).To(Equal(policyOf(bobOwner, namedGrant("anonymous", "", acl.PermFullControl))))
 	})
 

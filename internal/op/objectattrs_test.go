@@ -188,7 +188,7 @@ var _ = Describe("PutObjectACL", cephtest.CheckCluster, func() {
 			// bobCanWriteACP is alice's policy with WRITE_ACP granted to bob.
 			bobCanWriteACP := func() acl.Policy {
 				p := acl.DefaultPolicy(f.alice.Owner, "Alice")
-				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermWriteACP})
+				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermWriteACP})
 				return p
 			}
 			// race makes the first write lose to a concurrent write of the
@@ -206,7 +206,7 @@ var _ = Describe("PutObjectACL", cephtest.CheckCluster, func() {
 			}
 			wanted := func() acl.Policy {
 				p := bobCanWriteACP()
-				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermRead})
+				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermRead})
 				return p
 			}
 			It("refuses the retry once the write it lost to revoked the requester's WRITE_ACP, leaving the revoking ACL", func(ctx SpecContext) {
@@ -298,13 +298,13 @@ var _ = Describe("PutObjectACL", cephtest.CheckCluster, func() {
 					Entry("by a grant fewer", func() acl.Policy { return bobCanWriteACP() }),
 					Entry("by a grant's permission", func() acl.Policy {
 						p := bobCanWriteACP()
-						p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermReadACP})
+						p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermReadACP})
 						return p
 					}),
 					Entry("by a grant's display name", func() acl.Policy {
 						p := acl.DefaultPolicy(f.alice.Owner, "Alice")
-						p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Robert", Permission: acl.PermWriteACP})
-						p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Robert", Permission: acl.PermRead})
+						p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Robert", Permission: acl.PermWriteACP})
+						p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Robert", Permission: acl.PermRead})
 						return p
 					}),
 					Entry("by the owner's display name", func() acl.Policy {
@@ -314,7 +314,7 @@ var _ = Describe("PutObjectACL", cephtest.CheckCluster, func() {
 					}),
 					Entry("by an empty owner, which the owner check lets through", func() acl.Policy {
 						p := wanted()
-						p.Owner.ID = ""
+						p.Owner.ID = meta.Owner{}
 						return p
 					}),
 				)

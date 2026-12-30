@@ -64,8 +64,8 @@ var _ = Describe("the write-side helpers", func() {
 	)
 	BeforeEach(func() {
 		eval = authz.New(evalConfig(denc.Squid))
-		alice = acl.Owner{ID: "alice", DisplayName: "Alice"}
-		bob = acl.Owner{ID: "bob", DisplayName: "Bob"}
+		alice = acl.Owner{ID: meta.ParseOwner("alice"), DisplayName: "Alice"}
+		bob = acl.Owner{ID: meta.ParseOwner("bob"), DisplayName: "Bob"}
 	})
 
 	private := func(o acl.Owner) acl.Policy { return canned(o, o, "private") }
@@ -152,12 +152,12 @@ var _ = Describe("the write-side helpers", func() {
 			Expect(err).To(MatchError(op.ErrInvalidRequest))
 		})
 		It("gives an anonymous owner's object to the bucket owner", func(ctx SpecContext) {
-			anon := acl.Owner{ID: "anonymous"}
+			anon := acl.Owner{ID: meta.ParseOwner("anonymous")}
 			p, err := eval.BuildDefaultACL(ctx, req(), res, anon, alice, acl.ObjectWriter)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(p.Owner).To(Equal(alice), "create_canned, rgw_acl_s3.cc:407-461")
 			Expect(p.ACL.Grants).To(HaveLen(1))
-			Expect(p.ACL.Grants[0].Grant.ID).To(Equal("anonymous"))
+			Expect(p.ACL.Grants[0].Grant.ID.String()).To(Equal("anonymous"))
 		})
 		It("reads the last of a repeated x-amz-acl, as RGWEnv keeps it", func(ctx SpecContext) {
 			p, err := eval.BuildDefaultACL(ctx, req("X-Amz-Acl", "public-read", "X-Amz-Acl", "private"), res, bob, alice, acl.ObjectWriter)

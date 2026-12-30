@@ -30,7 +30,7 @@ var _ = Describe("NewGateway", cephtest.CheckCluster, func() {
 	It("judges a request by the policy rules of the cluster's release", func(ctx SpecContext) {
 		store := cephsite.New(ctx, cephsite.Config{})
 		alice := meta.UserOwner(meta.UserID{ID: "alice"})
-		private, err := acl.Canned(acl.Owner{ID: "alice"}, acl.Owner{ID: "alice"}, "")
+		private, err := acl.Canned(acl.Owner{ID: meta.ParseOwner("alice")}, acl.Owner{ID: meta.ParseOwner("alice")}, "")
 		Expect(err).NotTo(HaveOccurred())
 		e := denc.NewEncoder()
 		private.Encode(e, denc.Squid)

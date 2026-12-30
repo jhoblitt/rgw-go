@@ -60,7 +60,7 @@ func newWebsiteWorld(ctx context.Context, rel denc.Release) *websiteWorld {
 // canned is alice's canned ACL.
 func (w *websiteWorld) canned(name string) []byte {
 	GinkgoHelper()
-	owner := acl.Owner{ID: "alice", DisplayName: "Alice"}
+	owner := acl.Owner{ID: meta.ParseOwner("alice"), DisplayName: "Alice"}
 	p, err := acl.Canned(owner, owner, name)
 	Expect(err).NotTo(HaveOccurred())
 	return encodeACL(p)

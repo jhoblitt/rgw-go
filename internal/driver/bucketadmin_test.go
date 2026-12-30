@@ -343,7 +343,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(got.Info.Owner).To(Equal(bobOwner))
 			pol := decodeACL(got.Attrs[meta.AttrACL])
-			Expect(pol.Owner).To(Equal(acl.Owner{ID: "bob", DisplayName: "Bob"}))
+			Expect(pol.Owner).To(Equal(acl.Owner{ID: meta.ParseOwner("bob"), DisplayName: "Bob"}))
 			Expect(listOwnerBuckets(ctx, bobOwner)).To(ConsistOf("plain"))
 			Expect(listOwnerBuckets(ctx, aliceOwner)).To(BeEmpty())
 			ep := readEP(ctx, "", "plain")
@@ -481,7 +481,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 					}
 				}
 				reached[got.Info.Owner.String()] = true
-				Expect(decodeACL(got.Attrs[meta.AttrACL]).Owner.ID).To(Equal(got.Info.Owner.String()), "name %s: the ACL owner is the instance owner", name)
+				Expect(decodeACL(got.Attrs[meta.AttrACL]).Owner.ID.String()).To(Equal(got.Info.Owner.String()), "name %s: the ACL owner is the instance owner", name)
 			}
 			Expect(reached).NotTo(BeEmpty(), "no name loads the bucket")
 			Expect(reached).To(HaveLen(1), "two owners reach the bucket: %v", reached)
@@ -596,7 +596,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(got.Info.Bucket.ID).To(Equal(id))
 			Expect(got.Info.Owner).To(Equal(aliceOwner))
-			Expect(decodeACL(got.Attrs[meta.AttrACL]).Owner.ID).To(Equal("alice"))
+			Expect(decodeACL(got.Attrs[meta.AttrACL]).Owner.ID.String()).To(Equal("alice"))
 			Expect(got.Attrs).NotTo(HaveKey(op.RenameIntentAttr))
 			Expect(listOwnerBuckets(ctx, aliceOwner)).To(ConsistOf("src"))
 			Expect(listOwnerBuckets(ctx, bobOwner)).To(BeEmpty())
@@ -1024,7 +1024,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 				cur, err := s.GetBucket(ctx, "", "src")
 				Expect(err).NotTo(HaveOccurred(), "the bucket stays")
 				Expect(cur.Info.Owner).To(Equal(carolOwner), "the link's instance write is kept")
-				Expect(decodeACL(cur.Attrs[meta.AttrACL]).Owner.ID).To(Equal(carolOwner.String()))
+				Expect(decodeACL(cur.Attrs[meta.AttrACL]).Owner.ID.String()).To(Equal(carolOwner.String()))
 				Expect(readEP(ctx, "", "src").Owner).To(Equal(carolOwner))
 				Expect(listOwnerBuckets(ctx, carolOwner)).To(ConsistOf("src"))
 				Expect(listOwnerBuckets(ctx, aliceOwner)).To(BeEmpty())
@@ -2071,7 +2071,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 		It("chowns keeping other grants and swapping the owner grant", func(ctx SpecContext) {
 			rec := createBucket(ctx, "plain", aliceOwner)
 			pol := decodeACL(rec.Attrs[meta.AttrACL])
-			pol.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "carol", Name: "Carol", Permission: acl.PermRead})
+			pol.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("carol"), Name: "Carol", Permission: acl.PermRead})
 			e := denc.NewEncoder()
 			pol.Encode(e, denc.Squid)
 			Expect(s.PutBucketAttrs(ctx, rec, map[string][]byte{meta.AttrACL: e.Bytes()}, nil)).To(Succeed())
@@ -2079,7 +2079,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 			got, err := s.GetBucket(ctx, "", "plain")
 			Expect(err).NotTo(HaveOccurred())
 			p := decodeACL(got.Attrs[meta.AttrACL])
-			Expect(p.Owner).To(Equal(acl.Owner{ID: "bob", DisplayName: "Bob"}))
+			Expect(p.Owner).To(Equal(acl.Owner{ID: meta.ParseOwner("bob"), DisplayName: "Bob"}))
 			var ids []string
 			for _, g := range p.ACL.Grants {
 				ids = append(ids, g.Key)
@@ -2117,7 +2117,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 			got, err := s.GetBucket(ctx, "", "plain")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(got.Info.Owner).To(Equal(bobOwner))
-			Expect(decodeACL(got.Attrs[meta.AttrACL]).Owner.ID).To(Equal("bob"))
+			Expect(decodeACL(got.Attrs[meta.AttrACL]).Owner.ID.String()).To(Equal("bob"))
 		})
 		It("writes the entry point under the version the round read", func(ctx SpecContext) {
 			rec := createBucket(ctx, "plain", aliceOwner)
@@ -2276,7 +2276,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 			Expect(got.Info.Owner).To(Equal(acctOwner))
 			Expect(readEP(ctx, "", "live").Owner).To(Equal(acctOwner))
 			p := decodeACL(got.Attrs[meta.AttrACL])
-			Expect(p.Owner).To(Equal(acl.Owner{ID: acctID, DisplayName: "acme"}))
+			Expect(p.Owner).To(Equal(acl.Owner{ID: meta.ParseOwner(acctID), DisplayName: "acme"}))
 			Expect(p.ACL.Grants).To(ConsistOf(HaveField("Key", acctID)), "alice's grant became the account's")
 			Expect(listOwnerBuckets(ctx, acctOwner)).To(ConsistOf("live"))
 			Expect(listOwnerBuckets(ctx, aliceOwner)).To(BeEmpty())
@@ -2405,7 +2405,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(got.Info.Owner).To(Equal(acctOwner))
 			Expect(readEP(ctx, "", "data").Owner).To(Equal(acctOwner))
-			Expect(decodeACL(got.Attrs[meta.AttrACL]).Owner).To(Equal(acl.Owner{ID: acctID, DisplayName: "acme"}))
+			Expect(decodeACL(got.Attrs[meta.AttrACL]).Owner).To(Equal(acl.Owner{ID: meta.ParseOwner(acctID), DisplayName: "acme"}))
 			Expect(listOwnerBuckets(ctx, acctOwner)).To(ConsistOf("data"))
 			Expect(listOwnerBuckets(ctx, aliceOwner)).To(BeEmpty(), "the chown unlinks the entry by its name, as radosgw does")
 		})

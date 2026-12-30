@@ -25,16 +25,11 @@ var (
 // user is the identity's user record, nil when it has none.
 func (v identity) user() *meta.UserInfo { return v.id.User }
 
-// IsOwnerOf is is_owner_of for an owner id in its to_string form.
-func (v identity) IsOwnerOf(ownerID string) bool {
-	return v.IsOwnerOfOwner(meta.ParseOwner(ownerID))
-}
-
-// IsOwnerOfOwner is match_owner
+// IsOwnerOf is match_owner
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth.cc#L67-L75 at v19.2.6
 // and v20.2.4): a user owner is the user, tenant, id and namespace alike,
 // and an account owner is the user's account.
-func (v identity) IsOwnerOfOwner(o meta.Owner) bool {
+func (v identity) IsOwnerOf(o meta.Owner) bool {
 	if o.User != nil {
 		u := v.user()
 		return u != nil && *o.User == u.UserID
@@ -63,7 +58,7 @@ func (v identity) PermsFromACLSpec(m map[string]int32) acl.Permission {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth.h#L74-L79 at v20.2.4),
 // which asks is_owner_of for the user "anonymous" in the default tenant.
 func (v identity) IsAnonymous() bool {
-	return v.IsOwnerOfOwner(meta.UserOwner(meta.UserID{ID: op.AnonymousUserID}))
+	return v.IsOwnerOf(meta.UserOwner(meta.UserID{ID: op.AnonymousUserID}))
 }
 
 // IsIdentity is is_identity

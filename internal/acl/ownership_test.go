@@ -11,6 +11,7 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/acl"
 	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/xmltext"
 )
 
@@ -212,7 +213,7 @@ var _ = Describe("CannedFor", func() {
 		}
 	})
 	It("grants an anonymous writer nothing on an object the setting gives the bucket owner, and what Canned does on any other", func() {
-		anon := acl.Owner{ID: "anonymous"}
+		anon := acl.Owner{ID: meta.ParseOwner("anonymous")}
 		Expect(acl.CannedFor(anon, bobOwner, acl.BucketOwnerEnforced, "")).To(Equal(bobs))
 		Expect(acl.CannedFor(anon, bobOwner, acl.BucketOwnerPreferred, ownerFull)).To(Equal(bobs))
 		Expect(acl.CannedFor(anon, bobOwner, acl.BucketOwnerPreferred, "")).

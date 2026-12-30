@@ -47,27 +47,22 @@ var _ = Describe("identity", func() {
 	Describe("IsOwnerOf", func() {
 		DescribeTable("compares the owner id with the user's, tenant included",
 			func(owner string, want bool) {
-				Expect(authz.ViewOf(&alice).IsOwnerOf(owner)).To(Equal(want), "owner %q", owner)
+				Expect(authz.ViewOf(&alice).IsOwnerOf(meta.ParseOwner(owner))).To(Equal(want), "owner %q", owner)
 			},
 			Entry("the user itself", "t$alice", true),
 			Entry("the id without its tenant", "alice", false),
 			Entry("another id in the tenant", "t$alice2", false),
 			Entry("the user in a namespace", "t$ns$alice", false),
+			Entry("another account", "RGW00000000000000001", false),
 			Entry("an account id the user does not belong to", acctID, false),
 		)
 
 		It("matches the account id for an account user, and still the user", func() {
 			id := accountIdentityOf(aliceInfo())
 			v := authz.ViewOf(&id)
-			Expect(v.IsOwnerOf(acctID)).To(BeTrue(), "account")
-			Expect(v.IsOwnerOf("t$alice")).To(BeTrue(), "user")
-			Expect(v.IsOwnerOf("RGW00000000000000001")).To(BeFalse(), "another account")
-		})
-
-		It("matches an rgw_owner directly", func() {
-			v := authz.ViewOf(&alice)
-			Expect(v.IsOwnerOfOwner(meta.UserOwner(meta.ParseUserID("t$alice")))).To(BeTrue())
-			Expect(v.IsOwnerOfOwner(meta.AccountOwner(acctID))).To(BeFalse())
+			Expect(v.IsOwnerOf(meta.AccountOwner(acctID))).To(BeTrue(), "account")
+			Expect(v.IsOwnerOf(meta.ParseOwner("t$alice"))).To(BeTrue(), "user")
+			Expect(v.IsOwnerOf(meta.ParseOwner("RGW00000000000000001"))).To(BeFalse(), "another account")
 		})
 	})
 
@@ -165,9 +160,9 @@ var _ = Describe("identity", func() {
 
 	Describe("ACLOwner", func() {
 		It("is the user, or the account for an account user", func() {
-			Expect(authz.ViewOf(&alice).ACLOwner()).To(Equal(acl.Owner{ID: "t$alice", DisplayName: "Alice"}))
+			Expect(authz.ViewOf(&alice).ACLOwner()).To(Equal(acl.Owner{ID: meta.ParseOwner("t$alice"), DisplayName: "Alice"}))
 			id := accountIdentityOf(aliceInfo())
-			Expect(authz.ViewOf(&id).ACLOwner()).To(Equal(acl.Owner{ID: acctID, DisplayName: "Acme"}))
+			Expect(authz.ViewOf(&id).ACLOwner()).To(Equal(acl.Owner{ID: meta.ParseOwner(acctID), DisplayName: "Acme"}))
 		})
 	})
 })

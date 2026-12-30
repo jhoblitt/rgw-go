@@ -61,7 +61,7 @@ var _ = Describe("a Deny of old signatures behind the verifier", cephtest.CheckC
 				u.AccessKeys = map[string]meta.AccessKey{key: {ID: key, Secret: sec, Active: true}}
 				store.AddUser(u)
 				owner := meta.UserOwner(u.UserID)
-				public, err := acl.Canned(acl.Owner{ID: "alice"}, acl.Owner{ID: "alice"}, "public-read")
+				public, err := acl.Canned(acl.Owner{ID: meta.ParseOwner("alice")}, acl.Owner{ID: meta.ParseOwner("alice")}, "public-read")
 				Expect(err).NotTo(HaveOccurred())
 				rec, err := store.CreateBucket(ctx, op.CreateBucketParams{
 					Name: "plain", Owner: owner, Placement: meta.PlacementRule{Name: "default-placement"},

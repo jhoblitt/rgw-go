@@ -310,7 +310,12 @@ func (o *CreateBucket) Execute(ctx context.Context, r *Request) error {
 	default:
 		r.BucketRec = &BucketRecord{Info: meta.BucketInfo{RequesterPays: existing.Info.RequesterPays}}
 	}
-	owner := meta.ParseOwner(o.ACL.Owner.ID)
+	owner := o.ACL.Owner.ID
+	if owner.Empty() && owner.User == nil {
+		// An ACL without an owner holds what C++ constructs, the empty user, and
+		// not the empty account.
+		owner = meta.UserOwner(meta.UserID{})
+	}
 	p := o.ACL
 	if o.enforcedOverCanned() {
 		p = acl.DefaultPolicy(owner, o.ACL.Owner.DisplayName)
@@ -551,12 +556,13 @@ func (o *CreateBucket) checkExisting(ctx context.Context, r *Request, existing *
 // samePolicy is RGWAccessControlPolicy's operator==
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_acl.cc#L22-L69):
 // the owners, the grant multimaps in order, the user and group maps and the
-// referer lists all equal, which the two encodings being equal decides.
+// referer lists all equal. The two encodings being equal decides all but the
+// owners, of whom two may have one string form.
 func samePolicy(a, b acl.Policy) bool {
 	ea, eb := denc.NewEncoder(), denc.NewEncoder()
 	a.Encode(ea, denc.Squid)
 	b.Encode(eb, denc.Squid)
-	return bytes.Equal(ea.Bytes(), eb.Bytes())
+	return a.Owner.ID.Equal(b.Owner.ID) && bytes.Equal(ea.Bytes(), eb.Bytes())
 }
 
 // Complete does nothing: the handler logs the request's usage once its

@@ -196,7 +196,7 @@ var _ = Describe("bucket get_acls and put_acls", cephtest.CheckCluster, func() {
 			doc := aclDoc("alice", userGrant("alice", "FULL_CONTROL"), userGrant("bob", "READ"))
 			expectEmptyXML(w.send(w.alice, http.MethodPut, "/plain?acl", doc), 200)
 			Expect(w.send(w.bob, http.MethodGet, "/plain?acl", "").Code).To(Equal(403), "READ is not READ_ACP")
-			Expect(storedACL(ctx).ACL.Grants).To(ContainElement(HaveField("Grant.ID", "bob")))
+			Expect(storedACL(ctx).ACL.Grants).To(ContainElement(HaveField("Grant.ID.String()", "bob")))
 		})
 		It("refuses a body past rgw_max_put_param_size as MalformedXML with radosgw's message, unread", func(ctx SpecContext) {
 			rec := w.send(w.alice, http.MethodPut, "/plain?acl", strings.Repeat("x", 2<<20))
@@ -218,7 +218,7 @@ var _ = Describe("bucket get_acls and put_acls", cephtest.CheckCluster, func() {
 			doc := aclDoc("alice", userGrant("alice", "FULL_CONTROL"), userGrant("bob", "READ"))
 			expectEmptyXML(serveReq(s3.NewHandler(w.env, authAs(w.alice), testConfig(s3.Config{})), http.MethodPut, "/plain?acl",
 				io.MultiReader(strings.NewReader(doc))), 200)
-			Expect(storedACL(ctx).ACL.Grants).To(ContainElement(HaveField("Grant.ID", "bob")))
+			Expect(storedACL(ctx).ACL.Grants).To(ContainElement(HaveField("Grant.ID.String()", "bob")))
 		})
 		It("answers 409 ConcurrentModification when every try loses a race, where radosgw answers 200", func(ctx SpecContext) {
 			var others int

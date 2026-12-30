@@ -119,7 +119,7 @@ func registerGrant(l *List, g Grant) {
 	perm := int32(g.Permission) //nolint:gosec // C++ ors the flags into an int
 	switch g.kind() {
 	case GranteeCanonUser:
-		l.UserMap = orInto(l.UserMap, g.ID, perm)
+		l.UserMap = orInto(l.UserMap, g.ID.String(), perm)
 	case GranteeEmail:
 		l.UserMap = orInto(l.UserMap, g.Email, perm)
 	case GranteeGroup:
@@ -174,27 +174,29 @@ func (l List) MarshalJSON() ([]byte, error) {
 	return json.Marshal(v)
 }
 
-// Owner is ACLOwner. ID is to_string of the owner's rgw_owner: a user's
-// string form or an account id. Its JSON form is ACLOwner::dump.
+// Owner is ACLOwner. ID is the owner as DecodeOwner's one parse_owner gives it,
+// as Grant.ID is. Its JSON form is ACLOwner::dump, the id in its string form.
 type Owner struct {
-	ID          string `json:"id"`
-	DisplayName string `json:"display_name"`
+	ID          meta.Owner `json:"id"`
+	DisplayName string     `json:"display_name"`
 }
 
-// Encode mirrors ACLOwner::encode, ENCODE_START(3, 2). The id is written
-// through parse_owner and to_string, as C++ can only write that form.
+// Equal is whether o and p are the same owner under the same name.
+func (o Owner) Equal(p Owner) bool { return o.ID.Equal(p.ID) && o.DisplayName == p.DisplayName }
+
+// Encode mirrors ACLOwner::encode, ENCODE_START(3, 2).
 func (o Owner) Encode(e *denc.Encoder, _ denc.Release) {
 	f := e.BeginStruct(3, 2)
-	e.String(meta.ParseOwner(o.ID).String())
+	e.String(o.ID.String())
 	e.String(o.DisplayName)
 	e.EndStruct(f)
 }
 
 // DecodeOwner mirrors ACLOwner::decode, DECODE_START_LEGACY_COMPAT_LEN(3, 2,
-// 2). The id passes through parse_owner, so ID is its to_string form.
+// 2).
 func DecodeOwner(d *denc.Decoder) Owner {
 	h := d.BeginStructLegacy(3, 2, 2, 0)
-	o := Owner{ID: meta.ParseOwner(d.String()).String(), DisplayName: d.String()}
+	o := Owner{ID: meta.ParseOwner(d.String()), DisplayName: d.String()}
 	d.EndStruct(h)
 	return o
 }

@@ -154,7 +154,7 @@ func ParseS3XML(ctx context.Context, r Resolver, doc []byte) (Policy, error) {
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_acl_s3.cc#L630-L633,
 	// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_acl_s3.cc#L651-L654).
 	xmlOwner, _ := ownerOf(root.FindFirst("Owner"))
-	id := meta.ParseOwner(xmlOwner.ID)
+	id := xmlOwner.ID
 	name, err := r.DisplayName(ctx, id)
 	if err != nil {
 		slog.DebugContext(ctx, "acl owner lookup failed", slog.String("owner", id.String()), slog.Any("error", err))
@@ -163,7 +163,7 @@ func ParseS3XML(ctx context.Context, r Resolver, doc []byte) (Policy, error) {
 	if xmlOwner.DisplayName != "" {
 		name = xmlOwner.DisplayName
 	}
-	p := Policy{Owner: Owner{ID: id.String(), DisplayName: name}}
+	p := Policy{Owner: Owner{ID: id, DisplayName: name}}
 	for e := range root.FindFirst("AccessControlList").Find("Grant") {
 		x, _ := grantOf(e)
 		g, err := resolveGrant(ctx, r, x)
@@ -196,7 +196,7 @@ func resolveGrant(ctx context.Context, r Resolver, x xmlGrant) (Grant, error) {
 			slog.DebugContext(ctx, "acl grantee lookup failed", slog.String("grantee", id.String()), slog.Any("error", err))
 			return Grant{}, &ParseError{Message: msgInvalidCanonicalID, Err: ErrInvalid}
 		}
-		return canonGrant(id.String(), name, x.perm), nil
+		return canonGrant(id, name, x.perm), nil
 	case GranteeGroup:
 		if g := GroupForURI(x.value); g != GroupNone {
 			return groupGrant(g, x.perm), nil
@@ -207,7 +207,7 @@ func resolveGrant(ctx context.Context, r Resolver, x xmlGrant) (Grant, error) {
 }
 
 // canonGrant is ACLGrant::set_canon.
-func canonGrant(id, name string, perm Permission) Grant {
+func canonGrant(id meta.Owner, name string, perm Permission) Grant {
 	return Grant{Type: GranteeCanonUser, ID: id, Name: name, Permission: perm}
 }
 
@@ -259,7 +259,7 @@ func ownerOf(e *xmltext.Element) (Owner, bool) {
 	if id == nil {
 		return Owner{}, false
 	}
-	o := Owner{ID: id.Text}
+	o := Owner{ID: meta.ParseOwner(id.Text)}
 	if name := e.FindFirst("DisplayName"); name != nil {
 		o.DisplayName = name.Text
 	}
@@ -386,7 +386,7 @@ const s3XMLNS = "http://s3.amazonaws.com/doc/2006-03-01/"
 func (p Policy) MarshalS3XML() []byte {
 	var b strings.Builder
 	b.WriteString(`<AccessControlPolicy xmlns="` + s3XMLNS + `">`)
-	if id := meta.ParseOwner(p.Owner.ID).String(); id != "" {
+	if id := p.Owner.ID.String(); id != "" {
 		b.WriteString("<Owner>")
 		writeText(&b, "ID", id)
 		if p.Owner.DisplayName != "" {
@@ -418,7 +418,7 @@ func writeGrant(b *strings.Builder, g Grant) {
 		s3GranteeTypeName(k) + `">`)
 	switch k {
 	case GranteeCanonUser:
-		writeText(b, "ID", meta.ParseOwner(g.ID).String())
+		writeText(b, "ID", g.ID.String())
 		if g.Name != "" {
 			writeText(b, "DisplayName", g.Name)
 		}
@@ -449,6 +449,9 @@ func writeText(b *strings.Builder, name, text string) {
 // anonymousUser is RGW_USER_ANON_ID, the anonymous user's id.
 const anonymousUser = "anonymous"
 
+// anonymousOwner is the anonymous user as an ACL's owner.
+var anonymousOwner = meta.UserOwner(meta.UserID{ID: anonymousUser})
+
 // bucketOwnerFullControl is the one canned ACL a bucket's Ownership changes
 // the meaning of (CannedFor).
 const bucketOwnerFullControl = "bucket-owner-full-control"
@@ -464,7 +467,7 @@ const bucketOwnerFullControl = "bucket-owner-full-control"
 // its bucket's Ownership: that is CannedFor.
 func Canned(owner, bucketOwner Owner, canned string) (Policy, error) {
 	p := Policy{Owner: owner}
-	if sameOwner(owner.ID, anonymousUser) {
+	if owner.ID.Equal(anonymousOwner) {
 		p.Owner = bucketOwner
 	}
 	p.ACL.AddGrant(canonGrant(owner.ID, owner.DisplayName, PermFullControl))
@@ -478,27 +481,17 @@ func Canned(owner, bucketOwner Owner, canned string) (Policy, error) {
 	case "authenticated-read":
 		p.ACL.AddGrant(groupGrant(GroupAuthenticatedUsers, PermRead))
 	case "bucket-owner-read":
-		if !sameOwner(bucketOwner.ID, owner.ID) {
+		if !bucketOwner.ID.Equal(owner.ID) {
 			p.ACL.AddGrant(canonGrant(bucketOwner.ID, bucketOwner.DisplayName, PermRead))
 		}
 	case bucketOwnerFullControl:
-		if !sameOwner(bucketOwner.ID, owner.ID) {
+		if !bucketOwner.ID.Equal(owner.ID) {
 			p.ACL.AddGrant(canonGrant(bucketOwner.ID, bucketOwner.DisplayName, PermFullControl))
 		}
 	default:
 		return Policy{}, fmt.Errorf("canned acl %q: %w", canned, ErrInvalid)
 	}
 	return p, nil
-}
-
-// sameOwner is rgw_owner's equality for two ids in their to_string form: the
-// same alternative holding the same user or account.
-func sameOwner(a, b string) bool {
-	oa, ob := meta.ParseOwner(a), meta.ParseOwner(b)
-	if oa.User == nil || ob.User == nil {
-		return oa.User == nil && ob.User == nil && oa.Account == ob.Account
-	}
-	return *oa.User == *ob.User
 }
 
 // GrantHeaders are the x-amz-grant-* header values as
@@ -602,7 +595,7 @@ func parseGrantee(ctx context.Context, r Resolver, item string, perm Permission)
 		if err != nil {
 			return Grant{}, lookupError(item, err)
 		}
-		return canonGrant(id.String(), name, perm), nil
+		return canonGrant(id, name, perm), nil
 	case rgwtext.EqualFold(key, "uri"):
 		if g := GroupForURI(value); g != GroupNone {
 			return groupGrant(g, perm), nil

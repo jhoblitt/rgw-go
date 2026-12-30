@@ -33,6 +33,33 @@ func (o Owner) String() string {
 	return o.Account
 }
 
+// Empty is ACLOwner::empty: a user without an id, whatever its tenant, or an
+// empty account id
+// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_acl.cc#L249-L255 at v20.2.4).
+func (o Owner) Empty() bool {
+	if o.User != nil {
+		return o.User.ID == ""
+	}
+	return o.Account == ""
+}
+
+// Equal is rgw_owner's operator==: the same account, or a user of the same
+// tenant, namespace and id. Two users of one string form may differ
+// (UserID.String). The zero Owner equals the empty user, which is what C++
+// default-constructs.
+func (o Owner) Equal(p Owner) bool {
+	switch {
+	case o.User != nil && p.User != nil:
+		return *o.User == *p.User
+	case o.User == nil && p.User == nil:
+		return o.Account == p.Account
+	case o.User != nil:
+		return p.Account == "" && *o.User == UserID{}
+	default:
+		return o.Account == "" && *p.User == UserID{}
+	}
+}
+
 // The rgw::account::validate_id constants: an account id is "RGW" then 17 digits.
 const (
 	accountIDPrefix = "RGW"

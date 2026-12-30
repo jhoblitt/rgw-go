@@ -85,20 +85,20 @@ var _ = Describe("object put_acls", cephtest.CheckCluster, func() {
 		expectEmptyXML(w.send(w.bob, http.MethodPut, "/plain/bobs?acl", "", "x-amz-acl", "bucket-owner-read", "Content-Length", "0"), 200)
 		p, err := op.ObjectACLFor(ctx, w.stat(ctx, "bobs"), w.bucket(ctx))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(p.ACL.Grants).To(ContainElement(SatisfyAll(HaveField("Grant.ID", "alice"), HaveField("Grant.Permission", acl.PermRead))),
+		Expect(p.ACL.Grants).To(ContainElement(SatisfyAll(HaveField("Grant.ID.String()", "alice"), HaveField("Grant.Permission", acl.PermRead))),
 			"the bucket owner's READ, rgw_rest_s3.cc:3640-3644 at v19.2.6 clears it only for a bucket")
 	})
 	It("applies an AccessControlPolicy document, keeping the object's other attrs", func(ctx SpecContext) {
 		before := w.stat(ctx, "src")
 		expectEmptyXML(w.send(w.alice, http.MethodPut, "/plain/src?acl", aclDoc("alice", userGrant("alice", "FULL_CONTROL"), userGrant("bob", "READ"))), 200)
-		Expect(storedACL(ctx).ACL.Grants).To(ContainElement(HaveField("Grant.ID", "bob")))
+		Expect(storedACL(ctx).ACL.Grants).To(ContainElement(HaveField("Grant.ID.String()", "bob")))
 		Expect(w.stat(ctx, "src").ETag).To(Equal(before.ETag))
 		Expect(w.send(w.bob, http.MethodGet, "/plain/src", "").Code).To(Equal(200), "bob may now read the object")
 	})
 	It("reads a chunked document whole", func(ctx SpecContext) {
 		doc := aclDoc("alice", userGrant("alice", "FULL_CONTROL"), userGrant("bob", "READ"))
 		expectEmptyXML(serveReq(w.handler(w.alice), http.MethodPut, "/plain/src?acl", io.MultiReader(strings.NewReader(doc))), 200)
-		Expect(storedACL(ctx).ACL.Grants).To(ContainElement(HaveField("Grant.ID", "bob")))
+		Expect(storedACL(ctx).ACL.Grants).To(ContainElement(HaveField("Grant.ID.String()", "bob")))
 	})
 	It("refuses a body past rgw_max_put_param_size as MalformedXML with radosgw's message", func(ctx SpecContext) {
 		rec := w.send(w.alice, http.MethodPut, "/plain/src?acl", strings.Repeat("x", 2<<20))
@@ -245,7 +245,7 @@ var _ = Describe("put_obj_tags and delete_obj_tags", cephtest.CheckCluster, func
 		for _, g := range []acl.Grant{
 			{Type: acl.GranteeGroup, Group: acl.GroupAllUsers, Permission: acl.PermRead},
 			{Type: acl.GranteeGroup, Group: acl.GroupAllUsers, Permission: acl.PermWrite},
-			{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermWrite},
+			{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermWrite},
 		} {
 			p.ACL.AddGrant(g)
 		}

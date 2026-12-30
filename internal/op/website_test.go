@@ -336,7 +336,7 @@ var _ = Describe("bucket website ops", cephtest.CheckCluster, func() {
 			// both website writes map to, granted to bob.
 			bobCanWriteACP := func() []byte {
 				p := acl.DefaultPolicy(f.alice.Owner, "Alice")
-				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermWriteACP})
+				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermWriteACP})
 				return encodedPolicy(p)
 			}
 			revokeByACL := func(rec *op.BucketRecord) { rec.Attrs[meta.AttrACL] = f.aliceACL }
