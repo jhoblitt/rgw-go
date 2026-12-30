@@ -89,18 +89,11 @@ func (p *Policy) IsPublic() bool {
 }
 
 // grantsEveryone is whether the statement's principals admit every
-// requester: its Principal listed one that countsAsEveryone, whatever its
-// NotPrincipal holds, since EvalPrincipal does not check a role against
-// NotPrincipal; or it names no Principal, and a NotPrincipal that excepts
-// some principals but not the wildcard. A statement naming neither applies
-// to no requester of a bucket. What Principal listed includes a principal
-// radosgw's set dropped; a NotPrincipal entry it drops never changes this
-// answer, since the set keeps the wildcard and never empties a list.
+// requester: its Principal listed one that countsAsEveryone, a principal
+// radosgw's set dropped included. No statement that allows holds a
+// NotPrincipal, which the parse refuses.
 func (s *Statement) grantsEveryone() bool {
-	if s.droppedOpenPrincipal || slices.ContainsFunc(s.Principals, countsAsEveryone) {
-		return true
-	}
-	return len(s.Principals) == 0 && len(s.NotPrincipals) > 0 && !slices.ContainsFunc(s.NotPrincipals, Principal.IsWildcard)
+	return s.droppedOpenPrincipal || slices.ContainsFunc(s.Principals, countsAsEveryone)
 }
 
 // countsAsEveryone is a Principal entry that grants every principal: the

@@ -161,6 +161,7 @@ its checks against the source at a named tag.
 | [radosgw re-reads a resharding bucket by name, so a write can land in a bucket recreated under that name](#radosgw-re-reads-a-resharding-bucket-by-name-so-a-write-can-land-in-a-bucket-recreated-under-that-name) | [#83809](https://tracker.ceph.com/issues/83809) | [ceph/ceph#74616](https://github.com/ceph/ceph/pull/74616) | ✓ |
 | [radosgw turns a negative rgw_gc_max_concurrent_io or rgw_gc_max_trim_chunk into a huge unsigned limit](#radosgw-turns-a-negative-rgw_gc_max_concurrent_io-or-rgw_gc_max_trim_chunk-into-a-huge-unsigned-limit) | pending | pending | ✓ |
 | [Squid's is_public counts every Allow statement whose NotPrincipal is not the wildcard](#squids-is_public-counts-every-allow-statement-whose-notprincipal-is-not-the-wildcard) | [#67047](https://tracker.ceph.com/issues/67047), [#67048](https://tracker.ceph.com/issues/67048), [#67176](https://tracker.ceph.com/issues/67176), [#67177](https://tracker.ceph.com/issues/67177) | [ceph/ceph#58686](https://github.com/ceph/ceph/pull/58686) |  |
+| [Squid takes a policy statement that allows everyone but the principals it names](#squid-takes-a-policy-statement-that-allows-everyone-but-the-principals-it-names) | none | [ceph/ceph#58686](https://github.com/ceph/ceph/pull/58686) |  |
 | [Tentacle's is_public misses a fixed principal that admits the anonymous requester](#tentacles-is_public-misses-a-fixed-principal-that-admits-the-anonymous-requester) | [#83792](https://tracker.ceph.com/issues/83792) | [ceph/ceph#74599](https://github.com/ceph/ceph/pull/74599) | ✓ |
 | [radosgw ignores NotResource in a statement that also names Resource](#radosgw-ignores-notresource-in-a-statement-that-also-names-resource) | [#83758](https://tracker.ceph.com/issues/83758) | [ceph/ceph#74518](https://github.com/ceph/ceph/pull/74518) | ✓ |
 | [radosgw's princ_type after Policy::eval reflects the last statement evaluated, not the one that matched](#radosgws-princ_type-after-policyeval-reflects-the-last-statement-evaluated-not-the-one-that-matched) | none | none | ✓ |
@@ -8432,10 +8433,9 @@ Every new entry adds its row to this table, in document order.
   (`internal/policy/policy.go`) judges a policy as Amazon S3 does, so an
   Allow statement whose Principal names principals by fixed values, holding
   no wildcard or policy variable, is not public, whatever its conditions.
-  An Allow statement whose NotPrincipal names principals but not the
-  wildcard, which only Squid parses, grants every other principal and is
-  public unless a condition limits it (`docs/differences.md`, "A bucket
-  policy is public as Amazon S3 judges it"). GetBucketPolicyStatus's
+  An Allow statement with a NotPrincipal does not parse on either release
+  (`docs/differences.md`, "A policy may not allow everyone but those it names,
+  on Squid too"). GetBucketPolicyStatus's
   IsPublic takes that judgment (`internal/op/policystatus.go`), so it
   reports the policy of
   `test_get_nonpublicpolicy_principal_bucket_policy_status` not public on
@@ -8455,6 +8455,41 @@ Every new entry adds its row to this table, in document order.
 - **Found:** phase 1 unit Z, Task 4, 2026-10-04, transcribing `is_public`
   at both tags; derived from the source, and reproduced on 2026-10-15 in
   phase 2 task S3.
+
+## Squid takes a policy statement that allows everyone but the principals it names
+
+- **Kind:** defect, fixed in v20.2.0 and unfixed on squid.
+  Reproduced on v19.2.7 on 2026-12-30: a bucket policy that allows everyone but
+  one user is stored with 204, and grants an anonymous request; v20.2.4 answers
+  the PUT with 400 InvalidArgument.
+- **Evidence:**
+  - AWS does not support the pair: "`NotPrincipal` must be used with
+    `"Effect":"Deny"`. Using it with `"Effect":"Allow"` is not supported"
+    (https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_notprincipal.html).
+  - v19.2.7's parser takes it: `ParseState::do_string` ends without a check of
+    the statement's effect
+    ([rgw_iam_policy.cc:749-759](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L749-L759)),
+    and `eval_principal` applies the statement to every identity its
+    NotPrincipal does not name
+    ([rgw_iam_policy.cc:1271](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L1271)).
+  - v20.2.4 refuses the parse, "Allow with NotPrincipal is not allowed."
+    ([rgw_iam_policy.cc:771-776](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L771-L776)),
+    by fbb7c3df31e ("rgw: donot allow NotPrincipal with Allow Effect",
+    2024-07-19).
+- **Impact:** on Squid a bucket owner who writes an Allow for all but one user
+  opens the bucket to every other requester, the anonymous one among them. After
+  an upgrade to Tentacle the stored policy no longer parses, so the bucket refuses
+  every request but an administrator's.
+- **Releases:** v19.2.6 and v19.2.7. The first release with the fix is v20.2.0;
+  v20.2.4 has it. Older squid releases not checked.
+- **rgw-go:** refuses the pair on both releases (`internal/policy/parse.go`;
+  `docs/differences.md`, "A policy may not allow everyone but those it names, on
+  Squid too").
+- **Upstream:** no tracker issue; fixed on main by
+  [ceph/ceph#58686](https://github.com/ceph/ceph/pull/58686) (merge
+  f84a159f075, in main 82e171eb7a8), with no squid backport.
+- **Found:** phase 2 task S44, 2026-12-25, by a comparison of rgw-go with the
+  fixes Ceph has merged.
 
 ## Tentacle's is_public misses a fixed principal that admits the anonymous requester
 

@@ -8468,6 +8468,37 @@ rgw-go does the following.
   only system users (`:366`, `:403` and `:612` at v19.2.6). The policy
   language itself, its actions, operators and principals, follows the
   cluster's release.
+- **A policy may not allow everyone but those it names, on Squid too.**
+  v19.2.7 stores a policy whose statement holds the Effect Allow and a
+  NotPrincipal, with 204, and it then grants every requester the NotPrincipal
+  does not name, the anonymous one too (docs/ceph-upstream-bugs.md, "[Squid
+  takes a policy statement that allows everyone but the principals it
+  names](ceph-upstream-bugs.md#squid-takes-a-policy-statement-that-allows-everyone-but-the-principals-it-names)").
+  Ceph's fix, in v20.2.0, has the parser refuse the pair
+  ([rgw_iam_policy.cc:771-776](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L771-L776)),
+  which AWS does not support: "`NotPrincipal` must be used with
+  `"Effect":"Deny"`. Using it with `"Effect":"Allow"` is not supported"
+  (https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_notprincipal.html).
+  rgw-go refuses it on both releases (`policy.Parse`). A client of a v19.2.7
+  radosgw meets:
+  - PutBucketPolicy of such a policy is 400 InvalidArgument, "Allow with
+    NotPrincipal is not allowed.", and the policy stored before stays. An Allow
+    of `*` beside a Deny with that NotPrincipal says the same and is taken.
+  - A bucket that holds such a policy already, stored by a v19.2.7 radosgw,
+    answers 403 AccessDenied to every request but an administrator's, its
+    owner's too, whatever the policy's other statements say, as on v20.2.4. A
+    copy from it is 403 for an administrator too ("A bucket policy that does not
+    parse refuses the request rather than stopping radosgw", above).
+  - A user whose stored identity policy holds the pair is refused every request,
+    as for any identity policy that does not parse.
+
+  Before rgw-go serves a v19.2.7 zone, an administrator, a user created with
+  `--admin`, finds such buckets by sending GET `?policy` for each bucket
+  `radosgw-admin bucket list` names and looking for `NotPrincipal` in a statement
+  that allows. The same user mends one with PUT `?policy` or removes its policy
+  with DELETE `?policy`, both of which rgw-go serves an administrator on such a
+  bucket. The s3-tests `test_bucket_policy_allow_notprincipal` and
+  `test_bucket_policy_deny_notprincipal` check the refusal and the pair S3 takes.
 - **A bucket policy is public as Amazon S3 judges it.** radosgw's
   `is_public` evaluates a statement granting every principal against three
   fixed keys, aws:SourceIp `1.1.1.1`, aws:UserId `anonymous` and a KMS key
@@ -8494,7 +8525,7 @@ rgw-go does the following.
   tenant's account, as `arn:aws:iam:::root` or `""`, or the user
   `arn:aws:iam:::user/anonymous` (`docs/ceph-upstream-bugs.md`,
   "Tentacle's is_public misses a fixed principal that admits the anonymous
-  requester"); or a NotPrincipal without the wildcard. A fixed value holds
+  requester"). A fixed value holds
   no wildcard of the matching operators, `*`, `?`, `[` or `\`, and no policy
   variable. The listed keys are aws:SourceIp, each range no
   broader than an IPv4 /8 or an IPv6 /32; aws:SourceArn, aws:SourceVpc,

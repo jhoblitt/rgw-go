@@ -110,8 +110,7 @@ var _ = Describe("an ARN's account in another case than the resource's tenant", 
 			)
 
 			// radosgw compares a principal's tenant exactly, as the names are, so
-			// a principal's one reading holds in every position. Tentacle refuses
-			// an Allow with NotPrincipal at parse.
+			// a principal's one reading holds in every position.
 			It("reads a principal's tenant exactly, in an Allow and in a Deny", func() {
 				readers := func(effect, element, principal string) (ts []string) {
 					GinkgoHelper()
@@ -130,9 +129,6 @@ var _ = Describe("an ARN's account in another case than the resource's tenant", 
 					Expect(readers("Allow", "Principal", p)).To(Equal([]string{own}), "Allow Principal %s", p)
 					Expect(readers("Deny", "Principal", p)).To(Equal([]string{otherCase}), "Deny Principal %s", p)
 					Expect(readers("Deny", "NotPrincipal", p)).To(Equal([]string{own}), "Deny NotPrincipal %s", p)
-					if rel == denc.Squid {
-						Expect(readers("Allow", "NotPrincipal", p)).To(Equal([]string{otherCase}), "Allow NotPrincipal %s", p)
-					}
 				}
 			})
 		})

@@ -179,6 +179,10 @@
 
 # A Deny naming NotAction and no Action, applied to every action its NotAction does not name; radosgw's refuses nothing (differences: "A Deny that names NotAction and no Action refuses every action its NotAction does not name")
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_notaction$
+
+# A bucket policy that allows with NotPrincipal, refused 400 InvalidArgument as v20.2.4 refuses it; Squid's radosgw stores it (differences: "A policy may not allow everyone but those it names, on Squid too")
+^s3tests\.functional\.test_s3::test_bucket_policy_allow_notprincipal$
+
 # An anonymous DeleteObject of a GOVERNANCE version sent with x-amz-bypass-governance-retention, on a bucket whose ACL is public-read-write, refused 403 AccessDenied with the version kept; radosgw passes the bypass on the bucket ACL's WRITE and removes the version (differences: "No ACL grant authorizes a delete's governance bypass")
 ^s3tests\.functional\.test_s3::test_object_lock_delete_bypass_by_bucket_write_grantee$
 

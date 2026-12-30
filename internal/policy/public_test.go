@@ -269,31 +269,6 @@ var _ = Describe("Policy.IsPublic", func() {
 			`{"Service": ["s3.amazonaws.com", "cloudtrail.amazonaws.com"]}`, false, false),
 	)
 
-	DescribeTable("judges an Allow with NotPrincipal, which only Squid parses",
-		func(stmt string, want bool) {
-			doc := statements(stmt)
-			_, err := policy.Parse(doc, policy.ParseOptions{Release: denc.Tentacle})
-			Expect(err).To(HaveOccurred(), "Tentacle's parse of %s", doc)
-			Expect(parsed(denc.Squid, doc).IsPublic()).To(Equal(want), "squid: %s", doc)
-		},
-		Entry("as a grant to every principal but those it names",
-			`{"Effect": "Allow", "NotPrincipal": {"AWS": "arn:aws:iam:::user/alice"}, "Action": "s3:GetObject", "Resource": "arn:aws:s3:::b/*"}`, true),
-		Entry("limited as a grant to every principal is",
-			`{"Effect": "Allow", "NotPrincipal": {"AWS": "arn:aws:iam:::user/alice"}, "Action": "s3:GetObject", "Resource": "arn:aws:s3:::b/*",
-				"Condition": {"IpAddress": {"aws:SourceIp": "203.0.113.0/24"}}}`, false),
-		Entry("as a grant to no one when it names every principal",
-			`{"Effect": "Allow", "NotPrincipal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::b/*"}`, false),
-		// radosgw's parser refuses one principal type under both keys
-		// (docs/ceph-upstream-bugs.md, "radosgw's policy parser forgets a
-		// statement's keys when an object in an array closes").
-		Entry("as a grant to those Principal names when it names some",
-			`{"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam:::user/bob"},
-				"NotPrincipal": {"Federated": "arn:aws:iam:::oidc-provider/example.com"}, "Action": "s3:GetObject", "Resource": "arn:aws:s3:::b/*"}`, false),
-		Entry("as a grant to every principal when Principal names every principal",
-			`{"Effect": "Allow", "Principal": "*",
-				"NotPrincipal": {"AWS": "arn:aws:iam:::user/alice"}, "Action": "s3:GetObject", "Resource": "arn:aws:s3:::b/*"}`, true),
-	)
-
 	DescribeTable("never judges a condition block or operator the parse refuses",
 		func(condition, refusal string) {
 			for _, r := range []denc.Release{denc.Squid, denc.Tentacle} {
