@@ -13087,6 +13087,35 @@ does the following.
     which an SDK does not send again, and ends GetObjectAttributes' list of the
     parts there with 200
     ([rgw_sal_rados.cc:2902-2907](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L2902-L2907)).
+- **An upload may end with an empty part, which the object keeps.** Amazon S3
+  sets no minimum for the last part of an upload
+  ([qfacts.md](https://github.com/awsdocs/amazon-s3-userguide/blob/f71b60ebae39abc1e27e173e61499c1e4cdab0d4/doc_source/qfacts.md)),
+  and a client that streams data of unknown length may end with one of no bytes.
+  - In a storage class that compresses, rgw-go completes such an upload: a part
+    without bytes neither sets the compression of the object nor has to match it
+    (`Store.assemblePart`, `internal/driver/mp_complete.go`). radosgw answers
+    400 InvalidPart to every completion of it
+    ([rgw_sal_rados.cc:3535-3547](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3535-L3547),
+    [rgw_sal_rados.cc:4379-4391](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4379-L4391);
+    `docs/ceph-upstream-bugs.md`, "[radosgw refuses to complete a compressed
+    upload whose last part is
+    empty](ceph-upstream-bugs.md#radosgw-refuses-to-complete-a-compressed-upload-whose-last-part-is-empty)").
+    What is stored is what the same parts without the empty one give, but for the
+    ETag and the manifest's last rule, which an upload without compression stores
+    on both gateways, and radosgw reads the object whole.
+  - `x-amz-mp-parts-count`, ObjectParts and the `-<parts>` of a composite checksum
+    count the empty part, as the `-<parts>` of the ETag does
+    (`Manifest.EmptyLastPart`, `internal/meta/manifest_read.go`). radosgw's count
+    is one less (`docs/ceph-upstream-bugs.md`, "[radosgw forgets an empty last part
+    of a completed
+    upload](ceph-upstream-bugs.md#radosgw-forgets-an-empty-last-part-of-a-completed-upload)").
+  - A GET or HEAD with the empty part's number answers 200, without bytes or
+    `Content-Range`, with the count, the object's ETag, dates and metadata, and no
+    checksum, where radosgw answers 400 InvalidPart. The part's own head is not
+    looked for, as a completion through rgw-go frees it. GetObjectAttributes lists
+    the part last, with size 0 and no checksum.
+  - All of this holds for an object radosgw wrote as well. The only part of an
+    upload, when it is empty, is read as on radosgw.
 - **A read by partNumber names the object's ETag.** A GET or HEAD with
   `partNumber` answers with the ETag of the whole object, on both releases, in a
   304 too, as v21.0.0 does

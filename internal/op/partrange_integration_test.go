@@ -12,6 +12,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/jhoblitt/rgw-go/internal/cksum"
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
@@ -175,6 +176,30 @@ var _ = Describe("a read by partNumber", cephtest.CheckCluster, func() {
 			},
 			Entry("0", 0), Entry("negative", -1), Entry("past the last", 4), Entry("int's largest", 1<<31-1), Entry("int's smallest", -1<<31),
 		)
+		It("answers an empty last part with 200 and the object's own attrs, reading the object's head alone", func(ctx SpecContext) {
+			st := f.complete(ctx, k, append(threeParts()[:2], ""))
+			f.setXattr(k, "user.rgw.x-amz-meta-of", []byte("the object"))
+			f.setChecksum(k, &cksum.Cksum{Type: cksum.CRC32, Digest: []byte{1, 2, 3, 4}, Flags: cksum.FlagV2 | cksum.FlagCombined | cksum.FlagFullObject})
+			reads := f.objectReads()
+			for _, get := range []bool{true, false} {
+				reads.Clear()
+				o, sink, err := f.get(ctx, "k", func(o *op.GetObject) {
+					o.PartNumber, o.GetData, o.ChecksumMode, o.IfMatch = new(3), get, "enabled", st.ETag
+				})
+				Expect(err).NotTo(HaveOccurred())
+				Expect([]any{o.Status, o.Length, o.ObjSize, sink.body.Len()}).To(Equal([]any{http.StatusOK, uint64(0), uint64(0), 0}))
+				Expect(o.PartRange).To(BeNil())
+				Expect(*o.PartsCount).To(Equal(3), "on Squid too")
+				Expect(o.State.ETag).To(Equal(st.ETag))
+				Expect(o.State.Attrs).To(HaveKeyWithValue("user.rgw.x-amz-meta-of", []byte("the object")))
+				Expect(o.Checksum).To(BeNil(), "the object's checksum is not the part's")
+				Expect(f.readOf(reads)).To(HaveLen(1))
+			}
+			_, _, err := f.get(ctx, "k", func(o *op.GetObject) { o.PartNumber, o.Range = new(3), "bytes=0-0" })
+			Expect(err).To(MatchError(op.ErrInvalidRange), "as an empty object")
+			_, _, err = f.get(ctx, "k", func(o *op.GetObject) { o.PartNumber = new(4) })
+			Expect(err).To(MatchError(op.ErrInvalidPart))
+		})
 		It("fails where the part's head cannot be read, with that failure and not InvalidPart", func(ctx SpecContext) {
 			st := f.complete(ctx, k, threeParts())
 			f.site().Site.On(cephtap.Reads, f.at(partOf(st, 2))).Refuse(cephtap.EIO)

@@ -46706,9 +46706,11 @@ Every new entry adds its row to this table, in document order.
   ([rgw_sal_rados.cc:4710](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/driver/rados/rgw_sal_rados.cc#L4710)).
   The check came with the compression of multipart uploads, 89174520f6d, first
   tagged in v11.1.0.
-- **rgw-go:** reproduces it (`mergeCompression`,
-  `internal/driver/mp_complete.go`). Plan task WP-66 proposes to judge the parts
-  with bytes alone.
+- **rgw-go:** unaffected: it judges the compression of the parts with bytes
+  alone (`Store.assemblePart`, `internal/driver/mp_complete.go`;
+  `docs/differences.md`, "An upload may end with an empty part, which the object
+  keeps"). It completes an upload whose parts went through radosgw too, and
+  radosgw reads the object whole.
 - **Upstream:** no report and no fix. The nearest is
   [#79629](https://tracker.ceph.com/issues/79629), the same refusal after an
   administrator changes the compression during an upload. Its fix,
@@ -46754,9 +46756,10 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v19.2.7 and v20.2.4, and main at 8274733cec9
   ([rgw_rados.cc:8363](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/driver/rados/rgw_rados.cc#L8363),
   [rgw_rados.cc:8482](https://github.com/ceph/ceph/blob/8274733cec951034fe91de0252513e14af915868/src/rgw/driver/rados/rgw_rados.cc#L8482)).
-- **rgw-go:** reproduces it (`PartsCount` and `PartBounds`,
-  `internal/meta/manifest_read.go`). Plan task WP-66 proposes to count and serve
-  the empty part.
+- **rgw-go:** unaffected: it counts, lists and serves the empty part, whichever
+  gateway wrote the object (`Manifest.EmptyLastPart`,
+  `internal/meta/manifest_read.go`; `docs/differences.md`, "An upload may end
+  with an empty part, which the object keeps").
 - **Upstream:** no report and no fix. The nearest are
   [#82424](https://tracker.ceph.com/issues/82424), the count of an object whose
   part numbers have gaps, New, and

@@ -462,9 +462,9 @@ func (o *GetObjectAttributes) Execute(ctx context.Context, r *Request) error {
 // cannot be read fails the request, where list_parts' failure only reaches
 // radosgw's log and the parts listed so far are answered as all there are
 // (docs/differences.md, "A read by partNumber answers 206 and where its part
-// lies"). One
-// walk of the manifest serves every part, where get_part_obj_state walks it
-// again from the start for each.
+// lies"). One walk of the manifest serves every part, where get_part_obj_state
+// walks it again from the start for each. An empty last part, which the walk
+// ends before, is listed from its rule alone, with no size and no checksum.
 func (o *GetObjectAttributes) listParts(ctx context.Context, r *Request) error {
 	limit, marker := MaxObjectParts, 0
 	if o.MaxParts != nil {
@@ -476,6 +476,19 @@ func (o *GetObjectAttributes) listParts(ctx context.Context, r *Request) error {
 	// With nothing listed, the next page starts at the marker itself.
 	o.NextPartMarker = marker
 	if marker > *o.PartsCount-1 {
+		return nil
+	}
+	list := func(p ObjectPart) {
+		o.Parts = append(o.Parts, p)
+		marker++
+		o.NextPartMarker = marker
+		limit--
+	}
+	empty, ok := o.State.Manifest.EmptyLastPart()
+	if ok && marker+1 == empty {
+		if o.PartsTruncated = limit < 1; !o.PartsTruncated {
+			list(ObjectPart{Number: empty})
+		}
 		return nil
 	}
 	w, err := o.State.Manifest.WalkParts()
@@ -505,10 +518,12 @@ func (o *GetObjectAttributes) listParts(ctx context.Context, r *Request) error {
 		if err != nil {
 			return manifestError(r, err)
 		}
-		o.Parts = append(o.Parts, ObjectPart{Number: n, Size: accountedSize(st, extent), Checksum: shownChecksum(st.Checksum)})
-		marker++
-		o.NextPartMarker = marker
-		limit--
+		list(ObjectPart{Number: n, Size: accountedSize(st, extent), Checksum: shownChecksum(st.Checksum)})
+	}
+	if ok {
+		if o.PartsTruncated = limit < 1; !o.PartsTruncated {
+			list(ObjectPart{Number: empty})
+		}
 	}
 	return nil
 }

@@ -144,6 +144,33 @@ var _ = Describe("GetObjectAttributes of stored parts and records", cephtest.Che
 		Entry("a negative marker names no part", nil, new(-1), []int{}, false, -1),
 		Entry("max-parts 0 truncates at the first part, resuming at the marker", new(0), new(1), []int{}, true, 1),
 	)
+	DescribeTable("lists an empty last part from the manifest, reading no head for it",
+		func(ctx SpecContext, maxParts, marker *int, want []int, truncated bool, next int) {
+			st := f.complete(ctx, k, append(threeParts()[:2], ""))
+			reads := f.objectReads()
+			o := &op.GetObjectAttributes{Requested: op.AttrObjectParts, MaxParts: maxParts, PartMarker: marker}
+			Expect(op.Run(ctx, o, f.req("k"))).To(Succeed())
+			Expect(*o.PartsCount).To(Equal(3))
+			all := []op.ObjectPart{{Number: 1, Size: 8 << 10}, {Number: 2, Size: 8 << 10}, {Number: 3}}
+			listed, heads := []op.ObjectPart(nil), []int{}
+			for _, n := range want {
+				listed = append(listed, all[n-1])
+				if n != 3 {
+					heads = append(heads, n)
+				}
+			}
+			Expect(o.Parts).To(Equal(listed))
+			Expect(o.PartsTruncated).To(Equal(truncated))
+			Expect(o.NextPartMarker).To(Equal(next))
+			Expect(f.readOf(reads)).To(Equal(append([]string{"k"}, partHeads(st, heads...)...)))
+		},
+		Entry("all", nil, nil, []int{1, 2, 3}, false, 3),
+		Entry("a page that ends before it, truncated", new(2), nil, []int{1, 2}, true, 2),
+		Entry("the page of it alone", new(1), new(2), []int{3}, false, 3),
+		Entry("a page of none before it", new(0), new(2), nil, true, 2),
+		Entry("a page of the one before it", new(1), new(1), []int{2}, true, 2),
+		Entry("after it", nil, new(3), nil, false, 3),
+	)
 	It("counts and pages an object whose part numbers skip one as list_parts does", func(ctx SpecContext) {
 		f.complete(ctx, k, threeParts()[:2], 1, 3)
 		o := &op.GetObjectAttributes{Requested: op.AttrObjectParts}

@@ -43,7 +43,11 @@ const partHeadStats = 16
 // after the first part, one that differs from the parts before in being
 // compressed, in its compressor, or in its compressor message when the
 // object has one, is ErrInvalidPart; a compressed part's blocks are
-// appended, shifted past the original and the stored bytes before them.
+// appended, shifted past the original and the stored bytes before them. A part
+// without bytes is not handled here: the compressor saw none, so its record has
+// no compression, for which radosgw refuses it after compressed ones
+// (docs/differences.md, "An upload may end with an empty part, which the object
+// keeps").
 func mergeCompression(cs *meta.CompressionInfo, compressed *bool, part meta.CompressionInfo, handled int) error {
 	partCompressed := part.Type != "none"
 	if handled > 0 && (partCompressed != *compressed || cs.Type != part.Type ||
@@ -88,6 +92,8 @@ type assembly struct {
 	manifest   meta.Manifest
 	cs         meta.CompressionInfo
 	compressed bool
+	// merged counts the parts cs has taken in, those with bytes.
+	merged int
 	// byHead holds, by their index in parts, those whose named checksum the
 	// record has nothing to hold it to, for checkPartHeads.
 	byHead    map[int]op.CompletePart
@@ -217,8 +223,11 @@ func (s *Store) assemblePart(a *assembly, key meta.ObjKey, uploadID string, st m
 	if prefix != "" {
 		a.cleanup.seen(st.Num, prefix)
 	}
-	if err := mergeCompression(&a.cs, &a.compressed, st.Compression, i); err != nil {
-		return err
+	if st.AccountedSize > 0 {
+		if err := mergeCompression(&a.cs, &a.compressed, st.Compression, a.merged); err != nil {
+			return err
+		}
+		a.merged++
 	}
 	head := meta.ObjKey{Name: meta.MultipartPartName(cmp.Or(prefix, meta.MultipartPrefix(key.Name, uploadID)), st.Num), NS: meta.NSMultipart}
 	a.cleanup.removeObjs = append(a.cleanup.removeObjs, rgw.ObjKey{Name: head.IndexKeyName()})

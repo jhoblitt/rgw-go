@@ -280,23 +280,17 @@ var _ = Describe("a read by partNumber of what rgw-go and radosgw store", cephte
 			}
 		}
 	})
-	It("answers 200 without a place for an empty part 1, and has no empty last part, as radosgw", func(ctx SpecContext) {
+	It("answers 200 without a place for the only part of an upload where it is empty, as radosgw", func(ctx SpecContext) {
 		w := newMixedSite(ctx, "")
-		big := strings.Repeat("e1 ", 2<<20)
 		empty := partAnswer{status: http.StatusOK, bodyIsIt: true}
 		if cephlink.Release() >= denc.Tentacle {
 			empty.parts = 1 // it counts the parts of every object uploaded in parts
 		}
 		for name, from := range map[string]*awss3.Client{"rgw-go": w.rgwGo, "radosgw": w.radosgw} {
 			Expect(begin(ctx, from, name+"empty", "", "").complete(ctx, from)).Error().NotTo(HaveOccurred())
-			Expect(begin(ctx, from, name+"last", "", big, "").complete(ctx, from)).Error().NotTo(HaveOccurred())
 			for _, g := range []*awss3.Client{w.rgwGo, w.radosgw} {
 				Expect(getPart(ctx, g, name+"empty", 1, "")).To(Equal(empty))
-				Expect(getPart(ctx, g, name+"last", 2, "")).To(Equal(partAnswer{status: http.StatusBadRequest}))
 			}
-			Expect(getPart(ctx, w.rgwGo, name+"last", 1, big)).To(Equal(partAnswer{
-				status: http.StatusPartialContent, rng: "bytes 0-6291455/6291456", length: 6291456, parts: 1, bodyIsIt: true,
-			}))
 		}
 	})
 	It("answers a part of the version a request names, and none of a delete marker", func(ctx SpecContext) {

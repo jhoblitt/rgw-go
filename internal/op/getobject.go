@@ -585,6 +585,10 @@ func (o *GetObject) prepare(ctx context.Context, r *Request, since, unmodSince *
 // InvalidPart (docs/differences.md, "A read by partNumber answers 206 and
 // where its part lies").
 //
+// An empty last part has no head to read: a completion queues its object for
+// the garbage collector, as the manifest names none of its stripes. It is
+// answered with the object's own attrs, and without a place (emptyPart).
+//
 // It sets part, the place main reports for each of the two
 // (https://github.com/ceph/ceph/blob/005e73f08e9427e7ecc5e64a547a3cfa70402b7c/src/rgw/driver/rados/rgw_rados.cc#L8533-L8590):
 // the whole object from 0 for one that is not multipart, and partOffset's for
@@ -606,6 +610,10 @@ func (o *GetObject) redirectToPart(ctx context.Context, r *Request) (int, error)
 		var err error
 		if count, err = m.PartsCount(); err != nil {
 			return 0, manifestError(r, err)
+		}
+		if last, ok := m.EmptyLastPart(); ok && n == last {
+			o.State = emptyPart(head)
+			return count, nil
 		}
 		if count > 0 {
 			if ofs, size, obj, found, err = m.PartBounds(n); err != nil {
@@ -658,6 +666,15 @@ func (o *GetObject) redirectToPart(ctx context.Context, r *Request) (int, error)
 		o.part = &PartRange{Offset: start, ObjSize: plainSize(head)}
 	}
 	return count, nil
+}
+
+// emptyPart is the state a read of head's empty last part serves: the object's,
+// without its bytes and what describes them.
+func emptyPart(head *ObjectState) *ObjectState {
+	part := *head
+	part.Size, part.Manifest, part.Compression, part.Checksum = 0, nil, nil, nil
+	part.Head, part.HeadRelease, part.HeadForget = nil, nil, nil
+	return &part
 }
 
 // plainSize is accounted_size as get_obj_state_impl leaves it: the size of
