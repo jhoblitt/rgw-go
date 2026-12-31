@@ -38,7 +38,7 @@ type CompleteMultipart struct {
 	IfMatch, IfNoneMatch *string
 	// ChecksumField is the request's checksum fields, which
 	// SuppliedForComplete reads (ChecksumInput).
-	ChecksumField func(name string) (string, bool)
+	ChecksumField func(name string) []string
 	// SSECAlgorithm is the x-amz-server-side-encryption-customer-algorithm
 	// header, nil when absent: beast files a header sent empty, so
 	// rgw_s3_prepare_decrypt refuses it as no AES256 rather than as missing

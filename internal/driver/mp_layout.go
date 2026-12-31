@@ -97,6 +97,7 @@ type metaState struct {
 	attrs   map[string][]byte  // the user.rgw. xattrs, as rgw_filter_attrset leaves them
 	version version.ObjVersion // its cls_version; zero when it has none
 	info    meta.MultipartUploadInfo
+	records map[string][]byte // the part records readMeta was asked for, by their keys
 }
 
 // metaReadSize is the buffer readMeta reads a meta object into. The object
@@ -141,8 +142,10 @@ const metaReadSize = 4 << 10
 // rgw_max_chunk_size as raw_obj_stat reads it, into a buffer that waits for
 // the budget as a transfer's first draw does (docs/differences.md, "Object
 // data buffers share one memory budget, sized from the Go memory limit").
-func (s *Store) readMeta(ctx context.Context, rec *op.BucketRecord, ref mpRef) (*metaState, error) {
-	st, data, err := s.readMetaOp(ctx, rec, ref, metaReadSize)
+//
+// The same op reads the part records of keys (partKey), those the object has.
+func (s *Store) readMeta(ctx context.Context, rec *op.BucketRecord, ref mpRef, keys ...string) (*metaState, error) {
+	st, data, err := s.readMetaOp(ctx, rec, ref, metaReadSize, keys)
 	if err == nil && st.size > uint64(len(data)) {
 		n := min(st.size, s.readCfg.chunk)
 		mem := s.mem.newStage()
@@ -151,7 +154,7 @@ func (s *Store) readMeta(ctx context.Context, rec *op.BucketRecord, ref mpRef) (
 		if perr != nil {
 			return nil, perr
 		}
-		st, data, err = s.readMetaOp(ctx, rec, ref, n)
+		st, data, err = s.readMetaOp(ctx, rec, ref, n, keys)
 	}
 	if err != nil {
 		return nil, err
@@ -169,23 +172,30 @@ func (s *Store) readMeta(ctx context.Context, rec *op.BucketRecord, ref mpRef) (
 
 // readMetaOp is readMeta's op, its read of n bytes at 0 into a buffer of
 // its own, which it returns with the bytes read.
-func (s *Store) readMetaOp(ctx context.Context, rec *op.BucketRecord, ref mpRef, n uint64) (*metaState, []byte, error) {
+func (s *Store) readMetaOp(ctx context.Context, rec *op.BucketRecord, ref mpRef, n uint64, keys []string) (*metaState, []byte, error) {
 	rop := radosclient.NewReadOp()
 	objv := version.Read(rop, s.release)
 	xattrs := rop.GetXattrs()
 	stat := rop.Stat()
 	rd := rop.ReadInto(0, make([]byte, n))
+	records := &radosclient.OmapResult{}
+	if len(keys) > 0 {
+		records = rop.OmapGetValsByKeys(keys)
+	}
 	if _, err := ref.pool.Read(ctx, ref.oid, rop, radosclient.OpFlagNone); err != nil {
 		return nil, nil, op.FromRADOS(err, op.ScopeUpload)
 	}
 	name, id, _ := meta.ParseMultipartMeta(ref.key.Name)
+	if records.Err != nil {
+		return nil, nil, op.FromRADOS(records.Err, op.ScopeUpload)
+	}
 	// Version 0 would let the meta object go unchecked (metaDelete), and a part
 	// registered meanwhile with it.
 	v, err := s.versions.decode(ctx, objv, versionHolder{rec: rec, key: meta.ObjKey{Name: name}, upload: id})
 	if err != nil {
 		return nil, nil, err
 	}
-	st := &metaState{ref: ref, size: stat.Size, mtime: stat.ModTime, attrs: filterAttrs(xattrs.Xattrs), version: v}
+	st := &metaState{ref: ref, size: stat.Size, mtime: stat.ModTime, attrs: filterAttrs(xattrs.Xattrs), version: v, records: records.Values}
 	return st, rd.Data[:rd.N], nil
 }
 

@@ -239,17 +239,21 @@ func (r *chunkedReader) nextChunk() (values map[string]string, ended bool, err e
 // decoded length is delivered
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth_s3.cc#L1555-L1694 at v19.2.6,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L1532-L1671 at v20.2.4):
-// the chunk in progress is verified first. What follows is either more
-// data or the end of the body, which endAtLength answers, or the CRLF and
+// the chunk in progress is verified first. What follows is either the end of
+// the body, which endAtLength answers, or the CRLF and
 // the final chunk line, parsed as strictly as any chunk header and
 // followed by the trailer section, whose trailers it returns. The final
-// chunk's declared signature is not compared.
+// chunk's declared signature is not compared. A payload with more data than
+// the length is refused, whether the chunk that reaches it goes on or another
+// follows: radosgw stores it cut off at the length (docs/ceph-upstream-bugs.md,
+// "radosgw does not check aws-chunked framing against
+// x-amz-decoded-content-length").
 func (r *chunkedReader) complete() (map[string]string, error) {
+	if r.remaining > 0 {
+		return nil, errOverrun
+	}
 	if !r.verifyPending() {
 		return nil, fmt.Errorf("%w: aws-chunked last chunk signature mismatch", op.ErrContentSHA256Mismatch)
-	}
-	if r.remaining > 0 {
-		return nil, r.endAtLength()
 	}
 	size, _, consumed, err := r.nextHeader()
 	switch {
@@ -258,18 +262,21 @@ func (r *chunkedReader) complete() (map[string]string, error) {
 	case err != nil:
 		return nil, unexpected(err)
 	case size != 0:
-		return nil, r.endAtLength()
+		return nil, errOverrun
 	}
 	return r.finish(consumed)
 }
 
-// endAtLength answers a payload whose decoded length is followed by more
-// data, or by the end of the body, rather than by the final chunk. One that
+// errOverrun answers chunks that carry more data than the decoded length, as
+// nextChunk answers those that carry less.
+var errOverrun = fmt.Errorf("%w: aws-chunked payload goes on past %s", op.ErrInvalidArgument, decodedContentLengthHeader)
+
+// endAtLength answers a payload whose decoded length is followed by the end
+// of the body rather than by the final chunk. One that
 // expects a trailer signature is refused. Any other ends at the decoded
 // length, as it does in radosgw's complete()
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_auth_s3.cc#L1555-L1694 at v19.2.6,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L1532-L1671 at v20.2.4),
-// and the rest of the body is left unread.
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L1532-L1671 at v20.2.4).
 func (r *chunkedReader) endAtLength() error {
 	if r.p.class.trailerSignature {
 		return fmt.Errorf("%w: no aws-chunked trailer signature follows %s", op.ErrSignatureDoesNotMatch, decodedContentLengthHeader)

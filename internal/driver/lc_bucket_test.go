@@ -1254,19 +1254,22 @@ var _ = Describe("the lifecycle bucket pass", cephtest.CheckCluster, func() {
 			open(ctx, map[string]string{"rgw_lc_max_wp_worker": "1"})
 			rec, _ := create(ctx, "markers", meta.BucketVersioned|meta.BucketVersionsSuspended,
 				lcAttr(lifecycle.Rule{ID: "markers", Status: "Enabled", DMExpiration: true}))
-			slow := c.On(cephtap.Calls("bucket_complete_op")).Hold()
-			put := make(chan struct{})
 			putTime := clk.Now()
-			go func() {
-				defer GinkgoRecover()
-				defer close(put)
-				putVersion(ctx, rec, "k", "null")
-			}()
-			held := slow.Next(ctx)
+			putVersion(ctx, rec, "k", "null")
 			clk.Advance(10 * time.Second)
 			m := del(ctx, rec, meta.ObjKey{Name: "k"})
-			held.Send()
-			Eventually(put).WithTimeout(soon).Should(BeClosed())
+			// A radosgw's completion ends the PUT's op on the null data's entry
+			// alone, where rgw-go's takes it from the marker's two as well.
+			shard, null := indexShardOID(rec, "k"), rgwcls.ObjKey{Name: "k"}
+			instance := rgwcls.InstanceIndexKey(null, true)
+			en, ok := c.Entry(rookIndexPool, "", shard, instance)
+			Expect(ok).To(BeTrue(), "the marker's instance entry")
+			en.PendingMap = []rgwcls.PendingEntry{{Tag: "put", Info: rgwcls.PendingInfo{Op: uint8(rgwcls.OpAdd), Timestamp: putTime}}}
+			for _, key := range []string{instance, rgwcls.ListIndexKey(null, en.VersionedEpoch)} {
+				_, ok := c.Entry(rookIndexPool, "", shard, key)
+				Expect(ok).To(BeTrue(), "%q", key)
+				c.PutEntry(rookIndexPool, "", shard, key, en)
+			}
 			// A radosgw gateway's replay of the marker sets back the mtime its
 			// read found, the PUT's, where rgw-go's keeps the time its removal
 			// of the null data stamped (keepHeadMtime).

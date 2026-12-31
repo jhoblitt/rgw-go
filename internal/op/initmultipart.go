@@ -58,7 +58,7 @@ type InitMultipart struct {
 	Metadata func(ctx context.Context, o *InitMultipart) error
 	// ChecksumField is the request's checksum fields, which
 	// ChecksumForCreate reads (ChecksumInput).
-	ChecksumField func(name string) (string, bool)
+	ChecksumField func(name string) []string
 
 	UploadID string
 	Upload   *Upload

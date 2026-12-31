@@ -3120,22 +3120,26 @@ review and verified against the tree.
   `x-amz-decoded-content-length` (`RGWPutObj_ObjStore::get_data`,
   `rgw_rest.cc:1068-1101` at v19.2.6, `:1073-1106` at v20.2.4), and rgw-go
   reads the same length. Like radosgw, rgw-go answers 400
-  XAmzContentSHA256Mismatch when the chunk in progress at that length
+  XAmzContentSHA256Mismatch when the chunk that ends at that length
   fails its signature, and ends a payload that expects no trailer
-  signature at that length when more data, or the end of the body,
+  signature at that length when the end of the body
   follows the chunk there (`complete()`, `rgw_auth_s3.cc:1555-1694` at
   v19.2.6, `:1532-1671` at v20.2.4). rgw-go refuses such a payload that
   expects a trailer signature with 403 SignatureDoesNotMatch. They differ
   as follows.
-  - Chunks that carry more data than the length: with a Content-MD5,
-    radosgw answers 400 BadDigest on both floors (`rgw_op.cc:4483-4486` at
-    v19.2.6, `:4715-4718` at v20.2.4), and on Tentacle it answers 400
-    BadDigest for a trailing checksum it finds after the length
-    (`rgw_op.cc:4757-4790` at v20.2.4). The Content-MD5 is rgw-go's op's to
-    compare. rgw-go keeps a trailing checksum only from the trailer section
-    after the final chunk, which it never reads past a length the chunks
-    overrun, so it keeps none from such a payload and accepts it where
-    Tentacle answers BadDigest for a checksum.
+  - Chunks that carry more data than the length: rgw-go refuses them with 400
+    InvalidArgument, as it does chunks that carry less, and stores nothing.
+    radosgw stores the data up to the length and answers 200, an empty object
+    for a length of 0, unless the length falls inside a signed chunk (400
+    XAmzContentSHA256Mismatch), a signed trailer is expected (403
+    SignatureDoesNotMatch), or a Content-MD5 or, on Tentacle, a trailing
+    checksum it finds says otherwise (400 BadDigest)
+    (`docs/ceph-upstream-bugs.md`, "radosgw does not check aws-chunked framing
+    against x-amz-decoded-content-length"). The code is rgw-go's own choice, made
+    from the sources of the AWS SDK for Go v2 and botocore, which send the length
+    of the data they frame and name no answer of S3's. Amazon's own documents of
+    the form and its emulator suite were not read, nor, for this, its SDK for
+    Java v2, so what Amazon S3 answers is not established.
   - Chunks that carry less data than the length: radosgw answers 403
     SignatureDoesNotMatch when the final chunk's signature is wrong and 400
     InvalidArgument otherwise, as rgw-go does, except when the payload's
@@ -3213,15 +3217,6 @@ review and verified against the tree.
   - An UploadPartCopy sent in this form copies its part and leaves the body
     unread, whatever it holds, where both floors' radosgw answer 400
     InvalidArgument.
-- **An empty aws-chunked upload of a stated length needs a Content-Length.** A
-  PutObject, UploadPart or UploadPartCopy in an aws-chunked form, sent with
-  `Transfer-Encoding: chunked` and an `x-amz-decoded-content-length` of 0, is
-  411 MissingContentLength, and nothing is stored. Both floors' radosgw answer
-  it 200, since they take a chunked request for one that has a length
-  ([rgw_rest_s3.cc:2607-2612](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L2607-L2612),
-  [rgw_rest_s3.cc:2760-2765](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L2760-L2765)).
-  rgw-go serves the same upload with a Content-Length, or without the decoded
-  length. This is a defect of rgw-go, which plan task F98 mends.
 - **DeleteObject takes a body's hash.** A DELETE of an object sent with
   `Transfer-Encoding: chunked`, or with a Content-Length above zero, and signed
   with the SHA-256 of its body is served when that hash is the empty body's,
@@ -3457,31 +3452,29 @@ review and verified against the tree.
     at v19.2.7 and v20.2.4;
     [rgw_auth_s3.h:425-428](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.h#L425-L428),
     [rgw_auth_s3.h:427-430](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.h#L427-L430)).
-    rgw-go refuses a SigV4 request that carries more than one instance with
-    400 InvalidArgument, whatever the payload's form, in the authenticator,
-    the one reader that sees every instance; on the CORS preflight route,
-    where no signature is compared, the refusal is made on the access key
-    id alone. HTTP reads the instances as one list, while the SigV4
-    canonical request, where one is compared, covers the last alone, so
-    reading them as one list would take names from an instance anyone on the
-    path can add to a signed request without disturbing its signature, and
-    reading the last alone would drop a checksum trailer an earlier instance
-    lists. Two instances that differ only in the case of the header's name
-    are one repetition here, since Go keys a header by its canonical
-    spelling; radosgw folds them to one environment variable as well
-    (`ys_header_mangle`,
+    rgw-go refuses a request that carries more than one instance with 400
+    InvalidArgument on every route, whatever the payload's form, and stores
+    nothing: a SigV4 request in the authenticator, on the CORS preflight
+    route on the access key id alone, as no signature is compared there, and
+    an anonymous or SigV2 one where the write reads its checksum request
+    (`trailerList`, `internal/op/checksumreq.go`). So a request that reads no
+    such list, and a CreateMultipartUpload or CompleteMultipartUpload on
+    Squid, which keeps no checksum, is served on those routes as before. HTTP
+    reads the instances as one list, while the SigV4 canonical request, where
+    one is compared, covers the last alone, so reading them as one list would
+    take names from an instance anyone on the path can add to a signed
+    request without disturbing its signature, and reading the last alone
+    would drop a checksum trailer an earlier instance lists, and store the
+    object with that checksum uncompared. Two instances that differ only in
+    the case of the header's name are one repetition here, since Go keys a
+    header by its canonical spelling; radosgw folds them to one environment
+    variable as well (`ys_header_mangle`,
     [rgw_common.h:2086-2096](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.h#L2086-L2096),
     [rgw_common.h:2080-2090](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.h#L2080-L2090)),
-    reads the last and serves the request.
-    An anonymous or SigV2 request, whose payload the authenticator reads no
-    trailer from, keeps radosgw's reading: the write's checksum request
-    reads the last instance, which is the instance a SigV2 signature covers
-    and the one radosgw reads on any route, and no trailer of such a payload
-    brings a value, so a checksum trailer it lists is refused with 400
-    BadDigest. A checksum trailer only an earlier instance lists is not read
-    at all, and that is the one place the reading stays fail-open: such a
-    write succeeds, with the checksum an algorithm header names computed and
-    stored unverified, or with no checksum at all when it names none.
+    reads the last and serves the request. The AWS SDKs send one instance. On
+    a route whose payload the authenticator reads no trailer from, no trailer
+    brings a value, so a checksum trailer the one instance lists is refused
+    with 400 BadDigest.
 - **Some bucket sub-records are carried opaque in phase 0.**
   RGWBucketInfo's object-lock configuration and sync policy are kept as
   the encoded bytes radosgw wrote and written back unchanged; the compat
@@ -14378,14 +14371,15 @@ does the following.
   A name's skipped deletes run together, up to
   `rgw_multi_obj_del_max_aio` at once, so the epochs the class gives a
   name's delete markers follow the order they land in, on both gateways.
-- **A write's versionId is ignored.** S3's PutObject, CopyObject and
-  CompleteMultipartUpload take no `versionId`, and rgw-go writes the
-  object at the instance the bucket's versioning gives, whatever
-  `versionId` the request names: a new version where versioning is
+- **A write's versionId is ignored.** S3's PutObject, CopyObject,
+  UploadPart, UploadPartCopy and CompleteMultipartUpload take no `versionId`.
+  rgw-go stores a part as one whose request names none, whichever id each of
+  an upload's parts names, and writes the object at the instance the bucket's
+  versioning gives, whatever `versionId` the request names: a new version where versioning is
   enabled, the null version where it is suspended, and the plain object
   where it was never enabled (`VersionForWrite`, `internal/op/version.go`).
-  A CopyObject's source is still the version its `x-amz-copy-source`
-  names. radosgw keys the request's object with its `versionId`
+  A copy's source, an object's or a part's, is still the version its
+  `x-amz-copy-source` names. radosgw keys the request's object with its `versionId`
   ([rgw_rest_s3.cc:4976-4985](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_s3.cc#L4976-L4985) at v19.2.7,
   [rgw_rest_s3.cc:5506-5515](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_s3.cc#L5506-L5515) at v20.2.4)
   and replaces that instance only on a bucket whose versioning is enabled
@@ -14402,6 +14396,40 @@ does the following.
   versionId=null on an unversioned bucket under the null
   instance](ceph-upstream-bugs.md#radosgw-indexes-a-putobject-naming-versionidnull-on-an-unversioned-bucket-under-the-null-instance)"),
   and another id writes a version of that id.
+
+  A part whose UploadPart or UploadPartCopy names an id is answered 200 by
+  radosgw, and so is the completion of its upload, whose object no request can
+  read ("[radosgw loses a multipart upload whose UploadPart names a
+  versionId](ceph-upstream-bugs.md#radosgw-loses-a-multipart-upload-whose-uploadpart-names-a-versionid)").
+  rgw-go reads, copies and frees such an object by the names a radosgw gave its
+  RADOS objects, the first of each part without the id and the others with it
+  (`implicitLocation`, `internal/meta/manifest_iter.go`): it serves an object
+  each of whose parts named the same id, or whose parts under another id than
+  the first's are of one stripe, where a radosgw answers 404. The later stripes
+  of another part under another id than the first's are at names no record
+  holds. Neither gateway reads or frees those.
+- **A part a radosgw stored under a versionId is sent again.** A completion
+  that names a part whose manifest holds a version id is 400 InvalidPart, and
+  the upload stays, where the part's first object is at another name than a
+  radosgw reads it at, or where the id is not the first part's, since the
+  object's manifest holds one (`assemblePart`,
+  `internal/driver/mp_complete.go`). The client sends the part again, which
+  stores it under no id. radosgw answers 200 to that completion, and the object
+  cannot be read. What a radosgw named with an id and the client sent again under
+  another, or under none, stays in the pool on both gateways, as a part's record
+  keeps the prefix of its earlier uploads and not their id. A radosgw indexes a
+  part sent again under the id as it reads it back from the part's name, which
+  is another key where the id holds an underscore, and an object of its own
+  where it begins with one. Its completion removes neither, and its abort leaves
+  that object and the entries of the part's earlier uploads.
+  rgw-go's do (`retireHead`), but for such an earlier upload's. Once a radosgw
+  has left an entry, rgw-go's DeleteBucket answers 409 BucketNotEmpty with every
+  object gone, as the bucket's count holds the part, where a radosgw's answers
+  204, until plan task WP-43 has a bucket delete clear the entries of uploads
+  that ended. A part stored under an id with a NUL byte is 400 InvalidPart too,
+  since librados' C API, which rgw-go calls, ends a name there. An object that a
+  radosgw completed from such parts is 500 InternalError to read, where a radosgw
+  serves it: its data is whole, and a 404 would tell the client that it is gone.
 
   radosgw's writes also read a system request's `rgwx-version-id` for
   the instance and its `rgwx-versioned-epoch` for the OLH epoch
@@ -14605,36 +14633,20 @@ does the following.
     in place, where radosgw's removes them, since the head may be another
     key's. A radosgw's second delete of the version finds its instance entry
     and removes it.
-
-  A request's `versionId` still reaches a RADOS name outside a version's
-  head: `UploadPart` and `UploadPartCopy` keep it on the upload's key, so a
-  part's stripes are named `_multipart:<versionId>_<key>.<upload id>.<n>` and
-  `_shadow:…` (`implicitLocation`, `internal/meta/manifest_iter.go`), which
-  the head write reaches without `headRef` (`headWriteRef`,
-  `internal/driver/headwrite.go`). Nothing reads a namespaced object by key
-  and instance. This is a defect, which plan task WP-63 ends; the next entry
-  gives what a client meets.
-- **A part whose UploadPart names a versionId is answered otherwise than
-  radosgw answers it, until plan task WP-63.** S3 has no such parameter on
-  UploadPart and UploadPartCopy, and neither gateway ignores it. radosgw
-  loses the part ("[radosgw loses a multipart upload whose UploadPart names a
-  versionId](ceph-upstream-bugs.md#radosgw-loses-a-multipart-upload-whose-uploadpart-names-a-versionid)").
-  Seen on v19.2.7 and v20.2.4, 2026-12-25, on buckets with versioning and
-  without:
-  - Every part with the same id: rgw-go's object reads whole, where the GET
-    of radosgw's answers 404 NoSuchKey.
-  - Different ids, or some parts without one: both complete with 200.
-    rgw-go's GET breaks off after the first part, and radosgw's answers 404.
-  - A part sent again under another id, or with one where it had none: 409
-    BucketAlreadyExists, where radosgw answers 200.
-  - After any such part, the upload completed or aborted, DeleteBucket
-    answers 409 BucketNotEmpty though every version is gone, where radosgw's
-    deletes the bucket.
-
-  By source, not run: what keeps the bucket is the part's entry in the bucket
-  index, which neither a completion nor an abort removes, and the admin bucket
-  removal with purge-objects does not check for it (`DeleteBucketPurged`,
-  `internal/driver/bucketops.go`).
+- **A part can be sent again whatever became of its earlier uploads.** An
+  UploadPart or UploadPartCopy of a number the upload has a record of is
+  written under a prefix of its own from the first byte (`streamPart`,
+  `internal/driver/mp_part.go`), read from the part's record beside the
+  upload's. radosgw takes the upload's own prefix again once the head under it
+  is gone, and the class then refuses the part, 409 BucketAlreadyExists, each
+  time it is sent: after a radosgw's refused completion and a GC pass, or an
+  abort that queued the parts and stopped ("[radosgw's refused completion leaves
+  a part that can never be sent
+  again](ceph-upstream-bugs.md#radosgws-refused-completion-leaves-a-part-that-can-never-be-sent-again)").
+  The names and the stored formats are radosgw's, which lists, completes and
+  aborts the upload. A part whose record another request changes between that
+  read and its own registration can still answer the 409, and succeeds when it
+  is sent once more.
 - **A DELETE of a key with versions on a bucket never versioned removes the
   null version.** A radosgw's write naming a `versionId` on a bucket whose
   versioning was never enabled gives the key an OLH head. Both gateways answer
@@ -17542,14 +17554,17 @@ does the following.
     InvalidPart too. A retry would find the same, and AWS says of that error "One or
     more of the specified parts could not be found"
     ([CompleteMultipartUpload, Errors](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html#API_CompleteMultipartUpload_Errors)).
-    Where only some of the part is gone, the client can send it again and complete.
-    Where it is wholly gone the client must abort and start again, as the part cannot be
-    sent again until plan task WP-53: either gateway stores it under its first name,
-    which the part's record refuses
+    The client can send the part again and complete, whether some of it is gone or all of
+    it ("A part can be sent again whatever became of its earlier uploads"). radosgw
+    answers the completion 200, and refuses a part that is wholly gone with 409
+    BucketAlreadyExists however often it is sent: it stores the part under its first
+    name, which the part's record refuses
     ([cls_rgw.cc:4379-4388](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L4379-L4388),
-    [cls_rgw.cc:4781-4790](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L4781-L4790)),
-    and answers 409 BucketAlreadyExists. radosgw answers the completion 200.
+    [cls_rgw.cc:4781-4790](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L4781-L4790)).
     A completion sent again once the upload is gone answers a 500 for such a part.
+    So does one that an abort beats, and any completion after an abort: 500
+    InternalError, "This multipart completion is already in progress", as radosgw
+    answers it, which is plan task WP-72's.
   - A stored part ETag that is not 32 hex digits answers 400 InvalidPart.
     radosgw's `hex_to_buf` hashes whatever it decodes of it into the
     object's ETag (`:3503-3505` at v19.2.6, `:4351-4353` at v20.2.4). Every
@@ -22573,6 +22588,19 @@ rgw-go does the following.
   to the index shard per versioned write, and per such write or attr write,
   that radosgw does not wait for, though the OSD applies the two operations
   in turn either way.
+  A DELETE can still land between such a write's prepare and its completion.
+  Before the head write it refuses a conditional write, which answers 404 or
+  412. After the head write it removes what the write stored. The write then
+  takes its op from the null delete marker's entry and its list entry too, in
+  an op that compares both (`clearMarker`, `internal/driver/entry_turn.go`).
+  Another PUT can follow the DELETE, or land by itself on a key that has
+  versions, before the write completes its index entry. It replaces the marker,
+  and its link writes the null version's list entry with the first write's op
+  on it, which that write then takes from there in the same way (`clearList`).
+  radosgw's cancel and completion leave each of these pending for good, for its
+  listing to repair over the key's version marker, after which both gateways
+  list the key twice. A gateway that dies between the prepare and the
+  completion leaves its own op pending in rgw-go too, which is plan task V95's.
   The driver's versioned PutObject, CopyObject and CompleteMultipartUpload
   await it (`linkVersion`, `internal/driver/put_versioned.go`).
 - **An index completion older than its entry's newest goes as a cancel.**

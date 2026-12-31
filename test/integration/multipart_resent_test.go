@@ -73,8 +73,8 @@ var _ = Describe("an upload with a part sent again that both gateways serve", Or
 		return slices.DeleteFunc(slices.Clone(oids), func(oid string) bool { return slices.Contains(gone, oid) })
 	}
 
-	// The GC runs after the last upload, since part 1 cannot be sent once it has
-	// removed the head under the upload's own prefix, as the next table shows.
+	// The GC runs after the last upload, since a radosgw cannot send part 1 once
+	// it has removed the head under the upload's own prefix, as a spec below shows.
 	// Its earlier uploads are then left with their last stripes alone, behind a
 	// gap that begins where the part's last upload ends.
 	DescribeTable("leaves nothing in the pool of part 1's earlier uploads, which the radosgw's refused completions queued in part,",
@@ -159,9 +159,9 @@ var _ = Describe("an upload with a part sent again that both gateways serve", Or
 	)
 
 	// The registry's "radosgw's refused completion leaves a part that can never
-	// be sent again". That no part registers under a prefix it had before is
+	// be sent again", in which rgw-go sends it again all the same. That no part registers under a prefix it had before is
 	// what lets rgw-go free whatever stands under one.
-	It("has the class refuse the part under a prefix it had before, sent by either gateway, which removes what it stored", func(ctx SpecContext) {
+	It("has the class refuse a radosgw's part under a prefix it had before, and stores rgw-go's under another", func(ctx SpecContext) {
 		rec := writeBucket(ctx)
 		bucket, rgwgo := rec.Info.Bucket.Name, gateways["rgw-go"]
 		id := createUpload(ctx, rgwgo, bucket, key, "")
@@ -172,14 +172,15 @@ var _ = Describe("an upload with a part sent again that both gateways serve", Or
 		gcProcess(ctx)
 		stored, records := dataOIDs(ctx, rec), omapOf(ctx, metaOID(rec, key, id))
 		Expect(stored).To(HaveLen(4), "part 1's last upload, the third stripe of its first, and part 2")
-		for who, c := range gateways {
-			_, err := c.UploadPart(ctx, &awss3.UploadPartInput{
-				Bucket: aws.String(bucket), Key: aws.String(key), UploadId: aws.String(id), PartNumber: aws.Int32(1), Body: strings.NewReader(strings.Repeat("x", 5*mib)),
-			})
-			expectS3Error(err, http.StatusConflict, "BucketAlreadyExists", who+"'s UploadPart")
-			Expect(omapOf(ctx, metaOID(rec, key, id))).To(Equal(records), "the part records after %s's UploadPart", who)
-			Expect(dataOIDs(ctx, rec)).To(Equal(stored), "the stripes after %s's UploadPart", who)
-		}
+		_, err := gateways["radosgw"].UploadPart(ctx, &awss3.UploadPartInput{
+			Bucket: aws.String(bucket), Key: aws.String(key), UploadId: aws.String(id), PartNumber: aws.Int32(1), Body: strings.NewReader(strings.Repeat("x", 5*mib)),
+		})
+		expectS3Error(err, http.StatusConflict, "BucketAlreadyExists", "radosgw's UploadPart")
+		Expect(omapOf(ctx, metaOID(rec, key, id))).To(Equal(records), "the part records")
+		Expect(dataOIDs(ctx, rec)).To(Equal(stored), "the stripes")
+
+		body = randBytes(6 * mib)
+		part1 = uploadPart(ctx, rgwgo, bucket, key, id, 1, body)
 		etag := mustComplete(ctx, rgwgo, bucket, key, id, []s3types.CompletedPart{part1, part2}, body, second)
 		for who, c := range gateways {
 			expectReads(ctx, c, who, bucket, key, etag, slices.Concat(body, second))

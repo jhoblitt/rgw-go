@@ -190,6 +190,10 @@ type PutParams struct {
 	Checksum *ChecksumRequest
 	// Overwrite decides whether the write may replace a version under a lock.
 	Overwrite OverwriteCheck
+	// NoQuota is that the write, a system user's, is held to no quota, neither
+	// the bucket's nor its owner's. It still counts towards both. A part's is
+	// Upload.NoQuota.
+	NoQuota bool
 }
 
 // OverwriteCheck is asked before a write replaces st, the version its key's

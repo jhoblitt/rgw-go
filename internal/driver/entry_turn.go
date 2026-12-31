@@ -259,8 +259,9 @@ func (l *linkTurn) done() {
 	}
 }
 
-// settle ends c, x's cancel or the ADD of a write in place, as settled makes of it
-// on the entry as read, comparing that entry. An op that is no longer pending has
+// settle ends c, x's cancel or the ADD of a write in place, or of one that a null
+// delete marker refused (completeUnmarked), as settled makes of it on the entry as
+// read, comparing that entry. An op that is no longer pending has
 // nothing to send, and answers errNotPending.
 //
 // landing says that the prepare may be yet to land, its outcome unknown. A read
@@ -345,6 +346,12 @@ func (x *indexOp) settleRound(ctx context.Context, m *completionManager, t *entr
 	if err != nil {
 		return err
 	}
+	if e.marker.Data, err = x.clearMarker(ctx, e.marker, items); err != nil {
+		return err
+	}
+	if lerr := x.clearList(ctx, &e, items); lerr != nil {
+		return lerr
+	}
 	head := sync.OnceValues(func() (*op.ObjectState, error) { return x.s.readOLHHead(ctx, x.rec, x.obj.Key) })
 	var add *decision
 	var send []decision
@@ -380,6 +387,109 @@ func (x *indexOp) settleRound(ctx context.Context, m *completionManager, t *entr
 	return x.sendSettled(ctx, m, t, &e, send)
 }
 
+// clearMarker takes the ops of items from marker, the null delete marker's entry
+// as read, and from its list entry, in an op that compares both, and returns what
+// the marker's entry is then. The class links
+// such a marker with the pending ops of the null entry it replaces, and ends an
+// op on the null data's entry alone
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1349-L1357
+// and https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1047 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1476-L1484
+// and https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1182 at v20.2.4),
+// so nothing else ends them there, and a radosgw's listing then repairs over the
+// key's version marker (docs/ceph-upstream-bugs.md, "radosgw's listing repair of a
+// null version's list entry overwrites or removes the key's version marker").
+func (x *indexOp) clearMarker(ctx context.Context, marker rgw.BIEntry, items []*settling) ([]byte, error) {
+	en, left := x.withoutOps(marker, items)
+	if left == nil {
+		return marker.Data, nil
+	}
+	list, err := x.unlogged(ctx, en)
+	if err != nil {
+		return nil, err
+	}
+	set := map[string][]byte{marker.Idx: left}
+	if bytes.Equal(list.Data, marker.Data) { // the class writes the two alike
+		set[list.Idx] = left
+	}
+	return left, x.setComparing(ctx, set, marker, list)
+}
+
+// clearList takes the ops of items from the list entry of e, the null version's
+// entry as read, in an op that compares both. The class's link writes the list
+// entry with the ops pending on the instance entry, and ends an op on the instance
+// entry alone, so that the op of a write that another's link passed stays there
+// for a radosgw's listing to repair, as clearMarker says of a marker's. An
+// ordinary write in place has no link to look for and is not read for.
+func (x *indexOp) clearList(ctx context.Context, e *ownedEntry, items []*settling) error {
+	if e.Key.Instance != "" || e.Flags&rgw.FlagVer == 0 || e.VersionedEpoch == 0 ||
+		!slices.ContainsFunc(items, func(it *settling) bool {
+			return !it.x.inPlace || it.c.Op == rgw.OpCancel || skips(it.c.Ver, e.Ver) || !pendingUnder(e.DirEntry, it.x.tag)
+		}) {
+		return nil
+	}
+	list, err := x.unlogged(ctx, e.DirEntry)
+	if err != nil {
+		return err
+	}
+	if _, left := x.withoutOps(list, items); left != nil {
+		return x.setComparing(ctx, map[string][]byte{list.Idx: left}, e.bi, list)
+	}
+	return nil
+}
+
+// withoutOps decodes bi and encodes it without the ops of items, nil where it has
+// none of them. An entry that does not encode here as it is stored, a newer
+// release's, is left as it is.
+func (x *indexOp) withoutOps(bi rgw.BIEntry, items []*settling) (en rgw.DirEntry, left []byte) {
+	if len(bi.Data) == 0 {
+		return en, nil
+	}
+	en, err := decodeDirEntry(bi.Data)
+	if err != nil || !bytes.Equal(encodeAt(en, x.s.release), bi.Data) {
+		return en, nil
+	}
+	l := en
+	l.PendingMap = slices.DeleteFunc(slices.Clone(en.PendingMap), func(p rgw.PendingEntry) bool {
+		return slices.ContainsFunc(items, func(it *settling) bool { return it.x.tag == p.Tag })
+	})
+	if len(l.PendingMap) == len(en.PendingMap) {
+		return en, nil
+	}
+	return en, encodeAt(l, x.s.release)
+}
+
+// unlogged is the list entry that en names, for an op to write past the class. A
+// v20 shard whose reshard copies from a log, which only the class writes, answers
+// ErrBusyResharding.
+func (x *indexOp) unlogged(ctx context.Context, en rgw.DirEntry) (rgw.BIEntry, error) {
+	list := rgw.BIEntry{Idx: rgw.ListIndexKey(en.Key, en.VersionedEpoch)}
+	stored, h, err := x.stored(ctx, []string{list.Idx}, true)
+	switch {
+	case err != nil:
+		return list, err
+	case h.NewInstance.ReshardStatus == rgw.ReshardInLogRecord:
+		return list, fmt.Errorf("%w: clearing a null version's pending op", radosclient.ErrBusyResharding)
+	}
+	list.Data = stored[list.Idx]
+	return list, nil
+}
+
+// setComparing writes set to x's shard in an op that compares cmps.
+func (x *indexOp) setComparing(ctx context.Context, set map[string][]byte, cmps ...rgw.BIEntry) error {
+	sh, err := x.currentShard(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = sh.pool.Write(ctx, sh.oid, x.guardedOp(func(w *radosclient.WriteOp) {
+		for _, c := range cmps {
+			w.OmapCmp(c.Idx, radosclient.CmpEQ, c.Data)
+		}
+		w.OmapSet(set)
+	}), radosclient.OpFlagNone)
+	return err
+}
+
 // sendSettled sends items, one ADD or the cancels of one or more, on the entry e,
 // and answers them once they have landed.
 //
@@ -397,6 +507,9 @@ func (x *indexOp) settleRound(ctx context.Context, m *completionManager, t *entr
 // ADD (listing), and the version's next delete takes both.
 func (x *indexOp) sendSettled(ctx context.Context, m *completionManager, t *entryTurn, e *ownedEntry, items []decision) error {
 	cmps, send := []rgw.BIEntry{e.bi}, items[0].send
+	if e.marker.Idx != "" { // one linked since has the ops on it (clearMarker)
+		cmps = append(cmps, e.marker)
+	}
 	then := func(*radosclient.WriteOp) {}
 	if send.Op == rgw.OpCancel && pendingUnder(e.DirEntry, items[0].x.tag) {
 		if len(items) > 1 && !e.batches(x.s.release) {
@@ -502,6 +615,9 @@ type ownedEntry struct {
 	rgw.DirEntry
 	bi     rgw.BIEntry
 	header *rgw.DirHeader
+	// marker is the null delete marker's entry, behind a version marker, without a
+	// value where there is none.
+	marker rgw.BIEntry
 }
 
 // batches reports whether more than one cancel may go on e in one op.

@@ -95,17 +95,35 @@ func (s *Store) CreateUpload(ctx context.Context, rec *op.BucketRecord, key meta
 // get_info with the attrs makes it (readMeta), with the checksum type and
 // flags the info stores (uploadChecksum).
 func (s *Store) GetUpload(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, uploadID string) (*op.Upload, error) {
-	ref, err := s.metaRef(ctx, rec, key, uploadID)
+	up, _, err := s.getUpload(ctx, rec, key, uploadID)
+	return up, err
+}
+
+// GetUploadForPart implements op.MultipartStore: GetUpload, whose one read of
+// the meta object reads part n's record too.
+func (s *Store) GetUploadForPart(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, uploadID string, n int) (*op.Upload, error) {
+	k := partKey(uploadID, uint32(n)) //nolint:gosec // the low 32 bits, as putPart keeps them
+	up, records, err := s.getUpload(ctx, rec, key, uploadID, k)
 	if err != nil {
 		return nil, err
 	}
-	st, err := s.readMeta(ctx, rec, ref)
+	_, up.PartStored = records[k]
+	return up, nil
+}
+
+// getUpload is GetUpload with the part records of keys that the upload has.
+func (s *Store) getUpload(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, uploadID string, keys ...string) (*op.Upload, map[string][]byte, error) {
+	ref, err := s.metaRef(ctx, rec, key, uploadID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	st, err := s.readMeta(ctx, rec, ref, keys...)
+	if err != nil {
+		return nil, nil, err
 	}
 	up := uploadFromMeta(rec, key, uploadID, st)
 	up.Checksum = s.uploadChecksum(st.info)
-	return up, nil
+	return up, st.records, nil
 }
 
 // UploadInitiated implements op.MultipartStore: the mtime of the upload's

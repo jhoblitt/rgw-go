@@ -104,7 +104,7 @@ func (w *ownWorld) send(who op.Identity, method, target, body string, hdr ...str
 		b = strings.NewReader(body)
 	}
 	rec := serveReq(w.h(who, nil, nil), method, target, b, hdr...)
-	GinkgoWriter.Printf("%s %s %v as %s: %d %s\n", method, target, hdr, who.Owner, rec.Code, rec.Body.String())
+	GinkgoWriter.Printf("%s %s %v as %s: %d %.2000s\n", method, target, hdr, who.Owner, rec.Code, rec.Body.String())
 	return rec
 }
 
@@ -586,7 +586,7 @@ func aliceSends(ctx context.Context, url, method, target, body string, hdr ...st
 	rec.WriteHeader(resp.StatusCode)
 	_, err = io.Copy(rec, resp.Body)
 	Expect(err).NotTo(HaveOccurred())
-	GinkgoWriter.Printf("%s: %s %s %v: %d %s\n", url, method, target, hdr, rec.Code, rec.Body.String())
+	GinkgoWriter.Printf("%s: %s %s %v: %d %.2000s\n", url, method, target, hdr, rec.Code, rec.Body.String())
 	return rec
 }
 

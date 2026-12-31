@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/meta"
@@ -35,7 +36,8 @@ var errNotPending = fmt.Errorf("%w: the index entry no longer holds the op", rad
 
 // ownEntry reads the entry that the class finds for x's key: the plain key's,
 // or behind a version marker the null data's, or a version's own, and with header
-// the shard's header. It is one read of the shard, and waits for no completion of
+// the shard's header. Behind a version marker it reads the null delete marker's
+// too. It is one read of the shard, and waits for no completion of
 // the name's, so that one can call it.
 func (x *indexOp) ownEntry(ctx context.Context, header bool) (e ownedEntry, err error) {
 	k := x.clsKey()
@@ -43,7 +45,12 @@ func (x *indexOp) ownEntry(ctx context.Context, header bool) (e ownedEntry, err 
 	if k.Instance == "" {
 		keys = []string{k.Name, keys[0]}
 	}
-	stored, h, err := x.stored(ctx, keys, header)
+	marker := rgw.InstanceIndexKey(k, true)
+	read := keys
+	if k.Instance == "" {
+		read = append(slices.Clone(keys), marker)
+	}
+	stored, h, err := x.stored(ctx, read, header)
 	if err != nil {
 		return e, err
 	}
@@ -56,6 +63,7 @@ func (x *indexOp) ownEntry(ctx context.Context, header bool) (e ownedEntry, err 
 		if e.DirEntry, err = decodeDirEntry(e.bi.Data); err != nil || e.Flags&rgw.FlagVerMarker == 0 {
 			break
 		}
+		e.marker = rgw.BIEntry{Idx: marker, Data: stored[marker]}
 	}
 	return e, err
 }

@@ -31,6 +31,10 @@ type Upload struct {
 	// Attrs are the head xattrs the completed object receives, HeadACL's
 	// aside.
 	Attrs map[string][]byte
+	// PartStored is that the upload has a record of the part GetUploadForPart
+	// was asked for: PutPart and CopyPart then store that part under a name no
+	// upload of it had. Only GetUploadForPart sets it.
+	PartStored bool
 	// WriteTag is the completed head's idtag and tail_tag; radosgw passes the
 	// request id
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L6482-L6485 at v19.2.6,
@@ -65,6 +69,9 @@ type Upload struct {
 	// Overwrite is Complete's PutParams.Overwrite, request-scoped as WriteTag
 	// is.
 	Overwrite OverwriteCheck
+	// NoQuota is PutParams.NoQuota for the part PutPart or CopyPart stores,
+	// request-scoped as WriteTag is.
+	NoQuota bool
 }
 
 // UploadParams shapes CreateUpload.
@@ -256,6 +263,9 @@ func CompleteETag(parts []CompletePart) (string, error) {
 type MultipartStore interface {
 	CreateUpload(ctx context.Context, rec *BucketRecord, key meta.ObjKey, p UploadParams) (*Upload, error)
 	GetUpload(ctx context.Context, rec *BucketRecord, key meta.ObjKey, uploadID string) (*Upload, error)
+	// GetUploadForPart is GetUpload for a request that stores part n of the
+	// upload, with PartStored, at the cost of GetUpload alone.
+	GetUploadForPart(ctx context.Context, rec *BucketRecord, key meta.ObjKey, uploadID string, n int) (*Upload, error)
 	// UploadInitiated is when up began: the mtime of its meta object's index
 	// entry, which CreateUpload writes, ListUploads reports as Initiated and
 	// the lifecycle worker's abort counts from. It is one read of the entry's

@@ -302,7 +302,7 @@ func partEncryption(r *op.Request, o *op.UploadPart) error {
 // abort of its retires what it stored below 1 (docs/differences.md, "A part is
 // numbered from 1 to rgw_multipart_part_upload_limit").
 func uploadPartParams(r *op.Request, o *op.UploadPart) (*tags.Set, requestLock, error) {
-	if r.ContentLength == 0 && r.Header.Get("Content-Length") == "" {
+	if r.NoLength {
 		return nil, requestLock{}, op.ErrMissingContentLength
 	}
 	if err := partEncryption(r, o); err != nil {

@@ -181,6 +181,11 @@ func (s *Store) retired(ctx context.Context, c *partCleanup) iter.Seq[rgw.GCObj]
 				return
 			}
 		}
+		for _, o := range c.strays {
+			if !yield(o) {
+				return
+			}
+		}
 	}
 }
 
@@ -308,7 +313,7 @@ func (s *Store) queueRetired(ctx context.Context, up *op.Upload, c *partCleanup,
 	if sent, all := s.enqueueGCWhile(ctx, s.retired(ctx, c), up.ID, may); !all {
 		logLeft(ctx, up, c, sent, "the lock on a completed upload may have lapsed; what it had yet to free is leaked")
 	}
-	c.uploads, c.earlier = nil, nil
+	c.uploads, c.earlier, c.strays = nil, nil, nil
 }
 
 // logUnanswered is logLeft for a request whose removal of the upload failed with

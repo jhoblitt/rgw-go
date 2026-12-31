@@ -16,12 +16,12 @@ import (
 
 // checksumFields is a ChecksumInput.Field over the headers kv names, read as
 // a request's headers are.
-func checksumFields(kv ...string) func(string) (string, bool) {
+func checksumFields(kv ...string) func(string) []string {
 	h := http.Header{}
 	for i := 0; i+1 < len(kv); i += 2 {
 		h.Add(kv[i], kv[i+1])
 	}
-	return func(name string) (string, bool) { return op.HeaderValue(h, name) }
+	return h.Values
 }
 
 // trailerSet answers op.Trailers from its values, keyed by lower-case name.
@@ -180,6 +180,8 @@ var _ = Describe("ChecksumForPut", func() {
 		Entry("the algorithm's trailer, named in any case",
 			[]string{"x-amz-sdk-checksum-algorithm", "CRC32", "x-amz-trailer", "X-Amz-Checksum-CRC32"}, trailerSet{"x-amz-checksum-crc32": "t=="},
 			&asked{Type: cksum.CRC32, Expects: true, Value: "t==", Supplied: true}),
+		Entry("the last of a repeated algorithm header, as radosgw's environment keeps it",
+			[]string{"x-amz-checksum-algorithm", "SHA256", "x-amz-checksum-algorithm", "CRC32"}, nil, &asked{Type: cksum.CRC32}),
 		Entry("a trailer listed twice",
 			[]string{"x-amz-trailer", "x-amz-checksum-crc32,X-AMZ-CHECKSUM-CRC32"}, trailerSet{"x-amz-checksum-crc32": "t=="},
 			&asked{Type: cksum.CRC32, Expects: true, Value: "t==", Supplied: true}),
@@ -203,10 +205,6 @@ var _ = Describe("ChecksumForPut", func() {
 		Entry("a checksum trailer of a list with a member of white space alone between two names",
 			[]string{"x-amz-trailer", "x-amz-checksum-sha256, \t,x-amz-meta-note"}, trailerSet{"x-amz-checksum-sha256": "t=="},
 			&asked{Type: cksum.SHA256, Expects: true, Value: "t==", Supplied: true}),
-		Entry("the last instance of a repeated x-amz-trailer, the one a SigV4 signature covers",
-			[]string{"x-amz-trailer", "x-amz-checksum-sha256", "x-amz-trailer", "x-amz-checksum-crc32"},
-			trailerSet{"x-amz-checksum-crc32": "t==", "x-amz-checksum-sha256": "s=="},
-			&asked{Type: cksum.CRC32, Expects: true, Value: "t==", Supplied: true}),
 	)
 
 	DescribeTable("refuses a request it cannot verify, before the body is read",
@@ -229,6 +227,8 @@ var _ = Describe("ChecksumForPut", func() {
 			"x-amz-checksum-algorithm", "CRC32", "x-amz-trailer", "x-amz-checksum-sha1"),
 		Entry("a value field and a trailer of its algorithm", op.ErrInvalidRequest,
 			"x-amz-checksum-crc32", "a", "x-amz-trailer", "x-amz-checksum-crc32"),
+		Entry("a repeated x-amz-trailer", op.ErrInvalidArgument,
+			"x-amz-trailer", "x-amz-checksum-sha256", "x-amz-trailer", "x-amz-checksum-crc32"),
 		Entry("two checksum trailers", op.ErrInvalidRequest, "x-amz-trailer", "x-amz-checksum-crc32,x-amz-checksum-sha1"),
 		Entry("two checksum trailers the list writes with white space between them", op.ErrInvalidRequest,
 			"x-amz-trailer", "x-amz-checksum-crc32 , x-amz-checksum-sha1"),

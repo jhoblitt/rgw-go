@@ -3718,6 +3718,106 @@ Found on 2026-12-26 by WP-59, and shown by its fourth review to need no gateway 
   is left of it; the registry entry's rgw-go line follows.
 - **PR:** one. **Brief:** about 20 lines.
 
+### Task WP-67: a write that a DELETE beats on a suspended bucket leaves no index entry pending
+
+Found on 2026-12-28 by a schedule of two writers, and numbered here (PP-12).
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `ownEntry` (`internal/driver/entry_floor.go`), `settleRound` (`internal/driver/entry_turn.go`),
+  `completePlain` (`internal/driver/headwrite.go`), `linkNull` (`internal/driver/put_versioned.go`), a spec in
+  `internal/s3`; `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the request path. Adversarial review applies (PP-14).
+- **Why:** on a bucket whose versioning is suspended, a DELETE that lands between the index prepare and the head
+  write of a PutObject makes the write's condition false. The write answers 404 or 412, as it must, and cancels its
+  op. A DELETE that lands after the head write of any write, and before its index completion, removes what was
+  stored. Either way two index entries of the key keep the write's op for good. A radosgw's listing then repairs over the key's version
+  marker, after which deletes of the null version answer 204 and remove nothing (the registry's "radosgw's listing
+  repair of a null version's list entry overwrites or removes the key's version marker").
+- **What was run** on 2026-12-29 on v19.2.7 and v20.2.4: `If-None-Match: *` over no object, and `If-Match` over an
+  object older than the bucket's versioning, over a null version and over a named one. Each left both entries of the
+  null delete marker pending. A write without conditions, a copy's included, that a DELETE precedes at its head
+  write is stored after it, and its link replaces the marker: nothing stays pending. With the DELETE between the
+  head write and the completion, a PutObject and a CopyObject leave both pending over no object, an object older
+  than the versioning, a null version and a named one, and none over a delete marker.
+- **What the review ran** on 2026-12-30, on both releases: a DELETE and then a PUT between the head write and the
+  completion, or one PUT alone over a key whose current version is a null delete marker. The second PUT is what the
+  key holds, as it must. The null version's list entry keeps the first write's op, and once a radosgw has listed the
+  bucket, both gateways list the key twice.
+- **Cause:** the class. `bucket_link_olh` makes the null delete marker of the null entry that it replaces, and
+  `init_as_delete_marker` keeps that entry's pending ops
+  ([cls_rgw.cc:1349-1357](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1349-L1357),
+  [cls_rgw.cc:1476-1484](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1476-L1484)). A completion
+  or a cancel then finds the null data's entry behind the version marker, never the delete marker's
+  ([cls_rgw.cc:1047](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1047),
+  [cls_rgw.cc:1182](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1182)). A link of the null
+  version copies the pending ops of its instance entry to its list entry the same way
+  ([cls_rgw.cc:1388-1427](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1388-L1427),
+  [cls_rgw.cc:1514-1554](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1514-L1554)), and a
+  completion never writes a list entry.
+- **Decision:** the writer that ends an op ends it on the null delete marker, and on the null version's list entry, too. A delete that took the ops off as
+  it links would leave those of a radosgw's delete.
+- **Behaviour:**
+  1. An op that is decided on the entry as read, which every cancel is, is taken from the null delete marker's entry
+     and from its list entry as well, in one op that compares both. Whichever gateway sent the DELETE.
+  2. A marker that changed meanwhile is read again. The ops of other writers stay on it.
+  3. An entry that this release does not encode as it is stored is left. A shard whose reshard copies from a log is
+     waited for.
+  4. The completion of a write to a key without an OLH compares that there is still none, and no null delete marker,
+     and a refused one is decided on the entries as read. A write to a key with one, whose data a DELETE took before
+     its link, ends its op on the marker then.
+  5. The same holds of the null version's own list entry, which another write's link wrote meanwhile.
+  6. The answers do not change. A write that no DELETE beats sends no request more.
+- **Seams:** none new.
+- **Specs,** on a cluster of each release: each row of what was run, the DELETE sent by each gateway; two such writes
+  that one DELETE beats; a second DELETE between the marker's read and the clearing op; a PutObject and a CopyObject
+  over each of the five states with the DELETE before the completion; the same with a PUT, two PUTs, a DELETE and a
+  PUT, a DELETE and two PUTs, and both twice; a DELETE whose removal is under way as the write would link. After
+  each, no entry is pending, no listing names the key twice, a radosgw's listing changes nothing in the index, and the key can be written again. A radosgw's own
+  write, which leaves both pending.
+
+  Deliberate breaks: the marker not read; its list entry left; the op sent without its compare; every pending op of
+  the marker taken; the completion sent without its compare; the op left where the write links nothing; the list
+  entry written over where it differs, or not compared; an entry of a newer release written over; the shard written
+  while a reshard copies it from its log.
+- **s3-tests (PP-19):** none: a client cannot place the DELETE, and sees no difference in the answers.
+- **Exclusions and registry:** `docs/differences.md`, "A versioned write awaits its index completion"; the registry
+  entry's rgw-go line.
+- **PR:** with WP-63. **Brief:** about 10 lines.
+
+### Task WP-70: an aws-chunked upload that carries more data than its decoded length is refused
+
+Numbered on 2026-12-30 by the review of WP-63's pull request (PP-12).
+
+- **Layer:** auth. **Cluster:** yes, both releases.
+- **Files:** `complete` (`internal/auth/chunked.go`), its unit specs, a spec in `internal/auth`;
+  `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: the frontend. Adversarial review applies (PP-14).
+- **Why:** an upload whose chunks carry more than `x-amz-decoded-content-length` says was stored cut off at that
+  length and answered 200, as radosgw stores it (registry, "radosgw does not check aws-chunked framing against
+  x-amz-decoded-content-length"). With a length of 0 the object is empty. The client is told that its data is kept.
+- **What was read of Amazon's:** the sources of the AWS SDK for Go v2 and botocore, and nothing else. Both send the
+  length of the very data that they frame, so neither sends such an upload unless its file grows meanwhile, and neither
+  names S3's answer to one. Amazon's documents of the streaming forms, its emulator suite and the source of its SDK for
+  Java v2 were out of reach and were not read. So S3's answer is not established, for this or for a wrong signature on
+  the final chunk. Whoever can read them checks both codes here against them.
+- **Decision:** refuse it with 400 InvalidArgument, what rgw-go answers chunks that carry less than the length, and
+  store nothing. The signature that a final chunk declares stays uncompared once the length is delivered, as it was:
+  without Amazon's documents, a rule for it would be a guess. A payload that sends no length has it compared already.
+- **Behaviour:**
+  1. Chunks that go on past the length are refused in every form of payload, whether the chunk that reaches the
+     length goes on or another follows it, a length of 0 included. The error comes in place of the body's end, so
+     no op stores what it has read.
+  2. Nothing past the length is delivered, and nothing past the next chunk's header is read.
+  3. A body that ends right at the length without a final chunk is judged as before.
+- **Specs,** on a cluster of each release: PutObject and UploadPart in the three forms, with lengths of 0, 1, 5 and
+  10 of 11 bytes in chunks of 1, 5 and 11, by Content-Length and chunked; the same data with its own length. Unit
+  specs of the reader's data, error and trailers. Deliberate breaks: the chunk that goes on let through; the chunk
+  that follows let through.
+- **s3-tests (PP-19):** a PutObject and an UploadPart whose chunks go on past the length are refused and store nothing.
+- **Exclusions and registry:** `docs/differences.md`, "aws-chunked framing is read strictly"; the registry entry's
+  rgw-go line.
+- **PR:** with WP-63. **Brief:** about 10 lines.
+
 ## Defects
 
 The report's §6 table, carried with class and status. Every entry is new and unreproduced,

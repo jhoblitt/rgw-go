@@ -94,16 +94,25 @@ type partResult struct {
 }
 
 // streamPart is MultipartObjectProcessor's data path and RGWPutObj::execute's
-// checks on what arrived, for part n of upload uploadID of key: the body
-// streams into the part head and its shadow stripes under the put window,
-// the first stripe created exclusively; when the part head exists, as it
-// does for a part number uploaded before, the prefix becomes
+// checks on what arrived, for part n of upload up: the body streams into the
+// part head and its shadow stripes under the put window, the first stripe
+// created exclusively. When the part head exists, as an UploadPart that
+// stopped before it registered leaves it, the prefix becomes
 // "<key>.<32 random characters>" and the stripe is sent again, once
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_putobj_processor.cc#L414-L439).
+//
+// A part the upload has a record of (op.Upload.PartStored) takes such a prefix
+// from its first byte. The upload's own is in the part's history, and the
+// class refuses a part under a prefix it had before, once the whole body is
+// stored, whether or not the head it wrote there still stands
+// (docs/differences.md, "A part can be sent again whatever became of its
+// earlier uploads").
+//
 // The stripes take the stored stage made from the body's plaintext, on
 // which the checks that follow are made: the body's length
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L4430-L4433),
-// the quota on the bytes received
+// the quota on the bytes received, for a request that is held to one
+// (op.Upload.NoQuota)
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L4444-L4448),
 // the Content-MD5
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L4483-L4486),
@@ -113,7 +122,8 @@ type partResult struct {
 // returns with every stripe drained, or with what it wrote removed, as
 // ~RadosWriter removes it. The part's writes draw on mem, whose hold, its
 // first draw, is a compressor's block buffers when the part compresses.
-func (s *Store) streamPart(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, uploadID string, n uint32, body io.Reader, pl partLayout, size int64, contentMD5 []byte, ck *checksumSink, mem *memStage) (partResult, error) {
+func (s *Store) streamPart(ctx context.Context, up *op.Upload, n uint32, body io.Reader, pl partLayout, size int64, contentMD5 []byte, ck *checksumSink, mem *memStage) (partResult, error) {
+	rec, key := up.Bucket, up.Key
 	target := meta.Obj{Bucket: rec.Info.Bucket, Key: key}
 	h := md5.New() //nolint:gosec // an S3 ETag is the MD5 of the data
 	sinks := []io.Writer{h}
@@ -127,7 +137,11 @@ func (s *Store) streamPart(ctx context.Context, rec *op.BucketRecord, key meta.O
 			return partResult{}, err
 		}
 	}
-	m := meta.NewPartManifest(target, pl.headRule, pl.tailRule, meta.MultipartPrefix(key.Name, uploadID), n, pl.stripe)
+	of := up.ID
+	if up.PartStored {
+		of = s.w.rand(32)
+	}
+	m := meta.NewPartManifest(target, pl.headRule, pl.tailRule, meta.MultipartPrefix(key.Name, of), n, pl.stripe)
 	tw := s.partWriter(&m, pl, n, stored.incompressible)
 	tw.mem = mem
 	_, got, err := tw.consume(ctx, stored, size)
@@ -143,7 +157,7 @@ func (s *Store) streamPart(ctx context.Context, rec *op.BucketRecord, key meta.O
 	if err == nil && size >= 0 && uint64(size) != plain.n {
 		err = op.ErrRequestTimeout
 	}
-	if err == nil {
+	if err == nil && !up.NoQuota {
 		err = s.CheckQuota(ctx, rec, rec.Info.Owner, int64(plain.n), 1) //nolint:gosec // a part size is far below 2^63
 	}
 	sum := h.Sum(nil)
@@ -370,7 +384,7 @@ func (s *Store) putPart(ctx context.Context, up *op.Upload, n int, body io.Reade
 	}
 	// part_num is an int, which the manifest and the part key print as one.
 	num := uint32(n) //nolint:gosec // the low 32 bits, as radosgw's int keeps them
-	pr, err := s.streamPart(ctx, rec, key, up.ID, num, body, pl, p.Size, p.ContentMD5, ck, mem)
+	pr, err := s.streamPart(ctx, up, num, body, pl, p.Size, p.ContentMD5, ck, mem)
 	if err != nil {
 		return nil, err
 	}

@@ -294,3 +294,10 @@ func DecodeMultipartUploadInfo(d *denc.Decoder) MultipartUploadInfo {
 	d.EndStruct(h)
 	return u
 }
+
+// IsUploadPrefix reports whether prefix is an upload's own, MultipartPrefix of
+// its key and id, rather than the random one a part sent again takes. An upload
+// id holds no ".".
+func IsUploadPrefix(prefix string) bool {
+	return IsV2UploadID(prefix[strings.LastIndexByte(prefix, '.')+1:])
+}

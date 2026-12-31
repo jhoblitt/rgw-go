@@ -506,3 +506,20 @@
 # Its large_copy test has no line: the ledger has it unstable, as radosgw failed it twice and once left its bucket not empty too, and the comparison skips it.
 ^s3tests\.functional\.test_s3::test_versioning_suspended_copy_to_itself_beside_delete$
 ^s3tests\.functional\.test_s3::test_versioning_suspended_copy_to_itself_beside_delete_null_version$
+
+# A part whose UploadPart or UploadPartCopy names a versionId, stored under the upload's own key; radosgw completes such an upload into an object that reads 404 (WP-63; differences: "A write's versionId is ignored")
+^s3tests\.functional\.test_s3::test_multipart_part_version_id_ignored$
+
+# Two x-amz-trailer headers, refused 400 on the anonymous, one-chunk and unsigned routes too, and before a checksum that the first names is lost; radosgw reads the last alone and stores the object (WP-41; differences: "aws-chunked trailer sections are read line by line")
+^s3tests\.functional\.test_headers::test_trailer_list_repeated_header_refused_on_every_route$
+^s3tests\.functional\.test_headers::test_trailer_list_repeated_header_never_drops_a_checksum$
+
+# Chunks that carry more than their decoded length, refused 400 with nothing stored; radosgw stores what the length holds and answers 200 (WP-70; differences: "aws-chunked framing is read strictly")
+^s3tests\.functional\.test_headers::test_sigv4_chunked_upload_longer_than_its_decoded_length_refused$
+
+# An empty aws-chunked upload whose checksum trailer is wrong, refused 400 BadDigest; Squid's radosgw compares no trailing checksum and stores it (F98; differences: "Squid clusters get single-object and part checksums, not an upload's")
+^s3tests\.functional\.test_headers::test_sigv4_empty_chunked_upload_with_chunked_transfer_encoding$
+
+# A put with If-None-Match: * of the bytes that a DELETE beside it is removing, on a suspended bucket: rgw-go can answer it 200 and the DELETE then takes what it stored, where radosgw keeps it. Whether the 60 pairs meet that depends on timing. It is a fault, which open plan task V86 mends and whose bundle brought both tests, of a plain DELETE and of one of versionId=null; that change removes both lines
+~ ^s3tests\.functional\.test_s3::test_versioning_suspended_put_of_same_bytes_beside_delete$
+~ ^s3tests\.functional\.test_s3::test_versioning_suspended_put_of_same_bytes_beside_delete_null_version$

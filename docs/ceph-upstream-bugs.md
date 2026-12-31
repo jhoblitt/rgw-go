@@ -724,6 +724,7 @@ its checks against the source at a named tag.
 | [radosgw answers 200 to an append it dropped for another write of the object](#radosgw-answers-200-to-an-append-it-dropped-for-another-write-of-the-object) | none | none | ✓ |
 | [radosgw's copy ignores If-Match and If-None-Match on its destination](#radosgws-copy-ignores-if-match-and-if-none-match-on-its-destination) | [#79570](https://tracker.ceph.com/issues/79570) | [ceph/ceph#71588](https://github.com/ceph/ceph/pull/71588) |  |
 | [radosgw's main answers 200 to a copy with If-Match: * whose data it dropped](#radosgws-main-answers-200-to-a-copy-with-if-match--whose-data-it-dropped) | [#80906](https://tracker.ceph.com/issues/80906) | [ceph/ceph#72109](https://github.com/ceph/ceph/pull/72109) |  |
+| [radosgw reads the last of two x-amz-trailer headers alone, and stores a wrong checksum that the first names](#radosgw-reads-the-last-of-two-x-amz-trailer-headers-alone-and-stores-a-wrong-checksum-that-the-first-names) | none | none | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -7114,7 +7115,8 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw does not check aws-chunked framing against x-amz-decoded-content-length
 
-- **Kind:** defect. Unreproduced: derived from the source.
+- **Kind:** defect. Chunks that carry more data than the length are reproduced;
+  the rest is derived from the source.
 - **Evidence:** paths are under `src/rgw/`; the code is the same at v19.2.6
   and v20.2.4, and each pair of lines is v19.2.6's, then v20.2.4's.
   - PutObject and UploadPart ask the aws-chunked decoder for
@@ -7160,6 +7162,9 @@ Every new entry adds its row to this table, in document order.
     (`rgw_op.cc:4430-4433`, `:4662-4665`).
   - An empty chunk followed by more data is read past, so an upload whose
     chunks around it carry the length is stored.
+  - Run on v19.2.7 and v20.2.4, 2026-12-30: a PutObject and an UploadPart with a
+    chunked Transfer-Encoding, a length of 0 and a chunk of `hello` were each
+    answered 200, and the object was empty.
 - **Impact:** an upload whose `x-amz-decoded-content-length` falls short of
   its chunks is stored at that length with 200 when the length falls on a
   chunk boundary or the payload is unsigned, and no trailer, Content-MD5
@@ -7168,11 +7173,12 @@ Every new entry adds its row to this table, in document order.
   radosgw's reads fall.
 - **Releases:** checked at v19.2.6 and v20.2.4.
 - **rgw-go:** the aws-chunked reader (`internal/auth/chunked.go`) reads the
-  same length and verifies the chunk in progress there as `complete()`
-  does. When more data or the end of the body follows that chunk, it
+  same length and verifies the chunk that ends there as `complete()`
+  does. It refuses a payload with more data with 400 InvalidArgument, and
+  stores nothing. When the end of the body follows that chunk, it
   refuses a payload that expects a trailer signature with 403
   SignatureDoesNotMatch, and ends any other there, as radosgw's
-  `complete()` does, leaving the rest of the body unread. A Content-MD5 is
+  `complete()` does. A Content-MD5 is
   the op's to compare, and so is a checksum trailer, which the reader hands
   on once the body has ended (`internal/op/checksumreq.go`). A
   payload short of its length is answered as radosgw answers it when the
@@ -27523,7 +27529,12 @@ Every new entry adds its row to this table, in document order.
     keeps the two in order, so the trigger takes two gateways, one whose
     completion is slow, or a writer that died between its head write and
     its completion, unless the bucket reshards meanwhile; then one gateway
-    suffices. `handle_completion` queues a completion the reshard guard
+    suffices. It does for a conditional PutObject as well: a DeleteObject
+    that lands after the write's prepare refuses its head write, and the
+    write's cancel comes after the marker's link. Run on 2026-12-29 on
+    v19.2.7 and v20.2.4, a radosgw's `If-Match` over a null version, held
+    before its head write: both entries of the marker stay pending.
+    `handle_completion` queues a completion the reshard guard
     refused, and the manager's thread sends it again in its own
     `guard_reshard`, unordered against the request's link
     ([rgw_rados.cc:1011-1020](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L1011-L1020) and
@@ -27629,7 +27640,11 @@ Every new entry adds its row to this table, in document order.
   marker only once the retry of a completion a reshard refused has landed"
   and "follows a completion the marker's link waits for into its retry when
   a reshard refuses it meanwhile" (`internal/driver/put_versioned_test.go`)
-  pin. The exception is a class: any completion the gateway drops leaves
+  pin. A write that a delete of the key beat, whose op the marker then holds,
+  takes it from the marker's two entries (`clearMarker`,
+  `internal/driver/entry_turn.go`;
+  `internal/s3/beatenwrite_integration_test.go`). The exception is a class:
+  any completion the gateway drops leaves
   its pending op, and so the marker linked after it pending, as radosgw's
   dropped one does, and an OLH call waits for it no longer. Its members are
   a first send that fails other than busy, a retry whose bucket instance
@@ -42911,11 +42926,11 @@ Every new entry adds its row to this table, in document order.
   sent twice, by either gateway, part 2 once, and a radosgw's completion with
   a wrong ETag for part 2 answered 400 InvalidPart. After `radosgw-admin gc
   process --include-all`, each of five more UploadParts of part 1, through
-  both gateways, answered 409 BucketAlreadyExists and left no object, no index
+  both gateways, rgw-go's as it then was, answered 409 BucketAlreadyExists and left no object, no index
   entry and no part record. A new part 3 answered 200. The upload then
   completed with the parts it listed, and in another run aborted, and nothing
-  was left in the pool. `test/integration/multipart_resent_test.go` holds both
-  gateways to the 409.
+  was left in the pool. `test/integration/multipart_resent_test.go` and
+  `internal/s3/partresent_integration_test.go` hold a radosgw to the 409.
 - **Impact:** the client cannot correct that part. It must abort the upload and
   send every part again. The part's last registered upload stays whole, and a
   completion that names its ETag still succeeds.
@@ -42923,10 +42938,12 @@ Every new entry adds its row to this table, in document order.
   [ceph/ceph#49709](https://github.com/ceph/ceph/pull/49709), by the source, as
   the entry above lists them; read at v19.2.7, v20.2.4 and main as at
   9ab3b6e7ee1.
-- **rgw-go:** reproduces the refusal: its UploadPart picks the prefix the same
-  way (`streamPart`, `internal/driver/mp_part.go`) and answers the same 409. It
-  does not cause it, as its completion queues nothing before its head is
-  written. Plan task WP-53 has it pick the prefix from the part's record.
+- **rgw-go:** differs since plan task WP-53: a part the upload has a record of
+  takes a random prefix from its first byte (`streamPart`,
+  `internal/driver/mp_part.go`), so it is stored in the state above
+  (`docs/differences.md`, "A part can be sent again whatever became of its
+  earlier uploads"). It does not cause the state, as its completion queues
+  nothing before its head is written.
 - **Upstream:** [#80923](https://tracker.ceph.com/issues/80923), Fix Under
   Review, filed on 2026-09-27 by Kyle Bader, whose fix,
   [ceph/ceph#72116](https://github.com/ceph/ceph/pull/72116), is open (read at
@@ -46066,6 +46083,21 @@ Every new entry adds its row to this table, in document order.
     run, the part's object was still in the data pool and the bucket's stats no
     longer counted it. A part of an upload that was aborted stayed too, and
     both outlived the removal of the bucket with `--purge-objects`.
+  - A part sent again takes the id in its first object's name as well, and
+    radosgw reads the name back to find where to write the part's attributes and
+    its index entry
+    ([rgw_putobj_processor.cc:466-470](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_putobj_processor.cc#L466-L470),
+    [rgw_putobj_processor.cc:500-504](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_putobj_processor.cc#L500-L504)).
+    The name splits at its first underscore
+    ([rgw_obj_types.h:285-310](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_obj_types.h#L285-L310),
+    [rgw_obj_types.h:285-310](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_obj_types.h#L285-L310)),
+    so an id with one is cut there: the entry has another key than the part's,
+    and with an id that begins with one the attributes go to a second object,
+    `_multipart_<id less its underscore>_<key>.<random>.<n>`, which no manifest
+    names. Run on both releases, 2026-12-30: a part sent three times with one id.
+    radosgw's abort leaves that object of the second and third sending and the
+    index entry of the second. Its completion leaves the entry of the part that
+    it completes too, as run on 2026-12-29.
 - **Trigger:** a `versionId` in the query of an UploadPart or UploadPartCopy. S3
   defines none there and the AWS SDKs offer none, so few clients send it. A part
   that replaces an earlier one of the same upload is spared, as its first object
@@ -46073,20 +46105,23 @@ Every new entry adds its row to this table, in document order.
   ([rgw_putobj_processor.cc:420-433](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_putobj_processor.cc#L420-L433),
   [rgw_putobj_processor.cc:454-467](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_putobj_processor.cc#L454-L467)):
   a part sent without an id and then with one read whole on both releases.
+  RADOS objects of its earlier upload then stay in the pool, since the clean-up
+  names them by the new manifest's instance. Seen on v19.2.7 and v20.2.4,
+  2026-12-29, once the object was deleted and `radosgw-admin gc process
+  --include-all` had run: the first object of a part of 11 bytes sent without an
+  id and then with one, its upload completed by radosgw; and the later stripes of
+  two parts of 5 MiB sent so, their upload completed by rgw-go, which names the
+  first objects right.
 - **Impact:** acknowledged data that no S3 request reads. Whoever may write to a
   bucket can also store data that is freed by nothing radosgw runs and, once the
   object or upload is gone, counted for no bucket and no user, so past any
   quota. That is derived from the run above; no quota was filled this way.
 - **Releases:** v19.2.7, v20.2.4 and v20.2.6 by running it; v21.2.2, and main
   before c163de7e6c1, by source.
-- **rgw-go:** does not lose the data the same way, and has a defect of its own.
-  It puts the instance on all of a part's names, so parts with one id read whole.
-  Parts with different ids do not, a part cannot be sent again under another, and
-  the bucket cannot be deleted afterwards (`docs/differences.md`, "A part whose
-  UploadPart names a versionId is answered otherwise than radosgw answers it,
-  until plan task WP-63"). Plan task WP-63 has it ignore the id, as Ceph's fix
-  does. A part or object that a radosgw stored this way is lost to rgw-go too,
-  which reads and frees by the same manifest.
+- **rgw-go:** differs. It ignores the id, as Ceph's fix does (`docs/differences.md`,
+  "A write's versionId is ignored"). It reads and frees what a radosgw stored by
+  the names radosgw gave it, and has a client send again a part of an upload not
+  completed yet ("A part a radosgw stored under a versionId is sent again").
 - **Upstream:** no report of it was found on 2026-12-25, in the tracker's full
   text for `versionId UploadPart`, `upload part versionId`, `tail_instance`,
   `set_tail_instance`, `create_begin tail_instance` and `multipart versionId
@@ -47017,3 +47052,47 @@ Every new entry adds its row to this table, in document order.
   answers 409 in `Object::Write::_do_write_meta`, which a copy uses too. Neither
   names CopyObject. Searched 2026-12-28.
 - **Found:** by reading, for phase 2 task WP-64, 2026-12-26.
+
+## radosgw reads the last of two x-amz-trailer headers alone, and stores a wrong checksum that the first names
+
+- **Kind:** defect, an integrity check that a client asked for is skipped while
+  the write succeeds. Reproduced on v20.2.4.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - The frontend copies a request's headers into its environment one by one, each
+    under its name in upper case, so that the last of two headers of a name is
+    what stays
+    ([rgw_asio_client.cc:36-66](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_asio_client.cc#L36-L66),
+    [rgw_asio_client.cc:36-66](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_asio_client.cc#L36-L66)).
+    HTTP reads the two as one list
+    ([RFC 9110, section 5.3](https://www.rfc-editor.org/rfc/rfc9110#section-5.3)).
+  - `extract_trailing_headers` looks for the names of that list alone among the
+    payload's trailers
+    ([rgw_auth_s3.cc:1504-1532](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_auth_s3.cc#L1504-L1532),
+    [rgw_auth_s3.cc:1459-1487](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_auth_s3.cc#L1459-L1487)),
+    so PutObject finds no value for the checksum that the first header names, and
+    stores the one it computed
+    ([rgw_op.cc:4757-4791](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L4757-L4791)).
+    v19.2.7 has no checksum of an object to compare.
+  - Run on v20.2.4, 2026-12-30: a PutObject with the payload
+    `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, `x-amz-sdk-checksum-algorithm: CRC32`,
+    a first `x-amz-trailer` of `x-amz-checksum-crc32`, a second of another name,
+    and a trailer with a wrong CRC32 is answered 200, and the object has a
+    checksum. With the checksum's name in the last header, or both names in one,
+    it is 400 BadDigest.
+- **Trigger:** two `x-amz-trailer` headers, which none of the AWS SDK for Go v2,
+  botocore and the AWS SDK for Java v2 sends. A SigV4 signature covers the last
+  one alone, so that whoever is on the path can add another before it. That one
+  only adds a name, and takes none from the list the client signed.
+- **Impact:** the bytes are stored with a checksum of what arrived, not of what
+  the client sent, and later reads verify against that.
+- **Releases:** v20.2.4 by running it; v19.2.7 reads the header alike.
+- **rgw-go:** differs. It refuses a request that repeats the header with 400
+  InvalidArgument (`trailerList`, `internal/op/checksumreq.go`;
+  `docs/differences.md`, "aws-chunked trailer sections are read line by line").
+  `test_trailer_list_repeated_header_never_drops_a_checksum` of `s3-tests` shows it.
+- **Upstream:** none found on 2026-12-30, by a search of the tracker's full text
+  for `x-amz-trailer`, `extract_trailing_headers` and `trailer checksum repeated
+  header`, and of ceph/ceph's pull requests for the first two. We have filed
+  nothing. Beside it: [#84914](https://tracker.ceph.com/issues/84914), a name in
+  mixed case.
+- **Found:** the review of plan task WP-41, 2026-12-30.

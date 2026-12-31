@@ -61,7 +61,7 @@ type UploadPart struct {
 	// reads with the request's Trailers (ChecksumInput). A copy reads
 	// neither: AWS defines no checksum request header for UploadPartCopy,
 	// and its part takes its upload's type (MultipartStore.CopyPart).
-	ChecksumField func(name string) (string, bool)
+	ChecksumField func(name string) []string
 	// SSECAlgorithm is the x-amz-server-side-encryption-customer-algorithm
 	// header, nil when it is not sent: one sent with no value is present
 	// (sseCRequest). SSECKey and SSECKeyMD5 are the -key and -key-MD5
@@ -313,7 +313,11 @@ func (o *UploadPart) Execute(ctx context.Context, r *Request) error {
 		attrs = map[string][]byte{}
 	}
 	attrs[meta.AttrACL] = encodeAt(o.ACL, r.Env.Zone.Release())
-	up := &Upload{ID: o.UploadID, Bucket: r.BucketRec, Key: r.Object, Attrs: attrs}
+	// A part has no version, so the versionId a request names plays no part
+	// (docs/differences.md, "A write's versionId is ignored").
+	key := r.Object
+	key.Instance = ""
+	up := &Upload{ID: o.UploadID, Bucket: r.BucketRec, Key: key, Attrs: attrs, NoQuota: r.Identity.System}
 	var (
 		res *PartResult
 		err error
@@ -346,7 +350,7 @@ func (o *UploadPart) putPart(ctx context.Context, r *Request, up *Upload, enc En
 	if err := aliasedUpload(o.UploadID); err != nil {
 		return nil, err
 	}
-	upAttrs, uerr := readUpload(ctx, r, up)
+	upAttrs, uerr := readUpload(ctx, r, up, o.PartNumber)
 	if uerr != nil {
 		return nil, uerr
 	}
@@ -399,7 +403,7 @@ func (o *UploadPart) copyPart(ctx context.Context, r *Request, up *Upload, enc E
 	if err := aliasedUpload(o.UploadID); err != nil {
 		return nil, err
 	}
-	upAttrs, uerr := readUpload(ctx, r, up)
+	upAttrs, uerr := readUpload(ctx, r, up, o.PartNumber)
 	if uerr != nil {
 		return nil, uerr
 	}

@@ -83,7 +83,7 @@ type trailerCase struct {
 }
 
 // fields is the field lookup of a write that lists c's trailer.
-func (c trailerCase) fields() func(string) (string, bool) {
+func (c trailerCase) fields() func(string) []string {
 	list := c.list
 	if list == "" {
 		list = "x-amz-checksum-crc32c"
@@ -207,9 +207,9 @@ type uploadRead struct {
 	id     string
 }
 
-func (s *checksumParts) GetUpload(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, id string) (*op.Upload, error) {
+func (s *checksumParts) GetUploadForPart(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, id string, n int) (*op.Upload, error) {
 	s.reads = append(s.reads, uploadRead{bucket: rec.Info.Bucket.Name, key: key, id: id})
-	return s.MultipartStore.GetUpload(ctx, rec, key, id)
+	return s.MultipartStore.GetUploadForPart(ctx, rec, key, id, n)
 }
 
 func (s *checksumParts) PutPart(ctx context.Context, up *op.Upload, n int, body io.Reader, p op.PutParams) (*op.PartResult, error) {

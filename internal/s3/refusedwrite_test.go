@@ -79,6 +79,11 @@ func (m readsMultipart) GetUpload(ctx context.Context, rec *op.BucketRecord, key
 	return m.MultipartStore.GetUpload(ctx, rec, key, id)
 }
 
+func (m readsMultipart) GetUploadForPart(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, id string, n int) (*op.Upload, error) {
+	m.c.log = append(m.c.log, "GetUpload "+id)
+	return m.MultipartStore.GetUploadForPart(ctx, rec, key, id, n)
+}
+
 // watch routes the world's four stores through c.
 func (w *writeWorld) watch(c *storeReads) {
 	w.env.Buckets = readsBuckets{BucketStore: w.store, c: c}

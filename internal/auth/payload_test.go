@@ -301,8 +301,8 @@ var _ = Describe("completer", func() {
 			err  error
 		}{
 			"5": {5, "hello", nil},
-			"3": {3, "hel", nil},
-			"":  {0, "", nil},
+			"3": {3, "hel", op.ErrInvalidArgument},
+			"":  {0, "", op.ErrInvalidArgument},
 			"6": {6, "hello", op.ErrInvalidArgument},
 		} {
 			rv := chunkedPut(ctx, stream, streamingUnsignedTrailer, map[string]string{"X-Amz-Decoded-Content-Length": decoded})

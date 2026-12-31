@@ -149,13 +149,17 @@ func crcOf(data []byte) string {
 
 // streamed is a PUT of data to target as alice in aws-chunked chunks of at
 // most size bytes, with a chunked Transfer-Encoding and no decoded length. as
-// changes the framed payload, nil for none.
-func (g *uploadGateway) streamed(ctx context.Context, target, form string, data []byte, size int, as func(stream []byte) []byte) *http.Request {
+// changes the framed payload, nil for none. hdr alternates the names and values
+// of headers of its own, which the signature covers.
+func (g *uploadGateway) streamed(ctx context.Context, target, form string, data []byte, size int, as func(stream []byte) []byte, hdr ...string) *http.Request {
 	GinkgoHelper()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, g.srv.URL+target, nil)
 	Expect(err).NotTo(HaveOccurred())
 	if form != streamingSigned {
 		req.Header.Set("X-Amz-Trailer", "x-amz-checksum-crc32")
+	}
+	for i := 0; i < len(hdr); i += 2 {
+		req.Header.Set(hdr[i], hdr[i+1])
 	}
 	now := time.Now()
 	signedAt(ctx, withPayloadHash(req, form), "alice", now)
@@ -165,7 +169,7 @@ func (g *uploadGateway) streamed(ctx context.Context, target, form string, data 
 	var stream bytes.Buffer
 	for _, chunk := range append(slices.Collect(slices.Chunk(data, size)), nil) {
 		ext := ""
-		if form == streamingSigned {
+		if form != streamingUnsignedTrailer {
 			sig, err := signer.GetSignature(ctx, nil, chunk, now)
 			Expect(err).NotTo(HaveOccurred())
 			ext = fmt.Sprintf(";chunk-signature=%x", sig)
@@ -501,7 +505,192 @@ var _ = Describe("An upload that sends no length", cephtest.CheckCluster, func()
 	})
 })
 
+// bodyFraming is how a client can say where a body ends: a chunked
+// Transfer-Encoding, or the length of the framed payload.
+type bodyFraming struct {
+	name string
+	sent func(req *http.Request)
+}
+
+var chunkedBody = bodyFraming{"chunked", func(*http.Request) {}}
+
+var sizedBody = bodyFraming{"with a Content-Length", func(req *http.Request) {
+	body, err := io.ReadAll(req.Body)
+	Expect(err).NotTo(HaveOccurred())
+	req.Body, req.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
+}}
+
+// An SDK that streams a file's checksum in a trailer sends an empty file so:
+// botocore, with a chunked Transfer-Encoding and a decoded length of 0.
+var _ = Describe("An empty upload in chunks that says it decodes to 0 bytes", cephtest.CheckCluster, func() {
+	const crc = "x-amz-checksum-crc32"
+	type kind struct {
+		name, form, target string
+		copied             bool
+	}
+	var g *uploadGateway
+	BeforeEach(func(ctx SpecContext) {
+		g = newUploadGateway(ctx, nil)
+		g.store.AddObject(g.plain, meta.ObjKey{Name: "src"}, "source", op.PutParams{})
+	})
+	kinds := func(ctx context.Context) []kind {
+		var ks []kind
+		for _, form := range []string{streamingSigned, streamingUnsignedTrailer} {
+			ks = append(ks,
+				kind{"PutObject, " + form, form, "/plain/k", false},
+				kind{"UploadPart, " + form, form, g.part(ctx, "p"), false},
+				kind{"UploadPartCopy, " + form, form, g.part(ctx, "c"), true})
+		}
+		return ks
+	}
+	send := func(ctx context.Context, k kind, f bodyFraming, as func([]byte) []byte, hdr ...string) (int, string) {
+		hdr = append([]string{"X-Amz-Decoded-Content-Length", "0"}, hdr...)
+		if k.copied {
+			hdr = append(hdr, "X-Amz-Copy-Source", "/plain/src")
+		}
+		req := g.streamed(ctx, k.target, k.form, nil, 1, as, hdr...)
+		f.sent(req)
+		code, body := g.send(req)
+		var doc struct{ Code, ETag string }
+		if body != "" {
+			Expect(xml.Unmarshal([]byte(body), &doc)).To(Succeed(), body)
+		}
+		return code, doc.Code + doc.ETag
+	}
+
+	It("is stored as one with a Content-Length is, whole, as a part and as a copy's request", func(ctx SpecContext) {
+		for _, k := range kinds(ctx) {
+			for _, f := range []bodyFraming{sizedBody, chunkedBody} {
+				if k.target == "/plain/k" {
+					g.store.AddObject(g.plain, meta.ObjKey{Name: "k"}, "before", op.PutParams{})
+				}
+				code, answer := send(ctx, k, f, nil)
+				Expect(code).To(Equal(http.StatusOK), "%s, %s: %s", k.name, f.name, answer)
+				if k.target == "/plain/k" {
+					Expect(g.read(ctx, "k")).To(BeEmpty(), "%s, %s", k.name, f.name)
+					continue
+				}
+				key, query, _ := strings.Cut(strings.TrimPrefix(k.target, "/plain/"), "?")
+				_, id, _ := strings.Cut(query, "uploadId=")
+				up, err := g.store.GetUpload(ctx, g.plain, meta.ObjKey{Name: key}, id)
+				Expect(err).NotTo(HaveOccurred())
+				parts, err := g.store.ListParts(ctx, up, 0, 10)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(parts.Parts).To(HaveLen(1), "%s, %s", k.name, f.name)
+				want := map[bool]uint64{false: 0, true: uint64(len("source"))}[k.copied]
+				Expect(parts.Parts[0].Size).To(BeEquivalentTo(want), "%s, %s", k.name, f.name)
+			}
+		}
+	})
+
+	It("is refused as one with a Content-Length is, with nothing stored", func(ctx SpecContext) {
+		g.store.AddObject(g.plain, meta.ObjKey{Name: "k"}, "before", op.PutParams{})
+		wrong := func([]byte) []byte { return []byte("0\r\n" + crc + ":" + crcOf([]byte("x")) + "\r\n\r\n") }
+		none := func([]byte) []byte { return []byte("0\r\n\r\n") }
+		data := func([]byte) []byte {
+			return []byte("5\r\nhello\r\n0\r\n" + crc + ":" + crcOf([]byte("hello")) + "\r\n\r\n")
+		}
+		forged := func(s []byte) []byte {
+			return bytes.Replace(s, []byte(";chunk-signature="), []byte(";chunk-signature=0"), 1)
+		}
+		for _, k := range kinds(ctx) {
+			if k.copied {
+				continue // its body is not read
+			}
+			changes := map[string]func([]byte) []byte{"a wrong checksum": wrong, "no checksum": none, "data behind a length of 0": data}
+			if k.form == streamingSigned {
+				changes = map[string]func([]byte) []byte{"a forged signature": forged, "data behind a length of 0": data}
+			}
+			for name, as := range changes {
+				before := g.kept()
+				sizedCode, sizedAnswer := send(ctx, k, sizedBody, as)
+				Expect(sizedCode).To(BeNumerically(">=", 400), "%s, %s", k.name, name)
+				code, answer := send(ctx, k, chunkedBody, as)
+				Expect([]any{code, answer}).To(Equal([]any{sizedCode, sizedAnswer}), "%s, %s", k.name, name)
+				Eventually(g.kept).WithTimeout(20*time.Second).Should(Equal(before), "%s, %s", k.name, name)
+				Expect(g.read(ctx, "k")).To(Equal([]byte("before")), "%s, %s", k.name, name)
+			}
+		}
+	})
+
+	It("is refused as before with neither a Content-Length nor a chunked Transfer-Encoding", func(ctx SpecContext) {
+		transport, ok := g.srv.Client().Transport.(*http.Transport)
+		Expect(ok).To(BeTrue())
+		dialer := &tls.Dialer{Config: transport.TLSClientConfig}
+		for _, k := range kinds(ctx) {
+			before := g.kept()
+			hdr := []string{"X-Amz-Decoded-Content-Length", "0"}
+			if k.copied {
+				hdr = append(hdr, "X-Amz-Copy-Source", "/plain/src")
+			}
+			req := g.streamed(ctx, k.target, k.form, nil, 1, nil, hdr...)
+			var raw strings.Builder
+			fmt.Fprintf(&raw, "PUT %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n", k.target, req.URL.Host)
+			Expect(req.Header.Write(&raw)).To(Succeed())
+			conn, err := dialer.DialContext(ctx, "tcp", g.srv.Listener.Addr().String())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(conn.SetDeadline(time.Now().Add(time.Minute))).To(Succeed())
+			_, err = io.WriteString(conn, raw.String()+"\r\n")
+			Expect(err).NotTo(HaveOccurred())
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			Expect(err).NotTo(HaveOccurred(), k.name)
+			body, err := io.ReadAll(resp.Body)
+			Expect(err).NotTo(HaveOccurred(), k.name)
+			Expect(errors.Join(resp.Body.Close(), conn.Close())).NotTo(HaveOccurred())
+			status, refusal := http.StatusLengthRequired, "MissingContentLength"
+			if k.form == streamingSigned { // a body signed as none is
+				status, refusal = http.StatusBadRequest, "XAmzContentSHA256Mismatch"
+			}
+			Expect(resp.StatusCode).To(Equal(status), "%s: %s", k.name, body)
+			Expect(string(body)).To(ContainSubstring("<Code>"+refusal+"</Code>"), k.name)
+			Expect(g.kept()).To(Equal(before), k.name)
+		}
+	})
+})
+
 // failing is a reader whose every Read fails.
 type failing struct{ err error }
 
 func (f *failing) Read([]byte) (int, error) { return 0, f.err }
+
+// A client whose file grows while it is sent can say a length that its chunks
+// go on past. radosgw stores what the length holds and answers 200.
+var _ = Describe("An upload in chunks that carry more than the length they say they decode to", cephtest.CheckCluster, func() {
+	const body = "hello world"
+	var g *uploadGateway
+	BeforeEach(func(ctx SpecContext) { g = newUploadGateway(ctx, nil) })
+
+	for _, form := range []string{streamingSigned, streamingSignedTrailer, streamingUnsignedTrailer} {
+		It("is refused, with nothing stored, as a PutObject and as an UploadPart: "+form, func(ctx SpecContext) {
+			g.store.AddObject(g.plain, meta.ObjKey{Name: "k"}, "before", op.PutParams{})
+			for _, target := range []string{"/plain/k", g.part(ctx, "p")} {
+				for _, size := range []int{1, 5, len(body)} {
+					for _, length := range []string{"0", "1", "5", "10"} {
+						for _, f := range []bodyFraming{sizedBody, chunkedBody} {
+							before := g.kept()
+							req := g.streamed(ctx, target, form, []byte(body), size, nil, "X-Amz-Decoded-Content-Length", length)
+							f.sent(req)
+							code, answer := g.send(req)
+							what := fmt.Sprintf("%s in chunks of %d, a length of %s, %s: %s", target, size, length, f.name, answer)
+							Expect(code).To(Equal(http.StatusBadRequest), what)
+							Expect(answer).To(ContainSubstring("<Code>InvalidArgument</Code>"), what)
+							Eventually(g.kept).WithTimeout(20*time.Second).Should(Equal(before), what)
+						}
+					}
+				}
+			}
+			Expect(g.read(ctx, "k")).To(Equal([]byte("before")))
+		})
+	}
+
+	It("is stored when they carry just that", func(ctx SpecContext) {
+		for _, form := range []string{streamingSigned, streamingUnsignedTrailer} {
+			for _, size := range []int{1, 5, len(body)} {
+				req := g.streamed(ctx, "/plain/k", form, []byte(body), size, nil, "X-Amz-Decoded-Content-Length", "11")
+				code, answer := g.send(req)
+				Expect(code).To(Equal(http.StatusOK), "%s in chunks of %d: %s", form, size, answer)
+				Expect(g.read(ctx, "k")).To(Equal([]byte(body)))
+			}
+		}
+	})
+})

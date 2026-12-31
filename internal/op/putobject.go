@@ -80,7 +80,7 @@ type PutObject struct {
 	Secure func(*Request) bool
 	// ChecksumField is the request's checksum fields, which ChecksumForPut
 	// reads with the request's Trailers (ChecksumInput).
-	ChecksumField func(name string) (string, bool)
+	ChecksumField func(name string) []string
 	// Append is ?append, a write to an appendable object, which rgw-go does
 	// not serve (appendUnserved).
 	Append bool
@@ -223,7 +223,7 @@ func (o *PutObject) Execute(ctx context.Context, r *Request) error {
 	res, err := r.Env.Objects.PutObject(ctx, r.BucketRec, key, body, PutParams{
 		Attrs: attrs, Size: o.Size, StorageClass: o.StorageClass,
 		IfMatch: storeCondition(o.IfMatch), IfNoneMatch: storeCondition(o.IfNoneMatch), Tag: r.ID, ContentMD5: o.ContentMD5,
-		Checksum: ck, Overwrite: overwriteCheck(r),
+		Checksum: ck, Overwrite: overwriteCheck(r), NoQuota: r.Identity.System,
 	})
 	if err != nil {
 		return err

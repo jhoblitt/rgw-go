@@ -170,9 +170,9 @@ func (r *hashReader) Read(p []byte) (int, error) {
 //
 // The trailer list is read for every SigV4 request, whatever its payload's
 // form, so that a request carrying x-amz-trailer more than once is refused
-// here, where every instance is in view: the op sees the last instance alone
+// before its payload is read, as the op refuses one on every other route
 // (op.TrailerNames, trailerValues, internal/op/checksumreq.go). The last
-// instance is also the one the canonical request covers
+// instance is the one the canonical request covers
 // (canonicalHeadersV4) where a signature is compared at all, so a reader
 // that combined the instances would take names from an instance an on-path
 // attacker could prepend to a signed request without disturbing its

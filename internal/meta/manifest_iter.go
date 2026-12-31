@@ -380,12 +380,22 @@ func (it *manifestIter) updateLocation() {
 // multipart namespace for a part's first stripe, and <prefix>.<part>_<stripe>
 // in the shadow namespace for the rest. The C++ prints the part and stripe
 // as (int), so they arrive here as int32.
+//
+// It departs from the C++ for the first stripe of a part under the upload's own
+// prefix, "<key>.<upload id>", in a manifest with a tail instance: a radosgw
+// that was sent the part with a versionId wrote that one object without the
+// instance and then named it with it
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_obj_manifest.cc#L266-L269 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_obj_manifest.cc#L266-L269 at v20.2.4),
+// so it is named here as it was written. A part under a random prefix was sent
+// again, and its first object carries the instance.
 func implicitLocation(m *Manifest, partID, stripe int32, ofs uint64, overridePrefix string) objSelect {
 	oid := m.Prefix
 	if overridePrefix != "" {
 		oid = overridePrefix
 	}
 	var ns string
+	instance := m.TailInstance
 	switch {
 	case partID == 0 && ofs < m.MaxHeadSize:
 		return objSelect{placement: m.HeadPlacementRule, obj: m.Obj}
@@ -393,13 +403,16 @@ func implicitLocation(m *Manifest, partID, stripe int32, ofs uint64, overridePre
 		oid += strconv.Itoa(int(stripe))
 		ns = NSShadow
 	case stripe == 0:
+		if IsUploadPrefix(oid) {
+			instance = ""
+		}
 		oid += "." + strconv.Itoa(int(partID))
 		ns = NSMultipart
 	default:
 		oid += "." + strconv.Itoa(int(partID)) + "_" + strconv.Itoa(int(stripe))
 		ns = NSShadow
 	}
-	loc := Obj{Bucket: m.Obj.Bucket, Key: ObjKey{Name: oid, Instance: m.TailInstance, NS: ns}}
+	loc := Obj{Bucket: m.Obj.Bucket, Key: ObjKey{Name: oid, Instance: instance, NS: ns}}
 	if m.TailPlacement.Bucket.Name != "" {
 		loc.Bucket = m.TailPlacement.Bucket
 	}

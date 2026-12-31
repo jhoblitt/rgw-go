@@ -362,11 +362,12 @@ var _ = Describe("a completion's 200 for the null version", cephtest.CheckCluste
 				}).Send()
 				completeAs(ctx, u, g).lacksAPart()
 				kept(ctx)
-				for name, g := range map[string]*awss3.Client{"rgw-go": w.rgwGo, "radosgw": w.radosgw} {
-					_, err := g.UploadPart(ctx, &awss3.UploadPartInput{Bucket: aws.String("mixed"), Key: aws.String("k"), UploadId: aws.String(u.id), PartNumber: aws.Int32(1), Body: strings.NewReader("a")})
-					Expect(statusOf(err)).To(Equal(http.StatusConflict), "%s, sent a part that is wholly gone: %v", name, err)
+				_, err := w.radosgw.UploadPart(ctx, &awss3.UploadPartInput{Bucket: aws.String("mixed"), Key: aws.String("k"), UploadId: aws.String(u.id), PartNumber: aws.Int32(1), Body: strings.NewReader("a")})
+				Expect(statusOf(err)).To(Equal(http.StatusConflict), "a radosgw, sent a part that is wholly gone: %v", err)
+				for n := range u.parts {
+					u = w.resend(ctx, u, n+1)
 				}
-				ends(ctx, u)
+				holds(ctx, u, completeAs(ctx, u, w.rgwGo))
 			}, SpecTimeout(2*time.Minute))
 
 			It("is not given, and the earlier object stays, where a part lost a tail after a completion that was refused", func(ctx SpecContext) {
