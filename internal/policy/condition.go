@@ -179,10 +179,12 @@ type Condition struct {
 // gives, Env.Find, and are false when it does not convert; they compare it
 // with each of Values that converts and skip the rest. Either way the
 // environment's value is on the left: NumericLessThan holds when it is less
-// than a condition value. Null ignores IfExists: on Squid it holds when Key
-// is absent, and on Tentacle (sem.NullTestsValues) it compares Key's
-// absence, "true" when absent and "false" when present, with Values through
-// as_bool.
+// than a condition value. A negated operator holds when no pair of an
+// environment value and a condition value matches, and Null, which ignores
+// IfExists, compares Key's absence, "true" when absent and "false" when
+// present, with Values through as_bool. Both are v20.2.4's on either release
+// (docs/differences.md, "On Squid a negated condition holds only when none of
+// its values matches, and Null reads its value").
 //
 // Eval stays as radosgw's evaluation, which the specs pin on both releases;
 // requests reach conditions through EvalFor, but for a Deny's reading of
@@ -196,16 +198,17 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 // does, so that it refuses what either refuses; an Allow statement's keeps
 // radosgw's, so that rgw-go never grants what a radosgw serving the same zone
 // refuses (docs/differences.md, "A Deny's condition holds where Amazon S3's
-// evaluation or radosgw's holds"), and holds only where two readings of it by
-// Amazon S3 hold as well, so that it grants no request its condition leaves out:
-// Null on Squid, only where its values ask for the key's absence too
-// (nullAllows); a condition on a key radosgw adds empty for a header the
+// evaluation or radosgw's holds"), and holds only where the readings of it by
+// Amazon S3 below hold as well, so that it grants no request its condition leaves out:
+// a condition on a key radosgw adds empty for a header the
 // request does not send, only where it holds on the key's absence too; and one
 // on a key the request sends in another case, only where it holds on that key's
 // values too (amazonAllows; docs/differences.md, "An Allow's condition on an
 // ACL header the request does not send holds only where it holds without the
 // key" and "An Allow's condition on a key the request sends in another case
-// holds only where Amazon S3's answer for that key does"). The two evaluations
+// holds only where Amazon S3's answer for that key does"). One whose values name
+// a policy variable, or that has a Date operator, holds only where Amazon S3's
+// answer does as well (allowsVariables, allowsDate). The two evaluations
 // differ in five places:
 //
 //   - The case of the key's name. Amazon S3 finds the key whatever its case:
@@ -245,12 +248,6 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 //     (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L861-L869,
 //     https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L881-L889).
 //
-//   - Null on Squid, whose Null ignores Values
-//     (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L857-L859).
-//     Amazon S3's holds for "true" when the key is absent and for "false" when
-//     it is present, as Tentacle's does
-//     (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L876-L879).
-//
 //   - A string or ARN operator whose values name policy variables, which
 //     Amazon S3 allows in "string comparisons in the Condition element"
 //     (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_variables.md?plain=1#L128),
@@ -267,16 +264,13 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 //     radosgw reads a policy variable only as a whole value, and once a value
 //     starts with a "$" it takes a key from the last value, whatever it is,
 //     and compares the key's values with that key's values in place of every
-//     value of the condition; no value at all holds on Tentacle's
-//     multimap_none and not on Squid's orrible
-//     (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.h#L514-L525,
-//     https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.h#L482-L493).
+//     value of the condition; a negated operator over no value at all holds
+//     (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.h#L514-L525).
 //
 //   - A typed or negated operator over a key holding several values.
 //     radosgw's typed operators convert the one value env.find gives
 //     (Env.Find), and the releases find different ones; its negated string
-//     and ARN operators hold on Squid where some value differs from a
-//     condition value, and on Tentacle only where no value matches one
+//     and ARN operators hold only where no value matches a condition value
 //     (notPair). Amazon S3 holds no such key: the keys a request holds more
 //     than once are tag keys of a tag set that names a key twice, and "Tags
 //     that are associated with an object must have unique tag keys"
@@ -286,17 +280,25 @@ func (c Condition) Eval(env Env, sem Semantics) bool {
 //     It gives no answer there, and a Deny's typed or negated condition holds
 //     where one value alone makes it hold, whichever value radosgw reads.
 //
+//   - A Date operator over a time written with an offset from UTC, or in another
+//     W3C form radosgw does not convert: it ends a time at an upper-case Z alone
+//     (https://github.com/ceph/ceph/blob/v20.2.4/src/common/iso_8601.cc#L74-L78)
+//     and skips a value it does not convert. IAM takes "one of the W3C
+//     implementations of the ISO 8601 date formats" or epoch time
+//     (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L131).
+//     A Deny's also holds where Amazon S3's answer is defined and holds
+//     (deniesDate), and where the guide gives none radosgw's stands alone. An
+//     Allow's holds only where Amazon S3's reading of each date and time does too
+//     (allowsDate).
+//
 // A key the request holds as written is evaluated as radosgw evaluates it, in
 // either effect, except where the request holds the key in another case too, or
-// in a Deny a condition value names a policy variable or the key holds several
-// values under a typed or negated operator. An effect other than Allow and
+// in a Deny a condition value names a policy variable, the key holds several
+// values under a typed or negated operator, or the operator is a Date one. An effect other than Allow and
 // Deny, Pass included, gets radosgw's evaluation.
 func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
-	if effect == Allow && c.Op == OpNull && !sem.NullTestsValues && !c.nullAllows() {
-		return false
-	}
 	if effect != Deny {
-		return c.eval(env, sem, false) && (effect != Allow || c.amazonAllows(env))
+		return c.eval(env, sem, false) && (effect != Allow || c.amazonAllows(env, sem))
 	}
 	keys := env.keysFolding(c.Key, c.budget)
 	// The key as written takes the Deny's evaluation where the request holds
@@ -333,48 +335,33 @@ func (c Condition) EvalFor(env Env, sem Semantics, effect Effect) bool {
 //     guide does not say either how the case of a letter outside ASCII folds,
 //     so a key that is c's by some fold and not by ASCII's has no answer.
 //
-//   - Either is true of the key of the variable radosgw compares c.Key's values
-//     with (runtimeKey). c.Key's own values then need Amazon S3's answer.
+//   - A value of c names a policy variable (allowsVariables).
+//
+//   - c has a Date operator (allowsDate).
 //
 //   - c reads several values of RequestObjectTagKeys without a set operator, or
 //     that key as a variable.
 //
-//   - c is a negated operator on RequestObjectTagKeys over several values, one of
-//     which names a policy variable. radosgw's evaluation compares the key with
-//     the variable's values alone and not with the others c lists.
-//
 // Where the guide gives no answer the condition does not hold. amazonAllows is
 // true for a condition that reads no such key, and grants nothing by itself:
 // EvalFor needs radosgw's answer beside it.
-func (c Condition) amazonAllows(env Env) bool {
+func (c Condition) amazonAllows(env Env, sem Semantics) bool {
 	if env.onlyUnsent(c.Key, c.budget) {
 		return c.absentAllows()
 	}
 	if env.namesTagKeys(c) {
 		return false
 	}
-	if keys := env.Lookup(c.Key); c.Key == RequestObjectTagKeys && c.Op != OpNull && len(keys) > 0 {
-		if len(keys) > 1 && !c.Op.forSet() {
-			return false
-		}
-		if c.IsRuntime && c.Op.negated() && len(c.Values) > 1 {
-			// One the guide gives no answer for does not hold either.
-			if holds, _ := c.amazonAnswer(env); !holds {
-				return false
-			}
-		}
+	if c.Key == RequestObjectTagKeys && c.Op != OpNull && !c.Op.forSet() && len(env.Lookup(c.Key)) > 1 {
+		return false
+	}
+	if c.namesVariable() && !c.allowsVariables(env) {
+		return false
+	}
+	if c.Op.comparesDates() && !c.allowsDate(env, sem) {
+		return false
 	}
 	spellings, settled := env.otherSpellings(c.Key, c.budget)
-	if _, _, ok := variableForm(c.Op); ok && c.IsRuntime {
-		variable := runtimeKey(c.Values)
-		others, variableSettled := env.otherSpellings(variable, c.budget)
-		if len(others) > 0 || env.onlyUnsent(variable, c.budget) {
-			settled = settled && variableSettled
-			if env.keys[c.Key] != nil {
-				spellings = append(spellings, c.Key)
-			}
-		}
-	}
 	if len(spellings) == 0 {
 		return true
 	}
@@ -385,11 +372,163 @@ func (c Condition) amazonAllows(env Env) bool {
 	for _, key := range spellings {
 		found := c
 		found.Key = key
-		if holds, defined := found.amazonAnswer(sent); !holds || !defined {
+		if !found.amazonHolds(env, sent) {
 			return false
 		}
 	}
 	return true
+}
+
+// namesVariable is whether one of c's values names a policy variable, as one
+// whole or inside a longer text.
+func (c Condition) namesVariable() bool {
+	return slices.ContainsFunc(c.Values, func(v string) bool {
+		_, after, ok := strings.Cut(v, "${")
+		return ok && strings.Contains(after, "}")
+	})
+}
+
+// allowsVariables is whether c, a condition of an Allow that radosgw's
+// evaluation holds and one of whose values names a policy variable, holds as
+// Amazon S3 reads the variables too. radosgw takes a variable's key from the
+// last value alone and compares c.Key's values with that key's, in place of
+// every value c lists and as patterns under a Like operator, and compares a
+// variable inside a longer text literally (Eval, runtimeKey). So it grants the
+// requests a negated operator lists beside the variable, those whose variable
+// is not the last value or has a default, and those whose own header is the
+// pattern. c holds only where Amazon S3's answer does (amazonAnswer), and a
+// negated one only where each variable has a value or a default. The guide
+// matches it against a null value, but a variable env has no value for may have
+// one for Amazon S3: env lacks most of a principal's keys, and an object's tags
+// that a variable alone names. For the same reason a default counts only for a
+// key whose absence is known (Env.knownAbsent).
+//
+// Where the request lacks c.Key as written the operator is settled without its
+// values, as radosgw settles it, but for a Null, which no variable has a
+// meaning in.
+func (c Condition) allowsVariables(env Env) bool {
+	if c.Op == OpNull {
+		return false
+	}
+	sent := env.sent()
+	if sent.keys[c.Key] == nil {
+		return true
+	}
+	if _, _, ok := variableForm(c.Op); ok && c.IsRuntime {
+		if _, settled := env.otherSpellings(runtimeKey(c.Values), c.budget); !settled {
+			return false
+		}
+	}
+	return c.amazonHolds(env, sent)
+}
+
+// allowsDate is whether c, a condition of an Allow with a Date operator that
+// radosgw's evaluation holds, holds as Amazon S3 reads the dates too. radosgw
+// skips a value it does not convert, so its DateNotEquals holds at the very
+// instant a value with an offset names, and it wraps and rolls over others. Each
+// value is one of three (amazonInstants):
+//   - One instant, a date and time or epoch seconds, which is compared as such.
+//   - Nothing Amazon S3 reads. It satisfies no comparison, and leaves open what a
+//     negated operator excludes, which so does not hold.
+//   - A date without a time, or a year and month, which radosgw's reading alone
+//     compares: the first instant of it in UTC. The guide recommends the form and
+//     does not say which instant it is.
+//
+// Four digits alone are a count of seconds, as radosgw reads them, and a year, and
+// the guide does not tell the two apart. Both readings must hold, the year's at
+// every instant of it.
+//
+// The key's value is the one radosgw reads, and is one of the three too. Where the
+// request lacks c.Key as written the operator is settled without its values, as
+// radosgw settles it.
+func (c Condition) allowsDate(env Env, sem Semantics) bool {
+	sent := env.sent()
+	x, ok := sent.Find(c.Key, sem)
+	if !ok {
+		return true
+	}
+	steps := amazonConversions * convertSteps(len(x))
+	for _, d := range c.Values {
+		steps += convertSteps(len(d))
+	}
+	if !c.budget.affords(steps) {
+		return false
+	}
+	as := amazonInstants(x)
+	if as == nil {
+		return false
+	}
+	negated, some := c.Op.negated(), false
+	for _, d := range c.Values {
+		bs := amazonInstants(d)
+		switch {
+		case bs == nil && negated:
+			return false
+		case bs == nil:
+		case as[0].one() && bs[0].one() && len(as) == 1 && len(bs) == 1:
+			always, _ := as[0].relates(int(c.Op-OpDateEquals), bs[0])
+			some = some || always
+		default:
+			one := c
+			one.Values = []string{d}
+			if negated {
+				one.Op = OpDateEquals
+			}
+			holds := one.evalTyped(x)
+			if len(as) > 1 || len(bs) > 1 {
+				always, never := amazonRelates(int(c.Op-OpDateEquals), as, bs)
+				holds = holds && always || negated && !never
+			}
+			some = some || holds
+		}
+	}
+	return some != negated
+}
+
+// amazonHolds is whether Amazon S3's answer for c over sent, what env's request
+// sends, lets an Allow hold: it is defined and holds, no variable a negated
+// operator names is without a value, none is read by a default Amazon S3 may
+// have a value instead of (defaultsUnknown), and Amazon S3 reads every date.
+func (c Condition) amazonHolds(env, sent Env) bool {
+	if holds, defined := c.amazonAnswer(sent); !holds || !defined {
+		return false
+	}
+	if c.Op.comparesDates() && slices.ContainsFunc(c.Values, func(d string) bool { return amazonInstants(d) == nil }) {
+		return false
+	}
+	return !c.namesVariable() || !c.defaultsUnknown(env, sent) && (!c.Op.negated() || !c.namesNoValue(sent))
+}
+
+// defaultsUnknown is whether one of c's values names a variable with a default
+// that sent holds no value for, and whose absence from Amazon S3's request
+// context is not known. Amazon S3 takes the default only where the key is absent,
+// and sets keys sent lacks, such as aws:PrincipalAccount, for every request.
+func (c Condition) defaultsUnknown(env, sent Env) bool {
+	return slices.ContainsFunc(c.Values, func(d string) bool {
+		for {
+			_, after, ok := strings.Cut(d, "${")
+			if !ok {
+				return false
+			}
+			inner, rest, ok := strings.Cut(after, "}")
+			if !ok {
+				return false
+			}
+			name, _, hasDefault := strings.Cut(inner, ", '")
+			if hasDefault && !env.knownAbsent(name) && len(sent.keysFolding(name, c.budget)) == 0 {
+				return true
+			}
+			d = rest
+		}
+	})
+}
+
+// namesNoValue is whether one of c's values names a variable that env holds no
+// value for and that has no default.
+func (c Condition) namesNoValue(env Env) bool {
+	ds := newConditionTexts(env, c.Values, c.budget)
+	defer ds.release()
+	return slices.ContainsFunc(c.Values, func(d string) bool { return !ds.t.set(&ds.values, d) })
 }
 
 // sent are the values env holds for c's key. Each evaluation of c takes them
@@ -437,9 +576,7 @@ func (c Condition) absentAllows() bool {
 }
 
 // nullAllows is whether c, a Null, asks for its key's absence in every reading
-// of it. Squid's Null holds on an absent key whatever its values say, so there
-// an Allow that asks for the key's presence, "false", would grant exactly the
-// requests its author left out. Amazon S3's takes "either true (the key
+// of it. Amazon S3's takes "either true (the key
 // doesn't exist — it is null) or false (the key exists and its value is not
 // null)"
 // (https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_condition_operators.md?plain=1#L394).
@@ -472,11 +609,7 @@ func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
 		if !present {
 			absent = "true"
 		}
-		byValues := typedAny(c.budget, absent, c.Values, asBool, equal[bool])
-		if sem.NullTestsValues {
-			return byValues
-		}
-		return !present || (deny && byValues)
+		return typedAny(c.budget, absent, c.Values, asBool, equal[bool])
 	}
 	if !present {
 		return c.Op.forAllValues() || c.IfExists || (deny && c.Op.negated())
@@ -484,9 +617,9 @@ func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
 
 	if c.Op.typed() {
 		if deny {
-			return slices.ContainsFunc(vs, func(v string) bool { return c.evalTyped(v, sem) })
+			return slices.ContainsFunc(vs, c.evalTyped) || c.deniesDate(env)
 		}
-		return c.evalTyped(s, sem)
+		return c.evalTyped(s)
 	}
 	if deny && c.holdsOverVariables(env, vs) {
 		return true
@@ -499,9 +632,9 @@ func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
 	// it hold, as a typed one does (EvalFor).
 	not := func(f func(v, d string) bool) bool {
 		if deny {
-			return slices.ContainsFunc(vs, func(v string) bool { return notPair(sem, []string{v}, ds, f) })
+			return slices.ContainsFunc(vs, func(v string) bool { return notPair([]string{v}, ds, f) })
 		}
-		return notPair(sem, vs, ds, f)
+		return notPair(vs, ds, f)
 	}
 	switch c.Op {
 	case OpStringEquals, OpForAnyValueStringEquals:
@@ -530,18 +663,31 @@ func (c Condition) eval(env Env, sem Semantics, deny bool) bool {
 	return false
 }
 
+// deniesDate is whether c, a condition of a Deny, is one of a Date operator that
+// Amazon S3's answer holds over the key as written (EvalFor).
+func (c Condition) deniesDate(env Env) bool {
+	if !c.Op.comparesDates() {
+		return false
+	}
+	holds, defined := c.amazonAnswer(env)
+	return holds && defined
+}
+
+// comparesDates is whether o is a Date operator.
+func (o Operator) comparesDates() bool { return o >= OpDateEquals && o <= OpDateGreaterThanEquals }
+
 // typed is whether o is a typed operator, Numeric, Date, Bool, BinaryEquals,
 // IpAddress or NotIpAddress, which converts one value of the key.
 func (o Operator) typed() bool { return o >= OpNumericEquals && o <= OpNotIPAddress }
 
 // evalTyped is radosgw's evaluation of c, a typed operator, over s, one value
 // of the key.
-func (c Condition) evalTyped(s string, sem Semantics) bool {
+func (c Condition) evalTyped(s string) bool {
 	switch c.Op {
 	case OpNumericEquals:
 		return typedAny(c.budget, s, c.Values, AsNumber, equal[float64])
 	case OpNumericNotEquals:
-		return typedNot(c.budget, sem, s, c.Values, AsNumber, equal[float64])
+		return typedNone(c.budget, s, c.Values, AsNumber, equal[float64])
 	case OpNumericLessThan:
 		return typedAny(c.budget, s, c.Values, AsNumber, less[float64])
 	case OpNumericLessThanEquals:
@@ -554,7 +700,7 @@ func (c Condition) evalTyped(s string, sem Semantics) bool {
 	case OpDateEquals:
 		return typedAny(c.budget, s, c.Values, asDate, equal[uint64])
 	case OpDateNotEquals:
-		return typedNot(c.budget, sem, s, c.Values, asDate, equal[uint64])
+		return typedNone(c.budget, s, c.Values, asDate, equal[uint64])
 	case OpDateLessThan:
 		return typedAny(c.budget, s, c.Values, asDate, less[uint64])
 	case OpDateLessThanEquals:
@@ -571,8 +717,6 @@ func (c Condition) evalTyped(s string, sem Semantics) bool {
 	case OpIPAddress:
 		return typedAny(c.budget, s, c.Values, ParseMaskedIP, MaskedIP.Equal)
 	case OpNotIPAddress:
-		// Both releases: v19.2.6 spells typed_none out
-		// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_iam_policy.cc#L974-L992).
 		return typedNone(c.budget, s, c.Values, ParseMaskedIP, MaskedIP.Equal)
 	}
 	return false
@@ -768,7 +912,7 @@ func (c Condition) amazonTyped(v string) (holds, defined bool) {
 	switch {
 	case c.Op >= OpNumericEquals && c.Op <= OpNumericGreaterThanEquals:
 		return amazonNumbers(int(c.Op-OpNumericEquals), v, c.Values)
-	case c.Op >= OpDateEquals && c.Op <= OpDateGreaterThanEquals:
+	case c.Op.comparesDates():
 		return amazonDates(int(c.Op-OpDateEquals), v, c.Values)
 	case c.Op == OpBool:
 		if v != "true" && v != "false" {
@@ -947,6 +1091,9 @@ type amazonSpan struct {
 	open   bool
 }
 
+// one is whether a is one instant.
+func (a amazonSpan) one() bool { return !a.open }
+
 // before is whether every instant of a is before every instant of b.
 func (a amazonSpan) before(b amazonSpan) bool {
 	k := a.hi.compare(b.lo)
@@ -973,10 +1120,25 @@ func (a amazonSpan) relates(rel int, b amazonSpan) (always, never bool) {
 	return a.notAfter(b) && b.notAfter(a), a.before(b) || b.before(a)
 }
 
+// amazonRelates is relates over every reading of two values: whether the
+// comparison holds between each of as and each of bs, and whether between none.
+func amazonRelates(rel int, as, bs []amazonSpan) (always, never bool) {
+	always, never = true, true
+	for _, a := range as {
+		for _, b := range bs {
+			t, f := a.relates(rel, b)
+			always, never = always && t, never && f
+		}
+	}
+	return always, never
+}
+
 // amazonDates is a Date operator over x, the key's value, and ds: rel is as
 // amazonNumbers takes it. A date may name any of several instants
 // (amazonInstants), so the operator has the answer every reading of x and of
-// ds gives, and none where the readings differ.
+// ds gives, and none where the readings differ. The values are alternatives, so
+// one that satisfies the comparison decides it beside one that names no instant,
+// which leaves every other answer open.
 func amazonDates(rel int, x string, ds []string) (holds, defined bool) {
 	as := amazonInstants(x)
 	if as == nil {
@@ -984,25 +1146,20 @@ func amazonDates(rel int, x string, ds []string) (holds, defined bool) {
 	}
 	// some is whether one value satisfies the comparison under every
 	// reading, and none whether every value fails it under every reading.
-	some, none := false, true
+	some, none, read := false, true, true
 	for _, d := range ds {
 		bs := amazonInstants(d)
 		if bs == nil {
-			return false, false
+			read = false
+			continue
 		}
-		always, never := true, true
-		for _, a := range as {
-			for _, b := range bs {
-				t, f := a.relates(rel, b)
-				always, never = always && t, never && f
-			}
-		}
+		always, never := amazonRelates(rel, as, bs)
 		some, none = some || always, none && never
 	}
 	switch {
-	case some:
+	case some && (read || rel != 1):
 		return rel != 1, true
-	case none:
+	case none && read:
 		return rel == 1, true
 	}
 	return false, false
@@ -1586,14 +1743,10 @@ func allPairs(vs, ds []string, f func(v, d string) bool) bool {
 	return true
 }
 
-// notPair is a negated string or ARN operator: multimap_none(f) when
-// sem.NotMeansNone, otherwise orrible(std::not_fn(f)).
-func notPair(sem Semantics, vs, ds []string, f func(v, d string) bool) bool {
-	if sem.NotMeansNone {
-		return !anyPair(vs, ds, f)
-	}
-	return anyPair(vs, ds, func(v, d string) bool { return !f(v, d) })
-}
+// notPair is multimap_none, a negated string or ARN operator: f holds for no
+// environment value v and condition value d
+// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.h#L514-L525).
+func notPair(vs, ds []string, f func(v, d string) bool) bool { return !anyPair(vs, ds, f) }
 
 // convert is x of s within m.
 func convert[T any](m *meter, s string, x func(string) (T, bool)) (v T, ok bool) {
@@ -1619,8 +1772,9 @@ func typedAny[T any](m *meter, s string, ds []string, x func(string) (T, bool), 
 	return false
 }
 
-// typedNone is typed_none: x converts s, and f holds for it and no condition
-// value that converts.
+// typedNone is typed_none, NumericNotEquals, DateNotEquals and NotIpAddress: x
+// converts s, and f holds for it and no condition value that converts
+// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.h#L548-L567).
 func typedNone[T any](m *meter, s string, ds []string, x func(string) (T, bool), f func(a, b T) bool) bool {
 	xs, ok := convert(m, s, x)
 	if !ok {
@@ -1632,15 +1786,6 @@ func typedNone[T any](m *meter, s string, ds []string, x func(string) (T, bool),
 		}
 	}
 	return true
-}
-
-// typedNot is NumericNotEquals and DateNotEquals: typed_none(eq) when
-// sem.NotMeansNone, otherwise shortible(std::not_fn(eq)).
-func typedNot[T any](m *meter, sem Semantics, s string, ds []string, x func(string) (T, bool), eq func(a, b T) bool) bool {
-	if sem.NotMeansNone {
-		return typedNone(m, s, ds, x, eq)
-	}
-	return typedAny(m, s, ds, x, func(a, b T) bool { return !eq(a, b) })
 }
 
 type ordered interface{ ~float64 | ~uint64 }

@@ -199,7 +199,7 @@ var _ = Describe("the ACL a write stores under a bucket's object ownership", cep
 				Expect(st.Exists).To(BeTrue(), what)
 				Expect(decode(st.Attrs[meta.AttrACL])).To(Equal(decode(aclAttr(want))), what)
 				Expect(serveRec(ctx, as(admin()), http.MethodGet, "/"+o.bucket+"?prefix="+o.key, "").Body.String()).
-					To(ContainSubstring("<Owner><ID>"+want.Owner.ID+"</ID><DisplayName>"+want.Owner.DisplayName+"</DisplayName></Owner>"), what)
+					To(ContainSubstring("<Owner><ID>"+want.Owner.ID.String()+"</ID><DisplayName>"+want.Owner.DisplayName+"</DisplayName></Owner>"), what)
 			}
 			expectStored := func(ctx context.Context, o newObject, want acl.Policy, what string) {
 				GinkgoHelper()
@@ -294,8 +294,8 @@ var _ = Describe("the ACL a write stores under a bucket's object ownership", cep
 			)
 
 			It("gives an anonymous writer's object to the bucket's owner, and the writer nothing where the bucket's owner owns it", func(ctx SpecContext) {
-				writers := withGrant(acl.Policy{Owner: alices().Owner}, acl.Grant{Type: acl.GranteeCanonUser, ID: "anonymous", Permission: acl.PermFullControl})
-				shared := withGrant(withGrant(acl.Policy{Owner: alices().Owner}, acl.Grant{Type: acl.GranteeCanonUser, ID: "anonymous", Permission: acl.PermFullControl}),
+				writers := withGrant(acl.Policy{Owner: alices().Owner}, acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("anonymous"), Permission: acl.PermFullControl})
+				shared := withGrant(withGrant(acl.Policy{Owner: alices().Owner}, acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("anonymous"), Permission: acl.PermFullControl}),
 					userGrant("alice", acl.PermFullControl))
 				forEach(f, storedOwnerships, func(o storedOwnership) {
 					plain, full := writers, shared
@@ -472,9 +472,9 @@ var _ = Describe("the ACL a write stores under a bucket's object ownership", cep
 						want = ownAcct
 					}
 					p := decode(f.state(f.record("", bucket), "new").Attrs[meta.AttrACL])
-					Expect(p.Owner.ID).To(Equal(want), o.name)
+					Expect(p.Owner.ID.String()).To(Equal(want), o.name)
 					Expect(p.ACL.Grants).To(HaveLen(1), o.name)
-					Expect(p.ACL.Grants[0].Grant.ID).To(Equal(want), o.name)
+					Expect(p.ACL.Grants[0].Grant.ID.String()).To(Equal(want), o.name)
 				})
 			})
 

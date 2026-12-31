@@ -107,7 +107,7 @@ var _ = Describe("the tags a copy is judged by", cephtest.CheckCluster, func() {
 
 			for _, action := range []string{"s3:PutObject", "s3:PutObjectTagging"} {
 				It("are those it stores, in a Deny of "+action, func(ctx SpecContext) {
-					for _, c := range tagOperators(rel) {
+					for _, c := range tagOperators() {
 						f.setPolicy("acctbkt", doc(onTag("Deny", action, c.operator, c.value)))
 						for _, w := range ways {
 							Expect(w.nine(ctx)).To(Equal(!c.deny.nine), "%s %s, k=9 %s", c.operator, c.value, w.name)
@@ -121,7 +121,7 @@ var _ = Describe("the tags a copy is judged by", cephtest.CheckCluster, func() {
 					if action == "s3:PutObjectTagging" {
 						rest[0] = "s3:PutObject"
 					}
-					for _, c := range tagOperators(rel) {
+					for _, c := range tagOperators() {
 						who = user(policyStmt("Allow", "Action", "*", rest...),
 							stmt("Allow", "", action, "arn:aws:s3:::*", `{"`+c.operator+`": {"s3:RequestObjectTag/k": `+c.value+`}}`))
 						for _, w := range ways {

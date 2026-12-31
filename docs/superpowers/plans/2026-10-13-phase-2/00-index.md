@@ -999,8 +999,16 @@ So a Deny written with `+00:00` never holds, on either gateway. `amazonAnswer` n
 (`amazonAllows`, S31); this task changes neither. Line numbers below are those of the day the section was
 written; go by the function's name.
 
-**Deliberate breaks:** the new reading given to an Allow; an undefined answer taken to hold; an offset dropped
-in place of applied.
+**Changed on 2026-12-30, by the bundle's review.** An Allow's Date condition holds only where radosgw's evaluation
+and Amazon S3's both do, as one that names a variable does (S47): `DateNotEquals` holds over a value radosgw skips, so
+one with an offset granted at the instant it excludes. That is for a value that names one instant. One Amazon S3 cannot
+read grants nothing, and a date without a time keeps radosgw's reading alone, but for four digits: those are a year
+and a count of seconds, and both readings must hold. In a Deny's list one readable value that
+holds decides, whatever stands beside it. "Every Allow answer is what it was" above no
+longer stands.
+
+**Deliberate breaks:** the new reading given to an Allow in place of radosgw's; an undefined answer taken to hold; an
+offset dropped in place of applied; an unreadable value that ends the list.
 
 Found by S14's adversarial review (outside the PR, older than it), and numbered here before S14
 merged (PP-12).
@@ -2226,13 +2234,23 @@ Found by S34's review on 2026-12-23, on main, and numbered here (PP-12). Mechani
 - **Decision:** Ceph has merged the key for every local user
   ([ceph/ceph#63672](https://github.com/ceph/ceph/pull/63672), 2025-07-19;
   [rgw_auth.cc:1189-1193](https://github.com/ceph/ceph/blob/v21.2.0/src/rgw/rgw_auth.cc#L1189-L1193)), and
-  rgw-go does the same, whole, on both releases, by the rule on merged fixes. The key is one plain value of
-  the request, as the others `baseKeys` sets, and not a second reading for a Deny. The rest of that pull
+  rgw-go sets it on both releases, by the rule on merged fixes, but for one property AWS has and Ceph's
+  value lacks (ruled on 2026-12-30): Amazon's `aws:userid` is unique to a principal, and the bare id is the
+  same for the `bob` of every tenant, so on Ceph an Allow that names one user grants others. AWS decides
+  where a merged fix differs from it. On one resource, no one value of the key lets an Allow hold for two
+  users, as a condition's key in any case or as the variable. `aws:username` is not unique on AWS either,
+  and stays. The rest of that pull
   request, `GetCallerIdentity`, is not this task's, nor are the users of Keystone and LDAP, which
   `docs/exclusions.md` leaves out.
 - **Behaviour,** on both releases, for an Allow and a Deny, in a bucket policy and an identity policy:
   1. `aws:userid`, as a condition's key in any case and as `${aws:userid}`, is the user's id without its
-     tenant, `anonymous` for an anonymous request, and the account's id for an account's root user.
+     tenant, `anonymous` for an anonymous request, and the account's id for an account's root user. A
+     subuser's is its user's, as on Ceph, and so is that of a user's temporary credentials, which act for
+     the user, once STS is served. In an Allow of a bucket's policy a user of another tenant than the
+     bucket's holds `tenant$id`, and one of the default tenant `$id`, which no
+     policy can list, since a value that begins with `$` is a variable or refused: such a user is allowed
+     by its principal. One no form tells from another holds no value an Allow's condition takes. A Deny reads the bare form and the qualified one. The
+     requester's own policies read the bare id.
   2. So a Deny on `StringEquals` `aws:userid` `anonymous` refuses anonymous requests, and an Allow on a
      user's id grants that user. The Allow is one that Squid and Tentacle refuse.
   3. A Deny that held only because the key was missing, such as `Null` `true` or `StringNotEquals` on the
@@ -2247,13 +2265,17 @@ Found by S34's review on 2026-12-23, on main, and numbered here (PP-12). Mechani
   a tenant, a subuser, an account's user and its root user: `Null` with each value, each string operator
   family with its `IfExists` form, the variable, and the key in another case, under a Deny and under an
   Allow; a condition that names this key beside S34's two; each public access block setting over the Allows
-  of behaviour 4. Deliberate breaks: the key left out for each kind of requester, the root user's own id,
-  the tenant kept, the key withheld from an Allow, and `IsPublic` as it is today.
+  of behaviour 4; users of one id in two tenants and in the default one, on a bucket of each, under an Allow
+  by `StringEquals` and by the variable and under a Deny by `StringNotEquals`. Deliberate breaks: the bare id
+  held across tenants, the key left out for each kind of requester, the root user's own id,
+  the tenant kept on the bucket's own tenant's users, the key withheld from an Allow, and `IsPublic` as it
+  is today.
 - **s3-tests (PP-19):** an anonymous GetObject is refused under a Deny on `StringEquals` `aws:userid`
   `anonymous` that serves a signed one. The runs decide the known-differences lines.
 - **Exclusions and registry:** `docs/differences.md`, "An anonymous request has no aws:username", the entry
   on the condition keys Amazon S3 sets, and what the public access blocks say of `aws:UserId`; a new entry
-  for the key, which Squid and Tentacle do not set; `docs/ceph-upstream-bugs.md`, "radosgw gives an
+  for the key, which Squid and Tentacle do not set, with the difference from Ceph's main; an entry for the id
+  two tenants' users share on v21.2.0 and main; `docs/ceph-upstream-bugs.md`, "radosgw gives an
   anonymous request no aws:userid".
 - **PR:** one. **Brief:** about 45 lines.
 
@@ -2850,6 +2872,59 @@ Found on 2026-12-26 by S17's review, on main, and numbered here (PP-12).
 - **Exclusions and registry:** a differences entry and a registry entry; the registry's entry on the condition
   keys radosgw does not set says that `s3:authType` was run. rgw-rs is told.
 - **PR:** one. **Brief:** about 15 lines.
+
+### Task S47: an Allow whose condition lists a policy variable beside other values holds only where Amazon S3 reads it so
+
+Found on 2026-12-30 while S41 was built, on main, and numbered here (PP-12). In one pull request with S41, S44,
+S35, S36, S18, S43 and S28, its commit after S41's.
+
+- **Layer:** policy. **Cluster:** yes, both releases.
+- **Files:** `Condition.EvalFor` and what it asks for an Allow (`internal/policy/condition.go`), its specs;
+  `docs/differences.md`; `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes: policy evaluation. Adversarial review applies (PP-14).
+- **Why.** radosgw takes a runtime condition's key from its last value, and compares with that key's values in
+  place of all the condition lists
+  ([rgw_iam_policy.cc:871-879](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L871-L879),
+  [rgw_iam_policy.cc:891-899](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L891-L899)).
+  rgw-go did the same for an Allow, but for `s3:RequestObjectTagKeys`. So an Allow on
+  `{"StringNotEquals": {"aws:username": ["admin", "${aws:PrincipalTag/x}"]}}` serves the user `admin`, and once
+  S41 is in, everyone where the variable has no value.
+- **Decision:** an Allow's condition one of whose values names a policy variable holds only where radosgw's
+  evaluation holds and Amazon S3's answer is defined and holds too, whatever the key, on both releases.
+  - A negated operator with a variable that has neither a value nor a default does not hold in an Allow. Amazon
+    S3 holds it: "Inverted condition operators like `StringNotEquals` or `StringNotLike` do match against a null
+    value"
+    ([reference_policies_variables.md:249](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_variables.md?plain=1#L249)).
+    Reason: rgw-go has no value for keys Amazon S3 has one for, so that a variable is empty here does not say
+    that it is there.
+  - A default is no value either, for a variable whose key Amazon S3 may have a value for and rgw-go does not, such as
+    `aws:PrincipalAccount` (the review, 2026-12-30). It counts for the keys whose absence is known, which
+    `docs/differences.md` lists.
+  - A typed operator or `Null` that names a variable does not hold in an Allow: the guide gives variables to the
+    String and ARN operators alone.
+  - A Deny is not touched. It holds by either reading already.
+- **What a client meets.** Nothing is newly served. Refused with 403, where only that Allow granted it: a value
+  listed beside the variable under a negated operator; a variable's default, or a variable inside a longer value,
+  under one; a variable without a value under one; a Like or ARN operator whose variable's value is a pattern.
+- **Behaviour:**
+  1. The rule holds for a variable at any place in the list, with a default, inside a longer value, several in
+     one value, and for the `IfExists` and set forms.
+  2. A condition on a key the request lacks is settled without its values, as before, but for `Null`.
+  3. A condition without a variable does not change.
+- **Seams:** none new.
+- **Specs,** for the evaluator, without a store: ordinary keys beside those there are for
+  `s3:RequestObjectTagKeys`, in both effects and on both releases: each form above. On a cluster of each release:
+  a bucket policy and a user policy of that shape, a request for a listed value refused and one for another
+  served. The fuzz target holds that an Allow never grants where radosgw's evaluation does not.
+
+  Deliberate breaks: the guard left on the one key; a variable without a value taken for holding; the default
+  form skipped.
+- **s3-tests (PP-19):** an Allow with StringNotEquals of a literal and `${aws:username}`: the request whose value
+  is the literal is refused, one for a third value served. `fails_on_rgw` on both releases. The pin moves in the
+  same task.
+- **Exclusions and registry:** `docs/differences.md` gains an entry. The registry's "radosgw reads a runtime
+  condition's key from its last value, and terminates when that value is short": its rgw-go line.
+- **PR:** the bundle's. **Brief:** about 25 lines.
 
 ## The phase 2 gate
 

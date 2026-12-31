@@ -246,7 +246,7 @@ func bucketOwnerACL(ctx context.Context, bucket *BucketRecord) (acl.Policy, erro
 	if err != nil {
 		return acl.Policy{}, err
 	}
-	return acl.DefaultPolicy(meta.ParseOwner(p.Owner.ID), p.Owner.DisplayName), nil
+	return acl.DefaultPolicy(p.Owner.ID, p.Owner.DisplayName), nil
 }
 
 // decodeACL is decode_policy

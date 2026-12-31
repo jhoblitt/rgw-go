@@ -69,7 +69,7 @@ func (u UserResolver) OwnerByEmail(ctx context.Context, email string) (acl.Owner
 	rec, err := u.Users.GetUserByEmail(ctx, email)
 	switch {
 	case err == nil:
-		return acl.Owner{ID: rec.Info.UserID.String(), DisplayName: rec.Info.DisplayName}, nil
+		return acl.Owner{ID: meta.UserOwner(rec.Info.UserID), DisplayName: rec.Info.DisplayName}, nil
 	case !errors.Is(err, op.ErrNoSuchUser):
 		return acl.Owner{}, lookupFailed("user email", err)
 	case u.Accounts == nil:
@@ -82,7 +82,7 @@ func (u UserResolver) OwnerByEmail(ctx context.Context, email string) (acl.Owner
 	case err != nil:
 		return acl.Owner{}, lookupFailed("account email", err)
 	}
-	return acl.Owner{ID: acct.Info.ID, DisplayName: acct.Info.Name}, nil
+	return acl.Owner{ID: meta.AccountOwner(acct.Info.ID), DisplayName: acct.Info.Name}, nil
 }
 
 // lookupFailed is the S3 error err maps to, without its message, described
@@ -145,7 +145,7 @@ func (e *Evaluator) BuildACL(ctx context.Context, r *op.Request, res acl.Resolve
 	if err != nil {
 		return acl.Policy{}, err
 	}
-	if !ownerEmpty(existing.Owner.ID) && !sameOwner(existing.Owner.ID, p.Owner.ID) {
+	if !existing.Owner.ID.Empty() && !existing.Owner.ID.Equal(p.Owner.ID) {
 		return acl.Policy{}, acl.ErrOwnerMismatch
 	}
 	maxGrants := e.cfg.ACLGrantsMaxNum
@@ -233,23 +233,6 @@ func createS3Policy(ctx context.Context, r *op.Request, res acl.Resolver, canned
 		WriteACP:    grant("X-Amz-Grant-Write-Acp"),
 		FullControl: grant("X-Amz-Grant-Full-Control"),
 	})
-}
-
-// ownerEmpty is ACLOwner::empty
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_acl.cc#L249-L255 at v19.2.6
-// and v20.2.4): a user owner without an id, or an empty account
-// id.
-func ownerEmpty(id string) bool {
-	o := meta.ParseOwner(id)
-	if o.User != nil {
-		return o.User.ID == ""
-	}
-	return o.Account == ""
-}
-
-// sameOwner is rgw_owner's equality for two ids in their to_string form.
-func sameOwner(a, b string) bool {
-	return meta.ParseOwner(a).String() == meta.ParseOwner(b).String()
 }
 
 // blocks reports whether the public-access block of rec, the request's

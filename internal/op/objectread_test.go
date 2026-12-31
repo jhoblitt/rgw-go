@@ -418,7 +418,7 @@ var _ = Describe("GetObjectAttributes", cephtest.CheckCluster, func() {
 			grantBobRead := func(ctx context.Context, key meta.ObjKey) {
 				GinkgoHelper()
 				p := acl.DefaultPolicy(f.alice.Owner, "Alice")
-				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermRead})
+				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermRead})
 				st, err := f.store.StatObject(ctx, f.rec, key)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(f.store.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrACL: encodedPolicy(p)}, nil)).To(Succeed())

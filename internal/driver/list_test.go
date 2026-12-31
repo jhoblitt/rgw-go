@@ -237,7 +237,7 @@ var _ = Describe("ListObjects", cephtest.CheckCluster, func() {
 			meta.AttrIDTag:        []byte("tx2\x00"),
 			meta.AttrCompression:  encode(meta.CompressionInfo{OrigSize: 100}),
 			meta.AttrETag:         []byte("fresh\x00"),
-			meta.AttrACL:          encode(acl.Policy{Owner: acl.Owner{ID: "bob", DisplayName: "Bob"}}),
+			meta.AttrACL:          encode(acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("bob"), DisplayName: "Bob"}}),
 			meta.AttrContentType:  []byte("text/plain\x00"),
 			meta.AttrStorageClass: []byte("COLD"),
 		})

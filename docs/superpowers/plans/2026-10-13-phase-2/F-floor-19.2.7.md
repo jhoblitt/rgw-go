@@ -5568,6 +5568,32 @@ and numbered here (PP-12).
   whole". The registry gains "radosgw's metadata put sets the record's version back".
 - **PR:** one, with F71. **Brief:** about 15 lines.
 
+### Task F110: a user id that holds the tenant delimiter is refused at creation or served whole, and never answered 500
+
+Found on 2026-12-30 by the adversarial review of S28, outside its change and older than it, and numbered here (PP-12).
+
+- **Layer:** op and driver. **Cluster:** yes, both releases.
+- **Security boundary:** yes: a create decides whose record is written. Adversarial review applies (PP-14).
+- **Why.** The user `$$a$b`, the default tenant's `a$b`, has the string form of tenant a's user `b`, and a user's
+  record is named by it.
+  - rgw-go's admin API creates `$$a$b` where `a$b` is free, 200. Every admin call on `$$a$b` is then 500, where
+    radosgw's is 404, so the user can be neither changed nor removed but by `metadata rm user:a$b`.
+  - That user's PutObject is 500, since the read of the user for its quota fails (`internal/driver/stats.go`). radosgw
+    v19.2.7 answers 200.
+  - A create of `$$a$b` over tenant a's user `b` answers 500 and changes nothing. In the other order it is 409.
+- **What radosgw does:** at v19.2.7 and v20.2.4 the same create succeeds and overwrites tenant a's user `b`, whose key
+  then gets 403, while the new key reads and writes its bucket (`docs/ceph-upstream-bugs.md`, "radosgw lets the creation
+  of a user take over another user's record").
+- **To decide, before the task starts.** Either rgw-go refuses at creation every id whose string form and parse are not
+  inverses, and then says what it does with such a user that a radosgw created, which is stored as the other reading; or
+  it serves the user whole.
+- **What stays either way:** the RADOS formats are byte-identical with radosgw's, and no create overwrites another
+  user's record.
+- **Behaviour, specs, deliberate breaks and s3-tests:** written once the decision is made.
+- **Exclusions and registry:** the rgw-go line of the registry entry above; `docs/differences.md`, where the decision
+  differs from radosgw.
+- **PR:** one.
+
 ## When the tasks were numbered, and their reviews
 
 The list is closed, and F92, F95 and F96 are not on it: they and every later task say in their own sections where they were

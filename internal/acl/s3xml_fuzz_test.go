@@ -43,7 +43,7 @@ func (r fuzzResolver) OwnerByEmail(ctx context.Context, email string) (acl.Owner
 	if err != nil {
 		return acl.Owner{}, err
 	}
-	return acl.Owner{ID: o.String(), DisplayName: name}, nil
+	return acl.Owner{ID: o, DisplayName: name}, nil
 }
 
 // FuzzParseS3XML parses arbitrary AccessControlPolicy documents against a
@@ -111,8 +111,8 @@ func FuzzParseS3XML(f *testing.F) {
 			}
 			return
 		}
-		if p.Owner.ID == "" || p.Owner.ID != meta.ParseOwner(p.Owner.ID).String() {
-			t.Fatalf("%q: the owner %q", doc, p.Owner.ID)
+		if p.Owner.ID.String() == "" {
+			t.Fatalf("%q: the owner %q", doc, p.Owner.ID.String())
 		}
 		users, groups := map[string]int32{}, map[uint32]int32{}
 		for _, e := range p.ACL.Grants {
@@ -124,12 +124,12 @@ func FuzzParseS3XML(f *testing.F) {
 			}
 			switch g.Type {
 			case acl.GranteeCanonUser:
-				if g.ID == "" || e.Key != g.ID || g.ID != meta.ParseOwner(g.ID).String() || g.Email != "" || g.Group != 0 || g.URLSpec != "" {
+				if g.ID.String() == "" || e.Key != g.ID.String() || g.Email != "" || g.Group != 0 || g.URLSpec != "" {
 					t.Fatalf("%q: the grant %+v under %q", doc, g, e.Key)
 				}
-				users[g.ID] |= int32(g.Permission) //nolint:gosec // an S3 permission is at most 0x0f
+				users[e.Key] |= int32(g.Permission) //nolint:gosec // an S3 permission is at most 0x0f
 			case acl.GranteeGroup:
-				if (g.Group != acl.GroupAllUsers && g.Group != acl.GroupAuthenticatedUsers) || e.Key != "" || g.ID != "" || g.Email != "" || g.URLSpec != "" {
+				if (g.Group != acl.GroupAllUsers && g.Group != acl.GroupAuthenticatedUsers) || e.Key != "" || !g.ID.Empty() || g.Email != "" || g.URLSpec != "" {
 					t.Fatalf("%q: the grant %+v under %q", doc, g, e.Key)
 				}
 				groups[g.Group] |= int32(g.Permission) //nolint:gosec // an S3 permission is at most 0x0f

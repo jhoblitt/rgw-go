@@ -176,7 +176,7 @@ var _ = Describe("SetObjectAttrs", cephtest.CheckCluster, func() {
 		setup(ctx)
 		e := denc.NewEncoder()
 		f := e.BeginStruct(2, 2)
-		acl.Owner{ID: "alice", DisplayName: "Alice"}.Encode(e, denc.Squid)
+		acl.Owner{ID: meta.ParseOwner("alice"), DisplayName: "Alice"}.Encode(e, denc.Squid)
 		e.Raw([]byte{0xff, 0xff})
 		e.EndStruct(f)
 		Expect(s.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrACL: e.Bytes()}, nil)).To(Succeed())

@@ -94,7 +94,7 @@ var headerFragments = []string{" ", "\t", "\v", "a", "/b/k", "=", "&", ",", "id=
 type anyGrantee struct{}
 
 func (anyGrantee) OwnerByEmail(_ context.Context, email string) (acl.Owner, error) {
-	return acl.Owner{ID: email, DisplayName: email}, nil
+	return acl.Owner{ID: meta.ParseOwner(email), DisplayName: email}, nil
 }
 
 func (anyGrantee) DisplayName(_ context.Context, id meta.Owner) (string, error) {

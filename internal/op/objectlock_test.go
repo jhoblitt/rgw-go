@@ -331,7 +331,7 @@ var _ = Describe("the object-lock check of DeleteObject and DeleteObjects", ceph
 			Describe("a grantee of the bucket ACL's WRITE", func() {
 				BeforeEach(func(ctx SpecContext) {
 					p := acl.DefaultPolicy(f.alice.Owner, "Alice")
-					p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermWrite})
+					p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermWrite})
 					f.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: encodedPolicy(p)})
 				})
 				It("deletes a version under no lock, as the grant authorizes s3:DeleteObjectVersion", func(ctx SpecContext) {

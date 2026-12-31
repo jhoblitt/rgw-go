@@ -105,18 +105,19 @@ var _ = Describe("an Allow's condition on a key the request sends in another cas
 		Expect(c.EvalFor(env, sem, policy.Allow)).To(BeFalse())
 	})
 
-	// Tentacle's negated operators hold over a variable whose key they do not
-	// find; Squid's do not.
+	// radosgw's negated operator holds over a variable whose key it does not
+	// find, and an Allow's does not.
 	DescribeTable("reads a policy variable's key in any case too",
 		func(c policy.Condition, want bool, kv ...string) {
 			env := envOf(kv...)
-			Expect(c.Eval(env, policy.SemanticsFor(denc.Tentacle))).To(BeTrue(), "radosgw's evaluation")
-			Expect(c.EvalFor(env, policy.SemanticsFor(denc.Tentacle), policy.Allow)).To(Equal(want), "an Allow's")
-			Expect(c.EvalFor(env, policy.SemanticsFor(denc.Squid), policy.Allow)).To(BeFalse(), "an Allow's on Squid")
+			for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
+				Expect(c.Eval(env, policy.SemanticsFor(rel))).To(BeTrue(), "radosgw's evaluation on %s", rel)
+				Expect(c.EvalFor(env, policy.SemanticsFor(rel), policy.Allow)).To(Equal(want), "an Allow's on %s", rel)
+			}
 		},
 		Entry("its value the key's", runtime(cond(policy.OpStringNotEquals, "aws:Referer", "${AWS:UserName}")), false, "aws:Referer", "alice", "aws:username", "alice"),
 		Entry("its value another", runtime(cond(policy.OpStringNotEquals, "aws:Referer", "${AWS:UserName}")), true, "aws:Referer", "bob", "aws:username", "alice"),
-		Entry("its key sent in no case", runtime(cond(policy.OpStringNotEquals, "aws:Referer", "${AWS:UserName}")), true, "aws:Referer", "bob"),
+		Entry("its key sent in no case", runtime(cond(policy.OpStringNotEquals, "aws:Referer", "${AWS:UserName}")), false, "aws:Referer", "bob"),
 		Entry("its key in the case of a letter outside ASCII, its value another",
 			runtime(cond(policy.OpStringNotEquals, "aws:Referer", "${s3:ExistingObjectTag/É}")), false, "aws:Referer", "bob", "s3:ExistingObjectTag/é", "alice"),
 		// radosgw reads the last value alone as a variable.

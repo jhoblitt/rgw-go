@@ -42,7 +42,7 @@ var _ = Describe("list_bucket and list_bucket_v2", cephtest.CheckCluster, func()
 	put := func(ctx context.Context, rec *op.BucketRecord, name string) {
 		GinkgoHelper()
 		e := denc.NewEncoder()
-		acl.Policy{Owner: acl.Owner{ID: "alice", DisplayName: "Alice"}}.Encode(e, denc.Squid)
+		acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("alice"), DisplayName: "Alice"}}.Encode(e, denc.Squid)
 		_, err := store.PutObject(ctx, rec, meta.ObjKey{Name: name}, strings.NewReader("v"),
 			op.PutParams{Size: 1, ETag: "e1", Mtime: listedAt, Attrs: map[string][]byte{meta.AttrACL: e.Bytes()}})
 		Expect(err).NotTo(HaveOccurred())

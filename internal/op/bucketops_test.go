@@ -611,6 +611,30 @@ var _ = Describe("bucket ops", cephtest.CheckCluster, func() {
 				Expect(listed(ctx)).To(BeEmpty())
 			})
 
+			It("does not take a bucket whose ACL names another user of its owner's string form", func(ctx SpecContext) {
+				b := store.AddUser(meta.UserInfo{UserID: meta.UserID{Tenant: "a", ID: "b"}, DisplayName: "B", OpMask: op.OpTypeAll, MaxBuckets: 1000})
+				again := func() error {
+					r := request(b, "plain")
+					r.Tenant, r.Identity.Tenant = "a", "a"
+					return op.Run(ctx, &op.CreateBucket{ACL: policyOf(b)}, r)
+				}
+				Expect(again()).To(Succeed())
+				Expect(again()).To(Succeed(), "its own bucket")
+				// An account's id is written as it stands, so this stores the
+				// string that decodes to the default tenant's user a$b.
+				other := policyOf(b)
+				other.Owner.ID = meta.AccountOwner("$$a$b")
+				e := denc.NewEncoder()
+				other.Encode(e, store.Release())
+				rec, err := store.GetBucket(ctx, "a", "plain")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(store.PutBucketAttrs(ctx, rec, map[string][]byte{meta.AttrACL: e.Bytes()}, nil)).To(Succeed())
+				stored, err := op.BucketACLFor(ctx, rec)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(stored.Owner.ID).To(Equal(meta.UserOwner(meta.UserID{ID: "a$b"})))
+				Expect(again()).To(MatchError(op.ErrBucketAlreadyExists))
+			})
+
 			DescribeTable("puts a bucket its owner's list lacks back on it only when it differs in nothing",
 				func(ctx SpecContext, again edits, message string) {
 					_, _, err := create(ctx, bob, "plain")
@@ -1025,7 +1049,7 @@ var _ = Describe("bucket ops", cephtest.CheckCluster, func() {
 				})
 				It("is the ACL PutBucketOwnershipControls compares, so a grant header to another user is refused too", func(ctx SpecContext) {
 					_, _, err := create(ctx, bob, "plain", owning(acl.BucketOwnerEnforced), func(o *op.CreateBucket) {
-						o.ACL.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "alice", Name: "Alice", Permission: acl.PermRead})
+						o.ACL.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("alice"), Name: "Alice", Permission: acl.PermRead})
 						o.NonPrivateACL = true
 					})
 					Expect(err).To(MatchError(op.ErrInvalidBucketACL))
@@ -1036,7 +1060,7 @@ var _ = Describe("bucket ops", cephtest.CheckCluster, func() {
 				// creating a bucket, Amazon S3 ignores it."
 				DescribeTable("builds a bucket-owner canned ACL as the private one, which radosgw builds with a grant to an empty bucket owner",
 					func(ctx SpecContext, canned string) {
-						p, err := acl.Canned(acl.Owner{ID: "bob", DisplayName: "Bob"}, acl.Owner{}, canned)
+						p, err := acl.Canned(acl.Owner{ID: meta.ParseOwner("bob"), DisplayName: "Bob"}, acl.Owner{}, canned)
 						Expect(err).NotTo(HaveOccurred())
 						_, _, err = create(ctx, bob, "plain", owning(acl.BucketOwnerEnforced), func(o *op.CreateBucket) {
 							o.ACL, o.CannedACL, o.NonPrivateACL = p, canned, true
@@ -1049,7 +1073,7 @@ var _ = Describe("bucket ops", cephtest.CheckCluster, func() {
 					Entry("bucket-owner-read", "bucket-owner-read"),
 				)
 				It("keeps a bucket-owner canned ACL as built under another setting", func(ctx SpecContext) {
-					p, err := acl.Canned(acl.Owner{ID: "bob", DisplayName: "Bob"}, acl.Owner{}, "bucket-owner-full-control")
+					p, err := acl.Canned(acl.Owner{ID: meta.ParseOwner("bob"), DisplayName: "Bob"}, acl.Owner{}, "bucket-owner-full-control")
 					Expect(err).NotTo(HaveOccurred())
 					_, _, err = create(ctx, bob, "plain", owning(acl.BucketOwnerPreferred), func(o *op.CreateBucket) {
 						o.ACL, o.CannedACL, o.NonPrivateACL = p, "bucket-owner-full-control", true
@@ -1063,7 +1087,7 @@ var _ = Describe("bucket ops", cephtest.CheckCluster, func() {
 				Describe("ignored for a bucket-owner canned ACL", func() {
 					enforced := func(canned string) func(*op.CreateBucket) {
 						return func(o *op.CreateBucket) {
-							p, err := acl.Canned(acl.Owner{ID: "bob", DisplayName: "Bob"}, acl.Owner{}, canned)
+							p, err := acl.Canned(acl.Owner{ID: meta.ParseOwner("bob"), DisplayName: "Bob"}, acl.Owner{}, canned)
 							Expect(err).NotTo(HaveOccurred())
 							owning(acl.BucketOwnerEnforced)(o)
 							o.ACL, o.CannedACL, o.NonPrivateACL = p, canned, true
@@ -1122,7 +1146,7 @@ var _ = Describe("bucket ops", cephtest.CheckCluster, func() {
 					})
 				})
 				It("answers the owner's re-create of a bucket holding radosgw's bucket-owner ACL as having existed, as radosgw does", func(ctx SpecContext) {
-					p, err := acl.Canned(acl.Owner{ID: "bob", DisplayName: "Bob"}, acl.Owner{}, "bucket-owner-full-control")
+					p, err := acl.Canned(acl.Owner{ID: meta.ParseOwner("bob"), DisplayName: "Bob"}, acl.Owner{}, "bucket-owner-full-control")
 					Expect(err).NotTo(HaveOccurred())
 					withCanned := func(o *op.CreateBucket) {
 						o.ACL, o.CannedACL, o.NonPrivateACL = p, "bucket-owner-full-control", true

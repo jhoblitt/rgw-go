@@ -270,18 +270,18 @@ var _ = Describe("a condition key spelled in another case than the request's", f
 	// radosgw finds no key spelled as the condition spells it, so its reading
 	// of the found key's values takes no part: a key found only in another case
 	// takes Amazon S3's answer, where the IAM User Guide defines one. radosgw's
-	// reading of these values, Squid's any-pair-differs, its runtime reading of
+	// reading of these values, its runtime reading of
 	// a whole-value variable or its literal reading of a variable inside a
 	// value, would hold where Amazon S3's does not.
 	DescribeTable("serves where radosgw finds no key and Amazon S3's answer for the key in another case is false",
 		expectParsedVerdict,
-		Entry("StringNotEquals naming two values, the key one of them, where Squid's any-pair-differs holds",
+		Entry("StringNotEquals naming two values, the key one of them",
 			"StringNotEquals", "S3:X-Amz-Server-Side-Encryption", []string{"AES256", "aws:kms"},
 			[]string{"s3:x-amz-server-side-encryption", "AES256"}, same(false)),
 		Entry("StringNotEquals naming two values, the key neither",
 			"StringNotEquals", "S3:X-Amz-Server-Side-Encryption", []string{"AES256", "aws:kms"},
 			[]string{"s3:x-amz-server-side-encryption", "aws:kms:dsse"}, verdict{denySquid: true, denyTentacle: true}),
-		Entry("NumericNotEquals naming two values, the key one of them, where Squid's any-pair-differs holds",
+		Entry("NumericNotEquals naming two values, the key one of them",
 			"NumericNotEquals", "S3:MAX-KEYS", []string{"10", "11"},
 			[]string{"s3:max-keys", "10"}, same(false)),
 		Entry("StringNotEquals over a whole-value variable in another case, set to the key's value, where Tentacle's runtime reading holds",

@@ -182,7 +182,7 @@ var _ = Describe("what the answer to a write the destination refuses reveals of 
 		// carol may write plain by its ACL, but her op mask holds only read.
 		carol = w.store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "carol"}, DisplayName: "Carol", OpMask: op.OpTypeRead})
 		p := acl.DefaultPolicy(meta.UserOwner(w.alice.Info.UserID), "Alice")
-		p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "carol", Name: "Carol", Permission: acl.PermWrite})
+		p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("carol"), Name: "Carol", Permission: acl.PermWrite})
 		w.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: encodeACL(p)})
 
 		// Each bucket below is a source whose state the destination's refusal

@@ -97,12 +97,12 @@ const (
 // Type's alternative are meaningful: ID and Name for a canonical user, Email
 // for an email grantee, Group for a group, URLSpec for a referer. Encode
 // writes the others as empty, as C++ can hold nothing else, and a Type beyond
-// GranteeReferer as GranteeUnknown. ID is to_string of the grantee's
-// rgw_owner; Encode writes it through parse_owner and to_string, as C++ can
-// only write that form.
+// GranteeReferer as GranteeUnknown. ID is the grantee as DecodeGrant's one
+// parse_owner gives it, which a parse of its string form may not
+// (meta.UserID.String).
 type Grant struct {
 	Type       GranteeType
-	ID         string
+	ID         meta.Owner
 	Email      string
 	Permission Permission
 	Name       string
@@ -124,7 +124,11 @@ func (g Grant) Encode(e *denc.Encoder, r denc.Release) {
 	f := e.BeginStruct(5, 3)
 	k := g.kind()
 	k.Encode(e, r)
-	e.String(pick(k == GranteeCanonUser, meta.ParseOwner(g.ID).String()))
+	if k == GranteeCanonUser {
+		e.String(g.ID.String())
+	} else {
+		e.String("")
+	}
 	e.String("") // uri
 	e.String(pick(k == GranteeEmail, g.Email))
 	g.Permission.Encode(e, r)
@@ -151,9 +155,8 @@ func pick(ok bool, s string) string {
 // and the uri discarded, the URL spec from version 5. Reef read the group
 // only above version 1 (Squid's 7a3eb76761c dropped that branch), so a true
 // pre-v2 grant misparses here as it does in radosgw. Only the fields of the
-// grantee type's alternative survive; the id passes through parse_owner, so
-// the decoded ID is its to_string form. A type beyond GranteeReferer decodes
-// as GranteeUnknown.
+// grantee type's alternative survive. A type beyond GranteeReferer decodes as
+// GranteeUnknown.
 func DecodeGrant(d *denc.Decoder) Grant {
 	h := d.BeginStructLegacy(5, 3, 3, 0)
 	typ := DecodeGranteeType(d)
@@ -172,7 +175,7 @@ func DecodeGrant(d *denc.Decoder) Grant {
 	g := Grant{Type: typ, Permission: perm}
 	switch typ {
 	case GranteeCanonUser:
-		g.ID = meta.ParseOwner(id).String()
+		g.ID = meta.ParseOwner(id)
 		g.Name = name
 	case GranteeEmail:
 		g.Email = email
@@ -202,8 +205,8 @@ func (g Grant) MarshalJSON() ([]byte, error) {
 	case GranteeCanonUser:
 		v = struct {
 			head
-			ID   string `json:"id"`
-			Name string `json:"name"`
+			ID   meta.Owner `json:"id"`
+			Name string     `json:"name"`
 			tail
 		}{h, g.ID, g.Name, t}
 	case GranteeEmail:

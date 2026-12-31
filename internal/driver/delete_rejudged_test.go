@@ -220,7 +220,7 @@ var _ = Describe("a later round of a delete", cephtest.CheckCluster, func() {
 	}
 	bob := func() op.Identity { return d.bob }
 	alice := func() op.Identity { return d.alice }
-	toBob := acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "bob", Permission: acl.PermWrite} //nolint:ginkgolinter // the specs are generated from it
+	toBob := acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "bob", Permission: acl.PermWrite} //nolint:ginkgolinter // the specs are generated from it
 	for _, in := range []struct {
 		name          string
 		as            func() op.Identity

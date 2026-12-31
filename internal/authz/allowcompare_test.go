@@ -106,23 +106,6 @@ func generateCheck(rng *rand.Rand) generatedCheck {
 	}
 }
 
-// radosgwAllow is what an Allow's condition answered before it was read as
-// Amazon S3 reads it too: radosgw's evaluation, and on Squid Null's only for an
-// absent key under values that are all "true".
-func radosgwAllow(c policy.Condition, env policy.Env, sem policy.Semantics) bool {
-	if c.Op == policy.OpNull && !sem.NullTestsValues {
-		if c.IfExists || len(c.Values) == 0 {
-			return false
-		}
-		for _, v := range c.Values {
-			if v != "true" {
-				return false
-			}
-		}
-	}
-	return c.Eval(env, sem)
-}
-
 var _ = Describe("generated policies over generated writes", func() {
 	for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
 		It("grant nothing radosgw's evaluation of an Allow does not, and refuse only what an Allow alone granted, on "+rel.String(), func() {
@@ -147,7 +130,7 @@ var _ = Describe("generated policies over generated writes", func() {
 					case s.Effect == policy.Allow && before == policy.Pass:
 						holds := true
 						for _, c := range s.Conditions {
-							holds = holds && radosgwAllow(c, env, sem)
+							holds = holds && c.Eval(env, sem)
 						}
 						if holds {
 							before = policy.Allow

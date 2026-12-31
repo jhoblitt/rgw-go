@@ -532,7 +532,7 @@ func Run(newEnv func(ctx context.Context) (*op.Env, func())) {
 			Entry("grants that do not decode still name the owner", func(u *op.UserRecord) []byte {
 				e := denc.NewEncoder()
 				f := e.BeginStruct(2, 2)
-				acl.Owner{ID: u.Info.UserID.String(), DisplayName: u.Info.DisplayName}.Encode(e, env.Zone.Release())
+				acl.Owner{ID: meta.UserOwner(u.Info.UserID), DisplayName: u.Info.DisplayName}.Encode(e, env.Zone.Release())
 				e.Raw([]byte{0xff, 0xff})
 				e.EndStruct(f)
 				return e.Bytes()

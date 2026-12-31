@@ -77,7 +77,7 @@ func (s *Store) CreateUpload(ctx context.Context, rec *op.BucketRecord, key meta
 		rec: rec, key: ref.key, data: data, attrs: p.Attrs, mtime: now, create: true,
 		nonAtomic: true, pool: ref.pool, oid: ref.oid, loc: ref.loc,
 		category: rgw.CategoryMultiMeta, size: uint64(len(data)),
-		owner: &acl.Owner{ID: p.Owner.String(), DisplayName: p.OwnerName},
+		owner: &acl.Owner{ID: p.Owner, DisplayName: p.OwnerName},
 	}
 	x := s.newIndexOp(rec, ref.key, "")
 	x.hashName = key.Name

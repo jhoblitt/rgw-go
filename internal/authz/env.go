@@ -271,7 +271,43 @@ func baseEnvFor(cfg Config, r *op.Request, a policy.Action, v objectVersion) pol
 		env.SetSource(s)
 	}
 	markAnonymous(&env, r)
+	// Two users of one id in two tenants share the bare id, where Amazon S3's
+	// aws:userid is unique, so a Deny also reads the id with its tenant: one for
+	// everyone but a user, by StringNotEquals, still refuses the other tenant's
+	// (forResource, for an Allow).
+	if u := r.Identity.User; u != nil && u.UserID.Tenant != "" && u.Type != meta.IdentityRoot {
+		env.SetForDenyOr("aws:userid", u.UserID.String())
+	}
+	markForAllow(cfg, &env, r)
 	return env
+}
+
+// markForAllow adds Amazon S3's reading, for an Allow, of the keys radosgw holds
+// for something the request does not send, or does not hold: a subuser the
+// requester is not, a header sent empty, and that a request came without TLS,
+// which Amazon S3's aws:SecureTransport always tells (amazonKeys). s3:max-keys of
+// a listing that names none is not among them: no Amazon text says whether the
+// key is then set (docs/differences.md, "An Allow does not take a key the request
+// did not send for one it sent").
+func markForAllow(cfg Config, env *policy.Env, r *op.Request) {
+	if subuser(r) == "" {
+		env.MarkAbsentForAllow("rgw:subuser")
+	}
+	for _, h := range [...]struct{ header, key string }{{"Referer", "aws:Referer"}, {"User-Agent", "aws:UserAgent"}} {
+		if v, ok := op.HeaderValue(r.Header, h.header); ok && v == "" {
+			env.MarkAbsentForAllow(h.key)
+		}
+	}
+	if !secureTransport(cfg, r) {
+		env.SetForAllow("aws:SecureTransport", "false")
+	}
+}
+
+// subuser is the subuser r's requester is, "" for none. get_subuser() goes into
+// the environment through c_str(), which ends it at a NUL.
+func subuser(r *op.Request) string {
+	s, _, _ := strings.Cut(r.Identity.SubUser, "\x00")
+	return s
 }
 
 // markAnonymous adds Amazon S3's reading of the keys radosgw sets from the user
@@ -324,7 +360,8 @@ func stateVersion(st *op.ObjectState) objectVersion {
 // (docs/ceph-upstream-bugs.md, "radosgw sets few of the condition keys
 // Amazon S3 sets on S3 requests" and "radosgw never sets aws:SecureTransport to
 // false"; docs/differences.md, "A Deny reads the condition keys Amazon S3 sets").
-// A Deny reads them in place of radosgw's values, and an Allow never does.
+// A Deny reads them in place of radosgw's values, and an Allow never does;
+// markForAllow gives it the one it needs.
 // Keys whose value no Amazon text cited there gives, and those whose value
 // rgw-go does not hold when it authorizes, are left as radosgw leaves them:
 // absent. others are the second readings of the keys whose value Amazon's
@@ -649,16 +686,74 @@ func baseKeys(cfg Config, r *op.Request, now time.Time) []envPair {
 		ps = append(ps, envPair{"aws:UserAgent", v})
 	}
 	if u := r.Identity.User; u != nil {
-		ps = append(ps, envPair{"aws:username", u.UserID.ID})
+		ps = append(ps, envPair{"aws:userid", principalID(u)}, envPair{"aws:username", u.UserID.ID})
 	}
-	// get_subuser() goes in through c_str(), which ends it at a NUL.
-	subuser, _, _ := strings.Cut(r.Identity.SubUser, "\x00")
-	ps = append(ps, envPair{"rgw:subuser", subuser})
+	ps = append(ps, envPair{"rgw:subuser", subuser(r)})
 	sts := "false"
 	if _, ok := op.HeaderValue(r.Header, "X-Amz-Security-Token"); ok {
 		sts = "true"
 	}
 	return append(ps, envPair{"sts:authentication", sts})
+}
+
+// forResource is env as the policy of a resource of tenant reads it. Amazon S3's
+// aws:userid is unique to a principal, and an Allow that names one relies on it.
+// The bare id radosgw sets from v21.2.0 is not: every tenant may have a bob. So
+// there an Allow reads one of these, and no two of them are equal
+// (docs/differences.md, "A request holds the aws:userid of its user"):
+//
+//   - The bare id, for a user of the resource's own tenant.
+//   - The id behind its tenant, t2$bob, for a user of another one, and $bob for
+//     one of the default tenant: rgw_user::from_str reads that as the default
+//     tenant's bob, where bob alone would be the resource's own tenant's.
+//     A policy cannot list that value, which the parser refuses as an
+//     interpolation, so only an operator that excludes others holds for it.
+//   - The account's id for its root user, and anonymous for a request without
+//     credentials, on a resource of any tenant. The default tenant's user
+//     anonymous is the one radosgw gives such a request, so a request signed as
+//     that user reads the same: whoever holds its key may leave the signature out.
+//   - Nothing, so that no condition on the key holds, for a user whom one of
+//     those texts does not tell from another: one whose id or tenant holds the
+//     tenant delimiter, or that has a namespace, as t$a$b is three users; one whose
+//     id is an account's id; and another tenant's user anonymous.
+//
+// A Deny reads the bare id and the id behind the tenant beside whichever an Allow
+// reads. The requester's own policies are its user's or its account's, which hold
+// one user of an id, and read env as it is.
+func forResource(env policy.Env, id identity, tenant string) policy.Env {
+	const key = "aws:userid"
+	u := id.id.User
+	if u == nil || id.IsAnonymous() {
+		return env
+	}
+	root := u.Type == meta.IdentityRoot
+	uid := u.UserID
+	if !root && uid.Tenant != tenant {
+		env = env.ForResource(key, uid.Tenant+tenantDelimiter+uid.ID)
+	}
+	ambiguous := root && u.AccountID == "" ||
+		!root && (uid.ID == "" || uid.NS != "" || strings.Contains(uid.ID, tenantDelimiter) || strings.Contains(uid.Tenant, tenantDelimiter) ||
+			meta.ValidAccountID(uid.ID) || uid.ID == op.AnonymousUserID)
+	if ambiguous {
+		env.MarkUnknownForAllow(key)
+	}
+	return env
+}
+
+// tenantDelimiter is what parts a tenant from a user's id in rgw_user's string
+// form.
+const tenantDelimiter = "$"
+
+// principalID is u's aws:userid, as radosgw sets it from v21.2.0
+// (https://github.com/ceph/ceph/blob/v21.2.0/src/rgw/rgw_auth.cc#L1189-L1193)
+// and for a role session alone before: an account's id for its root user, and
+// the user's own without its tenant for any other, "anonymous" for an
+// anonymous request.
+func principalID(u *meta.UserInfo) string {
+	if u.Type == meta.IdentityRoot {
+		return u.AccountID
+	}
+	return u.UserID.ID
 }
 
 // secureTransport is rgw_transport_is_secure

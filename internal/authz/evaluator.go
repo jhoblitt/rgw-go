@@ -120,7 +120,7 @@ func (e *Evaluator) VerifyUser(ctx context.Context, r *op.Request, a policy.Acti
 		r.Create = r.ReadCreate()
 	}
 	env := buildEnv(e.cfg, r, a, envTags{}, requestVersion(r))
-	effect, rule := e.evaluate(ctx, r, env, id, id.IdentityType() == meta.IdentityRoot, a, arn, nil, ids)
+	effect, rule := e.evaluate(ctx, r, env, id, false, id.IdentityType() == meta.IdentityRoot, a, arn, nil, ids)
 	switch effect {
 	case policy.Deny:
 		return e.decided(ctx, a, rule, op.ErrAccessDenied)
@@ -691,20 +691,20 @@ func (e *Evaluator) permit(ctx context.Context, r *op.Request, c *check) (ok boo
 		}
 	}
 	if r.Identity.Account == nil {
-		return e.permitOne(ctx, r, id, c, false, true, c.bucket.policy, c.ids)
+		return e.permitOne(ctx, r, id, c, false, false, true, c.bucket.policy, c.ids)
 	}
 	accountRoot := id.IdentityType() == meta.IdentityRoot
 	owner := c.bucket.acl.Owner.ID
-	if c.object != nil && c.object.Owner.ID != "" {
+	if c.object != nil && !c.object.Owner.ID.Empty() {
 		owner = c.object.Owner.ID
 	}
 	if id.IsOwnerOf(owner) {
-		return e.permitOne(ctx, r, id, c, accountRoot, false, c.bucket.policy, c.ids)
+		return e.permitOne(ctx, r, id, c, false, accountRoot, false, c.bucket.policy, c.ids)
 	}
-	if ok, rule = e.permitOne(ctx, r, id, c, accountRoot, false, nil, c.ids); !ok {
+	if ok, rule = e.permitOne(ctx, r, id, c, true, accountRoot, false, nil, c.ids); !ok {
 		return false, "cross-account identity: " + rule
 	}
-	ok, rule = e.permitOne(ctx, r, id, c, false, true, c.bucket.policy, nil)
+	ok, rule = e.permitOne(ctx, r, id, c, true, false, true, c.bucket.policy, nil)
 	return ok, "cross-account resource: " + rule
 }
 
@@ -735,7 +735,7 @@ func expectedOwner(o meta.Owner) string {
 // docs/differences.md, as for permit). A check that asks for acl.PermNone, as
 // a write's for its ACL and tag headers (op's verifyACLAndTags), asks only
 // whether a policy denies, so the setting does not change its answer.
-func (e *Evaluator) permitOne(ctx context.Context, r *op.Request, id identity, c *check, accountRoot, withACL bool,
+func (e *Evaluator) permitOne(ctx context.Context, r *op.Request, id identity, c *check, crossAccount, accountRoot, withACL bool,
 	resource *policy.Policy, ids []*policy.Policy,
 ) (ok bool, rule string) {
 	if !requesterPays(r, id) {
@@ -745,7 +745,7 @@ func (e *Evaluator) permitOne(ctx context.Context, r *op.Request, id identity, c
 		return false, "restrict public buckets"
 	}
 	var effect policy.Effect
-	switch effect, rule = e.evaluate(ctx, r, c.env, id, accountRoot, c.a, c.arn, resource, ids); effect {
+	switch effect, rule = e.evaluate(ctx, r, c.env, id, crossAccount, accountRoot, c.a, c.arn, resource, ids); effect {
 	case policy.Deny:
 		return false, rule
 	case policy.Allow:
@@ -772,9 +772,17 @@ func (e *Evaluator) permitOne(ctx context.Context, r *op.Request, id identity, c
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1159-L1181),
 // so their Principal elements are ignored.
 //
+// A bucket policy's Allow that names the requester through its account or tenant
+// alone grants nothing by itself, but for a requester of another account than
+// the resource's owner: an identity policy has to allow too, or the requester be
+// the account's root. That is Ceph's main's rule
+// (https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_common.cc#L1254-L1265),
+// and neither floor's (docs/differences.md, "A bucket policy that allows the
+// account does not let its users in by itself").
+//
 // The evaluations share r's PolicyBudget, and one that costs more than is left
 // of it denies.
-func (e *Evaluator) evaluate(ctx context.Context, r *op.Request, env policy.Env, id identity, accountRoot bool, a policy.Action,
+func (e *Evaluator) evaluate(ctx context.Context, r *op.Request, env policy.Env, id identity, crossAccount, accountRoot bool, a policy.Action,
 	arn policy.ARN, resource *policy.Policy, ids []*policy.Policy,
 ) (effect policy.Effect, rule string) {
 	budget := r.PolicyBudget
@@ -799,10 +807,11 @@ func (e *Evaluator) evaluate(ctx context.Context, r *op.Request, env policy.Env,
 		}
 	}
 	if resource != nil {
-		switch resource.Eval(env, id, a, &arn, e.sem) {
-		case policy.Deny:
+		effect, throughAccount := resource.EvalGrant(forResource(env, id, arn.Account), id, a, &arn, e.sem)
+		switch {
+		case effect == policy.Deny:
 			return policy.Deny, "bucket policy deny"
-		case policy.Allow:
+		case effect == policy.Allow && (crossAccount || !throughAccount):
 			return policy.Allow, "bucket policy allow"
 		}
 	}
@@ -823,7 +832,7 @@ func (e *Evaluator) evaluate(ctx context.Context, r *op.Request, env policy.Env,
 // query parameter, equal to "requester" in any ASCII case.
 func requesterPays(r *op.Request, id identity) bool {
 	rec := r.BucketRec
-	if rec == nil || !rec.Info.RequesterPays || id.IsOwnerOfOwner(rec.Info.Owner) {
+	if rec == nil || !rec.Info.RequesterPays || id.IsOwnerOf(rec.Info.Owner) {
 		return true
 	}
 	if id.IsAnonymous() {
@@ -855,7 +864,7 @@ func restricted(r *op.Request, id identity, c *check, resource *policy.Policy) b
 		rec   *op.BucketRecord
 	}{{c.reqBlock, r.BucketRec}, {c.bucket.block, c.bucket.rec}}
 	for _, b := range blocks {
-		if b.block != nil && b.rec != nil && b.block.RestrictPublicBuckets && !id.IsOwnerOfOwner(b.rec.Info.Owner) {
+		if b.block != nil && b.rec != nil && b.block.RestrictPublicBuckets && !id.IsOwnerOf(b.rec.Info.Owner) {
 			return true
 		}
 	}

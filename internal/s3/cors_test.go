@@ -689,7 +689,7 @@ var _ = Describe("the CORS preflight route", cephtest.CheckCluster, func() {
 
 		// _setup_bucket_acl's public-read bucket; S3 refuses an anonymous
 		// request to a requester-pays one.
-		publicRead, err := acl.Canned(acl.Owner{ID: "alice"}, acl.Owner{ID: "alice"}, "public-read")
+		publicRead, err := acl.Canned(acl.Owner{ID: meta.ParseOwner("alice")}, acl.Owner{ID: meta.ParseOwner("alice")}, "public-read")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(w.store.PutBucketAttrs(ctx, w.plain(ctx), map[string][]byte{meta.AttrACL: encodeACL(publicRead)}, nil)).To(Succeed())
 		rec := w.plain(ctx)

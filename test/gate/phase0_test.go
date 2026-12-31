@@ -976,7 +976,7 @@ var _ = Describe("phase 0 gate", Label("integration"), func() {
 				Expect(ok).To(BeTrue(), "%s has no ACL", oid)
 				p := roundTrip(oid+" "+meta.AttrACL, raw, release, acl.DecodePolicy, acl.Policy.Encode)
 				t[kind+" "+meta.AttrACL]++
-				Expect(p.Owner.ID).To(Equal(bi.Owner.String()))
+				Expect(p.Owner.ID.String()).To(Equal(bi.Owner.String()))
 				expectXattrNames(oid, o.xattrs, meta.AttrObjVersion, meta.AttrACL)
 				continue
 			}
@@ -1141,7 +1141,7 @@ var _ = Describe("phase 0 gate", Label("integration"), func() {
 			Expect(ok).To(BeTrue(), "%s has no ACL", obj.Key)
 			p := roundTrip(oid+" "+meta.AttrACL, raw, release, acl.DecodePolicy, acl.Policy.Encode)
 			t[meta.AttrACL]++
-			Expect(p.Owner.ID).To(Equal(b.Owner))
+			Expect(p.Owner.ID.String()).To(Equal(b.Owner))
 
 			Expect(x).To(HaveKey(meta.AttrETag))
 			etag := etagString(x[meta.AttrETag])

@@ -55,18 +55,4 @@ var _ = Describe("a condition on a key no radosgw sets", func() {
 		Entry("Null for absence, of a key that is there", "a", `{"Null": {"`+key+`": "true"}}`, false, false),
 		Entry("Null for absence, of a key that is not", "", `{"Null": {"`+key+`": "true"}}`, true, true),
 	)
-
-	It("leaves the keys radosgw sets on some request to the release", func() {
-		for _, key := range []string{"aws:username", "s3:RequestObjectTag/k", "s3:x-amz-server-side-encryption", "s3:x-amz-copy-source"} {
-			env := envOf(key, "a")
-			cond := `{"StringNotEquals": {"` + key + `": ["a", "b"]}}`
-			Expect(judge(denc.Squid, "Allow", cond, env)).To(Equal(policy.Allow), key)
-			Expect(judge(denc.Tentacle, "Allow", cond, env)).To(Equal(policy.Pass), key)
-			cond = `{"Null": {"` + key + `": "false"}}`
-			Expect(judge(denc.Squid, "Allow", cond, env)).To(Equal(policy.Pass), key)
-			Expect(judge(denc.Tentacle, "Allow", cond, env)).To(Equal(policy.Allow), key)
-			Expect(judge(denc.Squid, "Deny", cond, policy.Env{})).To(Equal(policy.Deny), "%s, which the request lacks", key)
-			Expect(judge(denc.Tentacle, "Deny", cond, policy.Env{})).To(Equal(policy.Pass), "%s, which the request lacks", key)
-		}
-	})
 })

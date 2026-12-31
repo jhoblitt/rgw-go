@@ -2,7 +2,6 @@ package policy_test
 
 import (
 	"encoding/json"
-	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -15,7 +14,7 @@ import (
 // gives one: radosgw's typed operators read one value, env.find's, which on
 // Squid is the value added last and on Tentacle the first while the
 // environment is small, and its negated string and ARN operators read them
-// all, by each release's rule. Amazon S3 holds no such key, as it refuses such
+// all. Amazon S3 holds no such key, as it refuses such
 // a tag set, so a Deny's typed or negated operator holds where one value alone
 // makes it hold, and an Allow's keeps radosgw's reading.
 var _ = Describe("a typed or negated operator over a key holding several values", func() {
@@ -77,18 +76,18 @@ var _ = Describe("a typed or negated operator over a key holding several values"
 		Entry("NumericGreaterThanIfExists", ifExists(cond(policy.OpNumericGreaterThan, key, "5")), "9", "1"),
 	)
 
-	// A negated string or ARN operator compares every value of the key:
-	// Squid's holds where some pair differs, Tentacle's only where no value
-	// matches. A Deny holds where one value alone makes it hold.
-	DescribeTable("holds a negated string or ARN operator in a Deny for either order of a value that matches and one that does not, and in an Allow as the release does",
+	// A negated string or ARN operator compares every value of the key, and
+	// holds only where none matches. A Deny holds where one value alone makes
+	// it hold.
+	DescribeTable("holds a negated string or ARN operator in a Deny for either order of a value that matches and one that does not, and in an Allow for neither",
 		func(c policy.Condition, match, differ string) {
 			for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
 				sem := policy.SemanticsFor(rel)
 				for _, vals := range [][2]string{{match, differ}, {differ, match}} {
 					env := envOf(key, vals[0], key, vals[1])
 					Expect(holds(policy.Deny, c, env, sem)).To(BeTrue(), "a Deny on %v over %v", rel, vals)
-					Expect(holds(policy.Allow, c, env, sem)).To(Equal(rel == denc.Squid), "an Allow on %v over %v", rel, vals)
-					Expect(c.Eval(env, sem)).To(Equal(rel == denc.Squid), "radosgw's evaluation on %v over %v", rel, vals)
+					Expect(holds(policy.Allow, c, env, sem)).To(BeFalse(), "an Allow on %v over %v", rel, vals)
+					Expect(c.Eval(env, sem)).To(BeFalse(), "radosgw's evaluation on %v over %v", rel, vals)
 				}
 				both := envOf(key, match, key, match)
 				Expect(holds(policy.Deny, c, both, sem)).To(BeFalse(), "a Deny on %v where every value matches", rel)
@@ -106,21 +105,18 @@ var _ = Describe("a typed or negated operator over a key holding several values"
 		Entry("StringNotEqualsIfExists", ifExists(cond(policy.OpStringNotEquals, key, "approved")), "approved", "draft"),
 	)
 
-	It("holds a negated string operator over two condition values in a Deny only where one value matches neither, but on Squid as radosgw does", func() {
+	It("holds a negated string operator over two condition values in a Deny only where one value matches neither", func() {
 		c := cond(policy.OpStringNotEquals, key, "approved", "released")
 		for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
 			sem := policy.SemanticsFor(rel)
-			squid := rel == denc.Squid
 			for _, vals := range [][2]string{{"approved", "draft"}, {"draft", "released"}} {
 				env := envOf(key, vals[0], key, vals[1])
 				Expect(holds(policy.Deny, c, env, sem)).To(BeTrue(), "a Deny on %v over %v", rel, vals)
-				Expect(holds(policy.Allow, c, env, sem)).To(Equal(squid), "an Allow on %v over %v", rel, vals)
+				Expect(holds(policy.Allow, c, env, sem)).To(BeFalse(), "an Allow on %v over %v", rel, vals)
 			}
-			// Each value matches one condition value. Squid's radosgw holds
-			// where some pair differs, which a Deny keeps.
 			env := envOf(key, "approved", key, "released")
-			Expect(holds(policy.Deny, c, env, sem)).To(Equal(squid), "a Deny on %v where each value matches one", rel)
-			Expect(holds(policy.Allow, c, env, sem)).To(Equal(squid), "an Allow on %v where each value matches one", rel)
+			Expect(holds(policy.Deny, c, env, sem)).To(BeFalse(), "a Deny on %v where each value matches one", rel)
+			Expect(holds(policy.Allow, c, env, sem)).To(BeFalse(), "an Allow on %v where each value matches one", rel)
 		}
 	})
 
@@ -128,11 +124,10 @@ var _ = Describe("a typed or negated operator over a key holding several values"
 	// Amazon S3's substitution of the variable, one value of the key at a
 	// time, as it reads a literal. radosgw's runtime reading takes a key from
 	// the last value, which it does not find for the runtime forms (unfound),
-	// so Squid's orrible over no value is false and Tentacle's multimap_none
-	// true whatever the key holds. The last entry is no runtime form, and
-	// radosgw reads its value as a literal pattern, which every value of that
-	// entry matches.
-	DescribeTable("holds a negated operator naming a policy variable in a Deny for either order of a value that matches and one that does not, and in an Allow as radosgw does for a variable in its key's case",
+	// so its multimap_none over no value is true whatever the key holds. The last
+	// entry is no runtime form, and radosgw reads its value as a literal pattern,
+	// which every value of that entry matches.
+	DescribeTable("holds a negated operator naming a policy variable in a Deny for either order of a value that matches and one that does not, and in an Allow only for one value that does not match",
 		func(op string, values []string, match, differ string, unfound bool) {
 			const owner = "s3:ExistingObjectTag/owner"
 			for _, rel := range []denc.Release{denc.Squid, denc.Tentacle} {
@@ -149,18 +144,16 @@ var _ = Describe("a typed or negated operator over a key holding several values"
 					}
 					return envOf(kv...)
 				}
-				radosgw := rel == denc.Tentacle && unfound
-				// A variable in another case than its key's needs Amazon S3's
-				// answer too, which has none for several values.
-				otherCase := strings.Contains(values[0], "AWS:USERNAME")
+				// An Allow needs Amazon S3's answer too, which has none for
+				// several values.
 				for _, vs := range [][]string{{match, differ}, {differ, match}, {differ}} {
 					env := envFor(vs...)
 					Expect(holds(policy.Deny, c, env, sem)).To(BeTrue(), "a Deny on %v over %v", rel, vs)
-					Expect(holds(policy.Allow, c, env, sem)).To(Equal(radosgw && (!otherCase || len(vs) == 1)), "an Allow on %v over %v", rel, vs)
+					Expect(holds(policy.Allow, c, env, sem)).To(Equal(unfound && len(vs) == 1), "an Allow on %v over %v", rel, vs)
 				}
 				env := envFor(match)
-				Expect(holds(policy.Deny, c, env, sem)).To(Equal(radosgw), "a Deny on %v over the matching value alone", rel)
-				Expect(holds(policy.Allow, c, env, sem)).To(Equal(radosgw && !otherCase), "an Allow on %v over the matching value alone", rel)
+				Expect(holds(policy.Deny, c, env, sem)).To(Equal(unfound), "a Deny on %v over the matching value alone", rel)
+				Expect(holds(policy.Allow, c, env, sem)).To(BeFalse(), "an Allow on %v over the matching value alone", rel)
 			}
 		},
 		Entry("a variable and a literal", "StringNotEquals", []string{"${aws:username}", "admin"}, "bob", "carol", true),

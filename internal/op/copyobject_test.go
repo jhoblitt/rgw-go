@@ -573,7 +573,7 @@ var _ = Describe("CopyObject", cephtest.CheckCluster, func() {
 		})
 		readBy := func(id string) acl.Policy {
 			p := acl.DefaultPolicy(f.alice.Owner, "Alice")
-			p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: id, Name: id, Permission: acl.PermRead})
+			p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner(id), Name: id, Permission: acl.PermRead})
 			return p
 		}
 		bobCopies := func(ctx context.Context) error {

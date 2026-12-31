@@ -70,7 +70,7 @@ var _ = Describe("ListParts", cephtest.CheckCluster, func() {
 		Expect(op.Run(ctx, o, f.req(http.MethodGet, "plain", "k"))).To(Succeed())
 		Expect(o.Result.Parts).To(ConsistOf(HaveField("Number", 2)))
 		Expect([]any{o.Result.NextMarker, o.Result.Truncated}).To(Equal([]any{2, true}))
-		Expect(o.Owner).To(Equal(acl.Owner{ID: "alice", DisplayName: "Alice"}))
+		Expect(o.Owner).To(Equal(acl.Owner{ID: meta.ParseOwner("alice"), DisplayName: "Alice"}))
 		Expect(o.StorageClass).To(Equal(meta.StorageClassStandard))
 		Expect(o.Upload.ID).To(Equal(id))
 		Expect(f.store.Usage()).To(BeEmpty(), "the handler logs usage, not the op")
@@ -187,7 +187,7 @@ var _ = Describe("ListParts", cephtest.CheckCluster, func() {
 		Expect(o.Result.Parts).To(BeEmpty())
 	})
 	It("answers 500 UnknownError for a meta object ACL whose owner decodes and whose grants do not, naming no owner and listing nothing", func(ctx SpecContext) {
-		owner := acl.Owner{ID: f.alice.Owner.String(), DisplayName: "Alice"}
+		owner := acl.Owner{ID: f.alice.Owner, DisplayName: "Alice"}
 		f.uploadPart(ctx, "k", id, 1, []byte("x"))
 		editMeta(id, func(attrs map[string][]byte) { attrs[meta.AttrACL] = brokenGrantsACL(owner) })
 		f.env.Authz = &opfakes.FakeAuthorizer{}
@@ -218,7 +218,7 @@ var _ = Describe("ListParts", cephtest.CheckCluster, func() {
 		})
 		readBy := func(who string) acl.Policy {
 			p := acl.DefaultPolicy(f.alice.Owner, "Alice")
-			p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: who, Name: who, Permission: acl.PermRead})
+			p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner(who), Name: who, Permission: acl.PermRead})
 			return p
 		}
 		// initWith starts alice's upload of key k under policy p.
@@ -296,7 +296,7 @@ var _ = Describe("ListParts", cephtest.CheckCluster, func() {
 			Expect(append(o.Result.Parts, own.Result.Parts...)).To(BeEmpty())
 		})
 		It("refuses the upload's owner and another user alike a meta object whose ACL names an owner but whose grants do not decode", func(ctx SpecContext) {
-			owner := acl.Owner{ID: f.alice.Owner.String(), DisplayName: "Alice"}
+			owner := acl.Owner{ID: f.alice.Owner, DisplayName: "Alice"}
 			f.uploadPart(ctx, "k", id, 1, []byte("x"))
 			editMeta(id, func(attrs map[string][]byte) { attrs[meta.AttrACL] = brokenGrantsACL(owner) })
 			o, err := bobLists(ctx, id)

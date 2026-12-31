@@ -16,9 +16,9 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
-// Squid's radosgw holds a Null on an absent key whatever its value says
+// v19.2.7's radosgw holds a Null on an absent key whatever its value says
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L857-L859),
-// so an Allow that asks for s3:x-amz-acl's presence would grant there the
+// so an Allow that asks for s3:x-amz-acl's presence grants there the
 // CreateMultipartUpload that names no ACL, the CopyObject that names none and
 // every completion, none of whose checks holds the key.
 var _ = Describe("a bucket policy whose only grant is an Allow under Null s3:x-amz-acl", cephtest.CheckCluster, func() {

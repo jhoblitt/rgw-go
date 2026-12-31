@@ -108,7 +108,7 @@ var _ = Describe("an anonymous writer behind the S3 handler", cephtest.CheckClus
 		store = cephsite.New(ctx, cephsite.Config{})
 		bob := store.AddUser(meta.UserInfo{UserID: meta.UserID{ID: "bob"}, DisplayName: "Bob", OpMask: op.OpTypeAll})
 		owner := meta.UserOwner(bob.Info.UserID)
-		pol, err := acl.Canned(acl.Owner{ID: "bob", DisplayName: "Bob"}, acl.Owner{ID: "bob", DisplayName: "Bob"}, "public-read-write")
+		pol, err := acl.Canned(acl.Owner{ID: meta.ParseOwner("bob"), DisplayName: "Bob"}, acl.Owner{ID: meta.ParseOwner("bob"), DisplayName: "Bob"}, "public-read-write")
 		Expect(err).NotTo(HaveOccurred())
 		_, err = store.CreateBucket(ctx, op.CreateBucketParams{
 			Name: "pubw", Owner: owner, Attrs: map[string][]byte{meta.AttrACL: aclAttr(pol)},

@@ -231,7 +231,7 @@ var _ = Describe("GetObjectLayout", cephtest.CheckCluster, func() {
 	DescribeTable("evaluates no ACL or policy, so a check verify_object_permission makes refuses no holder of the cap",
 		func(ctx SpecContext, change func(context.Context), hdr ...string) {
 			p := acl.DefaultPolicy(alice.Owner, "Alice")
-			p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "carol", Name: "Carol", Permission: acl.PermRead})
+			p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("carol"), Name: "Carol", Permission: acl.PermRead})
 			rec, err := store.GetBucket(ctx, "", "plain")
 			Expect(err).NotTo(HaveOccurred())
 			_, err = store.PutObject(ctx, rec, meta.ObjKey{Name: "k"}, strings.NewReader(""), op.PutParams{

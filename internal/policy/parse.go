@@ -502,7 +502,10 @@ func (p *parser) str(s string) bool {
 	if isAction && !validAction {
 		return p.refuse("`" + s + "` is not a valid action.")
 	}
-	if p.sem.RejectAllowWithNotPrincipal && t != nil && t.Effect == Allow && len(t.NotPrincipals) > 0 {
+	// v20.2.4's refusal, which v19.2.7 lacks
+	// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L771-L776);
+	// Amazon S3 does not support the pair.
+	if t != nil && t.Effect == Allow && len(t.NotPrincipals) > 0 {
 		return p.refuse("Allow with NotPrincipal is not allowed.")
 	}
 	return true

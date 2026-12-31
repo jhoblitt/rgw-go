@@ -167,7 +167,7 @@ var _ = Describe("a condition on the keys of the tags a request sets", cephtest.
 				Entry("on no tag", `{"Null": {"s3:RequestObjectTagKeys": "true"}}`, true, false, false, false),
 				Entry("on tags being set whose keys are all in a list, as Amazon recommends",
 					`{"ForAllValues:StringEquals": {"s3:RequestObjectTagKeys": ["open", "other"]}, "Null": {"s3:RequestObjectTagKeys": "false"}}`, false, true, false, false),
-				Entry("on a variable, which the key is not", `{"StringNotEquals": {"aws:username": "${s3:RequestObjectTagKeys}"}}`, rel == denc.Tentacle, false, false, false),
+				Entry("on a variable, which the key is not", `{"StringNotEquals": {"aws:username": "${s3:RequestObjectTagKeys}"}}`, false, false, false, false),
 			)
 
 			It("holds for a PutObjectTagging whose tags cannot be told", func(ctx SpecContext) {

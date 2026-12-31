@@ -8,6 +8,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/denc/goldentest"
 	"github.com/jhoblitt/rgw-go/internal/formatter"
+	"github.com/jhoblitt/rgw-go/internal/meta"
 )
 
 // dumper is a type with a C++ dump().
@@ -56,7 +57,7 @@ var _ = Describe("Dump", func() {
 			UserMap:  map[string]int32{"bob": 1, "alice": 15},
 			GroupMap: map[uint32]int32{2: 1, 1: 2},
 			Grants: []acl.GrantEntry{
-				{Key: "bob", Grant: acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermRead}},
+				{Key: "bob", Grant: acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermRead}},
 				{Key: "", Grant: acl.Grant{Type: acl.GranteeGroup, Group: acl.GroupAllUsers, Permission: acl.PermWrite}},
 				{Key: "a@b", Grant: acl.Grant{Type: acl.GranteeEmail, Email: "a@b", Permission: acl.PermReadACP}},
 				{Key: "", Grant: acl.Grant{Type: acl.GranteeReferer, URLSpec: "*.x", Permission: acl.PermRead}},

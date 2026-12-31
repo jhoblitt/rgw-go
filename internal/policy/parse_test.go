@@ -245,11 +245,6 @@ var _ = Describe("Parse", func() {
 			"No error?"),
 		Entry("a null literal", `{"Id": null}`, denc.Squid,
 			"No error?"),
-		Entry("Allow with NotPrincipal on Tentacle",
-			stmt(`"Effect": "Allow", "NotPrincipal": {"AWS": "*"}, "Action": "s3:*", "Resource": "*"`), denc.Tentacle,
-			"Allow with NotPrincipal is not allowed."),
-		Entry("NotPrincipal, then Allow, on Tentacle", stmt(`"NotPrincipal": "*", "Effect": "Allow"`), denc.Tentacle,
-			"Allow with NotPrincipal is not allowed."),
 		Entry("a Principal string other than *", stmt(`"Principal": "arn:aws:iam::t:root"`), denc.Squid,
 			"`arn:aws:iam::t:root` is not valid in the context of `Principal`."),
 		Entry("an empty Principal string", stmt(`"Principal": ""`), denc.Squid,
@@ -489,11 +484,6 @@ var _ = Describe("Parse", func() {
 		It("keeps resources in document order, once each", func() {
 			p := mustParse(stmt(`"Resource": ["arn:aws:s3:::b", "arn:aws:s3:::a", "arn:aws:s3:::b"]`), squid)
 			Expect(p.Statements[0].Resources).To(Equal([]policy.ARN{s3ARN("b"), s3ARN("a")}))
-		})
-
-		It("accepts Allow with NotPrincipal on Squid", func() {
-			p := mustParse(stmt(`"Effect": "Allow", "NotPrincipal": {"AWS": "*"}, "Action": "s3:*", "Resource": "*"`), squid)
-			Expect(p.Statements[0].NotPrincipals).To(Equal([]policy.Principal{policy.WildcardPrincipal()}))
 		})
 
 		// ParseState::obj_end resets the statement's seen keys whenever an

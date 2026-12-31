@@ -531,7 +531,7 @@ var _ = Describe("UploadPart", cephtest.CheckCluster, func() {
 			})
 			readBy := func(id string) acl.Policy {
 				p := acl.DefaultPolicy(f.alice.Owner, "Alice")
-				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: id, Name: id, Permission: acl.PermRead})
+				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner(id), Name: id, Permission: acl.PermRead})
 				return p
 			}
 			DescribeTable("needs READ on both the bucket's and the object's",

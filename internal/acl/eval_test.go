@@ -22,7 +22,8 @@ type fakeIdentity struct {
 	account string
 }
 
-func (f fakeIdentity) IsOwnerOf(ownerID string) bool {
+func (f fakeIdentity) IsOwnerOf(owner meta.Owner) bool {
+	ownerID := owner.String()
 	return ownerID == f.uid || (f.account != "" && ownerID == f.account)
 }
 
@@ -36,7 +37,7 @@ func (f fakeIdentity) PermsFromACLSpec(userMap map[string]int32) acl.Permission 
 
 // IsAnonymous is rgw::auth::Identity's, which no applier overrides:
 // is_owner_of the anonymous user.
-func (f fakeIdentity) IsAnonymous() bool { return f.IsOwnerOf("anonymous") }
+func (f fakeIdentity) IsAnonymous() bool { return f.IsOwnerOf(meta.ParseOwner("anonymous")) }
 
 // The requesters: alice owns every policy the specs build, bob holds no grant
 // of his own, and carol is a user of an account.
@@ -48,7 +49,7 @@ var (
 )
 
 func userGrant(id string, p acl.Permission) acl.Grant {
-	return acl.Grant{Type: acl.GranteeCanonUser, ID: id, Permission: p}
+	return acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner(id), Permission: p}
 }
 
 func emailGrant(addr string, p acl.Permission) acl.Grant {
@@ -65,7 +66,7 @@ func refererGrant(spec string, p acl.Permission) acl.Grant {
 
 // alicesPolicy returns a policy alice owns holding grants, added in order.
 func alicesPolicy(grants ...acl.Grant) acl.Policy {
-	p := acl.Policy{Owner: acl.Owner{ID: "alice", DisplayName: "Alice"}}
+	p := acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("alice"), DisplayName: "Alice"}}
 	for _, g := range grants {
 		p.ACL.AddGrant(g)
 	}
@@ -218,11 +219,11 @@ var _ = Describe("DefaultPolicy", func() {
 	DescribeTable("is create_default: the owner, with one FULL_CONTROL grant to itself",
 		func(owner meta.Owner, id string) {
 			Expect(acl.DefaultPolicy(owner, "Alice")).To(Equal(acl.Policy{
-				Owner: acl.Owner{ID: id, DisplayName: "Alice"},
+				Owner: acl.Owner{ID: meta.ParseOwner(id), DisplayName: "Alice"},
 				ACL: acl.List{
 					UserMap: map[string]int32{id: 15},
 					Grants: []acl.GrantEntry{{Key: id, Grant: acl.Grant{
-						Type: acl.GranteeCanonUser, ID: id, Name: "Alice", Permission: acl.PermFullControl,
+						Type: acl.GranteeCanonUser, ID: meta.ParseOwner(id), Name: "Alice", Permission: acl.PermFullControl,
 					}}},
 				},
 			}))
@@ -298,7 +299,7 @@ var _ = Describe("List.RemoveCanonUserGrant", func() {
 		l.AddGrant(userGrant("bob", acl.PermRead))
 		l.AddGrant(groupGrant(acl.GroupAllUsers, acl.PermRead))
 		l.AddGrant(userGrant("alice", acl.PermWriteACP))
-		l.RemoveCanonUserGrant("alice")
+		l.RemoveCanonUserGrant(meta.ParseOwner("alice"))
 		Expect(l).To(Equal(acl.List{
 			UserMap:  map[string]int32{"bob": 1},
 			GroupMap: map[uint32]int32{acl.GroupAllUsers: 1},
@@ -311,7 +312,7 @@ var _ = Describe("List.RemoveCanonUserGrant", func() {
 	It("names the owner by its to_string form", func() {
 		var l acl.List
 		l.AddGrant(userGrant("alice", acl.PermRead))
-		l.RemoveCanonUserGrant("$alice")
+		l.RemoveCanonUserGrant(meta.ParseOwner("$alice"))
 		Expect(l.Grants).To(BeEmpty())
 		Expect(l.UserMap).To(BeEmpty())
 	})
@@ -463,16 +464,16 @@ var _ = Describe("Policy.Verify", func() {
 		Entry("IgnorePublicAcls sets the email grant aside too",
 			alicesPolicy(emailGrant("anonymous", acl.PermRead)), acl.PermRead, true, false),
 		Entry("the user's ownership gives READ_ACP",
-			acl.Policy{Owner: acl.Owner{ID: "anonymous"}}, acl.PermReadACP, false, true),
+			acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("anonymous")}}, acl.PermReadACP, false, true),
 		Entry("IgnorePublicAcls sets the user's ownership aside for READ_ACP",
-			acl.Policy{Owner: acl.Owner{ID: "anonymous"}}, acl.PermReadACP, true, false),
+			acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("anonymous")}}, acl.PermReadACP, true, false),
 		Entry("the user's ownership gives WRITE_ACP",
-			acl.Policy{Owner: acl.Owner{ID: "anonymous"}}, acl.PermWriteACP, false, true),
+			acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("anonymous")}}, acl.PermWriteACP, false, true),
 		Entry("IgnorePublicAcls sets the user's ownership aside for WRITE_ACP",
-			acl.Policy{Owner: acl.Owner{ID: "anonymous"}}, acl.PermWriteACP, true, false),
+			acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("anonymous")}}, acl.PermWriteACP, true, false),
 	)
 	It("leaves under IgnorePublicAcls the grants and ownership of a user who is not the anonymous one", func() {
-		p := acl.Policy{Owner: acl.Owner{ID: "bob"}}
+		p := acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("bob")}}
 		p.ACL.AddGrant(userGrant("bob", acl.PermRead))
 		p.ACL.AddGrant(userGrant("anonymous", acl.PermRead))
 		Expect(p.Verify(bob, acl.PermFullControl, acl.PermRead, "", true)).To(BeTrue(), "bob's own grant")
@@ -603,12 +604,12 @@ var _ = Describe("Policy.IsPublic", func() {
 			alicesPolicy(userGrant("anonymous", acl.PermWriteObjs)), true),
 		Entry("an S3 grant to the user anonymous", alicesPolicy(userGrant("anonymous", acl.PermRead)), true),
 		Entry("an email grant keyed like the user anonymous", alicesPolicy(emailGrant("anonymous", acl.PermRead)), true),
-		Entry("a policy the user anonymous owns", acl.Policy{Owner: acl.Owner{ID: "anonymous"}}, true),
+		Entry("a policy the user anonymous owns", acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("anonymous")}}, true),
 		Entry("the policy Canned builds for an anonymous writer, as stored",
 			cannedFor(anonOwner, ""), true),
 		Entry("a grant to the user anonymous with no flags", alicesPolicy(userGrant("anonymous", 0)), false),
 		Entry("a grant to a tenant's user named anonymous", alicesPolicy(userGrant("t1$anonymous", acl.PermRead)), false),
-		Entry("a policy a tenant's user named anonymous owns", acl.Policy{Owner: acl.Owner{ID: "t1$anonymous"}}, false),
+		Entry("a policy a tenant's user named anonymous owns", acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("t1$anonymous")}}, false),
 	)
 
 	It("calls private only an ACL every answer of which IgnorePublicAcls leaves as it is", func() {
@@ -621,7 +622,7 @@ var _ = Describe("Policy.IsPublic", func() {
 			"group grants of nothing":     alicesPolicy(groupGrant(acl.GroupAllUsers, 0), groupGrant(acl.GroupAuthenticatedUsers, 0)),
 			"a grant to no group":         alicesPolicy(groupGrant(acl.GroupNone, acl.PermFullControl)),
 			"a tenant's user named anonymous": {
-				Owner: acl.Owner{ID: "t1$anonymous"},
+				Owner: acl.Owner{ID: meta.ParseOwner("t1$anonymous")},
 				ACL:   alicesPolicy(userGrant("t1$anonymous", acl.PermFullControl)).ACL,
 			},
 		}
@@ -653,7 +654,7 @@ var _ = Describe("Policy.IsPublic", func() {
 			for _, owner := range []acl.Owner{aliceOwner, bobOwner} {
 				p, err := acl.Canned(owner, aliceOwner, canned)
 				Expect(err).NotTo(HaveOccurred(), "canned %q", canned)
-				built["canned "+canned+" by "+owner.ID] = p
+				built["canned "+canned+" by "+owner.ID.String()] = p
 			}
 		}
 		headers := map[string]func(*acl.GrantHeaders, string){
@@ -761,7 +762,7 @@ func radosgwIsPublic(p acl.Policy) bool {
 }
 
 // anonOwner is the anonymous user as an ACL owner, rgw_get_anon_user's id.
-var anonOwner = acl.Owner{ID: "anonymous"}
+var anonOwner = acl.Owner{ID: meta.ParseOwner("anonymous")}
 
 // cannedFor is the canned ACL canned that owner's write builds in alice's
 // bucket.

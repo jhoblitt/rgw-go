@@ -673,7 +673,7 @@ var _ = Describe("the POST object routes", cephtest.CheckCluster, func() {
 		pad, blank := strings.Repeat("x", most), strings.Repeat(" ", most)
 		g := newPostGateway(ctx, driver.Options{MemoryLimit: 1 << 30})
 		// Anyone may write, so a form needs no policy to name its fields.
-		owner := acl.Owner{ID: "alice", DisplayName: "ALICE"}
+		owner := acl.Owner{ID: meta.ParseOwner("alice"), DisplayName: "ALICE"}
 		public, err := acl.Canned(owner, owner, "public-read-write")
 		Expect(err).NotTo(HaveOccurred())
 		e := denc.NewEncoder()

@@ -23,20 +23,20 @@ type nameAnswers struct {
 }
 
 // nameCondition is a condition, the Referer both requests send, "" for none,
-// and its answers on each release.
+// and its answers, the same on each release.
 type nameCondition struct {
 	condition, referer string
-	squid, tentacle    nameAnswers
+	want               nameAnswers
 }
 
-// answered is a condition on no Referer that both releases answer alike.
+// answered is a condition on no Referer.
 func answered(condition string, a nameAnswers) nameCondition {
-	return nameCondition{condition: condition, squid: a, tentacle: a}
+	return nameCondition{condition: condition, want: a}
 }
 
 // referred is answered for requests that send referer.
 func referred(condition, referer string, a nameAnswers) nameCondition {
-	return nameCondition{condition: condition, referer: referer, squid: a, tentacle: a}
+	return nameCondition{condition: condition, referer: referer, want: a}
 }
 
 // handlerAs is a handler over f that takes every request as id's.
@@ -68,10 +68,7 @@ var _ = Describe("a policy conditioned on who asks", cephtest.CheckCluster, func
 					}
 					return http.StatusForbidden
 				}
-				want := c.squid
-				if rel == denc.Tentacle {
-					want = c.tentacle
-				}
+				want := c.want
 				under := func(effect string) string {
 					return strings.TrimSuffix(strings.Replace(readPolbkt, `"Allow"`, `"`+effect+`"`, 1), "}") + `, "Condition": {` + c.condition + `}}`
 				}
@@ -84,12 +81,7 @@ var _ = Describe("a policy conditioned on who asks", cephtest.CheckCluster, func
 				Expect(get(signed)).To(Equal(status(want.allowBob)), "bob, under an Allow")
 			},
 			Entry("Null aws:username true", answered(`"Null": {"aws:username": "true"}`, nameAnswers{true, false, false, false})),
-			Entry("Null aws:username false", nameCondition{
-				condition: `"Null": {"aws:username": "false"}`,
-				// Squid's Null holds on an absent key alone in an Allow.
-				squid:    nameAnswers{true, true, false, false},
-				tentacle: nameAnswers{true, true, false, true},
-			}),
+			Entry("Null aws:username false", answered(`"Null": {"aws:username": "false"}`, nameAnswers{true, true, false, true})),
 
 			Entry("StringLike *", answered(`"StringLike": {"aws:username": "*"}`, nameAnswers{true, true, false, true})),
 			Entry("StringNotLike *", answered(`"StringNotLike": {"aws:username": "*"}`, nameAnswers{true, false, false, false})),
@@ -127,17 +119,13 @@ var _ = Describe("a policy conditioned on who asks", cephtest.CheckCluster, func
 			Entry("StringEquals ${aws:username} on a Referer of bob",
 				referred(`"StringEquals": {"aws:Referer": "${aws:username}"}`, "bob", nameAnswers{false, true, false, true})),
 			Entry("StringNotEquals ${aws:username} on a Referer of bob",
-				referred(`"StringNotEquals": {"aws:Referer": "${aws:username}"}`, "bob", nameAnswers{true, false, true, false})),
+				referred(`"StringNotEquals": {"aws:Referer": "${aws:username}"}`, "bob", nameAnswers{true, false, false, false})),
 			Entry("StringNotLike with ${aws:username} inside its value",
-				referred(`"StringNotLike": {"aws:Referer": "home/${aws:username}/*"}`, "home/anonymous/x", nameAnswers{true, true, true, true})),
+				referred(`"StringNotLike": {"aws:Referer": "home/${aws:username}/*"}`, "home/anonymous/x", nameAnswers{true, true, false, true})),
 			Entry("StringNotEquals ${aws:username} beside another value",
-				nameCondition{
-					condition: `"StringNotEquals": {"aws:Referer": ["${aws:username}", "x"]}`, referer: "anonymous",
-					// radosgw takes the last value for the variable's key and
-					// finds none, on which only Tentacle holds the condition.
-					squid:    nameAnswers{true, true, false, false},
-					tentacle: nameAnswers{true, true, true, true},
-				}),
+				// radosgw takes the last value for the variable's key and finds
+				// none.
+				referred(`"StringNotEquals": {"aws:Referer": ["${aws:username}", "x"]}`, "anonymous", nameAnswers{true, true, false, true})),
 			Entry("StringEquals ${aws:username} with a default on a key an Allow does not have",
 				answered(`"StringEquals": {"aws:SecureTransport": "${aws:username, 'false'}"}`, nameAnswers{true, false, false, false})),
 			Entry("StringEquals ${aws:username} with a default",

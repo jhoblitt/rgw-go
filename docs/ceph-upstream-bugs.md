@@ -161,6 +161,7 @@ its checks against the source at a named tag.
 | [radosgw re-reads a resharding bucket by name, so a write can land in a bucket recreated under that name](#radosgw-re-reads-a-resharding-bucket-by-name-so-a-write-can-land-in-a-bucket-recreated-under-that-name) | [#83809](https://tracker.ceph.com/issues/83809) | [ceph/ceph#74616](https://github.com/ceph/ceph/pull/74616) | ✓ |
 | [radosgw turns a negative rgw_gc_max_concurrent_io or rgw_gc_max_trim_chunk into a huge unsigned limit](#radosgw-turns-a-negative-rgw_gc_max_concurrent_io-or-rgw_gc_max_trim_chunk-into-a-huge-unsigned-limit) | pending | pending | ✓ |
 | [Squid's is_public counts every Allow statement whose NotPrincipal is not the wildcard](#squids-is_public-counts-every-allow-statement-whose-notprincipal-is-not-the-wildcard) | [#67047](https://tracker.ceph.com/issues/67047), [#67048](https://tracker.ceph.com/issues/67048), [#67176](https://tracker.ceph.com/issues/67176), [#67177](https://tracker.ceph.com/issues/67177) | [ceph/ceph#58686](https://github.com/ceph/ceph/pull/58686) |  |
+| [Squid takes a policy statement that allows everyone but the principals it names](#squid-takes-a-policy-statement-that-allows-everyone-but-the-principals-it-names) | none | [ceph/ceph#58686](https://github.com/ceph/ceph/pull/58686) |  |
 | [Tentacle's is_public misses a fixed principal that admits the anonymous requester](#tentacles-is_public-misses-a-fixed-principal-that-admits-the-anonymous-requester) | [#83792](https://tracker.ceph.com/issues/83792) | [ceph/ceph#74599](https://github.com/ceph/ceph/pull/74599) | ✓ |
 | [radosgw ignores NotResource in a statement that also names Resource](#radosgw-ignores-notresource-in-a-statement-that-also-names-resource) | [#83758](https://tracker.ceph.com/issues/83758) | [ceph/ceph#74518](https://github.com/ceph/ceph/pull/74518) | ✓ |
 | [radosgw's princ_type after Policy::eval reflects the last statement evaluated, not the one that matched](#radosgws-princ_type-after-policyeval-reflects-the-last-statement-evaluated-not-the-one-that-matched) | none | none | ✓ |
@@ -625,6 +626,7 @@ its checks against the source at a named tag.
 | [radosgw's typed condition operators read one value of a repeated tag key](#radosgws-typed-condition-operators-read-one-value-of-a-repeated-tag-key) | [#58373](https://tracker.ceph.com/issues/58373), [#73329](https://tracker.ceph.com/issues/73329) | [ceph/ceph#74916](https://github.com/ceph/ceph/pull/74916) (the root) | ✓ |
 | [radosgw's replay of an OLH log removes a version that a later entry of the same log links](#radosgws-replay-of-an-olh-log-removes-a-version-that-a-later-entry-of-the-same-log-links) | pending | [ceph/ceph#67661](https://github.com/ceph/ceph/pull/67661) (partial) |  |
 | [radosgw never sets aws:SecureTransport to false](#radosgw-never-sets-awssecuretransport-to-false) | [#84126](https://tracker.ceph.com/issues/84126); [#42521](https://tracker.ceph.com/issues/42521) is related | [ceph/ceph#74922](https://github.com/ceph/ceph/pull/74922) |  |
+| [radosgw holds a condition key empty for a subuser or a header the request does not have](#radosgw-holds-a-condition-key-empty-for-a-subuser-or-a-header-the-request-does-not-have) | none | none | ✓ |
 | [radosgw sets few of the condition keys Amazon S3 sets on S3 requests](#radosgw-sets-few-of-the-condition-keys-amazon-s3-sets-on-s3-requests) | pending | pending | ✓ |
 | [radosgw never sets s3:RequestObjectTagKeys](#radosgw-never-sets-s3requestobjecttagkeys) | none | [ceph/ceph#16901](https://github.com/ceph/ceph/pull/16901) (closed, names it as to do) | ✓ |
 | [radosgw refuses a condition value that starts with a policy variable and goes on after it](#radosgw-refuses-a-condition-value-that-starts-with-a-policy-variable-and-goes-on-after-it) | none | none | ✓ |
@@ -664,6 +666,7 @@ its checks against the source at a named tag.
 | [radosgw's lifecycle never transitions a version whose attrs were written after its link](#radosgws-lifecycle-never-transitions-a-version-whose-attrs-were-written-after-its-link) | pending | pending | ✓ |
 | [JSONFormattable's decode recurses once per nesting level, and faults at about 16,000](#jsonformattables-decode-recurses-once-per-nesting-level-and-faults-at-about-16000) | pending | pending | ✓ |
 | [radosgw's user id string form and its parse are not inverses when an id holds the tenant delimiter](#radosgws-user-id-string-form-and-its-parse-are-not-inverses-when-an-id-holds-the-tenant-delimiter) | pending | pending | ✓ |
+| [radosgw lets the creation of a user take over another user's record](#radosgw-lets-the-creation-of-a-user-take-over-another-users-record) | none | none | ✓ |
 | [An OSD takes no more writes once a listing misses BlueStore's wakeup](#an-osd-takes-no-more-writes-once-a-listing-misses-bluestores-wakeup) | [#72031](https://tracker.ceph.com/issues/72031) | [ceph/ceph#70847](https://github.com/ceph/ceph/pull/70847) |  |
 | [librados segfaults in the OSD op reply path under radosgw-admin bucket list and bucket check](#librados-segfaults-in-the-osd-op-reply-path-under-radosgw-admin-bucket-list-and-bucket-check) | [#84497](https://tracker.ceph.com/issues/84497) is the likely cause | [ceph/ceph#75388](https://github.com/ceph/ceph/pull/75388) (for the likely cause) | ✓ |
 | [radosgw applies a subuser's access level only where an ACL is evaluated](#radosgw-applies-a-subusers-access-level-only-where-an-acl-is-evaluated) | [#63791](https://tracker.ceph.com/issues/63791) | [ceph/ceph#75532](https://github.com/ceph/ceph/pull/75532) |  |
@@ -687,7 +690,9 @@ its checks against the source at a named tag.
 | [radosgw gives an anonymous request the aws:username anonymous and the aws:PrincipalType User](#radosgw-gives-an-anonymous-request-the-awsusername-anonymous-and-the-awsprincipaltype-user) | [#82061](https://tracker.ceph.com/issues/82061) | [ceph/ceph#73053](https://github.com/ceph/ceph/pull/73053) | ✓ |
 | [radosgw's delete of a null version on a bucket never versioned leaves it listed and served empty](#radosgws-delete-of-a-null-version-on-a-bucket-never-versioned-leaves-it-listed-and-served-empty) | [#83184](https://tracker.ceph.com/issues/83184) | [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901) | ✓ |
 | [radosgw answers 404 to a write naming versionId=null over a key with no null version](#radosgw-answers-404-to-a-write-naming-versionidnull-over-a-key-with-no-null-version) | [#83184](https://tracker.ceph.com/issues/83184) | [ceph/ceph#73901](https://github.com/ceph/ceph/pull/73901) | ✓ |
+| [radosgw lets a bucket policy that allows an account grant each of its users](#radosgw-lets-a-bucket-policy-that-allows-an-account-grant-each-of-its-users) | [#74471](https://tracker.ceph.com/issues/74471) | [ceph/ceph#66999](https://github.com/ceph/ceph/pull/66999) |  |
 | [radosgw gives an anonymous request no aws:userid](#radosgw-gives-an-anonymous-request-no-awsuserid) | none | [ceph/ceph#63672](https://github.com/ceph/ceph/pull/63672) |  |
+| [radosgw gives users of one id in two tenants the same aws:userid](#radosgw-gives-users-of-one-id-in-two-tenants-the-same-awsuserid) | none | none | ✓ |
 | [radosgw since 19.2.3 aborts an upload without comparing its version](#radosgw-since-1923-aborts-an-upload-without-comparing-its-version) | none | none | ✓ |
 | [radosgw lists an empty null version when a failed null write overlaps a key's first named version](#radosgw-lists-an-empty-null-version-when-a-failed-null-write-overlaps-a-keys-first-named-version) | none | none | ✓ |
 | [A deeply nested encryption context overflows radosgw's stack](#a-deeply-nested-encryption-context-overflows-radosgws-stack) | [#84027](https://tracker.ceph.com/issues/84027) | [ceph/ceph#74870](https://github.com/ceph/ceph/pull/74870) |  |
@@ -6793,8 +6798,10 @@ Every new entry adds its row to this table, in document order.
   is reproduced on v19.2.7 on 2026-11-16 by
   `test_bucket_policy_deny_null_false_key_present` in jhoblitt/ceph
   3bce2b8b90e, merged into `rgw-go-s3tests` by [jhoblitt/ceph#47](https://github.com/jhoblitt/ceph/pull/47),
-  which passes on v20.2.4; its negated-operator half is unreproduced,
-  derived from the source.
+  which passes on v20.2.4. Its negated-operator half is reproduced on v19.2.7
+  on 2026-12-30: under `StringNotEquals` with the values `s3tests-alt` and `x`
+  on `aws:username`, an Allow grants s3tests-alt, whom it lists, and a Deny
+  refuses them; v20.2.4 does neither.
 - **Evidence:** paths are under `src/rgw/`.
   - At v19.2.6, `StringNotEquals`, `StringNotEqualsIgnoreCase`,
     `StringNotLike`, `ArnNotEquals` and `ArnNotLike` evaluate
@@ -6846,24 +6853,10 @@ Every new entry adds its row to this table, in document order.
   ([rgw_iam_policy.cc:890-892](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L890-L892),
   [rgw_iam_policy.cc:857-859](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L857-L859)), and v20.2.0 through v20.2.2;
   v20.2.3 and v20.2.4 carry both changes. Older squid releases not checked.
-- **rgw-go:** follows the zone's release: `policy.Semantics`'s
-  `NotMeansNone` and `NullTestsValues` select v19.2.6's rule on Squid and
-  v20.2.4's on Tentacle (`internal/policy/condition.go`).
-  A Deny statement's conditions hold where Amazon S3's or radosgw's does
-  (`policy.Condition.EvalFor`; `docs/differences.md`, "A Deny's condition
-  holds where Amazon S3's evaluation or radosgw's holds"): on Squid a `Null`
-  holds when the key is absent, as Squid's does, or when its values say so, as
-  Amazon S3's and Tentacle's do, and a string or ARN operator whose values
-  name policy variables also holds where Amazon S3's answer over the values
-  with their variables replaced does.
-  An Allow statement's `Null` holds on Squid only when the key is absent and
-  every value is `true`, so it does not grant the requests that lack the key
-  its `false` asks for, as Squid's radosgw does (`docs/differences.md`, "On
-  Squid an Allow's Null holds only when its values ask for the key's absence").
-  On `s3:RequestObjectTagKeys`, which no radosgw sets on any request, both
-  operators have Tentacle's evaluation on Squid too (`docs/differences.md`, "On
-  Squid a condition on `s3:RequestObjectTagKeys` has Amazon's answer alone").
-  Plan task S41 gives Squid Tentacle's evaluation for both effects.
+- **rgw-go:** evaluates both as v20.2.4 does on either release
+  (`policy.Condition.Eval`, `internal/policy/condition.go`;
+  `docs/differences.md`, "On Squid a negated condition holds only when none of
+  its values matches, and Null reads its value").
 - **Upstream:** fixed upstream and tracked; both first shipped in a stable
   release in v20.2.3, and main carries them, still at 8aa24c51928
   (2026-10-30), from the development tags v21.0.0 (NotEquals) and v21.0.1
@@ -6881,7 +6874,7 @@ Every new entry adds its row to this table, in document order.
     backport [ceph/ceph#68445](https://github.com/ceph/ceph/pull/68445) merged on
     2026-12-03 (9c4ebe3d7e9). v19.2.8 contains neither squid backport.
 - **Found:** phase 1 unit Z, Task 3, 2026-10-02, transcribing
-  `Condition::eval` at both tags; derived from the source. Its Null half
+  `Condition::eval` at both tags. Its Null half
   reproduced by phase 2 task S9's s3-test
   `test_bucket_policy_deny_null_false_key_present`, 2026-11-16, on
   v19.2.7, and for an Allow, which serves a GetObject that lacks the key, by
@@ -7887,11 +7880,14 @@ Every new entry adds its row to this table, in document order.
   tentacle (7411a080411, 2026-09-30) and main (8aa24c51928, 2026-10-30,
   [rgw_iam_policy.cc:1052-1060](https://github.com/ceph/ceph/blob/8aa24c51928768192775ab5220ce0621f5e60355/src/rgw/rgw_iam_policy.cc#L1052-L1060))
   branch heads; older releases not checked.
-- **rgw-go:** reproduces the key taken from the last value, and works
-  around the termination: for a last value shorter than three bytes it
-  reads the empty key, which no request sets, so the string and ARN
-  operators compare with no values (`policy.Condition.Eval`).
-  `docs/differences.md` records the difference.
+- **rgw-go:** takes the key from the last value too, but lets that reading
+  grant nothing alone: an Allow's condition that names a policy variable holds
+  only where Amazon S3's answer does as well, and a Deny's where either does
+  (`policy.Condition.EvalFor`; `docs/differences.md`, "An Allow's condition that
+  names a policy variable holds only where Amazon S3 reads it so"). It works
+  around the termination: for a last value shorter than three bytes it reads the
+  empty key, which no request sets, so the string and ARN operators compare with
+  no values (`policy.Condition.Eval`).
 - **Upstream:** reported to the Ceph security team (security@ceph.io) on
   2026-10-05; awaiting response. A prior-art search found no report or fix;
   it is distinct from the parse-time terminations
@@ -8441,10 +8437,9 @@ Every new entry adds its row to this table, in document order.
   (`internal/policy/policy.go`) judges a policy as Amazon S3 does, so an
   Allow statement whose Principal names principals by fixed values, holding
   no wildcard or policy variable, is not public, whatever its conditions.
-  An Allow statement whose NotPrincipal names principals but not the
-  wildcard, which only Squid parses, grants every other principal and is
-  public unless a condition limits it (`docs/differences.md`, "A bucket
-  policy is public as Amazon S3 judges it"). GetBucketPolicyStatus's
+  An Allow statement with a NotPrincipal does not parse on either release
+  (`docs/differences.md`, "A policy may not allow everyone but those it names,
+  on Squid too"). GetBucketPolicyStatus's
   IsPublic takes that judgment (`internal/op/policystatus.go`), so it
   reports the policy of
   `test_get_nonpublicpolicy_principal_bucket_policy_status` not public on
@@ -8464,6 +8459,41 @@ Every new entry adds its row to this table, in document order.
 - **Found:** phase 1 unit Z, Task 4, 2026-10-04, transcribing `is_public`
   at both tags; derived from the source, and reproduced on 2026-10-15 in
   phase 2 task S3.
+
+## Squid takes a policy statement that allows everyone but the principals it names
+
+- **Kind:** defect, fixed in v20.2.0 and unfixed on squid.
+  Reproduced on v19.2.7 on 2026-12-30: a bucket policy that allows everyone but
+  one user is stored with 204, and grants an anonymous request; v20.2.4 answers
+  the PUT with 400 InvalidArgument.
+- **Evidence:**
+  - AWS does not support the pair: "`NotPrincipal` must be used with
+    `"Effect":"Deny"`. Using it with `"Effect":"Allow"` is not supported"
+    (https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_notprincipal.html).
+  - v19.2.7's parser takes it: `ParseState::do_string` ends without a check of
+    the statement's effect
+    ([rgw_iam_policy.cc:749-759](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L749-L759)),
+    and `eval_principal` applies the statement to every identity its
+    NotPrincipal does not name
+    ([rgw_iam_policy.cc:1271](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_iam_policy.cc#L1271)).
+  - v20.2.4 refuses the parse, "Allow with NotPrincipal is not allowed."
+    ([rgw_iam_policy.cc:771-776](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L771-L776)),
+    by fbb7c3df31e ("rgw: donot allow NotPrincipal with Allow Effect",
+    2024-07-19).
+- **Impact:** on Squid a bucket owner who writes an Allow for all but one user
+  opens the bucket to every other requester, the anonymous one among them. After
+  an upgrade to Tentacle the stored policy no longer parses, so the bucket refuses
+  every request but an administrator's.
+- **Releases:** v19.2.6 and v19.2.7. The first release with the fix is v20.2.0;
+  v20.2.4 has it. Older squid releases not checked.
+- **rgw-go:** refuses the pair on both releases (`internal/policy/parse.go`;
+  `docs/differences.md`, "A policy may not allow everyone but those it names, on
+  Squid too").
+- **Upstream:** no tracker issue; fixed on main by
+  [ceph/ceph#58686](https://github.com/ceph/ceph/pull/58686) (merge
+  f84a159f075, in main 82e171eb7a8), with no squid backport.
+- **Found:** phase 2 task S44, 2026-12-25, by a comparison of rgw-go with the
+  fixes Ceph has merged.
 
 ## Tentacle's is_public misses a fixed principal that admits the anonymous requester
 
@@ -40290,8 +40320,10 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's date conditions read no UTC offset
 
 - **Kind:** defect, possibly security-relevant, conditional on a date
-  condition meeting a date written with a UTC offset. Unreproduced: derived
-  from the source.
+  condition meeting a date written with a UTC offset. Reproduced on v19.2.7
+  and v20.2.4 on 2026-12-30: a Deny under `DateGreaterThan` `aws:CurrentTime`
+  an hour ago refuses a GetObject where the time ends in `Z`, and lets it past
+  where it ends in `+00:00` or `+09:00`.
 - **Evidence:** each pair of links is v19.2.7's, then v20.2.4's;
   `iso_8601.cc` is the same at both tags.
   - `Condition::as_date` converts a date condition's values and the
@@ -40347,12 +40379,13 @@ Every new entry adds its row to this table, in document order.
 - **rgw-go:** reproduces it wherever it evaluates as radosgw does:
   `policy.AsDate` converts through `iso8601.ParseWrapped`, which reads the
   forms `from_iso_8601` reads (`internal/policy/convert.go`,
-  `internal/iso8601/iso8601.go`), for every Allow and for a Deny's condition
-  on a key the request holds as written. Amazon S3's answer, which a Deny
-  takes for a key the request holds in another ASCII case than the
-  condition's, reads a date and time with an offset as the instant it
-  names (`internal/policy/condition.go`; `docs/differences.md`, "A Deny's
-  condition key names match whatever their case").
+  `internal/iso8601/iso8601.go`), for every Allow and for one of the two
+  answers a Deny's condition takes. The other, Amazon S3's, reads a date and time
+  with an offset as the instant it names, for a key the request holds as the
+  condition writes it and for one in another ASCII case
+  (`internal/policy/condition.go`; `docs/differences.md`, "A Deny's condition
+  holds where Amazon S3's evaluation or radosgw's holds" and "A Deny's condition
+  key names match whatever their case").
 - **Upstream:** pending: sent for reproduction and disclosure.
 - **Found:** phase 2 task S10's adversarial review, its third re-run,
   2026-11-19, comparing the date forms radosgw converts with the W3C
@@ -41197,8 +41230,8 @@ Every new entry adds its row to this table, in document order.
 
 ## radosgw never sets aws:SecureTransport to false
 
-- **Kind:** defect, possibly security-relevant. Unreproduced: derived from
-  the source.
+- **Kind:** defect, possibly security-relevant. Reproduced on v19.2.7 and
+  v20.2.4 on 2026-12-30, for an Allow.
 - **Evidence:**
   - `rgw_build_iam_environment` adds `aws:SecureTransport` with the value
     `true` when the request's transport is secure, and adds no such key
@@ -41222,12 +41255,16 @@ Every new entry adds its row to this table, in document order.
     in the IAM User Guide's archived source).
 - **Releases:** v19.2.7, v20.2.4 and main at 203e7c52025d (2026-10-30); older
   releases not checked.
-- **rgw-go:** reproduces it for an Allow, and not for a Deny. `baseKeys`
-  adds the key as radosgw does, with the value `true` for a secure request
-  alone, and an Allow reads that environment alone. A Deny reads Amazon S3's
-  request context beside it, where the key is `false` for a request that is
-  not secure (`amazonKeys`, `internal/authz/env.go`; `docs/differences.md`,
-  "A Deny reads the condition keys Amazon S3 sets").
+  - So an Allow under `BoolIfExists` `aws:SecureTransport` `true`, or `Null`
+    `true`, grants a request over plain HTTP: on both releases each
+    of the two granted another user and an anonymous request.
+- **rgw-go:** does not reproduce it. `baseKeys` adds the key as radosgw does,
+  with the value `true` for a secure request alone, and both effects read Amazon
+  S3's beside it, `false` for a request that is not secure: a Deny holds where
+  either does (`amazonKeys`, `internal/authz/env.go`; `docs/differences.md`,
+  "A Deny reads the condition keys Amazon S3 sets"), and an Allow only where
+  both do, so that it grants no more than radosgw's (`markForAllow`; "An Allow
+  does not take a key the request did not send for one it sent").
 - **Upstream:** we filed [#84126](https://tracker.ceph.com/issues/84126), whose
   fix, [ceph/ceph#74922](https://github.com/ceph/ceph/pull/74922), is open ("rgw: fix
   aws:SecureTransport, negated conditions and condition key case"):
@@ -41237,7 +41274,42 @@ Every new entry adds its row to this table, in document order.
   related, not a fix: it was closed in 2021 with "I believe this is fixed in
   current Ceph" and no fix linked.
 - **Found:** phase 2 task S9's implementation, 2026-11-15, listing the keys a
-  Deny's negated operator meets; derived from the source, not reproduced.
+  Deny's negated operator meets, derived from the source; reproduced by phase 2
+  task S35.
+
+## radosgw holds a condition key empty for a subuser or a header the request does not have
+
+- **Kind:** defect, possibly security-relevant, conditional on a policy that
+  allows on the presence of `rgw:subuser`, `aws:Referer` or `aws:UserAgent`.
+  Reproduced for `rgw:subuser` on v19.2.7 and v20.2.4 on 2026-12-30: an Allow
+  under `StringLike` `*` granted a user's own keys and an anonymous request, and
+  one under `Null` `false` did on v20.2.4. The headers' half is derived from the
+  source.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `rgw_build_iam_environment` adds `rgw:subuser` with whatever
+    `get_subuser()` gives, the empty string for a request no subuser makes
+    ([rgw_op.cc:900-902](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L900-L902),
+    [rgw_op.cc:935-937](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L935-L937)),
+    and `aws:Referer` and `aws:UserAgent` with a header's value, also an empty
+    one
+    ([rgw_op.cc:860-863](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L860-L863)
+    and [:888-891](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L888-L891),
+    [rgw_op.cc:895-898](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L895-L898)
+    and [:923-926](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L923-L926)).
+  - So an Allow under `StringLike` `rgw:subuser` `*` on both releases, or under
+    `Null` `rgw:subuser` `false` on v20.2.4, which reads as one for subusers
+    alone, grants the user's own keys too, and one on the presence of a Referer
+    grants a request that sends the header empty.
+- **Releases:** v19.2.7 and v20.2.4; older releases not checked.
+- **rgw-go:** holds the keys as radosgw does, and an Allow's condition on one
+  holds only where it holds with the key absent too, on both releases
+  (`markForAllow`, `internal/authz/env.go`; `docs/differences.md`, "An Allow does
+  not take a key the request did not send for one it sent").
+- **Upstream:** none found on 2026-12-30: tracker.ceph.com and ceph/ceph's pull
+  requests searched for `rgw:subuser`, `aws:Referer` and
+  `rgw_build_iam_environment`.
+- **Found:** phase 2 task S31's review, 2026-12-23, by its reading of the keys an
+  Allow meets for something not sent; numbered as task S35.
 
 ## radosgw sets few of the condition keys Amazon S3 sets on S3 requests
 
@@ -43687,7 +43759,8 @@ Every new entry adds its row to this table, in document order.
 ## radosgw's user id string form and its parse are not inverses when an id holds the tenant delimiter
 
 - **Kind:** defect; unfixed at v19.2.7 and v20.2.4. Derived from the source
-  at both tags; not reproduced on a running radosgw.
+  at both tags; what it does to a running radosgw is reproduced under
+  "[radosgw lets the creation of a user take over another user's record](#radosgw-lets-the-creation-of-a-user-take-over-another-users-record)", below.
 - **Evidence:**
   - `rgw_user::from_str` splits a uid string on `$`: the first `$` ends the
     tenant, the first `$` of the remainder ends the namespace, and the id
@@ -43737,12 +43810,69 @@ Every new entry adds its row to this table, in document order.
   and must not, since the string form is what radosgw reads. `String`'s doc
   comment claimed to be the inverse of `ParseUserID`; that claim was false
   over this id set and is corrected in the same change as this entry.
-- **Upstream:** pending: sent for reproduction and disclosure; the row is
-  held as possibly security-relevant with no reproduction scheduled.
+- **Upstream:** pending: sent for reproduction and disclosure. The harm found
+  since, and the searches made for a report, are under "[radosgw lets the creation of a user take over another user's record](#radosgw-lets-the-creation-of-a-user-take-over-another-users-record)", below.
 - **Found:** the rados-formats fuzz run, 2026-11-21 to 2026-11-28, its F2;
   the create and external-identity paths traced from the source at both
   tags on 2026-11-30
   (`.superpowers/sdd/sweep/rgw-user-dollar-sources.md`).
+
+## radosgw lets the creation of a user take over another user's record
+
+- **Kind:** defect, security-relevant: whoever may create a user takes over
+  one of another tenant. Reproduced on v19.2.7 and v20.2.4 on 2026-12-30.
+- **Evidence:**
+  - Run on a radosgw of each release: tenant a's user `b` holds a key and a
+    bucket with an object. `radosgw-admin user create --uid '$$a$b'`, which
+    names the default tenant's user `a$b`, exits 0, and so PUT
+    `/admin/user?uid=$$a$b` answers 200. The record `user:a$b` is then the new
+    user's. b's key gets 403 AccessDenied on its own bucket, and the new key
+    reads and writes that bucket. In the other order, `$$a$b` first, the create
+    of `a$b` is refused: exit 17, 409.
+  - Read at both tags: the two users have one string form, `a$b`, which is the
+    record's name ("[radosgw's user id string form and its parse are not inverses when an id holds the tenant delimiter](#radosgws-user-id-string-form-and-its-parse-are-not-inverses-when-an-id-holds-the-tenant-delimiter)").
+    The read of the record compares the user it parses from the stored string
+    with the one asked for, and answers `EIO`, "user id mismatch", where they
+    differ
+    ([svc_user_rados.cc:143-146](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/services/svc_user_rados.cc#L143-L146),
+    [svc_user_rados.cc:125-128](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_user_rados.cc#L125-L128)).
+    `RGWUser::init` takes any error of `load_user` for a user that does not exist
+    ([rgw_user.cc:1416-1420](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L1416-L1420),
+    [rgw_user.cc:1421-1425](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1421-L1425)),
+    so the create goes on and writes over the record.
+  - An ACL's owner and grantees are written in the same string form and parsed on
+    decode
+    ([rgw_acl.h:128-136](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_acl.h#L128-L136),
+    [rgw_acl.h:360-374](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_acl.h#L360-L374),
+    [rgw_acl.h:128-136](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_acl.h#L128-L136),
+    [rgw_acl.h:360-374](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_acl.h#L360-L374)).
+    `ceph-dencoder type ACLOwner` and `ACLGrant`, `decode encode export`, run at
+    both tags once and again over the output, so turn `$$a$b` into `a$b`; `$$t$$u`
+    into `t$$u` and then `t$u`; `t$$$u` into `t$$u` and then `t$u`; and
+    `$RGW12345678901234567`, a user, into the account's id. No gateway stores the
+    first of these: run on both releases, a radosgw writes `a$b` for the user
+    `$$a$b` the first time, and no PutObjectAcl or PutBucketAcl after it moved a
+    right.
+- **Trigger:** a create, by `radosgw-admin` or by the admin API with
+  `users=write`, of a user of the default tenant whose id is another tenant's name,
+  a `$` and the id of a user there.
+- **Impact:** the existing user loses its keys and its access, and the new one gets
+  its buckets and objects.
+- **Releases:** v19.2.7 and v20.2.4; older releases not checked.
+- **rgw-go:** does not reproduce the takeover: the same create over that user
+  answers 500 and changes nothing, on both releases. What it does otherwise with
+  a user of such an id is plan task F110. Its ACLs hold the ids as the one parse gives
+  them and write their string form once, with radosgw's bytes (`acl.Owner`,
+  `acl.Grant`).
+- **Upstream:** none found on 2026-12-30: tracker.ceph.com's issues, by full text,
+  for `ACLGrant` and its family, `rgw_user from_str`, `parse_owner`, "acl grant
+  wrong user" and "user id contains dollar sign" (the control `dir_suggest_changes`
+  finds [#54528](https://tracker.ceph.com/issues/54528)), and ceph/ceph's pull
+  requests for `ACLGrant`, `rgw_user from_str` and "tenant delimiter". No report and
+  no fix. The nearest is [#79816](https://tracker.ceph.com/issues/79816), the admin
+  API's missing tenant parameter.
+- **Found:** the rados-formats fuzz run, 2026-11-21 to 2026-11-28, its F2, for the
+  string form; the takeover by the review of plan task S28, 2026-12-30.
 
 ## librados segfaults in the OSD op reply path under radosgw-admin bucket list and bucket check
 
@@ -45087,10 +45217,50 @@ Every new entry adds its row to this table, in document order.
 - **Found:** plan task V42, 2026-12-22, by a cluster spec whose setup it
   refused.
 
+## radosgw lets a bucket policy that allows an account grant each of its users
+
+- **Kind:** defect, security-relevant; fixed at main 82e171eb7a8, in no release
+  of the squid or tentacle lines. Reproduced on v19.2.7 and v20.2.4 on 2026-12-30
+  by Ceph's own s3-tests, `test_same_account_bucket_policy_allow_account_arn` and
+  `test_same_account_bucket_policy_allow_account_id`, which fail on both.
+- **Evidence:** each pair of links is v19.2.7's, then v20.2.4's.
+  - `evaluate_iam_policies` returns the resource policy's Allow whatever principal
+    matched
+    ([rgw_common.cc:1230-1234](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_common.cc#L1230-L1234),
+    [rgw_common.cc:1243-1247](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_common.cc#L1243-L1247)),
+    so a bucket policy that allows `arn:aws:iam::ID:root` or the bare id lets in
+    every user of the account that owns the bucket, one with no identity policy
+    among them. An account principal "delegates authority to the account"
+    ([reference_policies_elements_principal.md:56](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_elements_principal.md?plain=1#L56)).
+  - main asks an identity policy to allow too, but for the account's root
+    ([rgw_common.cc:1254-1265](https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_common.cc#L1254-L1265)).
+  - main's fix depends on the order of the statements. Of several that allow it
+    keeps the principal of the last, and of one statement's principals the first
+    that matches
+    ([rgw_iam_policy.cc:2099-2111](https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_iam_policy.cc#L2099-L2111),
+    [:1381-1387](https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_iam_policy.cc#L1381-L1387)).
+    So a user whom one statement allows by name is refused where a later one
+    allows the account. Derived from the source, not run.
+  - At main 82e171eb7a8, radosgw takes a tenant's principal, `arn:aws:iam::TENANT:root`, for an account's,
+    so the change reaches the users outside any account too, whom the release note
+    does not name.
+- **Releases:** v19.2.7 and v20.2.4; the order of the statements, main at
+  82e171eb7a8.
+- **rgw-go:** reproduces neither, on either release: such an Allow needs an
+  identity policy's too, and an Allow of the user or of `*` suffices wherever it
+  stands (`policy.Policy.EvalGrant`; `docs/differences.md`, "A bucket policy that
+  allows the account does not let its users in by itself").
+- **Upstream:** [#74471](https://tracker.ceph.com/issues/74471), fixed by
+  [ceph/ceph#66999](https://github.com/ceph/ceph/pull/66999), merged on
+  2026-09-25. We have filed nothing on the order of the statements.
+- **Found:** 2026-12-25, by a comparison of rgw-go with the fixes Ceph has merged;
+  plan task S43.
+
 ## radosgw gives an anonymous request no aws:userid
 
-- **Kind:** defect, possibly security-relevant; fixed in v21.2.0. Unreproduced:
-  derived from the source.
+- **Kind:** defect, possibly security-relevant; fixed in v21.2.0. Reproduced
+  on v19.2.7 and v20.2.4 on 2026-12-30: a Deny of the `aws:userid` `anonymous`
+  lets an anonymous GetObject past.
 - **Evidence:**
   - Only a role session gets the key, as the role's id and the session's name
     (`RoleApplier::modify_request_state`,
@@ -45111,17 +45281,47 @@ Every new entry adds its row to this table, in document order.
 - **Releases:** v19.2.7 and v20.2.4. v21.2.0 sets the key for a local user: to
   the account id for an account's root user, and to the user's id for any other,
   and so to `anonymous` here.
-- **rgw-go:** reproduces it (`baseKeys`, `internal/authz/env.go`): on an
-  in-memory stand-in for RADOS since removed, at both releases, an anonymous
-  request is served under that Deny. A Deny on a negated operator or `Null`
-  `true` refuses it, as the key is absent. Plan task S36 has a Deny read the
-  key.
+- **rgw-go:** sets the key for every user on both releases, as v21.2.0 does but for
+  another tenant's user ("radosgw gives users of one id in two tenants the same
+  aws:userid", below), so that Deny refuses an anonymous request (`principalID`, `internal/authz/env.go`;
+  `docs/differences.md`, "A request holds the aws:userid of its user").
 - **Upstream:** [ceph/ceph#63672](https://github.com/ceph/ceph/pull/63672),
   merged on 2025-07-19 for `GetCallerIdentity`, sets the key and names no defect.
   A search of the tracker's full text and of ceph/ceph's pull requests for
   `aws:userid` found no report and no backport on 2026-12-23. We have filed
   nothing.
 - **Found:** plan task S34's adversarial review, 2026-12-23.
+
+## radosgw gives users of one id in two tenants the same aws:userid
+
+- **Kind:** defect, security-relevant. Unreproduced: derived from the source, as
+  neither v19.2.7 nor v20.2.4 sets the key for a user.
+- **Evidence:** at v21.2.0, and the same on main at 82e171eb7a8.
+  - A local user's key is its id without its tenant, but for an account's root user
+    ([rgw_auth.cc:1189-1193](https://github.com/ceph/ceph/blob/v21.2.0/src/rgw/rgw_auth.cc#L1189-L1193),
+    [rgw_auth.cc:1197-1201](https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_auth.cc#L1197-L1201)).
+  - So is that of a user Keystone or LDAP authenticates
+    ([rgw_auth.cc:1056-1060](https://github.com/ceph/ceph/blob/v21.2.0/src/rgw/rgw_auth.cc#L1056-L1060),
+    [rgw_auth.cc:1064-1068](https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_auth.cc#L1064-L1068)).
+  - A role session's is the role's id and the session's name, which is unique
+    ([rgw_auth.cc:1345-1347](https://github.com/ceph/ceph/blob/v21.2.0/src/rgw/rgw_auth.cc#L1345-L1347),
+    [rgw_auth.cc:1354-1356](https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_auth.cc#L1354-L1356)).
+  - Amazon's names one principal, "the requester's principal identifier"
+    ([reference_policies_condition-keys.md:1153](https://github.com/awsdocs/iam-user-guide/blob/e2b8637a825b9f292bb04af61277d067dfcc5676/doc_source/reference_policies_condition-keys.md?plain=1#L1153)).
+- **Trigger:** a bucket policy that allows everyone on `aws:userid` the id of one
+  user, and another tenant with a user of that id.
+- **Impact:** the policy grants both. A Deny written to let in that user alone, by
+  `StringNotEquals`, lets both past.
+- **Releases:** v21.2.0 and main 82e171eb7a8. v19.2.7 and v20.2.4 set the key for role sessions
+  alone.
+- **rgw-go:** does not reproduce it: an Allow of a bucket's policy reads another
+  tenant's user by the id with its tenant, and a Deny reads both forms
+  (`forResource`, `internal/authz/env.go`; `docs/differences.md`, "A request holds
+  the aws:userid of its user").
+- **Upstream:** none; not filed. A search of the tracker's full text and of
+  ceph/ceph's pull requests for `aws:userid` and `modify_request_state` found no
+  report of it on 2026-12-30.
+- **Found:** plan task S36, 2026-12-30, by a review of its first commit.
 
 ## radosgw since 19.2.3 aborts an upload without comparing its version
 

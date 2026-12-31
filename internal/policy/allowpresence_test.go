@@ -52,9 +52,9 @@ var _ = Describe("an Allow's condition on a key marked unsent", func() {
 			// The key named by a policy variable: with no value for it, the
 			// variable matches nothing.
 			Entry("StringEquals a variable naming it", runtime(cond(policy.OpStringEquals, "aws:username", "${s3:x-amz-acl}")), true, false),
-			Entry("StringNotEquals a variable naming it", runtime(cond(policy.OpStringNotEquals, "aws:Referer", "${s3:x-amz-acl}")), true, true),
+			Entry("StringNotEquals a variable naming it", runtime(cond(policy.OpStringNotEquals, "aws:Referer", "${s3:x-amz-acl}")), true, false),
 			Entry("StringEquals a variable naming another key", runtime(cond(policy.OpStringEquals, "aws:username", "${aws:username}")), true, true),
-			Entry("a typed operator, which reads no variable", runtime(cond(policy.OpBool, "aws:Referer", "${s3:x-amz-acl}")), true, true),
+			Entry("a typed operator, which takes no variable", runtime(cond(policy.OpBool, "aws:Referer", "${s3:x-amz-acl}")), true, false),
 		)
 
 		It("needs Null's values to ask for both the key's presence and its absence, which none do, on "+rel.String(), func() {

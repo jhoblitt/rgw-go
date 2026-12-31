@@ -69,7 +69,7 @@ func userOwner(tenant, id string) meta.Owner {
 func ownerACL(o meta.Owner) acl.Policy { return acl.DefaultPolicy(o, o.String()) }
 
 func publicRead(o meta.Owner) acl.Policy {
-	owner := acl.Owner{ID: o.String(), DisplayName: o.String()}
+	owner := acl.Owner{ID: o, DisplayName: o.String()}
 	p, err := acl.Canned(owner, owner, "public-read")
 	Expect(err).NotTo(HaveOccurred())
 	return p
@@ -112,7 +112,7 @@ var (
 )
 
 func userGrant(id string, perm acl.Permission) acl.Grant {
-	return acl.Grant{Type: acl.GranteeCanonUser, ID: id, Name: id, Permission: perm}
+	return acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner(id), Name: id, Permission: perm}
 }
 
 func userIdentity(tenant, id string) op.Identity {
@@ -1062,9 +1062,11 @@ var _ = Describe("Evaluator", func() {
 						f.setAttr("", "polbkt", attrPublicAccess, pabAttr(acl.PublicAccessBlock{RestrictPublicBuckets: true}))
 						Expect(f.getObject(anon(), "polbkt", "o")).To(MatchError(op.ErrAccessDenied), "anonymous through %s", principal)
 					}
-					Expect(admitted).To(ConsistOf(`"*"`, `{"AWS": "*"}`, `{"AWS": ""}`, `{"AWS": "arn:aws:iam:::root"}`,
-						`{"AWS": "arn:aws:iam:::user/anonymous"}`, `{"AWS": "arn:aws:iam:::user/anonymous:*"}`,
-						`{"Federated": "arn:aws:iam:::root"}`),
+					// The default tenant's account admits no requester by itself
+					// (docs/differences.md, "A bucket policy that allows the
+					// account does not let its users in by itself").
+					Expect(admitted).To(ConsistOf(`"*"`, `{"AWS": "*"}`,
+						`{"AWS": "arn:aws:iam:::user/anonymous"}`, `{"AWS": "arn:aws:iam:::user/anonymous:*"}`),
 						"the principals that admit the anonymous requester without the block")
 				})
 			})
@@ -1170,13 +1172,13 @@ var _ = Describe("Evaluator", func() {
 					f.bucket("anonw", alice, aclAttr(withGrant(ownerACL(alice), userGrant("anonymous", acl.PermWriteObjs))))
 					f.object("anonw", "o", aclAttr(ownerACL(alice)), nil)
 					f.bucket("anonobj", alice, aclAttr(ownerACL(alice)))
-					canned, err := acl.Canned(acl.Owner{ID: "anonymous"}, acl.Owner{ID: "alice", DisplayName: "alice"}, "")
+					canned, err := acl.Canned(acl.Owner{ID: meta.ParseOwner("anonymous")}, acl.Owner{ID: meta.ParseOwner("alice"), DisplayName: "alice"}, "")
 					Expect(err).NotTo(HaveOccurred())
 					f.object("anonobj", "canned", aclAttr(canned), nil)
-					owned := acl.Policy{Owner: acl.Owner{ID: "anonymous"}}
+					owned := acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("anonymous")}}
 					owned.ACL.AddGrant(userGrant("bob", acl.PermRead))
 					f.object("anonobj", "owned", aclAttr(owned), nil)
-					f.bucket("anonown", alice, aclAttr(acl.Policy{Owner: acl.Owner{ID: "anonymous"}}))
+					f.bucket("anonown", alice, aclAttr(acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("anonymous")}}))
 					f.object("anonown", "o", aclAttr(ownerACL(alice)), nil)
 				})
 
@@ -1314,7 +1316,7 @@ var _ = Describe("Evaluator", func() {
 				)
 
 				It("lets the bucket's owner through with no grant and no policy", func() {
-					f.bucket("bare", userOwner("", "alice"), aclAttr(acl.Policy{Owner: acl.Owner{ID: "alice", DisplayName: "alice"}}))
+					f.bucket("bare", userOwner("", "alice"), aclAttr(acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("alice"), DisplayName: "alice"}}))
 					for _, o := range blockCheckOps {
 						Expect(ownerOrPolicy(alice(), "bare", o)).To(Succeed(), "an ACL of no grants, %s", o.name)
 						Expect(ownerOrPolicy(alice(), "priv", o)).To(Succeed(), "the default ACL, %s", o.name)
@@ -1358,7 +1360,7 @@ var _ = Describe("Evaluator", func() {
 				})
 
 				It("passes an anonymous owner unless IgnorePublicAcls sets its ownership aside", func() {
-					f.bucket("anonowned", userOwner("", "alice"), aclAttr(acl.Policy{Owner: acl.Owner{ID: "anonymous"}}))
+					f.bucket("anonowned", userOwner("", "alice"), aclAttr(acl.Policy{Owner: acl.Owner{ID: meta.ParseOwner("anonymous")}}))
 					for _, o := range blockCheckOps {
 						Expect(ownerOrPolicy(anon(), "anonowned", o)).To(Succeed(), "no block, %s", o.name)
 					}

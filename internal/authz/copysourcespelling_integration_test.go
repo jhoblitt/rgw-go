@@ -169,19 +169,17 @@ var _ = Describe("a policy on s3:x-amz-copy-source", cephtest.CheckCluster, func
 				Expect(partServed(ctx, "acctbkt/another")).To(BeTrue())
 				who = user(policyStmt("Allow", "Action", "*", "s3:GetObject"),
 					stmt("Allow", "", "s3:PutObject", "arn:aws:s3:::*", `{"StringNotEqualsIfExists": {"s3:x-amz-copy-source": ["acctbkt/o", "acctbkt/x"]}}`))
-				// Squid's negated operators hold where any value differs.
-				Expect(partServed(ctx, "acctbkt/o")).To(Equal(rel == denc.Squid), "one of several")
-				Expect(served(ctx, "acctbkt/o")).To(Equal(rel == denc.Squid), "one of several, a CopyObject")
+				Expect(partServed(ctx, "acctbkt/o")).To(BeFalse(), "one of several")
+				Expect(served(ctx, "acctbkt/o")).To(BeFalse(), "one of several, a CopyObject")
 				Expect(partServed(ctx, "acctbkt/another")).To(BeTrue(), "none of several")
 			})
 
-			It("exempts from a Deny each source a negated list names, of a CopyObject by the release's rule", func(ctx SpecContext) {
+			It("exempts from a Deny each source a negated list names", func(ctx SpecContext) {
 				f.setPolicy("acctbkt", doc(stmt("Deny", `"*"`, "s3:PutObject", "arn:aws:s3:::*",
 					`{"StringNotEquals": {"s3:x-amz-copy-source": ["acctbkt/o", "acctbkt/another"]}}`)))
 				for _, s := range []string{"acctbkt/o", "acctbkt/another"} {
 					Expect(partServed(ctx, s)).To(BeTrue(), "%s, a part", s)
-					// Squid's negated operators hold where any value differs.
-					Expect(served(ctx, s)).To(Equal(rel != denc.Squid), "%s, a CopyObject", s)
+					Expect(served(ctx, s)).To(BeTrue(), "%s, a CopyObject", s)
 				}
 				Expect(partServed(ctx, "acctbkt/ver")).To(BeFalse(), "a part of another source")
 				Expect(served(ctx, "acctbkt/ver")).To(BeFalse(), "a CopyObject of another source")
@@ -191,13 +189,8 @@ var _ = Describe("a policy on s3:x-amz-copy-source", cephtest.CheckCluster, func
 				f.setPolicy("acctbkt", doc(stmt("Deny", `"*"`, "s3:PutObject", "arn:aws:s3:::*", `{"Null": {"s3:x-amz-copy-source": "false"}}`)))
 				Expect(served(ctx, "acctbkt/o")).To(BeFalse())
 				Expect(partServed(ctx, "acctbkt/o")).To(BeFalse())
-				// Squid's Null holds on an absent key whatever its value.
-				want := 200
-				if rel == denc.Squid {
-					want = 403
-				}
-				Expect(serve(ctx, h, http.MethodPut, part, "x", "Content-Length", "1")).To(Equal(want))
-				Expect(serve(ctx, h, http.MethodPut, "/acctbkt/k", "x")).To(Equal(want), "a PutObject")
+				Expect(serve(ctx, h, http.MethodPut, part, "x", "Content-Length", "1")).To(Equal(200))
+				Expect(serve(ctx, h, http.MethodPut, "/acctbkt/k", "x")).To(Equal(200), "a PutObject")
 			})
 
 			It("is no key of the copy's s3:PutObjectTagging", func(ctx SpecContext) {

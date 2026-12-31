@@ -78,22 +78,15 @@ var _ = Describe("the keys Amazon S3's request context sets for a Deny", func() 
 					`{"StringNotEqualsIfExists": {"s3:authType": "REST-HEADER"}}`, policy.Deny, policy.Deny),
 			)
 
-			It("reads a negated operator over several values as Amazon S3 does on its context, and as the release's radosgw does on radosgw's", func() {
+			It("reads a negated operator over several values as a match of none, on Amazon S3's context and on radosgw's", func() {
 				cond := `{"StringNotEquals": {"s3:authType": ["REST-HEADER", "REST-QUERY-STRING"]}}`
 				Expect(judge("Deny", cond, amazon("REST-HEADER"))).To(Equal(policy.Pass), "a value it names")
 				Expect(judge("Deny", cond, amazon("POST"))).To(Equal(policy.Deny), "a value it does not name")
 				Expect(judge("Deny", cond, radosgw())).To(Equal(policy.Deny), "no value")
 				typed := `{"NumericNotEquals": {"aws:EpochTime": ["1795089600", "1"]}}`
 				Expect(judge("Deny", typed, amazon("REST-HEADER"))).To(Equal(policy.Pass), "a typed operator, a value it names")
-				// Squid's radosgw holds a negated operator where some value
-				// differs, so its reading of aws:username, which it holds,
-				// still refuses there.
 				held := `{"StringNotEquals": {"aws:username": ["alice", "bob"]}}`
-				want := policy.Pass
-				if rel == denc.Squid {
-					want = policy.Deny
-				}
-				Expect(judge("Deny", held, amazon("REST-HEADER"))).To(Equal(want), "a key radosgw holds")
+				Expect(judge("Deny", held, amazon("REST-HEADER"))).To(Equal(policy.Pass), "a key radosgw holds")
 			})
 
 			It("judges each condition of a Deny on either, as it judges a Deny's evaluation", func() {

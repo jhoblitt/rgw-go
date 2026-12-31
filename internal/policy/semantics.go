@@ -2,30 +2,13 @@ package policy
 
 import "github.com/jhoblitt/rgw-go/internal/denc"
 
-// Semantics selects the release whose policy rules rgw-go follows, so that a
-// stored policy parses and evaluates as the zone's own radosgw parses and
-// evaluates it. The zero value is v19.2.6's; each field takes v20.2.4's rule
-// in its place.
+// Semantics selects the release whose policy rules rgw-go follows where the
+// two differ and Ceph has merged no fix for the older one's
+// (docs/differences.md, "On Squid a negated condition holds only when none of
+// its values matches, and Null reads its value"; "A policy may not allow everyone but
+// those it names, on Squid too"). The zero value is v19.2.6's;
+// each field takes v20.2.4's rule in its place.
 type Semantics struct {
-	// NullTestsValues: Null compares whether the key is absent, as a bool,
-	// with the condition's values
-	// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L876-L879 at v20.2.4),
-	// where v19.2.6 answers whether the key is absent and ignores them
-	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_iam_policy.cc#L857-L859).
-	// Without it an Allow's Null reads them too (Condition.EvalFor).
-	NullTestsValues bool
-	// NotMeansNone: the Not operators hold when no pair of an environment
-	// value and a condition value matches (multimap_none and typed_none, e.g.
-	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L910-L912 at v20.2.4),
-	// where v19.2.6 holds when some pair differs (orrible and shortible over
-	// std::not_fn, e.g.
-	// https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_iam_policy.cc#L890-L892).
-	NotMeansNone bool
-	// RejectAllowWithNotPrincipal: an Allow statement with a NotPrincipal
-	// fails the parse, "Allow with NotPrincipal is not allowed."
-	// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L773-L776 at v20.2.4);
-	// v19.2.6 accepts it.
-	RejectAllowWithNotPrincipal bool
 	// ServicePrincipals: a "Service" principal names that service
 	// (https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_iam_policy.cc#L591-L592 at v20.2.4);
 	// v19.2.6's parse_principal has no case for it and treats it as an
@@ -48,10 +31,7 @@ type Semantics struct {
 func SemanticsFor(r denc.Release) Semantics {
 	tentacle := r >= denc.Tentacle
 	return Semantics{
-		NullTestsValues:             tentacle,
-		NotMeansNone:                tentacle,
-		RejectAllowWithNotPrincipal: tentacle,
-		ServicePrincipals:           tentacle,
-		FindKeepsFirstValue:         tentacle,
+		ServicePrincipals:   tentacle,
+		FindKeepsFirstValue: tentacle,
 	}
 }

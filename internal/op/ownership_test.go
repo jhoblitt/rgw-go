@@ -314,11 +314,11 @@ var _ = Describe("bucket ownership controls ops", cephtest.CheckCluster, func() 
 				}
 			},
 			Entry("a named user's WRITE_ACP", func() op.Identity { return f.bob },
-				acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermWriteACP}),
+				acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermWriteACP}),
 			Entry("a named user's FULL_CONTROL", func() op.Identity { return f.bob },
-				acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermFullControl}),
+				acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermFullControl}),
 			Entry("a named user's READ_ACP", func() op.Identity { return f.bob },
-				acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermReadACP}),
+				acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermReadACP}),
 			Entry("AllUsers' WRITE_ACP and READ_ACP, to the anonymous user", op.Anonymous,
 				acl.Grant{Type: acl.GranteeGroup, Group: acl.GroupAllUsers, Permission: acl.PermWriteACP},
 				acl.Grant{Type: acl.GranteeGroup, Group: acl.GroupAllUsers, Permission: acl.PermReadACP}),
@@ -335,7 +335,7 @@ var _ = Describe("bucket ownership controls ops", cephtest.CheckCluster, func() 
 						policyStatement("Allow", "s3:PutBucketOwnershipControls", "arn:aws:s3:::plain"),
 						policyStatement("Allow", "s3:GetBucketOwnershipControls", "arn:aws:s3:::plain"))},
 				}
-			}, acl.Grant{Type: acl.GranteeCanonUser, ID: otherAccount, Name: "acme", Permission: acl.PermFullControl}),
+			}, acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner(otherAccount), Name: "acme", Permission: acl.PermFullControl}),
 		)
 		It("serves the owner, whom no policy names", func(ctx SpecContext) {
 			for _, o := range ops() {
@@ -696,7 +696,7 @@ var _ = Describe("bucket ownership controls ops", cephtest.CheckCluster, func() 
 					func() map[string][]byte {
 						set := noLongerAllowed()
 						p := acl.DefaultPolicy(f.alice.Owner, "Alice")
-						p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermWriteACP})
+						p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermWriteACP})
 						set[meta.AttrACL] = encodedPolicy(p)
 						return set
 					}),

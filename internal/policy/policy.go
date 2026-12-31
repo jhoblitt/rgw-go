@@ -52,22 +52,38 @@ type Policy struct {
 // also Deny when the evaluation costs more than ownSteps for each byte of the
 // policy and what env's Budget holds.
 func (p *Policy) Eval(env Env, id Identity, a Action, res *ARN, sem Semantics) Effect {
-	allowed := false
+	effect, _ := p.EvalGrant(env, id, a, res, sem)
+	return effect
+}
+
+// EvalGrant is Eval, and whether an Allow reaches id through its account or
+// tenant alone: no statement that allows names id's own principal or "*". Such a
+// grant lets the account hand the access on, and within the account does not let
+// the user in by itself, as Ceph's main judges it
+// (https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_common.cc#L1254-L1265).
+// main keeps the first principal of the last statement that allows
+// (https://github.com/ceph/ceph/blob/82e171eb7a8a9caa808d741ccaba5d7b96bd0f0f/src/rgw/rgw_iam_policy.cc#L2100-L2111),
+// so its answer changes with their order; EvalGrant's does not
+// (docs/differences.md, "A bucket policy that allows the account does not let its
+// users in by itself").
+func (p *Policy) EvalGrant(env Env, id Identity, a Action, res *ARN, sem Semantics) (effect Effect, throughAccount bool) {
+	allowed, own := false, false
 	ctxs := newReadings(env)
 	ctxs.budget.open(len(p.Text))
 	defer ctxs.budget.close()
 	for i := range p.Statements {
 		switch p.Statements[i].eval(ctxs, id, a, res, sem) {
 		case Deny:
-			return Deny
+			return Deny, false
 		case Allow:
 			allowed = true
+			own = own || p.Statements[i].namesOwn(id)
 		}
 	}
 	if allowed {
-		return Allow
+		return Allow, !own
 	}
-	return Pass
+	return Pass, false
 }
 
 // IsPublic reports whether the policy is public as Amazon S3 judges a bucket
@@ -89,18 +105,11 @@ func (p *Policy) IsPublic() bool {
 }
 
 // grantsEveryone is whether the statement's principals admit every
-// requester: its Principal listed one that countsAsEveryone, whatever its
-// NotPrincipal holds, since EvalPrincipal does not check a role against
-// NotPrincipal; or it names no Principal, and a NotPrincipal that excepts
-// some principals but not the wildcard. A statement naming neither applies
-// to no requester of a bucket. What Principal listed includes a principal
-// radosgw's set dropped; a NotPrincipal entry it drops never changes this
-// answer, since the set keeps the wildcard and never empties a list.
+// requester: its Principal listed one that countsAsEveryone, a principal
+// radosgw's set dropped included. No statement that allows holds a
+// NotPrincipal, which the parse refuses.
 func (s *Statement) grantsEveryone() bool {
-	if s.droppedOpenPrincipal || slices.ContainsFunc(s.Principals, countsAsEveryone) {
-		return true
-	}
-	return len(s.Principals) == 0 && len(s.NotPrincipals) > 0 && !slices.ContainsFunc(s.NotPrincipals, Principal.IsWildcard)
+	return s.droppedOpenPrincipal || slices.ContainsFunc(s.Principals, countsAsEveryone)
 }
 
 // countsAsEveryone is a Principal entry that grants every principal: the
@@ -137,7 +146,9 @@ const anonymousUser = "anonymous"
 // an account principal for the default tenant, which holds every user of
 // that tenant, or a user principal for anonymousUser in it. The requester has
 // no subuser, so of the subuser forms only ":*" matches it, and that holds a
-// wildcard. Such a principal grants every unauthenticated request.
+// wildcard. A user principal grants every unauthenticated request. An account
+// principal alone grants none (EvalGrant), and counts all the same, as the
+// tenant may have more users than the policy's author knows of.
 func admitsAnonymous(p Principal) bool {
 	switch {
 	case p.IsAccount():
@@ -156,6 +167,9 @@ type limitingKey struct {
 	ip bool
 	// value is the test each of a condition's values must pass.
 	value func(v string) bool
+	// anonymous is the value an anonymous request holds of the key, "" for
+	// none: a condition that holds on it limits no grant.
+	anonymous string
 }
 
 // limitingKeys are the keys Amazon S3 lists. Of its "AWS principal, user,
@@ -168,7 +182,7 @@ var limitingKeys = [...]limitingKey{
 	{name: "aws:SourceVpce", value: fixedValue},
 	{name: "aws:SourceOwner", value: fixedValue},
 	{name: "aws:SourceAccount", value: fixedValue},
-	{name: "aws:userid", value: fixedValue},
+	{name: "aws:userid", value: fixedValue, anonymous: anonymousUser},
 	{name: "aws:PrincipalOrgID", value: fixedValue},
 	{name: "s3:DataAccessPointArn", value: func(v string) bool { return fixedValue(v) || accessPointsOfAccount(v) }},
 	{name: "s3:DataAccessPointAccount", value: fixedValue},
@@ -179,7 +193,9 @@ var limitingKeys = [...]limitingKey{
 // its values: not an IfExists one or ForAllValues, each of which holds for a
 // request without the key, nor a negated one, which holds for every other
 // value. A condition with no value limits nothing, though it holds for no
-// request, so that a malformed block never makes a grant non-public.
+// request, so that a malformed block never makes a grant non-public. Nor does
+// one the anonymous caller meets, aws:userid's "anonymous", which grants every
+// anonymous request.
 func (c Condition) limitsGrant() bool {
 	if c.IfExists || len(c.Values) == 0 {
 		return false
@@ -202,7 +218,18 @@ func (c Condition) limitsGrant() bool {
 	default:
 		return false
 	}
-	return !slices.ContainsFunc(c.Values, func(v string) bool { return !k.value(v) })
+	return !slices.ContainsFunc(c.Values, func(v string) bool { return !k.value(v) }) && !c.admits(k.anonymous)
+}
+
+// admits is whether c holds for a request whose value for c's key is anonymous,
+// "" for a key an anonymous request lacks.
+func (c Condition) admits(anonymous string) bool {
+	if anonymous == "" {
+		return false
+	}
+	var env Env
+	env.Add(c.Key, anonymous)
+	return c.Eval(env, Semantics{})
 }
 
 // fixedValue is a condition value holding no pattern byte of the matching

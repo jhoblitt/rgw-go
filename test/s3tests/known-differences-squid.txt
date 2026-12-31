@@ -160,8 +160,7 @@
 ^s3tests\.functional\.test_s3::test_get_fixed_source_ip_bucket_policy_status$
 ^s3tests\.functional\.test_s3::test_get_nonpublicpolicy_principal_bucket_policy_status$
 
-# RestrictPublicBuckets enforced on Squid too, so that an anonymous GetObject a public bucket policy grants, to everyone or to arn:aws:iam:::root, is refused 403 AccessDenied; Squid's radosgw never enforces the setting and serves it (differences: "Squid clusters get Tentacle's checks outside the policy language")
-^s3tests\.functional\.test_s3::test_restrict_public_anonymous_root_principal$
+# RestrictPublicBuckets enforced on Squid too, so that an anonymous GetObject a public bucket policy grants to everyone is refused 403 AccessDenied; Squid's radosgw never enforces the setting and serves it (differences: "Squid clusters get Tentacle's checks outside the policy language")
 ^s3tests\.functional\.test_s3::test_block_public_restrict_public_buckets$
 
 # IgnorePublicAcls setting aside the user anonymous's grant and ownership on an object an anonymous request wrote, so that its anonymous GetObject and GetObjectAcl are refused 403 AccessDenied; radosgw still serves them (differences: "IgnorePublicAcls sets aside grants to the user anonymous and its ownership")
@@ -179,6 +178,10 @@
 
 # A Deny naming NotAction and no Action, applied to every action its NotAction does not name; radosgw's refuses nothing (differences: "A Deny that names NotAction and no Action refuses every action its NotAction does not name")
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_notaction$
+
+# A bucket policy that allows with NotPrincipal, refused 400 InvalidArgument as v20.2.4 refuses it; Squid's radosgw stores it (differences: "A policy may not allow everyone but those it names, on Squid too")
+^s3tests\.functional\.test_s3::test_bucket_policy_allow_notprincipal$
+
 # An anonymous DeleteObject of a GOVERNANCE version sent with x-amz-bypass-governance-retention, on a bucket whose ACL is public-read-write, refused 403 AccessDenied with the version kept; radosgw passes the bypass on the bucket ACL's WRITE and removes the version (differences: "No ACL grant authorizes a delete's governance bypass")
 ^s3tests\.functional\.test_s3::test_object_lock_delete_bypass_by_bucket_write_grantee$
 
@@ -205,7 +208,7 @@
 # A bucket policy Deny under StringNotLike aws:Referer, evaluated for a GetObject that sends no Referer header; radosgw answers a condition on a key the request lacks with its IfExists flag (differences: "A Deny's condition holds where Amazon S3's evaluation or radosgw's holds")
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_stringnotlike_key_absent$
 
-# A bucket policy Deny under Null aws:Referer false, evaluated for a GetObject that sends a Referer header; Squid's radosgw Null ignores its values (differences: "A Deny's condition holds where Amazon S3's evaluation or radosgw's holds")
+# A bucket policy Deny under Null aws:Referer false, evaluated for a GetObject that sends a Referer header; Squid's radosgw Null ignores its values (differences: "On Squid a negated condition holds only when none of its values matches, and Null reads its value")
 ^s3tests\.functional\.test_s3::test_bucket_policy_deny_null_false_key_present$
 
 # Lifecycle current expiration on a versioning-suspended bucket, writing the null delete marker, which replaces the null version and keeps any other as noncurrent; radosgw removes the current version outright, and an older version becomes current (differences: "Lifecycle expiration on a versioning-suspended bucket writes the null delete marker")
@@ -331,7 +334,7 @@
 # UploadPart and UploadPartCopy refuse x-amz-acl and the x-amz-grant-* headers with 400 InvalidArgument, storing no part; radosgw takes them, stores the ACL on the part's head and judges the part's s3:PutObject check by them (differences: "UploadPart and UploadPartCopy take no ACL header")
 ^s3tests\.functional\.test_s3::test_multipart_upload_part_acl_header$
 
-# An Allow under Null aws:Referer false does not grant a GetObject that sends no Referer; Squid's radosgw Null ignores its value and grants it (differences: "On Squid an Allow's Null holds only when its values ask for the key's absence")
+# An Allow under Null aws:Referer false does not grant a GetObject that sends no Referer; Squid's radosgw Null ignores its value and grants it (differences: "On Squid a negated condition holds only when none of its values matches, and Null reads its value")
 ^s3tests\.functional\.test_s3::test_bucket_policy_allow_null_false_key_absent$
 
 # A PutBucketPolicy, PutBucketTagging or DeleteObjects whose Content-MD5 is another body's answers 400 BadDigest and changes nothing; radosgw compares no digest of such a body and acts on it (differences: "A body read whole is held to its Content-MD5")

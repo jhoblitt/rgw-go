@@ -327,17 +327,17 @@ var _ = Describe("public access block ops", cephtest.CheckCluster, func() {
 			},
 			Entry("a named user's WRITE_ACP", func() op.Identity { return f.bob },
 				func() []byte {
-					return aliceGrants(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermWriteACP})
+					return aliceGrants(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermWriteACP})
 				},
 				acl.PublicAccessBlock{}),
 			Entry("a named user's FULL_CONTROL", func() op.Identity { return f.bob },
 				func() []byte {
-					return aliceGrants(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermFullControl})
+					return aliceGrants(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermFullControl})
 				},
 				acl.PublicAccessBlock{}),
 			Entry("a named user's READ_ACP", func() op.Identity { return f.bob },
 				func() []byte {
-					return aliceGrants(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermReadACP})
+					return aliceGrants(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermReadACP})
 				},
 				acl.PublicAccessBlock{}),
 			Entry("AllUsers' WRITE_ACP and READ_ACP with IgnorePublicAcls off, to the anonymous user", op.Anonymous,
@@ -356,12 +356,12 @@ var _ = Describe("public access block ops", cephtest.CheckCluster, func() {
 			// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_acl_swift.cc#L195-L206 at v19.2.7 and v20.2.4).
 			Entry("a Swift X-Container-Write: anonymous container, under no block", op.Anonymous,
 				func() []byte {
-					return aliceGrants(acl.Grant{Type: acl.GranteeCanonUser, ID: "anonymous", Permission: acl.PermWriteObjs})
+					return aliceGrants(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("anonymous"), Permission: acl.PermWriteObjs})
 				},
 				acl.PublicAccessBlock{}),
 			Entry("a Swift X-Container-Write: anonymous container, under all four settings", op.Anonymous,
 				func() []byte {
-					return aliceGrants(acl.Grant{Type: acl.GranteeCanonUser, ID: "anonymous", Permission: acl.PermWriteObjs})
+					return aliceGrants(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("anonymous"), Permission: acl.PermWriteObjs})
 				},
 				allBlockSettings),
 		)
@@ -448,6 +448,8 @@ var _ = Describe("public access block ops", cephtest.CheckCluster, func() {
 			},
 			Entry("refusing a grant to everyone", listPlainPolicy(`"*"`, ""), op.ErrAccessDenied),
 			Entry("refusing a grant to everyone over TLS", listPlainPolicy(`"*"`, `{"Bool": {"aws:SecureTransport": "true"}}`), op.ErrAccessDenied),
+			Entry("refusing a grant to every anonymous request by its aws:userid",
+				listPlainPolicy(`"*"`, `{"StringEquals": {"aws:UserId": "anonymous"}}`), op.ErrAccessDenied),
 			Entry("storing a grant to everyone from 1.1.1.1/32 alone", listPlainPolicy(`"*"`, `{"IpAddress": {"aws:SourceIp": "1.1.1.1/32"}}`), nil),
 			Entry("storing a grant to bob alone", listPlainPolicy(`{"AWS": "arn:aws:iam:::user/bob"}`, ""), nil),
 		)
@@ -536,7 +538,7 @@ var _ = Describe("public access block ops", cephtest.CheckCluster, func() {
 			}
 			// winnersACL is the ACL the write the first try lost to stored.
 			winnersACL := func() []byte {
-				return aliceGrants(acl.Grant{Type: acl.GranteeCanonUser, ID: "carol", Name: "Carol", Permission: acl.PermRead})
+				return aliceGrants(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("carol"), Name: "Carol", Permission: acl.PermRead})
 			}
 
 			DescribeTable("writes over the bucket as the retry read it, keeping the winner's ACL",
@@ -572,7 +574,7 @@ var _ = Describe("public access block ops", cephtest.CheckCluster, func() {
 				Entry("DeletePublicAccessBlock under a policy that no longer allows bob, beside an ACL granting bob WRITE_ACP", del,
 					func() map[string][]byte {
 						set := noLongerAllowed()
-						set[meta.AttrACL] = aliceGrants(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermWriteACP})
+						set[meta.AttrACL] = aliceGrants(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermWriteACP})
 						return set
 					}),
 			)

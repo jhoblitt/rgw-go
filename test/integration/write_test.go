@@ -622,7 +622,7 @@ var _ = Describe("the write path against radosgw-admin and the coexisting radosg
 			mine0, twin0 := mtime("obj"), mtime("twin")
 			Expect(st.Mtime).To(BeTemporally("==", mine0), "StatObject's mtime is the head's")
 
-			owner := acl.Owner{ID: aliceOwner().String(), DisplayName: alice().UID}
+			owner := acl.Owner{ID: aliceOwner(), DisplayName: alice().UID}
 			pol, err := acl.Canned(owner, owner, "public-read")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(store.SetObjectAttrs(ctx, st, map[string][]byte{meta.AttrACL: encodeAt(pol)}, nil)).To(Succeed())

@@ -27,7 +27,7 @@ func (p Policy) Dump(f formatter.Formatter, rel denc.Release) {
 // Dump is ACLOwner::dump
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_acl.cc#L404-L408).
 func (o Owner) Dump(f formatter.Formatter, _ denc.Release) {
-	f.DumpString("id", o.ID)
+	f.DumpString("id", o.ID.String())
 	f.DumpString("display_name", o.DisplayName)
 }
 
@@ -74,7 +74,7 @@ func (g Grant) Dump(f formatter.Formatter, rel denc.Release) {
 	f.CloseSection()
 	switch k {
 	case GranteeCanonUser:
-		f.DumpString("id", g.ID)
+		f.DumpString("id", g.ID.String())
 		f.DumpString("name", g.Name)
 	case GranteeEmail:
 		f.DumpString("email", g.Email)

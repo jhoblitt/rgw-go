@@ -24,14 +24,14 @@ var decoders = []fuzztest.Target{
 	fuzztest.Of("PublicAccessBlock", acl.DecodePublicAccessBlock),
 }
 
-// reparses reports an id that parse_owner and to_string do not give back:
-// one whose string starts with "$$" before an id holding a "$".
-func reparses(id string) bool { return meta.ParseOwner(id).String() != id }
+// reparses reports an owner whose string form parse_owner reads as another: a
+// user whose id holds a "$" or is an account's id.
+func reparses(o meta.Owner) bool { return !meta.ParseOwner(o.String()).Equal(o) }
 
 // rules are what the package's types lose between a decode and an encode.
-// Both entries are an unfixed finding (fuzz_findings_test.go, "a stored id
-// that starts with two dollar signs"): Encode parses the to_string form of
-// an id again, so such an id is written as another. Its fix removes them.
+// Encode writes an id's string form, as radosgw does, which the next decode may
+// read as another user (docs/ceph-upstream-bugs.md, "radosgw's rewrite of an ACL
+// may name another user").
 var rules = &fuzztest.Rules{
 	Unstable: map[reflect.Type]func(any) bool{
 		reflect.TypeFor[acl.Grant](): func(v any) bool {

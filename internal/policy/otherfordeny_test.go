@@ -80,6 +80,13 @@ var _ = Describe("an environment a Deny is judged on beside its own", func() {
 				Entry("no user's name", `{"StringEquals": {"s3:ResourceTag/k": "${aws:username, 'none'}"}}`, []string{"k", "none"}, policy.Deny),
 			)
 
+			It("holds a condition on the other by the id a resource's policy gives the requester", func() {
+				env := beside(tagged("k", "1"), tagged("k", "$bob"))
+				named := env.ForResource("aws:userid", "$bob")
+				Expect(judge("Deny", `{"StringEquals": {"s3:ResourceTag/k": "${aws:userid}"}}`, named)).To(Equal(policy.Deny))
+				Expect(judge("Deny", `{"StringEquals": {"s3:ResourceTag/k": "${aws:userid}"}}`, env)).To(Equal(policy.Pass))
+			})
+
 			It("grants nothing by the other", func() {
 				env := beside(tagged("k", "1"), tagged("k", "2"))
 				Expect(judge("Allow", `{"StringEquals": {"s3:ResourceTag/k": "2"}}`, env)).To(Equal(policy.Pass))

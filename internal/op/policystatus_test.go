@@ -42,7 +42,7 @@ var _ = Describe("GetBucketPolicyStatus", cephtest.CheckCluster, func() {
 	// cannedACL is plain's ACL as alice's canned ACL names it.
 	cannedACL := func(f *writeFixture, canned string) []byte {
 		GinkgoHelper()
-		alice := acl.Owner{ID: f.alice.Owner.String(), DisplayName: "Alice"}
+		alice := acl.Owner{ID: f.alice.Owner, DisplayName: "Alice"}
 		p, err := acl.Canned(alice, alice, canned)
 		Expect(err).NotTo(HaveOccurred())
 		return encodedPolicy(p)
@@ -135,7 +135,7 @@ var _ = Describe("GetBucketPolicyStatus", cephtest.CheckCluster, func() {
 			Expect(isPublic(ctx, f.req(http.MethodGet, "plain", ""))).To(BeTrue(), "a private ACL and %+v", g)
 		},
 		Entry("a referer grant", acl.Grant{Type: acl.GranteeReferer, URLSpec: ".example.com", Permission: acl.PermRead}),
-		Entry("a grant to the user anonymous", acl.Grant{Type: acl.GranteeCanonUser, ID: "anonymous", Permission: acl.PermRead}),
+		Entry("a grant to the user anonymous", acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("anonymous"), Permission: acl.PermRead}),
 	)
 
 	It("judges the policy as the cluster's release parses it", func(ctx SpecContext) {
@@ -180,7 +180,7 @@ var _ = Describe("GetBucketPolicyStatus", cephtest.CheckCluster, func() {
 				f := newWriteSite(ctx)
 				f.env.Authz = authz.New(authz.DefaultConfig(f.store.Release()))
 				p := acl.DefaultPolicy(f.alice.Owner, "Alice")
-				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: perm})
+				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: perm})
 				f.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: encodedPolicy(p)})
 				r := f.req(http.MethodGet, "plain", "")
 				r.Identity = f.bob

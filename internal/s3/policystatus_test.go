@@ -24,7 +24,7 @@ var _ = Describe("the bucket policy status route", cephtest.CheckCluster, func()
 
 			DescribeTable("GET answers 200 with PolicyStatus in S3's namespace and IsPublic lower-case",
 				func(ctx SpecContext, canned, isPublic string) {
-					alice := acl.Owner{ID: "alice", DisplayName: "Alice"}
+					alice := acl.Owner{ID: meta.ParseOwner("alice"), DisplayName: "Alice"}
 					p, err := acl.Canned(alice, alice, canned)
 					Expect(err).NotTo(HaveOccurred())
 					w.setBucketAttrs(ctx, map[string][]byte{meta.AttrACL: encodeACL(p)})

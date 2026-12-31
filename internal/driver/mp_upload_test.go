@@ -191,7 +191,7 @@ var _ = Describe("CreateUpload and GetUpload", cephtest.CheckCluster, func() {
 			bob := meta.UserOwner(meta.UserID{Tenant: "t", ID: "bob"})
 			e := denc.NewEncoder()
 			fr := e.BeginStruct(2, 2)
-			acl.Owner{ID: bob.String(), DisplayName: "Bob"}.Encode(e, rel)
+			acl.Owner{ID: bob, DisplayName: "Bob"}.Encode(e, rel)
 			e.Raw([]byte{0xff, 0xff})
 			e.EndStruct(fr)
 			seedMeta(ctx, c, rec, "k", "2~x", meta.PlacementRule{Name: "default-placement"},

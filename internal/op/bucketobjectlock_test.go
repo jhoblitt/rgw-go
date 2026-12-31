@@ -468,7 +468,7 @@ var _ = Describe("bucket object-lock ops", cephtest.CheckCluster, func() {
 			// PutObjectLockConfiguration maps to, granted to bob.
 			bobCanWriteACP := func() []byte {
 				p := acl.DefaultPolicy(f.alice.Owner, "Alice")
-				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: "bob", Name: "Bob", Permission: acl.PermWriteACP})
+				p.ACL.AddGrant(acl.Grant{Type: acl.GranteeCanonUser, ID: meta.ParseOwner("bob"), Name: "Bob", Permission: acl.PermWriteACP})
 				return encodedPolicy(p)
 			}
 			denyBob := func(action string) []byte {

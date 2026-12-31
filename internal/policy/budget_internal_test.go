@@ -208,7 +208,11 @@ var _ = Describe("The budget of a request's matching", func() {
 			}
 			return slices.Concat(
 				entry("a number", OpNumericNotEquals, "2", number, n),
-				entry("a date", OpDateNotEquals, "2020", number, n),
+				// An Allow's stops at the first condition: the number is no date.
+				[]TableEntry{
+					Entry("a date", OpDateNotEquals, key, "2020", number, n, "Deny"),
+					Entry("a date, the key in another case", OpDateNotEquals, other, "2020", number, n, "Deny"),
+				},
 				entry("binary data", OpBinaryEquals, "YWFh", "YWFh", 128),
 				entry("a truth value", OpBool, "true", "true", 128),
 				entry("an address", OpNotIPAddress, "10.0.0.0/8", "11.1.1.1", 128),

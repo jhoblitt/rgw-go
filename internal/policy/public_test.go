@@ -136,6 +136,16 @@ var _ = Describe("Policy.IsPublic", func() {
 		Entry("aws:SourceAccount", `{"StringEquals": {"aws:SourceAccount": "123456789012"}}`, false),
 		Entry("aws:SourceAccount with a '?'", `{"StringLike": {"aws:SourceAccount": "12345678901?"}}`, true),
 		Entry("aws:userid", `{"StringEquals": {"aws:userid": "AIDAEXAMPLEUSERID"}}`, false),
+		Entry("aws:userid of the anonymous caller", `{"StringEquals": {"aws:userid": "anonymous"}}`, true),
+		Entry("aws:userid of the anonymous caller, the key in another case", `{"StringEquals": {"AWS:UserId": "anonymous"}}`, true),
+		Entry("aws:userid of the anonymous caller beside a user's", `{"StringEquals": {"aws:userid": ["bob", "anonymous"]}}`, true),
+		Entry("aws:userid of the anonymous caller under StringLike", `{"StringLike": {"aws:userid": "anonymous"}}`, true),
+		Entry("aws:userid of the anonymous caller under a ForAnyValue form", `{"ForAnyValue:StringEquals": {"aws:userid": "anonymous"}}`, true),
+		Entry("aws:userid of the anonymous caller in another case, which the operator ignores",
+			`{"StringEqualsIgnoreCase": {"aws:userid": "ANONYMOUS"}}`, true),
+		Entry("aws:userid in another case than the anonymous caller's", `{"StringEquals": {"aws:userid": "ANONYMOUS"}}`, false),
+		Entry("aws:userid of the anonymous caller from one address",
+			`{"StringEquals": {"aws:userid": "anonymous"}, "IpAddress": {"aws:SourceIp": "203.0.113.0/24"}}`, false),
 		Entry("aws:userid naming one role session", `{"StringEquals": {"aws:userid": "AROAEXAMPLEROLEID:session"}}`, false),
 		Entry("aws:userid in the pattern AROLEID:*", `{"StringLike": {"aws:userid": "AROAEXAMPLEROLEID:*"}}`, true),
 		Entry("aws:PrincipalOrgID", `{"StringEquals": {"aws:PrincipalOrgID": "o-a1b2c3d4e5"}}`, false),
@@ -267,31 +277,6 @@ var _ = Describe("Policy.IsPublic", func() {
 			`{"Service": ["*", "s3.amazonaws.com"]}`, false, true),
 		Entry("two fixed services",
 			`{"Service": ["s3.amazonaws.com", "cloudtrail.amazonaws.com"]}`, false, false),
-	)
-
-	DescribeTable("judges an Allow with NotPrincipal, which only Squid parses",
-		func(stmt string, want bool) {
-			doc := statements(stmt)
-			_, err := policy.Parse(doc, policy.ParseOptions{Release: denc.Tentacle})
-			Expect(err).To(HaveOccurred(), "Tentacle's parse of %s", doc)
-			Expect(parsed(denc.Squid, doc).IsPublic()).To(Equal(want), "squid: %s", doc)
-		},
-		Entry("as a grant to every principal but those it names",
-			`{"Effect": "Allow", "NotPrincipal": {"AWS": "arn:aws:iam:::user/alice"}, "Action": "s3:GetObject", "Resource": "arn:aws:s3:::b/*"}`, true),
-		Entry("limited as a grant to every principal is",
-			`{"Effect": "Allow", "NotPrincipal": {"AWS": "arn:aws:iam:::user/alice"}, "Action": "s3:GetObject", "Resource": "arn:aws:s3:::b/*",
-				"Condition": {"IpAddress": {"aws:SourceIp": "203.0.113.0/24"}}}`, false),
-		Entry("as a grant to no one when it names every principal",
-			`{"Effect": "Allow", "NotPrincipal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::b/*"}`, false),
-		// radosgw's parser refuses one principal type under both keys
-		// (docs/ceph-upstream-bugs.md, "radosgw's policy parser forgets a
-		// statement's keys when an object in an array closes").
-		Entry("as a grant to those Principal names when it names some",
-			`{"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam:::user/bob"},
-				"NotPrincipal": {"Federated": "arn:aws:iam:::oidc-provider/example.com"}, "Action": "s3:GetObject", "Resource": "arn:aws:s3:::b/*"}`, false),
-		Entry("as a grant to every principal when Principal names every principal",
-			`{"Effect": "Allow", "Principal": "*",
-				"NotPrincipal": {"AWS": "arn:aws:iam:::user/alice"}, "Action": "s3:GetObject", "Resource": "arn:aws:s3:::b/*"}`, true),
 	)
 
 	DescribeTable("never judges a condition block or operator the parse refuses",

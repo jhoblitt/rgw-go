@@ -13,7 +13,7 @@ import (
 // must not refuse it. radosgw adds the key to the environment once with
 // several values; its typed condition operators read one of them, Squid's the
 // value added last and Tentacle's the first, and its negated string ones hold
-// on Tentacle only where no value matches. A Deny's typed or negated operator
+// only where no value matches. A Deny's typed or negated operator
 // holds where one value alone makes it hold; an Allow's reads as radosgw's.
 var _ = Describe("a stored tag set that repeats a key", func() {
 	for _, rel := range []struct {
@@ -22,11 +22,7 @@ var _ = Describe("a stored tag set that repeats a key", func() {
 		// lastValue is whether the release's typed operators read the value
 		// added last, where Tentacle's read the first.
 		lastValue bool
-		// someDiffers is whether the release's negated string operators hold
-		// where some pair of a value and a condition value differs, where
-		// Tentacle's hold only where no pair matches.
-		someDiffers bool
-	}{{"Squid", denc.Squid, true, true}, {"Tentacle", denc.Tentacle, false, false}} {
+	}{{"Squid", denc.Squid, true}, {"Tentacle", denc.Tentacle, false}} {
 		Describe("on "+rel.name, func() {
 			var f *fixture
 			numeric := func(effect, action, key, resource string) string {
@@ -63,8 +59,7 @@ var _ = Describe("a stored tag set that repeats a key", func() {
 
 			// notOwner denies action unless the tag key names the requester or
 			// admin. radosgw reads the variable as a key it takes from the last
-			// value, "mi", which it does not find: Squid's orrible over no value
-			// is false and Tentacle's multimap_none true.
+			// value, "mi", which it does not find, and multimap_none over no value is true.
 			notOwner := func(action, key, resource string) string {
 				return stmt("Deny", `"*"`, action, resource, `{"StringNotEquals": {"`+key+`": ["${aws:username}", "admin"]}}`)
 			}
@@ -75,11 +70,7 @@ var _ = Describe("a stored tag set that repeats a key", func() {
 					Expect(f.getObject(alice(), "priv", key)).To(MatchError(op.ErrAccessDenied), "%s", key)
 				}
 				err := f.getObject(alice(), "priv", "oa")
-				if rel.someDiffers {
-					Expect(err).NotTo(HaveOccurred(), "owner alice alone, which Squid's radosgw serves")
-				} else {
-					Expect(err).To(MatchError(op.ErrAccessDenied), "owner alice alone, which Tentacle's radosgw refuses")
-				}
+				Expect(err).To(MatchError(op.ErrAccessDenied), "owner alice alone, which radosgw refuses")
 			})
 
 			It("refuses a bucket check under a Deny whose negated operator naming a policy variable either value makes hold, in either order", func() {
@@ -90,11 +81,7 @@ var _ = Describe("a stored tag set that repeats a key", func() {
 				}
 				f.setAttr("", "priv", tags.Attr, encodeTags("owner", "alice"))
 				err := f.list(alice(), "priv")
-				if rel.someDiffers {
-					Expect(err).NotTo(HaveOccurred(), "owner alice alone, which Squid's radosgw serves")
-				} else {
-					Expect(err).To(MatchError(op.ErrAccessDenied), "owner alice alone, which Tentacle's radosgw refuses")
-				}
+				Expect(err).To(MatchError(op.ErrAccessDenied), "owner alice alone, which radosgw refuses")
 			})
 
 			It("refuses a read under a Deny whose negated string operator either value makes hold, in either order", func() {
@@ -106,15 +93,10 @@ var _ = Describe("a stored tag set that repeats a key", func() {
 				Expect(f.getObject(alice(), "priv", "sa")).To(Succeed(), "one value, approved")
 			})
 
-			It("judges an Allow so conditioned as the release's radosgw does", func() {
+			It("judges an Allow so conditioned as radosgw does", func() {
 				f.setPolicy("polbkt", doc(notEquals("Allow", "s3:GetObject", "s3:ExistingObjectTag/status", "approved", "arn:aws:s3:::polbkt/*")))
 				for _, key := range []string{"sad", "sda"} {
-					err := f.getObject(bob(), "polbkt", key)
-					if rel.someDiffers {
-						Expect(err).NotTo(HaveOccurred(), "%s: Squid's radosgw holds where some pair differs", key)
-					} else {
-						Expect(err).To(MatchError(op.ErrAccessDenied), "%s: Tentacle's radosgw holds only where no value matches", key)
-					}
+					Expect(f.getObject(bob(), "polbkt", key)).To(MatchError(op.ErrAccessDenied), "%s: radosgw holds only where no value matches", key)
 				}
 				Expect(f.getObject(bob(), "polbkt", "saa")).To(MatchError(op.ErrAccessDenied), "every value approved")
 			})

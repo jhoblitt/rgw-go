@@ -62,10 +62,10 @@ type Identity struct {
 // name, and what any other user does to the user, named by its display name.
 func (id Identity) ACLOwner() acl.Owner {
 	if id.Account != nil {
-		return acl.Owner{ID: id.Account.ID, DisplayName: id.Account.Name}
+		return acl.Owner{ID: meta.AccountOwner(id.Account.ID), DisplayName: id.Account.Name}
 	}
 	if id.User != nil {
-		return acl.Owner{ID: id.User.UserID.String(), DisplayName: id.User.DisplayName}
+		return acl.Owner{ID: meta.UserOwner(id.User.UserID), DisplayName: id.User.DisplayName}
 	}
 	return acl.Owner{}
 }

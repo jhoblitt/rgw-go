@@ -150,7 +150,7 @@ func (s *Store) restoreEntry(ctx context.Context, owner meta.Owner, b meta.Bucke
 func (s *Store) listedUnderACL(ctx context.Context, cur *op.BucketRecord) bool {
 	d := denc.NewDecoder(cur.Attrs[meta.AttrACL])
 	pol := acl.DecodePolicy(d)
-	if o, ok := ownerOf(pol.Owner.ID); d.Err() != nil || !ok || o.String() != cur.Info.Owner.String() {
+	if d.Err() != nil || pol.Owner.ID.Empty() || !pol.Owner.ID.Equal(cur.Info.Owner) {
 		return false
 	}
 	b := cur.Info.Bucket
