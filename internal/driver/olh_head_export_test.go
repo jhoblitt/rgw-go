@@ -112,7 +112,7 @@ func (s *Store) FinishOLHLogForTest(ctx context.Context, idx *OLHIndex, head *op
 
 // ClearOLHHeadForTest is clearOLHHead over idx for the external specs.
 func (s *Store) ClearOLHHeadForTest(ctx context.Context, idx *OLHIndex, head *op.ObjectState, ver uint64) error {
-	return s.clearOLHHead(ctx, idx, head, ver, false)
+	return s.clearOLHHead(ctx, idx, head, ver, false, expectTag(head))
 }
 
 // RepairOLHForTest is repairOLH over idx for the external specs.

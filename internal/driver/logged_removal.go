@@ -248,8 +248,10 @@ func opTagTime(tag string) (time.Time, bool) {
 }
 
 // nullWrittenAfter reports whether the null data head holds, the OLH head of
-// idx's name as read, was written in a later second than the newest null
-// removal of removals was logged. The time is the data entry's while that
+// idx's name as read, was written after the newest null removal of removals was
+// logged. The op tag of an rgw-go removal tells the data it was logged for
+// (meta.NewOLHOpTagFor); any other's tells its second, which the data's has to be
+// later than. The time is the data entry's while that
 // entry is the head's data by its ETag and size with no op pending, since
 // radosgw's removal of an expired pending attr moves the head's own mtime
 // (headShows), and otherwise the head's: a write whose index completion has
@@ -260,6 +262,12 @@ func (s *Store) nullWrittenAfter(ctx context.Context, idx *bucketOLHIndex, head 
 		if e.Key.Instance != "" {
 			continue
 		}
+		switch same, told := meta.OLHOpTagData(e.OpTag, nullDataNames(head)); {
+		case same:
+			return false, nil
+		case told:
+			continue
+		}
 		t, ok := opTagTime(e.OpTag)
 		if !ok {
 			return false, nil
@@ -267,6 +275,9 @@ func (s *Store) nullWrittenAfter(ctx context.Context, idx *bucketOLHIndex, head 
 		if t.After(newest) {
 			newest = t
 		}
+	}
+	if newest.IsZero() {
+		return true, nil
 	}
 	written := head.Mtime
 	en, _, err := idx.dataEntry(ctx, head.Key)

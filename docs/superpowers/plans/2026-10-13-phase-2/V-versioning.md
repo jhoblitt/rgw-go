@@ -5546,6 +5546,10 @@ releases. V49's author traced five seeds, and all five are one mechanism.
     replay does: it is over when its epoch is not above the head's `olh.ver` and its writer's pending attr is gone from
     there. The head is the one read after the log, just before the link, in each attempt; `setOLH` reads one there now.
     A head read before the log would show a removal as owed whose head op came between the two reads.
+  - **A radosgw's removal** tells no data, and its DELETE may have stopped, for the next read of the key to carry out. A
+    write that gave way to it and answered 200 could be lost. So the write answers 503 then, and the removal is owed only where the data on the head can have been
+    answered for before that DELETE began: not where the DELETE's pending attr was on the head the write read, and not where
+    the write that stored the data still has its own pending attr there.
   - Whether the data is the write's own is told by the tag on the null data entry it has just read, so a write that
     nothing overwrote pays nothing.
   - A write whose own data is stored keeps its link as it is. A DELETE that overlaps it may count as the earlier of the
@@ -5558,7 +5562,8 @@ releases. V49's author traced five seeds, and all five are one mechanism.
   1. A DELETE of `null`, or a plain DELETE on a suspended bucket, that begins once a null write has answered and ends
      with 204 leaves none of that write's data, and does not leave it listed, whatever older null writes are still
      running.
-  2. The overwritten write that gives way answers 200, links nothing, records nothing and cancels its pending attr.
+  2. The overwritten write that gives way links nothing, records nothing and cancels its pending attr. It answers 200 to an
+     rgw-go DELETE's removal, which names the data it takes, and 503 to a radosgw's, which it carries out.
   3. With no such removal in the log, or none that is still owed, it links as now, and the null version is listed though
      the write that replaced its data stops before its link.
   4. A write that nothing overwrote sends the same ops as before. One that was overwritten sends one index read more a
@@ -5568,6 +5573,8 @@ releases. V49's author traced five seeds, and all five are one mechanism.
   - A removal still owed that was logged before the replacing write's data landed: the overwritten write gives way to it
     too. The replacing write lists its data itself. If it stops before that, its data stays unlisted until the key's
     next write or DELETE, as after any write that stops there.
+  - **A radosgw's DELETE that begins between the replacing write's head and its answer,** or after that write has died, may
+    be undone by the overwritten write's late link, as before this task. The other choice loses a write that was answered.
   - **Beside a radosgw the case remains, both ways.** A radosgw's link has no such guard, so its late link can undo an
     rgw-go DELETE: the data is listed again, and the DELETE's replay keeps it. And an rgw-go replay can undo a radosgw's
     DELETE: it finds the late link after that DELETE's removal in the log and keeps the version, where radosgw's own
@@ -5727,8 +5734,10 @@ Found on 2026-12-23 by T-12's schedules, on a cluster of each release.
 - **Why.** After a DELETE of `null` the key's OLH head stands without data and without a write tag. A null write
   compares the tag only where it read one. Two that read such a head at once land one on the other, and neither is
   refused. The second read no manifest, so it queues nothing, and the first one's tails stay in the data pool, named by
-  nothing. No data is lost: the second write is the key's. radosgw does the same (registry, "Two writes over an OLH head
-  without data leave the first one's tails"). This leak and V70's together were met in 13 of 9,000 schedules on each
+  nothing. Without a lock no data is lost: the second write is the key's. With one it is (V28's review, 2026-12-27, on
+  both releases): when versioning and object lock are enabled after the first write and its version is locked, by a legal
+  hold or a retention, the second write, begun before, replaces the locked version and answers 200. radosgw does the same
+  (registry, "Two writes over an OLH head without data leave the first one's tails"). This leak and V70's together were met in 13 of 9,000 schedules on each
   release.
 - **Decision:** a null write that read an OLH head without a write tag compares in its head op that there still is none.
   Refused, it is judged as over any head that changed since it was read.
@@ -5736,7 +5745,9 @@ Found on 2026-12-23 by T-12's schedules, on a cluster of each release.
   1. Of two null writes that both read such a head, the second to land is refused. It answers 200 as the older of the
      two and frees its own tails, or writes again over the head it finds and queues that one's, as on a head with data.
   2. A conditional write judges its condition again on the head it finds, `If-None-Match: *` too.
-  3. A write that nothing races sends the same ops, with one compare more in the head op.
+  3. Where the version it finds is locked, V28's check decides before it yields or writes again: 403, or 503 under a
+     record that is out of date. A condition that fails, `If-None-Match: *` always, comes first, with 412.
+  4. A write that nothing races sends the same ops, with one compare more in the head op.
 - **Tried** in a scratch tree, on clusters of both releases: the compare ended the leak, step by step and in the seed
   that had met it. With the rules of V52, V68, V69 and V70 together, 36,000 schedules on Squid left no tails, without
   the judge's exception for two writes, and met no fault that main does not have.
@@ -5748,6 +5759,8 @@ Found on 2026-12-23 by T-12's schedules, on a cluster of each release.
   taken for success over a head without data.
 - **s3-tests (PP-19):** none: the race needs steps held apart.
 - **Exclusions and registry:** an entry in `docs/differences.md`; the registry entry's **rgw-go** line.
+  A locked version, by a hold and by a retention of each mode, that landed while a PutObject, one with `If-None-Match: *`,
+  a CopyObject or a CompleteMultipartUpload stood before its head op stays with its lock.
 - V46 changes who reaches the clear. **PR:** one. **Brief:** about 10 lines.
 
 ### Task V70: the clear of a key's OLH takes a null write's data and leaves its tails
@@ -6198,6 +6211,11 @@ the skew is not needed. Main has it.
   data. **PR:** one. **Brief:** about 20 lines.
 
 ### Task V77: a null completion that gave way to a delete is listed again without its client
+
+**What is left since V79:** the order below with a radosgw's DELETE as D. The op tag of an rgw-go DELETE tells the data it
+read, so the next pass sees that the completion's is later, trims the removal and lists the version, which is the first of
+the two answers under "To settle first". The held order in `internal/driver/schedule_known_integration_test.go` ends without
+a fault.
 
 Found on 2026-12-25 by T-12's schedules: seed 6435 of the family of a head write carried out twice, on a suspended bucket.
 The orders below were then held on a cluster of each release. Main has it.
@@ -6653,13 +6671,13 @@ they do not hold this.
     write or DELETE does, and what a radosgw reads there were not looked at.
   - A PUT is answered 404 NoSuchKey, which says nothing about whether it was stored. The DELETE beside it has taken the
     object in the end, so no acknowledged write is lost by that.
-- **To settle first:**
-  1. The cause of each, by the order held step by step, with the head and the entry dumped after each step.
-  2. Whether requests that all finish can bring either, a slow DELETE in the dead one's place. Every schedule of this
-     family starts from the dead one.
-  3. Whether the second fault is this task's or V46's. V46's Behaviour 3 keeps 404 for a write whose entry is gone while its
-     data is on the head. Here the entry that W2 missed is the key's OLH entry, not its own. The two tasks have to give
-     one answer.
+- **Settled on 2026-12-27,** each order held step by step:
+  1. The first cause is as the trace reads. W2 stored a plain object after G0 had removed the OLH head, and `takeEntryTag`
+     gave that head the tag of an OLH entry that G0 then cleared. It now leaves a head without any OLH attribute alone.
+  2. The second is W2's link, refused because the OLH entry that it read is gone. `setOLH` now begins the link again there,
+     as it does where a condition's entry is gone. It is this task's and not V46's: the link compares nothing of V46's.
+  3. Both need a replay stopped between the removal of the OLH head and the clear of the index, by whatever request, and no
+     request that dies.
 - **Behaviour:**
   1. A null write answered 200 reads as written, by its key and by its version, until another write or a DELETE that
      overlapped it or came later takes its place, whichever replays run beside it.
@@ -6749,8 +6767,7 @@ Found on 2026-12-26 by V71's second review, by a run of `make check-schedules` o
 v19.2.7. The seed shows it on both releases. Main has it, without V71: no DELETE is refused in it.
 
 - **Layer:** driver. **Cluster:** yes, both releases.
-- **Files:** not known before the cause is; `internal/driver/schedule_known_integration_test.go`, specs;
-  `docs/differences.md`.
+- **Files:** `internal/driver/attrs.go` (`SetObjectAttrs`), specs; `docs/differences.md`, `docs/ceph-upstream-bugs.md`.
 - **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
 - **The requests,** all by rgw-go, by two gateways, on a suspended bucket and a key that is a plain object: a PUT, two writes
   of the key's tags, a DELETE of `null` and a CompleteMultipartUpload. All five are answered with success. None of them
@@ -6776,12 +6793,21 @@ v19.2.7. The seed shows it on both releases. Main has it, without V71: no DELETE
      old epoch back (`entryWentBackInTwo`). That excuse does not match this seed.
   6. The DELETE clears the key's OLH while the completion runs. It removes the key's head after the second tag write's last
      step and before the completion writes its own.
-- **What is not known:** the cause, and which of the requests it needs; whether it is #80894 again, in an order that the
-  excuse is too narrow for; how often it comes, beyond one in the 800 seeds; whether a PUT or a copy in the completion's
-  place does the same; whether the bucket's stats and quota count 0 bytes too; what ends it; what a radosgw lists there.
-  Nobody has read further than the steps.
+- **The cause,** found on 2026-12-27: V52's state, met by a write of the tags. The DELETE has taken the key's data and is
+  still to clear its OLH. The PutObjectTagging reads the head, finds the OLH's attributes alone and is answered 200. Its
+  index completion makes an entry for the null version's data behind the OLH entry. The clear drops the OLH entry and
+  leaves that one, and the completion, or any write that follows, makes the key's plain entry beside it. It is not
+  #80894. Seed 21369 of the family has the same cause.
+- **Seed 80030** of the family ends in the same listing, 0 bytes and no ETag over 110 bytes of data, with every request
+  answered 200, and has another cause: no write of attributes is in it. A PUT's link is refused, since a DELETE took its data
+  and a replay cleared the key's OLH. The PUT finds no entry and links again. By then a CompleteMultipartUpload has stored
+  its data and prepared its entry, and the link lists that entry before the upload's completion has filled it in. V46's
+  compare of the entry the write found gone (`olhLink.Absent`) refuses that link. V83 brings the spec. In the seed's own
+  order V79 comes first: the DELETE had read the data before the PUT's, so the replay leaves the PUT's data.
 - **Why:** until this lands a client that was answered 200 finds its upload listed as empty and without an ETag. A client that
   compares listings, as a sync does, may take it for another object. The data is whole.
+- **Decision:** `SetObjectAttrs` answers 404 for a head that is an OLH without data, and writes nothing, as V52 decides it
+  for the read before it. The read stays V52's.
 - **Behaviour:**
   1. A write answered 200 is listed with its own size, ETag and time, whichever tag writes and DELETEs overlap it.
   2. A write or a DELETE that nothing races sends the ops it sends today.
@@ -6790,10 +6816,71 @@ v19.2.7. The seed shows it on both releases. Main has it, without V71: no DELETE
     SCHEDULES=20000`). No line of `knownDefects` is widened for it, unless the cause is shown to be #80894's.
   - Once the cause is understood, a plain spec with its steps held, which lists the bucket through both gateways and reads the
     key.
-  - **Break:** the mend taken out.
+  - The order of seed 80030, step by step, for each kind of write that comes after the DELETE.
+  - **Breaks:** the mend taken out; the compare of an entry found gone taken out.
 - **s3-tests (PP-19):** none: the order needs steps held apart.
-- **Exclusions and registry:** none is known yet. If radosgw's class or gateway does it too, the registry gains an entry.
+- **Exclusions and registry:** `docs/differences.md`; `docs/ceph-upstream-bugs.md`, as radosgw's attr write does the same.
 - **PR:** one. **Brief:** about 20 lines.
+
+### Task V86: a copy of the null version onto itself undoes a DELETE that overlaps it
+
+Found on 2026-12-27 by V51's review, on a cluster of each release.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/put_versioned.go` (`linkNull`), `internal/driver/null_completion.go`, `internal/driver/olh.go`
+  (`checkRemoval`), `internal/driver/headwrite.go` (`guardHead`), specs; `docs/differences.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why.** On a bucket whose versioning is suspended, a DELETE of a key, plain or with `versionId=null`, that overlaps a copy
+  of the object onto itself is answered 204 while the copy is answered 200 and the object stays. Or the copy is answered
+  503 SlowDown with its head written, readable, and in no list of versions. 10 to 24 of 100 rounds on each release did so.
+  A copy whose source names no version ends alike when its steps are held; in 600 timed rounds on Squid none did, where 190
+  of 600 with `versionId=null` in the source did.
+  - The DELETE takes the version off the list first and the data from the head after. The copy's compare is of the head, so
+    it passes until that last step.
+  - The DELETE's removal is then refused, since a copy draws a write tag. Its replay takes the copy for a later write's data
+    and keeps it. A copy that shares the tails keeps the tail tag and is known by it; a short one and one that streams draw
+    a new one.
+  - Or the copy's link lands after the removal, in the log or before the replay's prepare, and the replay keeps what a later
+    link lists. The DELETE counted that as done.
+- **Decision:** the DELETE is the later of the two, because the copy read what the DELETE removes, and a request sent after
+  the DELETE could not have.
+  - The link of such a copy has V65's guard from its first round, for a radosgw's DELETE, which does not look at the head
+    again after its replay.
+    A copy that gives way answers 503, as its data goes.
+  - The DELETE, while it runs, takes a copy along that names the data it removes. Its own replay removes it, and where
+    another replay carried out or passed over its removal, it looks at the head and begins again.
+  - The copy names that data in its tail tag, by the tail tag of the write that brought the data. It lands on the head it
+    read alone, so the name proves that nothing came between. Equal content does not: an earlier form of this took null data
+    of the same ETag for the copy, and removed a PUT of the same bytes that began after the DELETE had taken effect. A PUT is
+    another write, whatever its bytes. Every round of the DELETE asks this, not the round after a kept removal alone: the
+    first round may have taken the version off the list, and a later one be refused before it takes anything.
+  - Once both have answered, the DELETE with 204, the key has no OLH head left. A round that a copy refused trims the log,
+    and a replay that read the log before can take the data after that. So the last of them to come clears the OLH by its
+    index entry, not by the log.
+  - Rejected: a copy that looks at the list before its head write and removes its own data after (V51's unfinished mend).
+    It costs five reads of the index and one of the head, and the DELETE has answered before the copy is gone.
+  - Rejected: a link that judges the removal by the data the copy was made from too. No order tells it from the rest.
+  - Rejected: short copies that keep the tail tag. It does not cover those that stream, whose tails need a tag of their own.
+- **Behaviour:**
+  1. When a DELETE of the null version answers 204, no copy onto itself that read the version before that answer is stored or
+     listed once both have answered. The marker of a plain DELETE is current.
+  2. The copy answers 200, or 404 when it has to begin again and finds nothing, or 503 when a DELETE has logged its removal
+     before the copy's link.
+  3. A PUT that a client sent after it found the object gone stays, whatever its bytes and whatever DELETE is still running.
+  4. A null PUT and a DELETE send what they sent before. A DELETE reads the head once more when another replay applied its
+     removal. A copy onto itself reads the index once more.
+- **What stays open:** a radosgw on either side, a radosgw's copy among them, which draws a tag that names nothing; a DELETE
+  that never answers.
+- **Specs,** on both releases, with every step held: the copy's head between the DELETE's read of it and its removal; before the
+  DELETE's unlink; under and before a GET that carries the removal out; the copy held at its link and at its head for the whole
+  DELETE. Each for a copy that shares the tails, a short one and one into another class, a DELETE by id and a plain one, over a
+  key with a version, one with none, and one without an OLH. A family of random schedules of the two besides. **Breaks:** the
+  guard of the link; each of the DELETE's looks.
+- **s3-tests (PP-19):** one of many rounds of a copy and a DELETE at once: once both have answered and the DELETE with 204, the
+  key is gone. One of many rounds of a DELETE beside a PUT of the same bytes with `If-None-Match: *`: where the PUT is
+  answered 200, what it stored stays.
+- **Exclusions and registry:** `docs/differences.md`, "A copy onto itself is guarded on the head it read".
+- **PR:** V79's.
 
 ## Defects
 

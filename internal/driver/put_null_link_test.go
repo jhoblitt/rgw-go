@@ -484,7 +484,7 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 		return func(ctx context.Context) {
 			GinkgoHelper()
 			_, cerr := s.CopyObject(ctx, from, rec, version(""), op.CopyParams{Attrs: attrs, ReplaceAttrs: true, Tag: "tx-self"})
-			Expect(cerr).NotTo(HaveOccurred(), "the copy stands")
+			Expect(cerr).To(MatchError(op.ErrSlowDown), "what the copy stored goes with the version")
 		}
 	}
 	// newUpload is a one-part upload of the null version, with the parts a
@@ -590,8 +590,10 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 	// its head in place, CompleteMultipartUpload's first link, and a
 	// conditional PutObject, whose condition writeNullVersion checks at its
 	// head write and whose link carries none (linkCond).
+	// A copy that keeps the tails has no need to wait: the delete's removal, still
+	// in the key's log, is for their data.
 	DescribeTable("waits and gives way for each linker of the null version",
-		func(ctx SpecContext, r denc.Release, prepare func(ctx context.Context) func(ctx context.Context)) {
+		func(ctx SpecContext, r denc.Release, prepare func(ctx context.Context) func(ctx context.Context), waited int) {
 			open(ctx, r)
 			namedPut(ctx, "v1", "one")
 			suspend()
@@ -604,21 +606,21 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 			before(links, start)
 			linker(ctx)
 			Expect(rm.finished()).To(Succeed(), "the delete")
-			Expect(waits()).To(Equal(1), "one backoff waited for the DEL")
+			Expect(waits()).To(Equal(waited), "backoffs that waited for the DEL")
 			settle(s)
 			Expect(nullDataListed()).To(BeEmpty(), "no list entry names the null version")
 			Expect(olhInfo().Target.Key.Instance).To(Equal("v1"), "the OLH names the version the delete made current")
 			Expect(nullData()).To(BeNil(), "the OLH head holds no data")
 			Expect(pending()).To(BeEmpty(), "no pending modification is left")
 		},
-		Entry("PutObject on Squid", cephtest.On(denc.Squid), denc.Squid, plainPut),
-		Entry("PutObject on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, plainPut),
-		Entry("a conditional PutObject on Squid", cephtest.On(denc.Squid), denc.Squid, condPut),
-		Entry("a conditional PutObject on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, condPut),
-		Entry("a CopyObject of the null version onto itself on Squid", cephtest.On(denc.Squid), denc.Squid, copySelf),
-		Entry("a CopyObject of the null version onto itself on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, copySelf),
-		Entry("CompleteMultipartUpload on Squid", cephtest.On(denc.Squid), denc.Squid, completeUpload),
-		Entry("CompleteMultipartUpload on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, completeUpload),
+		Entry("PutObject on Squid", cephtest.On(denc.Squid), denc.Squid, plainPut, 1),
+		Entry("PutObject on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, plainPut, 1),
+		Entry("a conditional PutObject on Squid", cephtest.On(denc.Squid), denc.Squid, condPut, 1),
+		Entry("a conditional PutObject on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, condPut, 1),
+		Entry("a CopyObject of the null version onto itself on Squid", cephtest.On(denc.Squid), denc.Squid, copySelf, 1),
+		Entry("a CopyObject of the null version onto itself on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, copySelf, 1),
+		Entry("CompleteMultipartUpload on Squid", cephtest.On(denc.Squid), denc.Squid, completeUpload, 1),
+		Entry("CompleteMultipartUpload on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, completeUpload, 1),
 	)
 
 	// A delete marker of a suspended bucket is linked over the null data,
@@ -1755,6 +1757,18 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 			GinkgoHelper()
 			Expect(s.UnlinkObjInstanceForTest(ctx, rec, version(""), driver.OLHUnlink{NullVersion: true, SkipUpdate: true})).To(Succeed())
 		}
+		// logTheirRemoval logs a removal of the null version as a radosgw whose clock
+		// is an hour ahead does, so that nothing tells null data written since from
+		// the data that the removal is for (writtenSince).
+		logTheirRemoval := func(ctx context.Context) {
+			GinkgoHelper()
+			c.Apply(rookIndexPool, "", shard, func(w *radosclient.WriteOp, r denc.Release) {
+				rgwcls.UnlinkInstance(w, rgwcls.UnlinkInstanceOp{
+					Key: rgwcls.ObjKey{Name: "k"}, OpTag: fmt.Sprintf("%016xradosgwradosgw00", now().Add(time.Hour).Unix()),
+					OLHTag: string(head(ctx, "").Attrs[meta.AttrOLHIDTag]), BILogFlags: rgwcls.BILogFlagVersionedOp | rgwcls.BILogNullVersion,
+				}, r)
+			})
+		}
 		// theirDelete is a DELETE of the null version by a radosgw on the spec's
 		// site.
 		type theirDelete struct {
@@ -1944,8 +1958,7 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 
 		// Each writer of the null version, on a gateway whose clock is hours
 		// behind the delete's, with its data on the head and its link still to
-		// land when the pass runs: its own pending attr on the head keeps it where the
-		// removal is still logged.
+		// land when the pass runs.
 		DescribeTable("never costs a write in flight whose clock is behind the delete's",
 			func(ctx SpecContext, r denc.Release, who string, completed bool) {
 				open(ctx, r)
@@ -1999,7 +2012,11 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 				_, err = pass(ctx)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(headHoldsNullData()).To(BeTrue(), "the write's data")
-				Expect(records(ctx)).NotTo(BeEmpty(), "the record is left")
+				if who == "put" || who == "copy" {
+					Expect(records(ctx)).To(BeEmpty(), "the removal's op tag tells the data, whatever the clocks say")
+				} else {
+					Expect(records(ctx)).NotTo(BeEmpty(), "the record is left")
+				}
 				release()
 				var werr error
 				Eventually(answer).WithTimeout(10 * time.Second).Should(Receive(&werr))
@@ -2139,14 +2156,13 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 
-		// A completion's own replay of the logged removal leaves a pass no head
-		// to fence or empty between that completion's read of it and its write,
-		// so that write compares no tag. guarded has the pass run before one
-		// that does, so not at all; otherwise it runs before the write over the
-		// head read, the second after the exclusive create, and settles the DEL
-		// the completion's link would have given way to.
+		// The completion compares the write tag of the head it read, or that there
+		// was none, where its own replay has carried the logged removal out. The
+		// pass finds no head there to fence or empty, and settles the DEL the
+		// completion's link would have given way to. Over a later write's data it
+		// fences that head, and the completion's head write is sent again.
 		DescribeTable("never costs a completion its upload to a pass just before its head write",
-			func(ctx SpecContext, r denc.Release, second, guarded bool) {
+			func(ctx SpecContext, r denc.Release, second bool) {
 				open(ctx, r)
 				namedPut(ctx, "v0", "zero")
 				suspend()
@@ -2159,39 +2175,24 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 				aged()
 				writes := cephtap.Step(func(x *radosclient.SetXattrStep) bool { return x.Name == meta.AttrManifest })
 				compares := cephtap.Step(func(x *radosclient.CmpXattrStep) bool { return x.Name == meta.AttrIDTag })
-				var headWrite cephtap.Pick
-				if guarded {
-					headWrite = c.On(cephtap.Writes, writes, compares).MayTakeNone()
-				} else {
-					headWrite = c.On(cephtap.Writes, writes).Skip(1)
-				}
-				ran := headWrite.Before(just(func() {
+				ran := c.On(cephtap.Writes, writes, compares).Before(just(func() {
 					_, perr := pass(ctx)
 					Expect(perr).NotTo(HaveOccurred())
 				})).Send()
 				_, err := s.Complete(ctx, up, parts)
 				settle(s)
-				Expect(ran.Hits()).To(Equal(map[bool]int{false: 1}[guarded]))
+				Expect(ran.Hits()).To(Equal(1))
 				Expect(headHoldsNullData()).To(BeTrue())
 				Expect(string(olhHead().Xattrs[meta.AttrETag])).To(HaveSuffix("-1"), "the completion's data")
-				if guarded {
-					Expect(err).To(MatchError(op.ErrSlowDown))
-					Expect(uploads(ctx)).To(Equal(1), "the client can send it again")
-					return
-				}
 				Expect(err).NotTo(HaveOccurred())
 				Expect(uploads(ctx)).To(BeZero())
 				Expect(nullDataListed()).To(HaveLen(1))
 				Expect(currents()).To(Equal([]string{""}))
 			},
-			Entry("a guarded one, on Squid", cephtest.On(denc.Squid), denc.Squid, false, true),
-			Entry("a guarded one, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, true),
-			Entry("a guarded one over a later write, on Squid", cephtest.On(denc.Squid), denc.Squid, true, true),
-			Entry("a guarded one over a later write, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, true),
-			Entry("the one that lands, on Squid", cephtest.On(denc.Squid), denc.Squid, false, false),
-			Entry("the one that lands, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false, false),
-			Entry("the one that lands, over a later write, on Squid", cephtest.On(denc.Squid), denc.Squid, true, false),
-			Entry("the one that lands, over a later write, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true, false),
+			Entry("on Squid", cephtest.On(denc.Squid), denc.Squid, false),
+			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, false),
+			Entry("over a later write, on Squid", cephtest.On(denc.Squid), denc.Squid, true),
+			Entry("over a later write, on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle, true),
 		)
 
 		// The reader of a named version's record fences that version's head and
@@ -2925,7 +2926,7 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 				suspend()
 				mustNullPut(ctx, "tag-old", "old")
 				s.SetRandForTest(uniqueRand())
-				logRemoval(ctx)
+				logTheirRemoval(ctx)
 				first := replayer(ctx, nullDelCompletion)
 				_, err := nullPut(ctx, "tag-w", "written", op.PutParams{})
 				Expect(err).To(MatchError(op.ErrSlowDown))
@@ -3255,7 +3256,7 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 				suspend()
 				mustNullPut(ctx, "tag-old", "old")
 				s.SetRandForTest(uniqueRand())
-				logRemoval(ctx)
+				logTheirRemoval(ctx)
 				park := func(match cephtap.Match) (at chan struct{}, release func()) {
 					at, goOn := make(chan struct{}), make(chan struct{})
 					release = sync.OnceFunc(func() { close(goOn) })
@@ -3639,6 +3640,26 @@ var _ = Describe("the first link of a write of the null version", cephtest.Check
 			Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
 		)
 	})
+
+	// No removal in the log names such data, and no record of it shows, so the
+	// clear of the key's OLH takes it with the head.
+	DescribeTable("has its tails queued by the DELETE of the key's last listed version, its index completion lost",
+		func(ctx SpecContext, r denc.Release) {
+			open(ctx, r)
+			namedPut(ctx, "v1", "one")
+			suspend()
+			c.On(cephtap.Calls("bucket_complete_op")).Refuse(cephtap.ETIMEDOUT)
+			_, err := nullPut(ctx, "tag-lost", strings.Repeat("x", 5<<20), op.PutParams{})
+			Expect(err).To(HaveOccurred())
+			Expect(headHoldsNullData()).To(BeTrue())
+			Expect(allGCEntries(c)).To(BeEmpty())
+			Expect(s.DeleteObject(ctx, rec, version("v1"), op.DeleteParams{})).Error().NotTo(HaveOccurred())
+			Expect(olhHead()).To(BeNil(), "the clear removed the head")
+			Expect(allGCEntries(c)).To(HaveLen(1), "the tails")
+		},
+		Entry("on Squid", cephtest.On(denc.Squid), denc.Squid),
+		Entry("on Tentacle", cephtest.On(denc.Tentacle), denc.Tentacle),
+	)
 
 	DescribeTable("leaves a named version's first link as it was: no entry read and no compare",
 		func(ctx SpecContext, r denc.Release) {

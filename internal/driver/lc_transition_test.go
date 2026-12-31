@@ -592,7 +592,7 @@ var _ = Describe("the lifecycle transition", cephtest.CheckCluster, func() {
 			Expect(body(ctx, rec, meta.ObjKey{Name: "k"})).To(Equal("v2"))
 			Expect(body(ctx, rec, meta.ObjKey{Name: "k", Instance: meta.NullInstance})).To(Equal("old"))
 			Expect(c.Object(testDataPool, "", olhHead).Xattrs).To(HaveKeyWithValue(meta.AttrStorageClass, []byte("COLD")), "the null version's data, rewritten")
-			Expect(c.Object(testDataPool, "", olhHead).Xattrs[meta.AttrIDTag]).To(HaveLen(33), "the rewrite's own write tag")
+			Expect(c.Object(testDataPool, "", olhHead).Xattrs[meta.AttrIDTag]).To(MatchRegexp("^.{32}\\.rewrites\\..{24}\x00$"), "the rewrite's own write tag, with the name of the data")
 			Expect(pendingAttrs(rec, "k")).To(BeEmpty())
 		})
 

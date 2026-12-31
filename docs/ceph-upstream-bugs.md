@@ -724,6 +724,7 @@ its checks against the source at a named tag.
 | [radosgw answers 200 to an append it dropped for another write of the object](#radosgw-answers-200-to-an-append-it-dropped-for-another-write-of-the-object) | none | none | ✓ |
 | [radosgw's copy ignores If-Match and If-None-Match on its destination](#radosgws-copy-ignores-if-match-and-if-none-match-on-its-destination) | [#79570](https://tracker.ceph.com/issues/79570) | [ceph/ceph#71588](https://github.com/ceph/ceph/pull/71588) |  |
 | [radosgw's main answers 200 to a copy with If-Match: * whose data it dropped](#radosgws-main-answers-200-to-a-copy-with-if-match--whose-data-it-dropped) | [#80906](https://tracker.ceph.com/issues/80906) | [ceph/ceph#72109](https://github.com/ceph/ceph/pull/72109) |  |
+| [radosgw's attr write of a head a delete has emptied answers success and leaves an index entry](#radosgws-attr-write-of-a-head-a-delete-has-emptied-answers-success-and-leaves-an-index-entry) | pending | pending | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -33009,15 +33010,13 @@ Every new entry adds its row to this table, in document order.
   it in rgw-go too, after which the PUT's link fails. rgw-go's replay passes
   over a removal that the head records as carried out (`nullSeen.recorded`,
   `internal/driver/null_completion.go`), one left in the log by a replay that
-  stopped at its trim, or held by a slow replay beside a faster one. A removal
-  that is carried out and not recorded still takes a later PUT's data in rgw-go:
-  while the replay that carried it out has its head op still to send, whether it
-  is slow or has stopped, and where the head was removed since and its log left
-  behind, so that the PUT's head has no record. Phase 2 Task V79 is to mend
-  both. Pinned in
+  stopped at its trim, or held by a slow replay beside a faster one. It passes
+  over one that is not for the data on the head, too, recorded or not
+  (`bucketOLHIndex.writtenSince`). Pinned in
   `internal/driver/olh_head_test.go`,
-  `internal/driver/delete_versioned_test.go` and
-  `internal/driver/late_removal_integration_test.go`. Its lifecycle removes no null
+  `internal/driver/delete_versioned_test.go`,
+  `internal/driver/late_removal_integration_test.go` and
+  `internal/driver/removal_over_integration_test.go`. Its lifecycle removes no null
   version, and writes no null delete marker over one, that is not proven to
   be linked (`lcBucket.listedAs` and `lcBucket.nullLinked`,
   `internal/driver/lc_actions.go`; `docs/differences.md`, "Lifecycle removes
@@ -43525,13 +43524,12 @@ Every new entry adds its row to this table, in document order.
   and lifecycle's
   "[radosgw's lifecycle current expiration removes an object under object lock](#radosgws-lifecycle-current-expiration-removes-an-object-under-object-lock)".
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** affected in one state only. The head write asks before it replaces
+- **rgw-go:** not affected. The head write asks before it replaces
   a version with a lock, and the lock refuses the write with 403 AccessDenied
   (`docs/differences.md`, "A write replaces no version under an object lock").
-  One state is left, for PutObject, CopyObject, CompleteMultipartUpload and a
-  write with `If-None-Match: *` over a null delete marker: one that read the
-  key's OLH head while it held neither null data nor a write tag replaces a null
-  version that was stored and locked since. Phase 2 task V69 closes it.
+  Until phase 2 task V69 one state was left: a write that had read the key's OLH
+  head while it held neither null data nor a write tag replaced a null version that
+  was stored and locked since.
 - **Upstream:** known upstream before this entry through a private report,
   which this registry does not link. No public tracker issue or pull
   request is cited.
@@ -43572,14 +43570,13 @@ Every new entry adds its row to this table, in document order.
     "[radosgw's writes naming no version replace an object under object lock when the bucket's versioning is not enabled](#radosgws-writes-naming-no-version-replace-an-object-under-object-lock-when-the-buckets-versioning-is-not-enabled)"
     shows.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** exposed in one state only. A write that would replace a version
+- **rgw-go:** not exposed. A write that would replace a version
   with a lock under a record without object lock reads the bucket's record past
   the cache, and answers 503 SlowDown when versioning is enabled there
   (`docs/differences.md`, "A write replaces no version under an object lock").
-  One state is left, for PutObject, CopyObject, CompleteMultipartUpload and a
-  write with `If-None-Match: *` over a null delete marker: one that read the
-  key's OLH head while it held neither null data nor a write tag replaces a null
-  version that was stored and locked since. Phase 2 task V69 closes it.
+  Until phase 2 task V69 one state was left: a write that had read the key's OLH
+  head while it held neither null data nor a write tag replaced a null version that
+  was stored and locked since.
 - **Upstream:** pending.
 - **Found:** the adversarial sweep of versioning and lifecycle,
   2026-11-21; seen on rgw-go over that stand-in at both releases, with a write
@@ -45648,13 +45645,18 @@ Every new entry adds its row to this table, in document order.
 - **Trigger:** two writes at once of one key in a suspended bucket, after a DELETE
   of its null version that leaves the key other versions.
 - **Impact:** the first write's tails stay in the data pool for good, named by no
-  head, no index entry and no GC entry. Nothing is lost: the second write is the
-  key's, as for any write that lands later.
+  head, no index entry and no GC entry. The second write is the key's, as for any
+  write that lands later. An object lock is bypassed: where the first version
+  got a legal hold or a retention before the second write lands, which takes
+  versioning and object lock enabled meanwhile, that write replaces the locked
+  version, by the source.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** reproduces it (`guardHead`, `internal/driver/headwrite.go`), step
-  by step and in random schedules, on clusters of both releases. Plan task V69
-  has the second write compare that the head still has no write tag. A radosgw's
-  write beside it still compares nothing.
+- **rgw-go:** not affected. Its write compares that the head still has no write
+  tag (`nullOverOLH`, `internal/driver/headwrite.go`; `docs/differences.md`, "A
+  null write over an OLH head without data is guarded too"). Before that it did
+  the same, step by step and in random schedules, with a locked version replaced
+  too, on clusters of both releases. A radosgw's write beside it still compares
+  nothing.
 - **Upstream:** none found on 2026-12-23, searching the tracker's full text and
   ceph/ceph's pull requests for `set_attr_id_tag`, `prepare_atomic_modification`
   and `complete_atomic_modification`.
@@ -45707,14 +45709,10 @@ Every new entry adds its row to this table, in document order.
   refuses the clear.
 - **Releases:** v19.2.7, v20.2.4 and v20.2.6; v19.2.8, v21.2.2 and main at
   f56e083a420 (2026-12-24) by the source.
-- **rgw-go:** has the entry left behind and not the failure: its head write brings
-  the pending attribute with it, so a clear takes only the data of a PUT that has
-  answered 503 already. That PUT leaves its data stored, so the clear leaves its
-  tails too, which radosgw's does not (`docs/differences.md`, "The clear of a
-  key's OLH leaves the tails of a null write answered 503"). Run on 2026-12-23 on
-  clusters of both releases. Phase 2 Task V70
-  has the clear compare the head's write tag. A radosgw's clear beside it still
-  takes the data of such a write.
+- **rgw-go:** not affected. Its clear compares the head's write tag too
+  (`docs/differences.md`, "The clear of a key's OLH compares the head's write
+  tag"). A radosgw's clear beside it still takes the data of a write that has
+  answered 503.
 - **Upstream:** not filed. Searches on 2026-12-24 of tracker.ceph.com's full
   text for `clear_olh`, `apply_olh_log`, `suspended null version orphan` and `olh
   orphaned tail objects versioning suspended`, and of ceph/ceph's pull requests
@@ -46415,11 +46413,11 @@ Every new entry adds its row to this table, in document order.
 - **Impact:** the null object of step 6 is lost. Until step 7 it is served and in
   no listing.
 - **Releases:** Squid and Tentacle, run.
-- **rgw-go:** has it too, in either gateway's place in steps 6 and 7, on a key
-  that a radosgw left so. Its own replay passes over a removal while the head has
-  another tag than the log's (`nullSeen`, `internal/driver/null_completion.go`),
-  and its repair makes the two equal. Phase 2 Task V79 is to mend that. rgw-go's
-  own cancel does not remove such a head.
+- **rgw-go:** does not reproduce it in step 7: its replay passes over a removal
+  that is not for the null data on the head (`bucketOLHIndex.writtenSince`,
+  `internal/driver/null_completion.go`), and the object is served by its id. A
+  radosgw's step 7 still takes an object that rgw-go stored in step 6. rgw-go's own
+  cancel does not remove such a head.
 - **Upstream:** none found for the two together. The first state is
   [#85646](https://tracker.ceph.com/issues/85646), and by reading its open fix in
   part, [ceph/ceph#72945](https://github.com/ceph/ceph/pull/72945), does not cover
@@ -47017,3 +47015,34 @@ Every new entry adds its row to this table, in document order.
   answers 409 in `Object::Write::_do_write_meta`, which a copy uses too. Neither
   names CopyObject. Searched 2026-12-28.
 - **Found:** by reading, for phase 2 task WP-64, 2026-12-26.
+
+## radosgw's attr write of a head a delete has emptied answers success and leaves an index entry
+
+- **Kind:** defect. By reading for radosgw. The index's half was run on v19.2.7
+  with rgw-go's own ops, which are the ones radosgw sends.
+- **Evidence:** on a bucket whose versioning is suspended, a DELETE of the null
+  version removes the version's data first and the key's OLH head in a later op.
+  Between the two the head has the OLH's attrs alone, and its `olh.info` still names
+  the null version.
+  - `follow_olh` gives that target without a look at the head's data
+    ([rgw_rados.cc:8999-9022](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L8999-L9022)),
+    and `get_olh_target_state` returns the head's own state for it
+    ([rgw_rados.cc:6238-6258](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6238-L6258)).
+  - `set_attrs` refuses a head without a manifest only where the request names the
+    instance `null`
+    ([rgw_rados.cc:6805-6808](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6805-L6808),
+    [rgw_rados.cc:7419-7422](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7419-L7422)).
+    So a PutObjectTagging of the key writes the attrs and completes an index entry
+    with size 0 and no ETag.
+  - The OLH entry still stands then, and the class puts the completion's entry
+    behind the version marker. `bucket_clear_olh` removes the OLH entry and the
+    marker, and that entry stays. The key's next write makes a plain entry beside it.
+- **Impact:** PutObjectTagging, PutObjectAcl and the object lock writes answer
+  success for an object that is deleted. After the key's next write the index holds
+  two entries for it, one of 0 bytes, and the bucket's stats count two objects.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** answers 404 NoSuchKey and writes nothing (`SetObjectAttrs`,
+  `internal/driver/attrs.go`; docs/differences.md, "An attr write of an emptied OLH
+  head is 404").
+- **Upstream:** not searched, not filed.
+- **Found:** phase 2 task V83, 2026-12-27, by a random schedule of rgw-go's requests.

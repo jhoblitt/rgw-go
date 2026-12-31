@@ -1186,3 +1186,10 @@ func (s *Store) DropLeftoversForTest(ctx context.Context, rec *op.BucketRecord, 
 		return err
 	})
 }
+
+// SettleGoneForTest is the settling of the removals logged of key's null
+// version, whose data the caller has found gone, for the external specs.
+func (s *Store) SettleGoneForTest(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) error {
+	_, _, err := s.settleLogged(ctx, rec, key, nil, true, true)
+	return err
+}

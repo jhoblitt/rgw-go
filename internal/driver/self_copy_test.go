@@ -484,7 +484,7 @@ var _ = Describe("a copy of a key onto itself", cephtest.CheckCluster, func() {
 		got := ops{c.Writes(testDataPool, "", headOID), c.Reads(testDataPool, "", headOID), c.Writes(rookIndexPool, "", shard), c.Reads(rookIndexPool, "", shard)}
 		want := ops{1, 0, 2, 1} // the completion reads the entry (settle)
 		if kind.olh {
-			want = ops{2, 1, 4, 4}
+			want = ops{2, 1, 4, 5}
 		}
 		if src.name == bigHead {
 			want.headReads++ // the rest of the head, past the prefetched chunk

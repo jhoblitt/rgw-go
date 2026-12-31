@@ -14282,9 +14282,9 @@ does the following.
 
   A refused write replaces nothing and leaves nothing, and a completion keeps
   its upload. The write lands only on the head so checked: a lock written after
-  the read refuses it, and the head is read and checked again, but for the one
-  state that the next paragraph names. For that, the head
-  write compares `user.rgw.idtag` with what was read of it, or its absence, where
+  the read refuses it, and the head is read and checked again, also where the write
+  would then yield to another's data and answer 200 as the older of the two. For
+  that, the head write compares `user.rgw.idtag` with what was read of it, or its absence, where
   radosgw compares nothing: over data without the attribute, and for
   `If-None-Match: *` over a null version behind a delete marker. Every attribute
   write gives the head a new one. A lifecycle transition stores
@@ -14292,14 +14292,17 @@ does the following.
   without a lock makes the requests it made before, and one over a version with a
   lock reads the bucket's record once more, under a record without object lock.
 
-  One state is left. In a bucket with versioning suspended, the head of a key
-  with an OLH holds neither null data nor a write tag after a DELETE that names
-  no version, or one of `null`. A write that has read such a head compares no
-  write tag in its head write. When another write stores the null version before
-  that, and the version is then locked, the first replaces it, its lock with it,
-  and answers 200. That holds for PutObject, CopyObject and
-  CompleteMultipartUpload, and for a write with `If-None-Match: *` over a null
-  delete marker. Phase 2 task V69 closes it.
+  That includes a head without null data. In a bucket with versioning suspended,
+  the head of a key with an OLH holds neither null data nor a write tag after a
+  DELETE that names no version, or one of `null`, and a write that has read such a
+  head compares that there is still no tag ("A null write over an OLH head without
+  data is guarded too"). When another write has stored the null version since, and
+  the version has been locked, that compare refuses the write, and the lock then
+  decides its answer: 403 or 503 as above, for PutObject, CopyObject and
+  CompleteMultipartUpload, where it would answer 200 as the older of two writes
+  over a version without a lock. A write with `If-None-Match: *` over a null delete
+  marker is refused by the compare too, and answers 412 on its condition, which
+  comes before the lock. Phase 2 task V69 closed this state.
 - **A delete under a record older than MFA delete asks for no code (known
   gap).** A delete that names a version asks for the owner's code when the
   bucket's record, as the request loaded it, has MFA delete, as radosgw's does
@@ -18710,12 +18713,53 @@ does the following.
     names `versionId=null` answers 404.
   - The copy begins again in the same way when the read of the source's data is
     refused, which a copy makes of what its first read of the head did not bring.
-  - What is left, on a bucket whose versioning is suspended: a DELETE takes the
-    null version in the index first and its data from the head after, so a copy
-    onto that version can pass its compare over a DELETE that is under way. The
-    DELETE answers 204 and the copy 200, and the object stays, or the copy
-    answers 503 SlowDown with its data stored and in no list of versions. This
-    holds for a source that names no version too.
+  - On a bucket whose versioning is suspended, a DELETE takes the null version off
+    the list in the index first and its data from the head after, so a copy onto
+    that version can pass its compare over a DELETE that is under way. Such a
+    copy read data that the DELETE is to remove, so the DELETE counts as the
+    later of the two and takes the copy along: the DELETE answers 204, the copy
+    200 or 503, and nothing is left. radosgw's copy lists the version again, over the
+    delete marker of a plain DELETE too, and the object is back.
+    - The copy reads the key's OLH entry before its link and otherwise compares
+      that entry in the link, one read of the index more. While its log owes a
+      removal of the data on the head (`removalOwed`,
+      `internal/driver/put_versioned.go`), the copy links nothing, carries the
+      log out and answers 503 SlowDown, since what it stored goes.
+    - A copy onto itself that draws a tail tag names the data it read in that
+      tag, as an rgw-go lifecycle transition of a versioned bucket does: the tag
+      ends in `.rewrites.` and 24 characters made from the tail tag of the write
+      that brought the data, which a copy of a copy hands on (`meta.RewriteTag`,
+      `internal/meta/olh.go`). radosgw takes any string for a tag. Such a copy
+      lands on the head it read alone, so while the DELETE runs, null data with
+      that name is the data that the DELETE is removing.
+    - The DELETE takes such data along (`sameNullData`,
+      `internal/driver/null_completion.go`), until it answers. When
+      another request's replay has kept the copy, or the copy was linked before
+      the DELETE could carry its removal out, the DELETE begins again. It reads
+      the head once more in both cases. A client's DELETE, whose removal is held to
+      the write tag that it read ("A delete decides object lock on the bucket's
+      current record"), begins again wherever the copy landed first. A PUT of the
+      same bytes is another write and stays, whichever round of the DELETE it
+      meets.
+    - A DELETE whose removal the copy refused trims the log, with the data kept
+      for its next round. A replay that read the log before that can still take
+      the data, and then no log says that the key's OLH is to go. A read would
+      find an empty object at a key that no listing shows. So a replay that finds
+      its log empty and the null version named by the head gone clears the OLH
+      (`clearEmptied`, `internal/driver/olh.go`), and a copy or a PUT that links
+      nothing runs one once it has taken its pending attribute off, which can have
+      refused that. Where every one of them stopped first, a DELETE of `versionId=null` clears it.
+      radosgw's replay trims the log only once its removals are done.
+    - A copy onto itself that a radosgw makes under an rgw-go DELETE has a tail
+      tag of its own when it stores the data anew. It is not told from a PUT of
+      the same bytes, so it stays, as beside a radosgw's DELETE. One that shares
+      the tails keeps the tail tag and goes.
+    - A copy that waits for a DELETE that is slow between its two writes to the
+      index still answers 503 SlowDown after up to 0.7 s, as every null write
+      does. Its data goes with that DELETE.
+    - A DELETE whose gateway stops before it answers leaves the copy or takes it.
+    - Beside a radosgw's DELETE or copy nothing changes on that gateway's side: its
+      late link lists the version again, and its DELETE does not begin again.
   - A copy that streamed and whose compare is refused reads the head once
     more before it frees its tails. When the head is its own, as an OSD that
     ran its op twice leaves it, or cannot be read, it answers 408
@@ -19393,6 +19437,14 @@ does the following.
     links under the tag it read, which the class accepts once the last version
     is gone, and a radosgw would then find the head under another tag and leave
     its own PUT reading 404.
+  - A head without any OLH attribute stays as it is, too. It is a plain object that
+    a null write stored after a replay had removed the OLH head and before that
+    replay clears the entry from the index. With the entry's tag it would name an
+    OLH that the index is about to lose, and the key would read 404 though the
+    write was answered 200 and is listed. The write's own link makes the OLH.
+  - A null write whose link the index refuses, because a replay has cleared the
+    key's OLH entry since the write read its own, begins its link again, where it
+    would answer 404 NoSuchKey with its data stored (`setOLH`).
   - A write of rgw-go's that finds its link under one tag and the head under
     another, a repair and a delete of the last version having come between its
     init and its link, gives the head the entry's tag and replays again. The
@@ -19957,6 +20009,39 @@ does the following.
     head's null data for the null version, and links nothing once it is
     gone.
 
+  A write of the null version whose data another write has replaced links that
+  other write's data, and may do so late, once the other has been answered and
+  a DELETE that began since has logged its removal. So it also reads the key's
+  OLH entry, links nothing while its log owes a removal of the null data on the
+  head (`removalOwed`, `internal/driver/put_versioned.go`), and otherwise
+  compares that entry in its link. It answers 200 where it links, and where the
+  removal is an rgw-go DELETE's of that very data. A removal that
+  the head records as carried out, or that an rgw-go DELETE logged for other
+  data, is not owed. When the other write stops before its own link, that write
+  was never answered, and its data stays unlisted until the key's next write or
+  DELETE.
+
+  The op tag of a radosgw's DELETE does not tell which data it is for, and a
+  radosgw can stop after it logged a removal, for whoever reads the key next to
+  carry out. So a write that gives way to such a removal carries it out and
+  answers 503 SlowDown, not 200. The removal is not owed, and the write links the
+  data and answers 200, in two cases, neither of which asks a clock: the DELETE's pending
+  attribute was on the head that the write read, so the DELETE began before
+  both writes; or the write that stored the data still has its own pending
+  attribute there (`unanswered`), so no DELETE can have begun after its answer.
+  The price is that a radosgw's DELETE that begins after the second write has
+  stored its data, and before that write is answered or after it has died, may
+  be undone by the first write's late link, as every late link did before. An
+  rgw-go DELETE tells its data and is not affected. An attribute write between
+  the two takes the second write's tag off the head, and a second write that a
+  radosgw made leaves none that is told; only the first of the two cases holds
+  then, and otherwise the first write answers 503.
+
+  radosgw's link has no such guard. Its late link lists the version
+  again behind an rgw-go DELETE's removal, whose replay then keeps it. And
+  rgw-go's replay keeps it behind a radosgw's DELETE, where radosgw's own replay
+  removes the data.
+
   A write's own first link is among them for the null version alone. A
   named version's needs neither the wait nor the compare, as no client
   knows its id before the link. The first link of a write of the null
@@ -20275,6 +20360,14 @@ does the following.
     unlisted"), unless the delete's removal is still in the key's OLH log and
     was logged no earlier than the write: that pass then removes its data.
 
+  Where the version is gone and the key's OLH head is left without data, the
+  write replays the OLH's log once more before it answers, as `set_olh` does
+  after a link that failed. Its pending attr may have kept a delete from clearing
+  the OLH of a key without versions, and a read of the key would answer 200 with
+  an empty object until something else replayed the log. Where the entry was gone
+  and another null write has made one since, the write begins its link again
+  with that one.
+
   The link cancels no DEL itself, whatever its age, so a removal whose
   remover stopped after its prepare holds the key's null writes until the
   record's consumer clears it: a write sent again answers 503 again, and the
@@ -20301,10 +20394,10 @@ does the following.
 
   Two other states keep the answer the write has today. An entry gone, at
   the first read or after the wait, while the head still holds the write is
-  still 404 NoSuchKey. An entry that exists and does not exist, with no DEL
-  pending on it, the placeholder a completed DEL leaves while another
-  writer's op is pending, answers 503 SlowDown with nothing recorded, there
-  being no removal to name: the write's data stays on the head unlisted, a
+  still 404 NoSuchKey. A placeholder, an entry that does not
+  exist, with no DEL pending on it, which a completed DEL leaves while another
+  writer's op is pending, answers 503 SlowDown over null data, with nothing
+  recorded, there being no removal to name: the write's data stays on the head unlisted, a
   stat of the key answers the previous write's entry and a read its bytes,
   and a later write or delete of the key clears it. Rounds that keep losing
   their compare to other writers of the entry end at 100 with UnknownError,
@@ -20312,21 +20405,19 @@ does the following.
   follows the same rule, its link carrying no condition (above). A named
   version's first link is unchanged.
 
-  One schedule can still end listed over no data. A write that reads its
-  entry as gone links with no compare, expecting the class's ENOENT; a replay
-  that read the head before another took its data can prepare its own DEL
-  between the two, and the link then lands on the placeholder that prepare
-  wrote, which the replay's end removes. It takes a null write and two
-  replays of one logged removal. A replay of rgw-go's that finds the data gone
-  sends no such prepare, and one that finds the entry alone gone waits for the
-  removal to leave the log first (entry "A replay's removal of the null
-  version ends on the index entry it read"), so of rgw-go's requests alone
-  only one whose waits have run out sends it. The
-  write answers 200, as it does where a delete took its version, and the
-  null version stays listed, current, with size 0. The schedules of
-  `internal/driver/schedule_families_integration_test.go` meet it on both
-  releases, by rgw-go's requests alone (Task V46). Schedules against an
-  in-memory stand-in for RADOS since removed met it with radosgw's replay too.
+  The write can meet no entry, a late replay's placeholder, or an entry that
+  its own completion made again after the removal's. In each case the removal has
+  taken its data, and it answers 200 with nothing linked, as where a delete took
+  its version:
+  - An entry read as gone is compared as absent in the link's op, with the version
+    marker it is behind (`olhLink.Absent`, `internal/driver/olh.go`), so a prepare
+    that lands since refuses the link.
+  - Behind a placeholder the head decides: without null data there the version is
+    taken (`versionTaken`), and with it the write keeps its 503, since any op's
+    prepare writes a placeholder.
+  - Its own entry is linked only over a head that holds null data, judged in each
+    attempt of the link (`olhLink.Stored`). Over any other, or where the clear of
+    the key's OLH has removed the head, the write takes the entry out again.
 
   radosgw's write links with neither the wait nor the compare, and so
   reaches the rest of what this closes: the key listed with the null version current
@@ -20864,17 +20955,38 @@ does the following.
   entry names stay. The object store's delete does this;
   the S3 deletes pass `Expect` on a bucket with object lock ("A delete that
   removes a version for good on an object-lock bucket checks its lock").
-- **The clear of a key's OLH leaves the tails of a null write answered 503
-  (known gap).** A DELETE of the key's only version, the null one, ends in a
-  clear that removes the key's OLH head. A null PutObject that stored its data
-  there since the removal, and gave up its link with 503, loses that data to the
-  clear. Its tails stay in the data pool, named by nothing. radosgw's clear takes
-  such data too, but its PutObject answers 404 and removes the tails it wrote
+- **A null write over an OLH head without data is guarded too.** After a DELETE
+  of a key's null version, or under a null delete marker, the key's OLH head has
+  no data and no write tag. radosgw's next null write compares no tag there, nor
+  for `If-None-Match: *` on any head, so of two that read such a head the second
+  lands on the first: the first one's tails stay in the data pool, named by
+  nothing, and a version that was locked in between is replaced with its hold or
+  retention (`docs/ceph-upstream-bugs.md`, "[Two writes over an OLH head without
+  data leave the first one's
+  tails](ceph-upstream-bugs.md#two-writes-over-an-olh-head-without-data-leave-the-first-ones-tails)").
+  rgw-go's write compares the write tag as it read it, or that there is none
+  (`nullOverOLH`, `internal/driver/headwrite.go`). Refused, it is judged as over
+  a head with data: it answers 200 as the older of the two and frees its own
+  tails, or a conditional write checks its condition again, 412 for
+  `If-None-Match: *`. Where the version it finds is locked, the lock refuses it
+  ("A write replaces no version under an object lock"). This holds for PutObject, CopyObject and
+  CompleteMultipartUpload. A write that nothing races sends the same operations,
+  with one compare more in its head write.
+- **The clear of a key's OLH compares the head's write tag.** A DELETE of the
+  key's only version, the null one, ends in a clear that removes the key's OLH
+  head. A null PutObject can store its data there after the removal and give up
+  its link with 503. radosgw's clear compares the OLH alone and takes such data
   (`docs/ceph-upstream-bugs.md`, "[radosgw's clear_olh removes the data of a null
   PutObject that has not linked
   yet](ceph-upstream-bugs.md#radosgws-clear_olh-removes-the-data-of-a-null-putobject-that-has-not-linked-yet)").
-  Both leave the write's index entry, counted in the bucket's stats. Phase 2 Task
-  V70 has the clear compare the head's write tag.
+  rgw-go's compares the write tag too, or that there is none once its own replay
+  took the data (`clearOLHHead`, `internal/driver/olh_head.go`). Refused, it
+  leaves the head and the log for the next replay, which keeps the data. The pass
+  over the bucket's record of unlisted versions, which finishes a removal whose data
+  it has found gone, looks at each head it reads again, so it keeps a write stored
+  meanwhile and an object lock on it (`applyOLHLog`). Null
+  data that a clear does take, that of a write whose index completion failed, has
+  its tails queued for garbage collection, which radosgw leaves in the pool.
 - **A refused versioned removal re-links the version, unless a newer null
   write owns the null key.** A versioned delete removes a version in two
   steps: the class's unlink, or the null delete marker's link, takes its
@@ -22404,6 +22516,48 @@ does the following.
   ([rgw_rados.cc:5227-5228](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5227-L5228),
   [rgw_rados.cc:5460-5461](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L5460-L5461);
   `transitionAttrs`, `internal/driver/lc_transition.go`).
+- **A DELETE leaves a write that came once the key read as gone.** Two steps of a
+  DELETE on a bucket whose versioning is suspended have a GET answer 404 while the
+  DELETE still runs. An object written before its bucket's versioning has no OLH, and
+  the DELETE's first op on its head gives it one that names no version yet
+  ([rgw_rados.cc:7799-7910](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7799-L7910),
+  [rgw_rados.cc:8462-8573](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8462-L8573)).
+  And a DELETE that begins again has taken the version off the list already. A client
+  can then send a PUT, which counts as the later of the two and stays, with the bytes
+  of what the DELETE removes too. The DELETE answers 204 and removes nothing of it.
+  radosgw's DELETE compares nothing there, and its replay removes whatever the null
+  version is by then
+  ([cls_rgw.cc:1885-1916](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1885-L1916),
+  [cls_rgw.cc:2028-2063](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L2028-L2063)).
+  - Each round of a DELETE asks whether the head holds the data that the round before
+    judged, or a rewrite of it (`nextVersioned`,
+    `internal/driver/delete_versioned.go`), and each try of one that began on a plain
+    object whether it holds the data its first op landed on (`olhUnlink.Judged`,
+    `internal/driver/olh.go`).
+  - The link of a plain DELETE's null delete marker compares the key's OLH entry there,
+    as read before the DELETE's op on the head (`olhLink.Judged`), one read of the
+    index more, or as missing where the head has no OLH. A marker linked after the PUT would have any replay take the PUT's
+    data for what the marker replaced. A DELETE that is held to a state it read from
+    its first round, under a policy that names a tag or on a bucket with object lock,
+    makes that read too.
+  - A removal that nobody judges, `radosgw-admin object rm` and a purge, takes what it
+    finds, as radosgw's does.
+- **An attr write of an emptied OLH head is 404.** On a bucket whose versioning is
+  suspended, a DELETE of the null version takes its data and later clears the
+  key's OLH. A PutObjectTagging, PutObjectAcl, PutObjectRetention or
+  PutObjectLegalHold that reads the head between the two finds the OLH's attrs
+  alone. radosgw refuses that where the request names `versionId=null`, and
+  otherwise writes the attrs and answers success
+  ([rgw_rados.cc:6805-6808](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L6805-L6808),
+  [rgw_rados.cc:7419-7422](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7419-L7422);
+  docs/ceph-upstream-bugs.md, "radosgw's attr write of a head a delete has emptied
+  answers success and leaves an index entry").
+  Its index completion then makes an entry for the null version's data, with 0
+  bytes and no ETag, and the clear leaves that entry behind. The key's next write
+  is a plain object with an entry of its own, so the bucket counts two objects, and
+  a listing can show the write as empty and without an ETag. rgw-go answers
+  404 NoSuchKey in both cases and writes nothing (`SetObjectAttrs`,
+  `internal/driver/attrs.go`).
 - **An attr write leaves the OLH attrs as they are on disk.** radosgw's
   PutObjectTagging, PutObjectAcl, PutObjectRetention and
   PutObjectLegalHold write the object's whole attrset back through
@@ -22769,7 +22923,7 @@ rgw-go does the following.
   back when it cancels"), so the late completion of a second replay can take
   the entry a null write has made since. That write's data then stays on the
   key's OLH head with no index entry: no listing shows it, and the write
-  answers an error. rgw-go's replay differs in five ways, for the null
+  answers an error. rgw-go's replay differs in six ways, for the null
   version alone:
   - Its completion compares the entry with the bytes it read (`completeNullDel`,
     `internal/driver/null_completion.go`). A refused compare reads the entry
@@ -22789,14 +22943,63 @@ rgw-go does the following.
     The replay backs off up to three times, 17-35 ms in all, and reads the log
     again: a removal gone from it is left, and one still there is carried out,
     as radosgw's is at once (`perhapsTaken`).
-    That wait is no proof. A replay sends the entry's completion and a
-    garbage collection enqueue between its removal and the head op that records
-    it, and until then nothing on the head says that the removal is over. Where
-    the head op comes later than the wait, or never, as its gateway stopped, a
-    null write that began meanwhile can lose its data to a read that comes
-    before the write's link, and is answered 200, though another DELETE of
-    `null` was answered 204 before the write began. Phase 2 Task V79 is to tell
-    such a removal from one still owed.
+    The wait is for a removal that the next item cannot judge.
+  - It passes over a removal that is not for the null data the head holds
+    (`bucketOLHIndex.writtenSince`), whatever became of the head since the
+    removal was carried out, and whoever carried it out. radosgw's replay takes
+    whatever data it finds.
+    - The op tag of an rgw-go DELETE tells the data that DELETE read. It is 64
+      characters long, where radosgw's are 32
+      ([rgw_rados.cc:7873-7882](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L7873-L7882),
+      [rgw_rados.cc:8536-8545](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L8536-L8545)):
+      the same 32, two digests of 14 characters each, of the name of the head's
+      data (its tail tag, or what a rewrite names in it) and of its mtime and
+      ETag, and a digest of the rest, by which rgw-go knows a tag of its own.
+      radosgw and its class take an op tag of any length and read nothing from it
+      ([cls_rgw_types.h:523](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw_types.h#L523),
+      [cls_rgw_types.h:522](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw_types.h#L522)).
+      The pending attribute's name is 85 characters, of the 100 that
+      `osd_max_attr_name_len` allows by default; a cluster that sets it below 85
+      refuses the DELETE.
+      An attribute write keeps the tail tag, and a radosgw's lifecycle transition
+      the mtime and the ETag, so either is enough. No clock is asked.
+      Were a later write's digest equal to that of the data the DELETE read, by
+      chance, the removal would take the later write. That is one chance in
+      36^14, 6e21, for each of the two digests.
+    - The op tag of a radosgw's DELETE tells only its second. The data is then
+      later than the removal when no link has listed it, since a removal takes
+      the data entry along, and when it was written after the time in the
+      DELETE's pending attribute, or, with that gone from the head, not before
+      the second the op tag opens with.
+    - Null data that was listed before the removal was logged has lost its list
+      entry to it: a DELETE that stalled before its unlink sends it over a write
+      made since. rgw-go's replay lists such data again, through the bucket's
+      record of unlisted versions, unless the DELETE left a null delete marker,
+      which every listing has shown since: then the data goes, and the DELETE
+      counts as the later of the two. A DELETE without a condition whose gateway
+      stopped is so passed over too.
+    - A replay that stops between its trim of the log and that listing, or whose
+      listing fails, as on an index shard that does not answer, leaves the write
+      stored, readable by `versionId=null`, and in no listing, and a
+      GET of the key answers its version before. The bucket's record of unlisted
+      versions names the write by then. A lifecycle pass lists it again and makes
+      it current, once the record is 512 s old, on a bucket that has a lifecycle
+      configuration, and a delete of the bucket does. On any other bucket it
+      stays so until the key is written again; phase 2 task V92 is to end that.
+      radosgw's replay would have removed the write.
+    - The DELETE's own replay takes data that a link has listed, which it counts
+      as the earlier of the two: the DELETE is under way still, and one with a
+      condition compares the write tag. Data of another write that no link has
+      listed came after a replay had carried the DELETE's removal out, when a
+      client may have found the object gone. The DELETE leaves it, whatever its
+      bytes.
+    - What stays open: listed null data is still taken for a radosgw's DELETE that
+      stalled before its unlink, by a replay of either gateway. A rule by time
+      would undo a DELETE of a radosgw whose clock is behind the writer's, which it
+      may have answered 204.
+    - Data that a passed-over removal leaves may be that of a write that stopped
+      before its link, which was never answered. It stays stored and unlisted
+      until the key's next write or DELETE.
   - It passes over a removal that the key's OLH head records as carried out,
     and keeps the null data there (`nullSeen.recorded`). The removal's epoch is
     not above the head's `olh.ver`, and the pending attribute of the DELETE
@@ -22826,10 +23029,9 @@ rgw-go does the following.
     replay does not end the removal: its head op compares the old tag and is
     refused, nothing is trimmed, and it reads the head and the log again. A
     removal still logged under the head's new tag is judged there, by the
-    record. One in a log of another tag stays in it until a request gives the
-    head that tag, as that DELETE's own replay does, or the key's next
-    versioned write, and can then be carried out on data written since. Phase 2
-    Task V79 is to end that.
+    record and by the data. One in a log of another tag stays in it until a
+    request gives the head that tag, as that DELETE's own replay does, or the
+    key's next versioned write.
   - It never removes null data that replaced data it saw on the head once it
     had read the removal in the log (`nullSeen`): the removal was logged before
     that data was written. radosgw's replay removes whatever data it finds. A

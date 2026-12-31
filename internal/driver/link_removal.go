@@ -40,9 +40,11 @@ var errRemovalUnderway = errors.New("a removal of the version is between its pre
 // removalUnderway is errRemovalUnderway naming dels, the tags of the DELs
 // still pending on the version's data entry once its linker's wait had
 // passed: none when the entry was not existing, a placeholder or a completed
-// DEL with another op pending, or went during the wait.
+// DEL with another op pending, or went during the wait, when absent is as
+// entryGone's.
 type removalUnderway struct {
-	dels []string
+	dels   []string
+	absent []rgw.BIEntry
 }
 
 func (e *removalUnderway) Error() string {
@@ -54,6 +56,17 @@ func (e *removalUnderway) Error() string {
 
 func (e *removalUnderway) Is(target error) bool { return target == errRemovalUnderway }
 
+// entryGone is linkEntry's answer for a data entry missing at its first read:
+// absent is what a link compares to land only while that is so (dataEntryAt).
+type entryGone struct {
+	absent []rgw.BIEntry
+	err    error
+}
+
+func (e *entryGone) Error() string { return e.err.Error() }
+
+func (e *entryGone) Unwrap() error { return e.err }
+
 // removalWait is a linker's wait on the removals pending on its version's
 // data entry, shared by its rounds: the backoffs it has spent.
 type removalWait struct {
@@ -64,8 +77,8 @@ type removalWait struct {
 // for the null version, never its delete marker's, for a link of it that
 // follows, after its linker's own last write to that entry, and returns the
 // entry as read, which the link compares (olhLink.Entry):
-//   - An entry missing at the first read answers radosclient.ErrNotFound,
-//     each linker's own case of a version gone.
+//   - An entry missing at the first read answers radosclient.ErrNotFound, an
+//     entryGone, each linker's own case of a version gone.
 //   - An entry that does not exist names no data: the placeholder a
 //     removal's prepare writes, or a completed DEL with another op still
 //     pending. The linker gives way at once. A delete marker's entry, which
@@ -93,10 +106,12 @@ type removalWait struct {
 func (s *Store) linkEntry(ctx context.Context, idx *bucketOLHIndex, key meta.ObjKey, w *removalWait) (*rgw.BIEntry, error) {
 	waited := false
 	for {
-		en, bi, err := idx.dataEntry(ctx, key)
+		en, bi, absent, err := idx.dataEntryAt(ctx, key)
 		switch {
 		case errors.Is(err, radosclient.ErrNotFound) && waited:
-			return nil, &removalUnderway{}
+			return nil, &removalUnderway{absent: absent}
+		case errors.Is(err, radosclient.ErrNotFound):
+			return nil, &entryGone{absent: absent, err: err}
 		case err != nil:
 			return nil, err
 		case !en.Exists && en.Flags&rgw.FlagDeleteMarker == 0:

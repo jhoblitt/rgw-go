@@ -485,15 +485,23 @@ var _ = Describe("a null write beside the clear of its key's OLH", cephtest.Chec
 	// A GET's replay takes the data of a write that is about to link, and
 	// completes that removal while the write waits for it. What is left behind
 	// the marker is the op of a third write, not under way yet, whose entry
-	// names no data. The write reads it once for its link, once for the version
-	// it gives way to and once more before it links an entry that is gone, and
-	// the replay's clear moves it under the last of these reads.
+	// names no data. The write reads it once for its link and once for the version
+	// that was taken, and the replay's clear moves it under either read.
 	for _, flags := range []uint32{meta.BucketVersioned | meta.BucketVersionsSuspended, 0} {
-		for _, nth := range []int{1, 2, 3} {
+		for _, nth := range []int{1, 2} {
 			It(fmt.Sprintf("links no version over data a removal took when the clear moves the entry under the write's read %d, on a bucket with flags %d", nth, flags), func(ctx SpecContext) {
 				open(ctx)
 				h := histories()["a GET replaying a delete that stopped"]
-				h.seed(ctx)
+				onlyNull(ctx)
+				// A radosgw's removal, whose op tag does not tell that the write's
+				// data is another's, by a clock ahead of the write's.
+				c.Apply(rookIndexPool, "", shard, func(w *radosclient.WriteOp, r denc.Release) {
+					rgwcls.UnlinkInstance(w, rgwcls.UnlinkInstanceOp{
+						Key: rgwcls.ObjKey{Name: "k"}, OpTag: fmt.Sprintf("%016xradosgwradosgw00", time.Now().Add(time.Hour).Unix()),
+						OLHTag:     string(c.Object(testDataPool, "", olhOID).Xattrs[meta.AttrOLHIDTag]),
+						BILogFlags: rgwcls.BILogFlagVersionedOp | rgwcls.BILogNullVersion,
+					}, r)
+				})
 				rec.Info.Flags = flags
 				third := s.NewIndexOpForTest(rec, plain, "third")
 				Expect(third.Prepare(ctx, rgwcls.OpAdd)).To(Succeed())
@@ -539,7 +547,7 @@ var _ = Describe("a null write beside the clear of its key's OLH", cephtest.Chec
 				}, cephtap.Reads, cephtap.Step(func(x *radosclient.ExecStep) bool {
 					return x.Method == "bi_get" && rgwcls.DecodeBIGetOp(denc.NewDecoder(x.In)).Key.Name == nullKey
 				}))
-				Expect(put(context.WithValue(ctx, racerKey{}, true), plain, "new")).To(MatchError(op.ErrSlowDown), "its data is gone")
+				Expect(put(context.WithValue(ctx, racerKey{}, true), plain, "new")).To(Succeed(), "the removal took its data after it")
 				Expect(reads.Load()).To(BeNumerically(">=", nth))
 				Expect(<-got).To(Succeed())
 				stop()

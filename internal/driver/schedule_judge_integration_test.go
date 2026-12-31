@@ -572,7 +572,7 @@ func answered204(r *request) bool {
 // the removal was logged there, and with that carried it out or found it so. It
 // is math.MaxInt when nobody was told.
 func (e *schedEnv) over(r *request) int {
-	at, logged := math.MaxInt, 0
+	at, logged := math.MaxInt, r.logged
 	if r.Done && r.Began > 0 {
 		at = r.Ended
 	}

@@ -195,7 +195,7 @@ func (s *Store) olhInitModification(ctx context.Context, head *op.ObjectState, c
 		w.SetXattr(meta.AttrOLHVer, []byte{})
 	}
 	now := s.now()
-	opTag = meta.NewOLHOpTag(now)
+	opTag = meta.NewOLHOpTagFor(now, nullDataNames(head))
 	if writer != "" {
 		opTag = meta.NewOLHOpTagOf(now, writer)
 	}
@@ -593,12 +593,14 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 		deleteMarker = info.Removed
 	}
 	var removals []rgw.OLHLogEntry
+	var ownNull bool
 	var link, remove bool
 	for _, epoch := range epochs {
 		for _, e := range log[epoch] {
 			switch e.Op {
 			case rgw.OLHOpRemoveInstance:
 				removals = append(removals, e)
+				ownNull = ownNull || opTag != "" && e.OpTag == opTag && e.Key.Instance == ""
 			case rgw.OLHOpLinkOLH:
 				if dataLink(e) {
 					removals = slices.DeleteFunc(removals, func(r rgw.OLHLogEntry) bool { return r.Key.Instance == e.Key.Instance })
@@ -616,6 +618,9 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 		}
 	}
 	removals = slices.DeleteFunc(removals, func(r rgw.OLHLogEntry) bool { return linkedLater[r.Key.Instance] })
+	if b, ok := idx.(*bucketOLHIndex); ok && ownNull {
+		b.nullSeen.ownPassed = !slices.ContainsFunc(removals, func(r rgw.OLHLogEntry) bool { return r.OpTag == opTag && r.Key.Instance == "" })
+	}
 	if b, ok := idx.(*bucketOLHIndex); ok && b.nullGuard != nil && slices.ContainsFunc(removals, func(r rgw.OLHLogEntry) bool {
 		return r.Key.Instance == "" && !b.judged[r.OpTag]
 	}) {
@@ -626,7 +631,8 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 		w.SetXattr(meta.AttrOLHInfo, encodeAt(target, s.release))
 	}
 	var refused error
-	var keepHead, keepNew, nullTaken bool
+	var keepHead, keepNew, nullTaken, relist bool
+	tag := append([]byte{}, head.Attrs[meta.AttrIDTag]...)
 	var unlisted, ownRefused []meta.ObjKey
 	var recorded []unlistedVersion
 	if b, ok := idx.(*bucketOLHIndex); ok {
@@ -641,10 +647,13 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 		key := indexToObjKey(e.Key)
 		gone := false
 		if b, ok := idx.(*bucketOLHIndex); ok && b.nullGuard != nil && key.Instance == "" {
-			guard, gone = b.nullGuard, b.nullGone
+			guard, gone = b.nullGuard, b.nullGone && !storesNull(head)
 		}
 		if b, ok := idx.(*bucketOLHIndex); ok {
-			b.nullSeen.removing = e
+			b.nullSeen.removing, b.nullSeen.own, b.nullSeen.relist = e, own, false
+			b.nullSeen.marker = slices.ContainsFunc(log[e.Epoch], func(l rgw.OLHLogEntry) bool {
+				return l.Op == rgw.OLHOpLinkOLH && l.DeleteMarker && l.OpTag == e.OpTag
+			})
 		}
 		var err error
 		if !gone {
@@ -654,6 +663,12 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 		case err == nil, errors.Is(err, radosclient.ErrNotFound), errors.Is(err, op.ErrNoSuchKey):
 			if key.Instance == "" {
 				nullTaken, keepNew = true, false
+				if !gone {
+					tag = []byte{}
+				}
+				if b, ok := idx.(*bucketOLHIndex); ok && err != nil {
+					tag = b.nullSeen.left
+				}
 			}
 		case guard != nil && errors.Is(err, errRemovalRefused):
 			refused = errors.Join(refused, fmt.Errorf("replaying the olh log of %s: removing version %q: %w", what, key.Instance, err))
@@ -669,6 +684,13 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 				slog.String("bucket", head.Bucket.Info.Bucket.Name), slog.String("key", key.Name), slog.String("instance", key.Instance),
 				slog.String("op_tag", e.OpTag))
 			keepNew = keepNew || key.Instance == ""
+			if b, ok := idx.(*bucketOLHIndex); ok && own && key.Instance == "" {
+				b.nullSeen.ownPassed = true
+			}
+			if b, ok := idx.(*bucketOLHIndex); ok && b.nullSeen.relist {
+				unlisted, relist = append(unlisted, key), true
+				recorded = append(recorded, unlistedVersion{key: key, opTag: e.OpTag, state: removalRefused})
+			}
 		case errors.Is(err, errRemovalLeftLog):
 			// Another replay has trimmed the log this one read, so the rest
 			// of what it read may be gone too: the pass ends before its next
@@ -710,9 +732,12 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 	keepHead = keepHead || keepNew
 	t := olhLogTail{
 		last: last, clear: remove, keep: refused != nil, keepHead: keepHead,
-		heldNull: !keepHead && !nullTaken && (holdsNullData(head) || head.Manifest != nil), opTag: opTag,
+		heldNull: !keepHead && !nullTaken && (holdsNullData(head) || head.Manifest != nil), tag: tag, opTag: opTag,
 	}
 	err := s.finishOLHLog(ctx, idx, head, t)
+	if relist && err == nil {
+		s.relistKept(ctx, head)
+	}
 	if len(unlisted) > 0 {
 		idx.pruneUnlisted(context.WithoutCancel(ctx), unlisted)
 	}
@@ -729,14 +754,17 @@ func (s *Store) applyOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectSt
 // removal, or another writer's the replay passed over for its object lock,
 // was the null version's, whose data is the OLH head's, heldNull when the
 // head as the replay read it holds null data that none of its removals
-// took, by its manifest or its ETag, and opTag is the writer's op tag,
-// which its entries in the log carry.
+// took, by its manifest or its ETag, and opTag is the writer's op tag, which its
+// entries in the log carry. tag is the head's write tag once the removals are
+// over: none where one took the null version's data, which takes the tag with
+// it, and as it was read last where the data was gone.
 type olhLogTail struct {
 	last     uint64
 	clear    bool
 	keep     bool
 	keepHead bool
 	heldNull bool
+	tag      []byte
 	opTag    string
 }
 
@@ -775,14 +803,14 @@ func (e *olhTailError) Unwrap() error { return e.err }
 // (nullDataStored), and while the index holds it the trim takes the clear's
 // place too, the head kept: no removal left in the log names such data, as
 // none does once an earlier delete's refusal has been trimmed, and the
-// clear's plain removal of the head would take it and leave its record
-// counted in the index and its tails named by nothing, where no request
-// reaches either. Whatever the record says, the clear keeps null data under
-// a lock no delete passes, and is held to the head's write tag as the replay
-// read it (clearOLHHead): a clear so refused is followed by the trim, the
-// head kept. Null data with no record marked as existing and no such lock,
-// which a write whose index completion failed leaves, goes with the head,
-// as radosgw's clear takes it.
+// clear's removal of the head would take it and leave its record counted in
+// the index, where no request reaches it. Whatever the record says, the clear
+// keeps null data under a lock no delete passes (clearOLHHead). A clear refused
+// where the head held null data is followed by the trim, the head kept. Null
+// data with no record marked as existing and no such lock, which a write whose
+// index completion failed leaves, goes with the head, as radosgw's clear takes
+// it.
+//
 // radosgw never reaches that state: the class's link of a null delete
 // marker over null data logs the data's removal in the same call
 // (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1705-L1734 and
@@ -809,7 +837,7 @@ func (s *Store) finishOLHLog(ctx context.Context, idx olhIndex, head *op.ObjectS
 		}
 	}
 	if t.clear {
-		err := s.clearOLHHead(ctx, idx, head, t.last, t.heldNull)
+		err := s.clearOLHHead(ctx, idx, head, t.last, t.heldNull, t.tag)
 		switch {
 		case err == nil:
 			return nil
@@ -884,14 +912,19 @@ func (s *Store) settleOLHRefusal(ctx context.Context, idx olhIndex, head *op.Obj
 // removal"). A head already gone still clears it. The decimal ver is the bytes
 // radosgw's u64 compare matches, as an apply writes olh.ver.
 //
+// The head goes only while it carries tag, the write tag it was read with, or
+// none, given as empty, once the caller's removal of the null version took the
+// tag with the data. So null data stored since, whose write answered 503 and has
+// taken its pending attr back, refuses the removal, as does a lock written since,
+// and that is ECANCELED too.
+//
 // data is that head, as read, holds null data the caller leaves to the
 // clear. Data under a lock no delete passes (lockHolds) is never removed,
 // whatever its index record says: the clear answers ECANCELED with nothing
-// written. Any other is removed only while the head carries the write tag it
-// was read with, absent read as empty, so that a lock written since refuses
-// the removal, which is ECANCELED too. radosgw's clear compares neither, and
-// removes the head whatever it holds.
-func (s *Store) clearOLHHead(ctx context.Context, idx olhIndex, head *op.ObjectState, ver uint64, data bool) error {
+// written. The tails of any other go to the GC once the head is gone. radosgw's
+// clear compares neither lock nor tag, removes the head whatever it holds, and
+// queues nothing.
+func (s *Store) clearOLHHead(ctx context.Context, idx olhIndex, head *op.ObjectState, ver uint64, data bool, tag []byte) error {
 	if data && s.lockHolds(head) {
 		return fmt.Errorf("%w: %s/%s holds null data under an object lock, which the clear keeps",
 			radosclient.ErrCanceled, head.Bucket.Info.Bucket.Name, head.Key.Name)
@@ -903,9 +936,7 @@ func (s *Store) clearOLHHead(ctx context.Context, idx olhIndex, head *op.ObjectS
 	guardOLHTag(rm, head)
 	rm.CmpXattr(meta.AttrOLHVer, radosclient.CmpEQ, []byte(strconv.FormatUint(ver, 10)))
 	rgw.ObjCheckAttrsPrefix(rm, meta.AttrOLHPendingPrefix, true, s.release)
-	if data {
-		rm.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, expectTag(head))
-	}
+	rm.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, tag)
 	rm.Remove()
 	err := s.writeOLHHead(ctx, head, rm)
 	if errors.Is(err, radosclient.ErrCanceled) {
@@ -915,6 +946,9 @@ func (s *Store) clearOLHHead(ctx context.Context, idx olhIndex, head *op.ObjectS
 		slog.WarnContext(ctx, "olh head removal failed; leaving its index entry to the next replay",
 			slog.String("bucket", head.Bucket.Info.Bucket.Name), slog.String("key", head.Key.Name), slog.Any("error", err))
 		return fmt.Errorf("removing the olh head of %s/%s: %w: %w", head.Bucket.Info.Bucket.Name, head.Key.Name, radosclient.ErrCanceled, err)
+	}
+	if err == nil && data && head.Manifest != nil {
+		s.completeAtomicModification(ctx, head.Bucket, head.Key, head)
 	}
 	// With the head gone no replay comes back for the entry, so a request that
 	// ends here still clears it.
@@ -1025,4 +1059,17 @@ func decodeOLHInfo(head *op.ObjectState, b []byte) (meta.OLHInfo, error) {
 func indexToObjKey(k rgw.ObjKey) meta.ObjKey {
 	name, ns := parseIndexKey(k.Name)
 	return meta.ObjKey{Name: name, Instance: k.Instance, NS: ns}
+}
+
+// relistKept lists again the null data of head's key, which a replay kept from a
+// removal logged for older data and has recorded (recordUnlisted): the class
+// took its list entry with the removal. A relist that fails leaves the record to
+// a lifecycle pass.
+func (s *Store) relistKept(ctx context.Context, head *op.ObjectState) {
+	rec := head.Bucket
+	v := olhHeadKey(head.Key)
+	if err := s.runRelist(ctx, rec, v, s.relistNull); err != nil {
+		slog.WarnContext(ctx, "listing again null data that a removal logged for older data took off the listing failed; a lifecycle pass or a bucket delete lists it",
+			slog.String("version", versionName(rec, v)), slog.Any("error", err))
+	}
 }

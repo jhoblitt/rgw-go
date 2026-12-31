@@ -86,8 +86,9 @@ type olhPass struct {
 // olhAttempt is what an attempt of setOLH decides before its init, on the
 // OLH head it read and, with a condition, followed: the guard its init
 // carries, nil for none; check, the check its link needs, nil for none;
-// entry, the name's OLH entry its link compares in place of that check, nil
-// for none (olhLink.CondInLink); and wait, set once it has backed off, after which the next attempt reads the
+// entry, the name's OLH entry its link compares, in place of that check
+// (olhLink.CondInLink) or to land after no write that the init did not see
+// (olhLink.Judged), nil for none; and wait, set once it has backed off, after which the next attempt reads the
 // head again.
 type olhAttempt struct {
 	guard *olhCondGuard

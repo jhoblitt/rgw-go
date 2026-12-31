@@ -206,9 +206,10 @@ var _ = Describe("a write whose completion comes late", cephtest.CheckCluster, f
 		})
 	}
 
-	// The DELETE takes the data of a PUT that is about to link its version. A tag
-	// write that reads the head it leaves prepares an entry where there is none, and
-	// the PUT's link lists the version by that one.
+	// The DELETE takes the data of a radosgw's PUT that is about to link its
+	// version. A tag write that read the head before that prepares an entry where
+	// there is none, and the PUT's link lists the version by that one. An rgw-go's
+	// PUT would not (olhLink.Absent).
 	DescribeTable("leaves a listed null version's entry, for a DELETE to find it by,",
 		func(writer int) {
 			report := runSchedules("late listed", 0, 1, func(l *schedLane, s *cephsched.Sched) cephsched.Outcome {
@@ -218,15 +219,21 @@ var _ = Describe("a write whose completion comes late", cephtest.CheckCluster, f
 				e.settled()
 				p := e.schedEnv.writes(0, "P", op.PutParams{})
 				schedReached(e.Past(p.Actor, cephsched.Sends(cephtap.Calls("bucket_complete_op"))), "the PUT's completion")
+				t := e.tagsKey(writer, "T").request
+				schedReached(e.Until(t.Actor, cephsched.Sends(cephtap.Calls("bucket_prepare_op"))), "the tag write's prepare")
+				link := lateRemoval{e.schedEnv}.radosgwInit()
 				whole(e, e.deletesNull(0, "D"))
 				schedReached(e.Until(p.Actor, cephsched.Sends(cephtap.Calls("bucket_link_olh"))), "the PUT's link")
-				t := e.tagsKey(writer, "T").request
 				schedReached(e.Past(t.Actor, cephsched.Sends(cephtap.Calls("bucket_prepare_op"))), "the tag write's prepare")
-				whole(e, p)
+				lateRemoval{e.schedEnv}.radosgwLink(p, link)
+				Expect(e.state().listed).NotTo(BeEmpty(), "the link lists the version")
 				whole(e, t)
+				for e.Let(&cephsched.Actor{Name: gatewayName(writer)}) { // the cancel
+				}
 				for _, name := range []string{"D1", "D2"} {
 					whole(e, e.deletesNull(0, name))
 				}
+				whole(e, p)
 				s.Rest()
 				e.settled()
 				e.rest(3)

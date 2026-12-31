@@ -677,6 +677,9 @@ func (s *Store) copyData(ctx context.Context, src *op.ObjectState, dst *op.Bucke
 		return nil, err
 	}
 	w := streamWrite{tag: s.w.randTag(), attrs: attrs, size: int64(src.Size), mtime: mtime, olhEpoch: &epoch, overwrite: overwrite, dest: dest} //nolint:gosec // an object size is far below 2^63
+	if dst.Info.Versioned() && ontoItself(src, dst, dstKey) {
+		w.tag = meta.RewriteTag(w.tag, tailTag(src))
+	}
 	if raw {
 		w.expect, w.keepLock, w.olhTag = src, true, olhTag
 	} else {

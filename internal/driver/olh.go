@@ -69,6 +69,13 @@ const (
 // (linkEntry), which the link's op compares unchanged beside any olhRelink
 // OLH entry: a removal's prepare landing after that read adds its DEL to
 // the entry, and the link is refused with nothing linked (errRelinkMoved).
+// Absent is that read where it found no entry (entryGone), which the link's op
+// compares too. Stored has every attempt end at errHeadEmptied, with no init,
+// over an OLH head without null data: a removal took the data before the
+// writer's own index completion made the entry again.
+// OLH, when not nil, is the name's OLH entry as the caller read it, a missing
+// one as empty, which the link's op compares in the same way: an unlink that
+// lands after the read refuses the link.
 // CondInLink holds a named version's Cond in the link's op (condEntry), so
 // that no link of the version lands for the check after it to void: the
 // removal of a voided one is in the name's OLH log, and any gateway that
@@ -78,7 +85,13 @@ const (
 // which the link's op tag tells to a retry of the completion (showLinked).
 // Unchecked, for a null delete marker whose caller checked no lock of the null
 // data it removes, ends an attempt that reads one on the OLH head
-// (errLockUnchecked).
+// (errLockUnchecked). Judged, for a null delete marker of a delete that somebody
+// judges, keeps the marker from data written once the key has read as gone: from the
+// init of an attempt over a plain object, whose OLH has no version yet, and from the
+// first round of a delete that began again, which is held to a write tag
+// (ExpectTag). There the link compares the name's OLH entry as read before the init,
+// or, at the first attempt over a head without an OLH, as missing unread, so that it lands after no link of a write that the init did not see, and an attempt
+// that finds another write's data ends the link with errNullReplaced.
 type olhLink struct {
 	DeleteMarker  bool
 	Meta          rgw.DirEntryMeta
@@ -94,10 +107,26 @@ type olhLink struct {
 	KeepVersion   bool
 	WriteTag      []byte
 	Entry         *rgw.BIEntry
+	Absent        []rgw.BIEntry
+	Stored        bool
+	OLH           *rgw.BIEntry
 	CondInLink    bool
 	Refused       *bool
 	Writer        string
 	Unchecked     bool
+	Judged        bool
+}
+
+// keepsNewer reports whether the class links nothing, and answers success, over a
+// version of mtime because of UnmodSince: no removal of that one is logged
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/cls/rgw/cls_rgw.cc#L1690-L1701 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/cls/rgw/cls_rgw.cc#L1831-L1842 at v20.2.4).
+func (l olhLink) keepsNewer(mtime time.Time) bool {
+	since := l.UnmodSince
+	if !l.HighPrecision {
+		mtime, since = mtime.Truncate(time.Second), since.Truncate(time.Second)
+	}
+	return !l.UnmodSince.IsZero() && !mtime.Before(since)
 }
 
 // olhRelink is a link that lists again a version a refused removal left
@@ -132,6 +161,9 @@ type olhRelink struct {
 	olh       *rgw.BIEntry
 	finish    bool
 }
+
+// errHeadEmptied ends a link whose olhLink.Stored found no null data.
+var errHeadEmptied = errors.New("a removal took the null version's data before its link")
 
 // errRelinkMoved ends a link whose olhRelink head, or OLH entry, another
 // writer has moved.
@@ -199,7 +231,12 @@ type olhInited struct {
 // checked no lock of the null version, data or a marker over it: an attempt that
 // reads one on the OLH head, which holds the data, ends the unlink with
 // errLockUnchecked, and any other of an unlink without ExpectTag that is no
-// marker's holds the data's removal to the write tag it read there.
+// marker's holds the data's removal to the write tag it read there. Judged, for a
+// removal that somebody judges, says that the unlink of the null version's data is
+// over, with errNullReplaced, once another write has replaced the data that its first
+// init landed on: that init gives a plain object an OLH without a version, so the
+// write's client may have found the key gone. An error that ends such an unlink for
+// another version found in its place carries that data (keptRemoval).
 type olhUnlink struct {
 	Epoch       uint64
 	NullVersion bool
@@ -212,6 +249,7 @@ type olhUnlink struct {
 	Held        []rgw.BIEntry
 	Plain       bool
 	Unchecked   bool
+	Judged      bool
 }
 
 // errOLHEntryMoved ends an unlink whose name's OLH entry is no longer the one
@@ -233,6 +271,11 @@ type olhMarkerCmp struct {
 // errHeadTagMoved ends an unlink of the null version, with nothing written,
 // whose head no longer carries the write tag expected (olhUnlink.ExpectTag).
 var errHeadTagMoved = fmt.Errorf("%w: the head's write tag is not the one expected", op.ErrConcurrentModification)
+
+// errNullReplaced ends an unlink of the null version, with nothing unlinked, whose
+// head holds another write's data than an earlier attempt's init landed on
+// (olhUnlink.Judged, olhLink.Judged).
+var errNullReplaced = fmt.Errorf("%w: another write replaced the null version since the unlink began", op.ErrConcurrentModification)
 
 // errUnlinkContended ends an unlink that carries a compare of the null delete
 // marker and was refused at every attempt, with nothing unlinked.
@@ -340,7 +383,7 @@ func (s *Store) stopsAfterLink() bool { return olhStopAfterLink != nil && olhSto
 //     checked after it lands, before the replay (checkOLHLink), or with
 //     p.CondInLink compares in its op the OLH entry its attempt read, and an
 //     attempt it refuses goes round again to check the condition anew. The
-//     OLH entry p.Relink names and p.Entry are compared in the link's op
+//     OLH entry p.Relink names, p.Entry and p.OLH are compared in the link's op
 //     too, and a link so compared that the index refuses answers
 //     errRelinkMoved once the head is repaired, for its caller's next round.
 //     Each backoff
@@ -378,9 +421,12 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 	if p.Relink != nil && p.Relink.olh != nil {
 		f.cmps = append(f.cmps, *p.Relink.olh)
 	}
-	if p.Entry != nil {
-		f.cmps = append(f.cmps, *p.Entry)
+	for _, bi := range []*rgw.BIEntry{p.Entry, p.OLH} {
+		if bi != nil {
+			f.cmps = append(f.cmps, *bi)
+		}
 	}
+	f.cmps = append(f.cmps, p.Absent...)
 	removes := !p.DeleteMarker && p.Relink == nil && !p.KeepVersion
 	refused := func() {
 		if p.Refused != nil {
@@ -429,10 +475,23 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 	defer done()
 	var wait olhCondWait
 	held := f.cmps
+	// begun is the plain object that the first init over one landed on, and noOLH set
+	// once a link has compared that the name has no OLH entry (p.Judged).
+	var begun *op.ObjectState
+	noOLH := false
 	for range olhAttempts {
 		head, err := s.readOLHHead(ctx, rec, olhHeadKey(key))
 		if err != nil {
 			return beforeInit(err)
+		}
+		if begun != nil && storesNull(head) && !sameNullData(begun, head) {
+			return beforeInit(&keptRemoval{judged: begun, err: errNullReplaced})
+		}
+		if p.Stored && !storesNull(head) {
+			if inited != nil {
+				s.olhCancelModification(context.WithoutCancel(ctx), idx, inited.head, inited.opTag)
+			}
+			return errHeadEmptied
 		}
 		var a olhAttempt
 		expect := p.ExpectTag
@@ -460,12 +519,25 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 			if p.Relink != nil && p.Relink.finish && ctx.Err() != nil {
 				return beforeInit(ctx.Err())
 			}
+			plain := !tagged && storesNull(head)
+			switch {
+			case !p.Judged || a.entry != nil:
+			case !tagged && !noOLH && (p.ExpectTag != nil || plain):
+				a.entry, noOLH = idx.missingOLH(), true
+			case p.ExpectTag != nil || plain || begun != nil:
+				if a.entry, err = idx.olhAsRead(ctx, head); err != nil {
+					return beforeInit(err)
+				}
+			}
 			opTag, _, err = s.olhInitModification(after, head, a.guard, expect, p.Writer)
 			switch {
 			case errors.Is(err, radosclient.ErrCanceled), found && errors.Is(err, radosclient.ErrNotFound):
 				continue
 			case err != nil:
 				return unlinked(fmt.Errorf("linking %s: %w", what, err))
+			}
+			if p.Judged && plain && begun == nil {
+				begun = judgedNull(key, head)
 			}
 		}
 		f.cmps = held
@@ -509,6 +581,9 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 			var rm *olhRemoval
 			if p.DeleteMarker && key.Instance == "" && p.Relink == nil && holdsNullData(head) {
 				rm = loggedRemoval(key, head, expect)
+				if p.keepsNewer(head.Mtime) {
+					rm.judged = nil
+				}
 			}
 			var linked *olhLinked
 			if chooses && p.Relink == nil {
@@ -519,10 +594,10 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 		}
 		if errors.Is(err, radosclient.ErrCanceled) {
 			// An entry that is gone needs no repair: a link above its epochs
-			// takes it as absent, and one cleared since condEntry read it is
-			// read again.
+			// takes it as absent, and one that a replay cleared since condEntry
+			// or the caller read it is read again.
 			rerr := s.repairRefused(after, idx, head, opTag)
-			if (above || a.entry != nil) && errors.Is(rerr, radosclient.ErrNotFound) {
+			if (above || a.entry != nil || len(held) > 0) && errors.Is(rerr, radosclient.ErrNotFound) {
 				rerr = nil
 			}
 			if rerr != nil && !errors.Is(rerr, radosclient.ErrCanceled) {
@@ -542,14 +617,37 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 			s.updateOLHAfterFailure(ctx, idx, head)
 		}
 		if p.WriteTag != nil && p.Cond == nil && !p.DeleteMarker && p.Relink == nil &&
-			errors.Is(err, radosclient.ErrNotFound) && s.versionTaken(ctx, idx.x.rec, key, p.WriteTag) {
-			slog.DebugContext(ctx, "a delete took the version before its link; the write stands",
-				slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name), slog.String("instance", key.Instance))
-			return nil
+			errors.Is(err, radosclient.ErrNotFound) {
+			if s.versionTaken(ctx, idx.x.rec, key, p.WriteTag) {
+				slog.DebugContext(ctx, "a delete took the version before its link; the write stands",
+					slog.String("bucket", rec.Info.Bucket.Name), slog.String("key", key.Name), slog.String("instance", key.Instance))
+				return nil
+			}
+			if len(p.Absent) > 0 && s.entryMade(ctx, idx.x.rec, key) {
+				return fmt.Errorf("linking %s: %w", what, errRelinkMoved)
+			}
 		}
 		return unlinked(fmt.Errorf("linking %s: %w", what, err))
 	}
 	return unlinked(fmt.Errorf("%w: linking %s: every one of %d attempts lost to another writer", op.ErrUnknown, what, olhAttempts))
+}
+
+// missingOLH is the OLH entry of b's name for an op to compare as missing: its key
+// with no value.
+func (b *bucketOLHIndex) missingOLH() *rgw.BIEntry {
+	return &rgw.BIEntry{Type: rgw.BIIndexOLH, Idx: rgw.OLHDataKey(b.olhKey().Name)}
+}
+
+// olhAsRead is the OLH entry of head's name for a link's op to compare.
+func (b *bucketOLHIndex) olhAsRead(ctx context.Context, head *op.ObjectState) (*rgw.BIEntry, error) {
+	_, bi, err := b.getOLHBI(ctx, head)
+	switch {
+	case errors.Is(err, radosclient.ErrNotFound):
+		return b.missingOLH(), nil
+	case err != nil:
+		return nil, fmt.Errorf("reading the olh entry before the link: %w", err)
+	}
+	return &bi, nil
 }
 
 // repairRefused repairs head, on which opTag's link was refused with ECANCELED,
@@ -594,16 +692,39 @@ func (s *Store) repairRefused(ctx context.Context, idx *bucketOLHIndex, head *op
 // (removeHeadFlagged), so the delete owns the write's tails. An entry gone
 // while the head still holds the write was removed by no delete, and a
 // read that fails proves nothing: both answer false.
+//
+// The null version's entry can be there and not exist, the placeholder a late
+// removal's prepare wrote where the entry was gone. Any op's prepare writes one,
+// over data too, so the version counts as taken behind it only where the head
+// holds no null data at all: a write tag that is not the write's can be a
+// fence's over its own data, or a later write's whose completion is to come. A
+// null delete marker's entry, which does not exist either, is not read.
 func (s *Store) versionTaken(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey, writeTag []byte) bool {
 	read := s.getInstanceEntry
 	if key.Instance == "" {
 		read = s.nullDataEntry
 	}
-	if _, err := read(ctx, rec, key); !errors.Is(err, radosclient.ErrNotFound) {
+	en, err := read(ctx, rec, key)
+	placeholder := err == nil && key.Instance == "" && !en.Exists && en.Flags&rgw.FlagDeleteMarker == 0
+	if !placeholder && !errors.Is(err, radosclient.ErrNotFound) {
 		return false
 	}
 	head, err := s.readOLHHead(ctx, rec, key)
-	return err == nil && (!head.Exists || !bytes.Equal(head.Attrs[meta.AttrIDTag], writeTag))
+	switch {
+	case err != nil:
+		return false
+	case placeholder:
+		return !storesNull(head)
+	}
+	return !head.Exists || !bytes.Equal(head.Attrs[meta.AttrIDTag], writeTag)
+}
+
+// entryMade reports whether the null version key, of rec's bucket, has a data entry,
+// which its link found absent: another write has made it since, and the link's
+// caller begins again with that one.
+func (s *Store) entryMade(ctx context.Context, rec *op.BucketRecord, key meta.ObjKey) bool {
+	_, err := s.nullDataEntry(ctx, rec, key)
+	return err == nil
 }
 
 // errInitedCond refuses a link given both an inited modification and a
@@ -708,6 +829,8 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 	cmp := p.MarkerCmp
 	f.hasOLH = key.Instance != "" && p.OLH == nil
 	lost, noOLH := false, false
+	// begun is the head as the first init of the null version's unlink left it.
+	var begun *op.ObjectState
 	for range olhAttempts {
 		f.cmps = held
 		if cmp != nil {
@@ -716,6 +839,9 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 		head, err := s.readOLHHead(ctx, rec, olhHeadKey(key))
 		if err != nil {
 			return unlinkNotSent, nil, fmt.Errorf("unlinking %s: %w", what, err)
+		}
+		if begun != nil && storesNull(head) && !sameNullData(begun, head) {
+			return unlinkNotSent, nil, &keptRemoval{judged: begun, err: fmt.Errorf("unlinking %s: %w", what, errNullReplaced)}
 		}
 		var initTag []byte
 		if key.Instance == "" && p.ExpectTag != nil && !p.Marker {
@@ -748,6 +874,9 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 			continue
 		case err != nil:
 			return unlinkNotSent, nil, unlinkError(what, err)
+		}
+		if p.Judged && begun == nil && storesNull(head) {
+			begun = judgedNull(key, head)
 		}
 		err = idx.unlinkInstance(ctx, head, key, opTag, f)
 		if f.hasOLH && errors.Is(err, radosclient.ErrCanceled) {
@@ -809,7 +938,11 @@ func (s *Store) unlinkVersion(ctx context.Context, rec *op.BucketRecord, key met
 			}
 			if p.NoMarker {
 				if err = s.nullMarkerLinked(ctx, rec, key); err != nil {
-					return unlinkNotSent, nil, fmt.Errorf("unlinking %s: %w", what, err)
+					err = fmt.Errorf("unlinking %s: %w", what, err)
+					if begun != nil && errors.Is(err, errMarkerLinked) {
+						err = &keptRemoval{judged: begun, err: err}
+					}
+					return unlinkNotSent, nil, err
 				}
 			}
 			continue
@@ -972,11 +1105,17 @@ func (s *Store) replayAndCheck(ctx context.Context, idx *bucketOLHIndex, head *o
 		// Another replay carried the removal out, or kept the version and first
 		// named the removal in the version's record. What is stored is no concern
 		// of the writer's where it was carried out, nor of the tag it held the
-		// removal to.
+		// removal to, but for a copy of what the removal is for, which that replay
+		// took for other data.
 		if !s.removalKept(ctx, idx.x.rec, rm.key, r.opTag) {
-			return nil
+			return s.copiedMeanwhile(ctx, idx.x.rec, rm)
 		}
 	case r.readAll && r.own:
+		if idx.nullSeen.ownPassed {
+			// The link is of a later write's data, which stays, or a copy's of what
+			// the removal is for, whose own replay may be still to come.
+			return s.copiedMeanwhile(ctx, idx.x.rec, rm)
+		}
 		return nil
 	}
 	if !r.readAll {
@@ -1006,6 +1145,11 @@ func (s *Store) replayAndCheck(ctx context.Context, idx *bucketOLHIndex, head *o
 //     not look for its log under another. The op's version guard keeps out one
 //     that comes meanwhile.
 //
+// A head without an OLH tag is a plain object that a null write has stored since
+// another replay removed the head. It stays one: that replay's clear is still to
+// take the OLH entry, and would leave the head an OLH that the index does not
+// have, by which no read finds the data. The write's own link makes the OLH.
+//
 // What fails is logged: the write landed, and the key's next one carries it out.
 func (s *Store) takeEntryTag(ctx context.Context, idx *bucketOLHIndex, head *op.ObjectState) *op.ObjectState {
 	var err error
@@ -1020,6 +1164,9 @@ func (s *Store) takeEntryTag(ctx context.Context, idx *bucketOLHIndex, head *op.
 		}
 		if e.Tag == headOLHTag(cur) {
 			return cur
+		}
+		if !olhTagged(cur) {
+			return nil
 		}
 		var guard uint64
 		if e.Tag != headOLHTag(head) {
@@ -1271,11 +1418,45 @@ func (s *Store) replayPass(ctx context.Context, idx *bucketOLHIndex, cur *op.Obj
 			}
 			refused = errors.Join(refused, err)
 		}
+		if len(ret.Log) == 0 && marker == 0 && r.opTag == "" && namesEmptied(cur) {
+			s.clearEmptied(ctx, idx, cur.Key)
+		}
 		if !ret.IsTruncated || last <= marker {
 			r.readAll = true
 			return refused, false, nil
 		}
 		marker = last
+	}
+}
+
+// namesEmptied reports whether head, a key's OLH head as read, says that the key's
+// current version is the null one, and holds none of its data.
+func namesEmptied(head *op.ObjectState) bool {
+	b, ok := head.Attrs[meta.AttrOLHInfo]
+	if !ok || !isOLHHead(head) || storesNull(head) {
+		return false
+	}
+	info, err := decodeOLHInfo(head, b)
+	return err == nil && !info.Removed && info.Target.Key.Instance == ""
+}
+
+// clearEmptied clears the OLH of key's name where its head names a null version
+// that is gone and its OLH entry holds no version (clearVersionlessOLH). A replay
+// that kept the null data has trimmed the log then, and another one, which had read
+// it before, has taken the data since: neither clears the OLH, and a read of the key
+// would find an empty object. A null write whose pending attr refuses the clear has
+// the log read once more when it has taken that off (linkNull). A failure is logged.
+func (s *Store) clearEmptied(ctx context.Context, idx *bucketOLHIndex, key meta.ObjKey) {
+	head, err := s.readOLHHead(ctx, idx.x.rec, olhHeadKey(key))
+	if err == nil && !namesEmptied(head) {
+		return
+	}
+	if err == nil {
+		err = s.clearVersionlessOLH(ctx, idx, key)
+	}
+	if err != nil {
+		slog.WarnContext(ctx, "clearing the olh of a key whose last version is gone failed; the key's next write or delete clears it",
+			slog.String("bucket", idx.x.rec.Info.Bucket.Name), slog.String("key", key.Name), slog.Any("error", err))
 	}
 }
 
@@ -1574,7 +1755,9 @@ func (b *bucketOLHIndex) pruneUnlisted(ctx context.Context, keys []meta.ObjKey) 
 // later write's, the logged removal carried out already on the data it named,
 // is removed only while the log still holds the removal after a few backoffs
 // (perhapsTaken), and never when it took the place of null data this replay
-// saw there once it had read the removal in the log (nullSeen).
+// saw there once it had read the removal in the log (nullSeen), or when the
+// removal's op tag or the data entry shows that it was written since
+// (writtenSince).
 //
 // Null data on a head that shows the logged removal as carried out is kept
 // (nullSeen.recorded), ahead of any tag the removal is held to. A removal of a
@@ -1605,6 +1788,9 @@ func (b *bucketOLHIndex) removeVersion(ctx context.Context, key meta.ObjKey, exp
 		st, err := s.readOLHHead(ctx, rec, key)
 		if err != nil {
 			return err
+		}
+		if key.Instance == "" {
+			b.nullSeen.noteLeft(st)
 		}
 		if !st.Exists {
 			return fmt.Errorf("%w: the version has no head", op.ErrNoSuchKey)
@@ -1658,6 +1844,14 @@ func (b *bucketOLHIndex) removeVersion(ctx context.Context, key meta.ObjKey, exp
 		if logged && key.Instance == "" && storesNull(st) {
 			if b.nullSeen.replaced(st) {
 				return fmt.Errorf("%s: a write since its removal was read: %w", versionName(rec, key), errRemovalRelisted)
+			}
+			since, relist, serr := b.writtenSince(ctx, key, st)
+			switch {
+			case serr != nil:
+				return fmt.Errorf("reading the index entry of %s before its removal: %w", versionName(rec, key), serr)
+			case since:
+				b.nullSeen.relist = b.nullSeen.relist || relist
+				return fmt.Errorf("%s: %w: %w", versionName(rec, key), errRemovalRecorded, errRemovalRelisted)
 			}
 		}
 		if nerr := b.nullDataTaken(ctx, key, st); nerr != nil {
@@ -1798,11 +1992,23 @@ var errRemovalEntryMoved = errors.New("the version's index entries changed since
 // clear of the OLH moved to the plain key since that was read (unfileNull), so
 // the plain key is then read again.
 func (b *bucketOLHIndex) dataEntry(ctx context.Context, key meta.ObjKey) (rgw.DirEntry, rgw.BIEntry, error) {
+	en, bi, _, err := b.dataEntryAt(ctx, key)
+	return en, bi, err
+}
+
+// dataEntryAt is dataEntry, and where it finds none the entries that say so,
+// for a link that compares them: the key it read last as missing, and with it
+// the version marker the null data key is behind, without which a clear of the
+// OLH could move an entry made since to the plain key, where the link finds it.
+func (b *bucketOLHIndex) dataEntryAt(ctx context.Context, key meta.ObjKey) (en rgw.DirEntry, bi rgw.BIEntry, absent []rgw.BIEntry, err error) {
 	x, k := b.x, versionKey(key)
-	var en rgw.DirEntry
-	var bi rgw.BIEntry
-	err := x.readShard(ctx, func(sh indexShard) error {
-		var err error
+	missing := func(idx string) rgw.BIEntry { return rgw.BIEntry{Type: rgw.BIIndexInstance, Idx: idx} }
+	at := k.Name
+	if k.Instance != "" {
+		at = rgw.InstanceIndexKey(k, false)
+	}
+	err = x.readShard(ctx, func(sh indexShard) error {
+		absent = []rgw.BIEntry{missing(at)}
 		if en, bi, err = x.dirEntryBI(ctx, sh, k, rgw.BIIndexInstance); err != nil || k.Instance != "" || en.Flags&rgw.FlagVerMarker == 0 {
 			return err
 		}
@@ -1814,12 +2020,16 @@ func (b *bucketOLHIndex) dataEntry(ctx context.Context, key meta.ObjKey) (rgw.Di
 			return perr
 		}
 		if plain.Flags&rgw.FlagVerMarker != 0 {
+			absent = []rgw.BIEntry{pbi, missing(rgw.InstanceIndexKey(k, false))}
 			return err
 		}
 		en, bi = plain, pbi
 		return nil
 	})
-	return en, bi, err
+	if !errors.Is(err, radosclient.ErrNotFound) {
+		absent = nil
+	}
+	return en, bi, absent, err
 }
 
 // listsData reports whether en, a version's data entry, names a list entry:
@@ -1978,18 +2188,21 @@ func (s *Store) lockHolds(st *op.ObjectState) bool {
 // removal to tag, as a delete given DeleteParams.Expect does. A writer that
 // is not guarded removes the version whatever it carries, as an admin
 // removal does, and for the null version only the data its op saw, tag
-// being the OLH head's write tag then.
+// being the OLH head's write tag then. judged is the OLH head with that data, nil
+// for a named version and for data whose removal the link does not log
+// (olhLink.keepsNewer).
 type olhRemoval struct {
 	key     meta.ObjKey
 	tag     []byte
 	guarded bool
+	judged  *op.ObjectState
 }
 
 // loggedRemoval is the olhRemoval of key, a version a link or unlink logged
 // for removal, head being the OLH head as the attempt's init left it and
 // expect the write tag the writer holds the removal to, nil for none.
 func loggedRemoval(key meta.ObjKey, head *op.ObjectState, expect []byte) *olhRemoval {
-	rm := &olhRemoval{key: key, tag: expect, guarded: expect != nil}
+	rm := &olhRemoval{key: key, tag: expect, guarded: expect != nil, judged: judgedNull(key, head)}
 	if expect == nil && key.Instance == "" {
 		rm.tag = expectTag(head)
 	}
@@ -2065,8 +2278,11 @@ func (s *Store) checkRemoval(ctx context.Context, idx *bucketOLHIndex, rm *olhRe
 			slog.String("version", what), slog.Any("error", serr))
 		named = true
 	}
-	if err != nil || !named {
+	if err != nil {
 		return err
+	}
+	if !named {
+		return s.copiedMeanwhile(ctx, rec, rm)
 	}
 	stored, err := s.versionStored(ctx, rec, rm.key)
 	switch {
@@ -2074,6 +2290,25 @@ func (s *Store) checkRemoval(ctx context.Context, idx *bucketOLHIndex, rm *olhRe
 		return fmt.Errorf("reading the head of %s again after its check: %w", what, err)
 	case stored:
 		return fmt.Errorf("%s: %w", what, errKeptStored)
+	}
+	return nil
+}
+
+// copiedMeanwhile answers errKeptStored for rm, a removal of the null version
+// that another replay has carried out or passed over, or that a later link in the
+// log dropped, when the head still holds the data that the removal is for: a copy of
+// the version onto itself wrote it back between that replay's read of the head and
+// its removal, or was linked after the delete's unlink (sameNullData).
+func (s *Store) copiedMeanwhile(ctx context.Context, rec *op.BucketRecord, rm *olhRemoval) error {
+	if rm.judged == nil || !holdsNullData(rm.judged) {
+		return nil
+	}
+	st, err := s.readOLHHead(ctx, rec, rm.key)
+	switch {
+	case err != nil:
+		return fmt.Errorf("reading the head of %s again after its check: %w", versionName(rec, rm.key), err)
+	case holdsNullData(st) && sameNullData(rm.judged, st):
+		return fmt.Errorf("%s was copied onto itself meanwhile: %w", versionName(rec, rm.key), errKeptStored)
 	}
 	return nil
 }
@@ -2150,7 +2385,7 @@ func (s *Store) removeKept(ctx context.Context, idx *bucketOLHIndex, rm *olhRemo
 // clearVersionlessOLH clears the OLH of key's name, as a replay's tail does
 // (clearOLHHead), when its index entry holds no version. The head is read
 // before the entry and the clear guarded on the head as read, its OLH tag,
-// its olh.ver and no pending attr, so a writer whose init lands after the
+// its olh.ver, its write tag and no pending attr, so a writer whose init lands after the
 // read refuses it, as does one whose link landed before it, whose pending
 // attr the read finds or whose version the entry holds.
 func (s *Store) clearVersionlessOLH(ctx context.Context, idx *bucketOLHIndex, key meta.ObjKey) error {
@@ -2173,7 +2408,7 @@ func (s *Store) clearVersionlessOLH(ctx context.Context, idx *bucketOLHIndex, ke
 			slog.String("bucket", idx.x.rec.Info.Bucket.Name), slog.String("key", key.Name), slog.Any("error", perr))
 		return nil
 	}
-	if err = s.clearOLHHead(ctx, idx, head, ver, holdsNullData(head) || head.Manifest != nil); errors.Is(err, radosclient.ErrCanceled) {
+	if err = s.clearOLHHead(ctx, idx, head, ver, holdsNullData(head) || head.Manifest != nil, expectTag(head)); errors.Is(err, radosclient.ErrCanceled) {
 		return nil
 	}
 	return err

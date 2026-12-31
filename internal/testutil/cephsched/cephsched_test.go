@@ -138,6 +138,29 @@ var _ = Describe("Run", func() {
 		Expect(rep.Err()).NotTo(HaveOccurred())
 	})
 
+	It("holds one that died after the schedule's last step, its context at an end", func() {
+		rep := run(cephsched.Config{Seeds: 1}, func(s *cephsched.Sched) cephsched.Outcome {
+			var done []string
+			dies := s.Go("dies", func(ctx context.Context) error {
+				bounded, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				err := s.Wait(bounded, "a while")
+				done = append(done, "waited")
+				err = errors.Join(err, s.Wait(ctx, "the next"))
+				done = append(done, "went on")
+				return err
+			})
+			dies.Dies = new(1)
+			s.Rest()
+			time.Sleep(2 * time.Second)
+			paused(s, "later", 1, &done)
+			s.Rest()
+			Expect(done).To(Equal([]string{"later0"}))
+			return line(done)
+		})
+		Expect(rep.Err()).NotTo(HaveOccurred())
+	})
+
 	It("runs one request up to where it dies, and no further", func() {
 		rep := run(cephsched.Config{Seeds: 1}, func(s *cephsched.Sched) cephsched.Outcome {
 			var done []string

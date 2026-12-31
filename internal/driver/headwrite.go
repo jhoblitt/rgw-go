@@ -362,6 +362,11 @@ func (s *Store) writeMeta(ctx context.Context, hw *headWrite, x *indexOp) (headR
 					return x.abandon(herr)
 				}
 			}
+			// A lock answers this write as it answers one that comes now, which
+			// tells its client that the data was not stored.
+			if lerr := s.checkOverwrite(ctx, hw, st); lerr != nil {
+				return x.abandon(lerr)
+			}
 			return s.cancelWrite(hw, x, refused.err)
 		}
 	}
@@ -410,8 +415,9 @@ func inDoubt(hw *headWrite, cause error) error {
 // refused there with op.ErrLockUnchecked. A transition keeps the lock it finds
 // (headWrite.keepLock), and a completion replaces no head its own upload wrote
 // (completedUpload, completedOtherwise). The head write's compare refuses hw
-// when a lock is written after the read (guardHead), and the pass that reads
-// the head again checks it again.
+// when a lock is written after the read (guardHead). The pass that reads the head
+// again checks it again, and so does writeMeta before hw yields to another write's
+// data.
 func (s *Store) checkOverwrite(ctx context.Context, hw *headWrite, st *op.ObjectState) error {
 	if !replacesHead(hw, st) || hw.keepLock || !carriesLock(st) ||
 		hw.hold != nil && (s.completedUpload(st, hw) || s.completedOtherwise(st, hw)) {
@@ -600,7 +606,7 @@ func (s *Store) unguardedNullInit(hw *headWrite, st *op.ObjectState) *nullInit {
 	if !nullDataWrite(hw, st) {
 		return nil
 	}
-	return s.newNullInit(st, nil)
+	return s.newNullInit(hw, st, nil)
 }
 
 // doWriteMeta is one pass of _do_write_meta
@@ -842,7 +848,8 @@ func (s *Store) headWriteRef(ctx context.Context, hw *headWrite) (objRef, error)
 // and
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L7345-L7349 at v20.2.4):
 // a cmpxattr on the head's write tag when the head has a manifest or a tag
-// radosgw did not fake (tagGuarded). Both releases guard alike: neither
+// radosgw did not fake (tagGuarded), and over an OLH head always
+// (nullOverOLH). Both releases of radosgw guard alike: neither
 // compares the tag for If-None-Match: *, which the exclusive create guards,
 // or for a versioned instance. rgw-go compares it wherever hw replaces a head's
 // data, or that there is none: every attribute write gives the head a new tag, so
@@ -862,7 +869,10 @@ func (s *Store) guardHead(w *radosclient.WriteOp, hw *headWrite, st, cur *op.Obj
 		}
 		return nil
 	}
-	if tagGuarded(hw, st) || replacesHead(hw, st) {
+	switch {
+	case nullOverOLH(hw, st):
+		w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, expectTag(st))
+	case tagGuarded(hw, st) || replacesHead(hw, st):
 		w.CmpXattr(meta.AttrIDTag, radosclient.CmpEQ, st.Attrs[meta.AttrIDTag])
 	}
 	return nil
@@ -895,6 +905,16 @@ func isExpected(head, expect *op.ObjectState) bool {
 	return !slices.ContainsFunc(tellingAttrs(expect), func(name string) bool {
 		return !bytes.Equal(head.Attrs[name], expect.Attrs[name])
 	})
+}
+
+// nullOverOLH reports whether hw writes the null version over st, the key's OLH
+// head as read. Such a write always compares the head's write tag, as absent on
+// a head without one, which a removal of the null version leaves and a null
+// delete marker stands on. radosgw compares none there, nor for If-None-Match: *
+// on any head, so its write lands on whatever another has stored since: that
+// one's tails stay, and a version locked in between is replaced.
+func nullOverOLH(hw *headWrite, st *op.ObjectState) bool {
+	return hw.key.Instance == "" && isOLHHead(st)
 }
 
 // tagGuarded reports whether hw's head write over st compares the head's
