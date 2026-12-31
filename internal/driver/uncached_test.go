@@ -259,7 +259,7 @@ var _ = Describe("a user's move into an account through a gateway whose cache is
 						Expect(f.link(ctx, "bob", "b", "")).To(Succeed())
 						cur, err := f.other.GetBucketUncached(ctx, "", "b")
 						Expect(err).NotTo(HaveOccurred())
-						Expect(f.stopped(2, func() { Expect(f.other.ChownBucket(ctx, cur, meta.AccountOwner(movedTo), "acme")).NotTo(Succeed()) })).To(BeTrue())
+						Expect(f.stopped(3, func() { Expect(f.other.ChownBucket(ctx, cur, meta.AccountOwner(movedTo), "acme")).NotTo(Succeed()) })).To(BeTrue())
 						Expect(f.lists()).To(Equal([]string{"bob"}))
 						Expect(f.entryPoint(ctx).Owner).To(Equal(bobOwner))
 					},

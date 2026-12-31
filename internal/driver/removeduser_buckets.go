@@ -55,23 +55,23 @@ func (s *Store) RefuseUnlistedBuckets(ctx context.Context, id meta.UserID) error
 		if err != nil || in.info.Owner.String() != owner.String() {
 			return err
 		}
-		if has {
-			// The name's own instance is the listed bucket, whichever id the list has.
-			e, err := s.readEntryPointFrom(ctx, b.Tenant, b.Name, true)
-			if err != nil && !errors.Is(err, op.ErrNoSuchBucket) {
+		loads, err := s.nameLoads(ctx, &b, b.ID)
+		switch {
+		case err != nil:
+			return err
+		case loads && has:
+			return nil // the name's own instance is the listed bucket, whichever id the list has
+		case loads:
+			return refuseUnlisted(ctx, owner, b)
+		}
+		// What a creation that stopped left holds nobody's removal back. A young one
+		// may be radosgw's under way, which does not look at its instance again.
+		if s.sysobj.now().Sub(in.info.CreationTime.Time) >= aheadLife {
+			if ended, err := s.EndCreation(ctx, owner, b); err != nil || ended {
 				return err
 			}
-			if err == nil && e.ep.Bucket.ID == b.ID {
-				return nil
-			}
 		}
-		if s.sysobj.now().Sub(in.info.CreationTime.Time) >= op.RemovalClaimLife {
-			// What a creation that stopped left holds nobody's removal back.
-			if gone, err := s.neverMade(ctx, owner, b); err != nil || gone {
-				return err
-			}
-		}
-		return refuseUnlisted(ctx, owner, b)
+		return refuseUnnamed(ctx, owner, b)
 	})
 }
 
@@ -80,6 +80,16 @@ func refuseUnlisted(ctx context.Context, owner meta.Owner, b meta.BucketID) erro
 	slog.WarnContext(ctx, "refusing to remove a user whom a bucket names as its owner, which the user's list lacks; link the bucket to another user first",
 		slog.String("user", owner.String()), slog.String("bucket", b.Name), slog.String("instance", b.ID))
 	return op.ErrBucketAlreadyExists.WithMessage(fmt.Sprintf("bucket %s still names user %s as its owner; link it to another user first", b.EntryPointOID(), owner))
+}
+
+// refuseUnnamed is RefuseUnlistedBuckets' refusal for an instance b that b's name
+// does not load. Another bucket may have the name, so the link that takes the
+// instance from the user names it by its id and gives it a name of its own.
+func refuseUnnamed(ctx context.Context, owner meta.Owner, b meta.BucketID) error {
+	slog.WarnContext(ctx, "refusing to remove a user whom a bucket instance without a name names as its owner; link it by its id to another user under a new name first",
+		slog.String("user", owner.String()), slog.String("bucket", b.Name), slog.String("instance", b.ID))
+	return op.ErrBucketAlreadyExists.WithMessage(fmt.Sprintf("instance %s of bucket %s, which its name does not load, still names user %s as its owner; "+
+		"link it to another user first, with bucket-id=%s and an unused new-bucket-name", b.ID, b.EntryPointOID(), owner, b.ID))
 }
 
 // eachKey calls fn with every key of a metadata section, several at a time, and

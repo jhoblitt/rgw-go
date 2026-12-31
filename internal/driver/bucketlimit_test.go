@@ -253,7 +253,9 @@ var _ = Describe("an owner's bucket limit under creations at once", cephtest.Che
 					}
 					dead++
 					Expect(w.create(ctx, w.other, "later")).To(MatchError(op.ErrTooManyBuckets), "the creation may be under way still")
-					w.ahead.Store(int64(op.RemovalClaimLife))
+					w.ahead.Store(int64(100 * time.Second))
+					Expect(w.create(ctx, w.other, "later")).To(MatchError(op.ErrTooManyBuckets), "for two minutes")
+					w.ahead.Store(int64(130 * time.Second))
 					Expect(w.create(ctx, w.other, "later")).To(Succeed(), "after %d writes", n)
 					Expect(w.listed(ctx)).To(Equal([]string{"later"}))
 				}
@@ -315,6 +317,26 @@ var _ = Describe("an owner's bucket limit under creations at once", cephtest.Che
 					Expect(w.listed(ctx)).To(ConsistOf("later", "limited"), "a bucket that is there is listed")
 				})
 			}
+
+			It("holds when the stale entry a creation writes over goes, and its place is taken, at any op of it", func(ctx SpecContext) {
+				for n, more := 1, true; more; n++ {
+					w := newLimitWorld(ctx, false, 1)
+					Expect(w.other.LinkBucketForTest(ctx, bobOwner, meta.BucketID{Name: "limited", ID: "gone", Marker: "gone"})).To(Succeed())
+					var err, lerr error
+					more = w.atOp(n, func() { err = w.create(ctx, w.s, "limited") }, func() {
+						if uerr := w.other.UnlinkGoneBucket(ctx, bobOwner, "", "limited"); uerr != nil {
+							GinkgoWriter.Println("the unlink answered", uerr) // the bucket is there by then
+						}
+						lerr = w.create(ctx, w.other, "later")
+					})
+					when := fmt.Sprintf("at op %d, after %v and %v", n, err, lerr)
+					for _, e := range []error{err, lerr} {
+						Expect(e).To(Or(BeNil(), MatchError(op.ErrTooManyBuckets)), when)
+					}
+					Expect(w.listed(ctx)).To(HaveLen(1), when)
+					Expect(err == nil && lerr == nil && more).To(BeFalse(), when)
+				}
+			})
 
 			It("makes the bucket of a creation that stopped when it is sent again", func(ctx SpecContext) {
 				w := newLimitWorld(ctx, false, 1)

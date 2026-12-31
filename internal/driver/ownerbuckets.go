@@ -77,7 +77,8 @@ func (s *Store) linkBucket(ctx context.Context, owner meta.Owner, b meta.BucketI
 // linkWithin is linkBucket for an owner who may have limit.Max buckets, nil for
 // any number (enter).
 func (s *Store) linkWithin(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time, limit *op.BucketLimit) error {
-	return s.enter(ctx, owner, b, created, limit, false)
+	_, err := s.enter(ctx, owner, b, created, limit, false)
+	return err
 }
 
 // maxListTries bounds the times enter starts over on a list that others write,
@@ -88,8 +89,8 @@ const maxListTries = 200
 // It leaves an entry under b's name that is there already, in the op that would
 // write over it: that of a bucket the name loads is ErrBucketAlreadyExists, and
 // one that names nothing, which a creation or a delete that stopped left, is
-// written over as it was read.
-func (s *Store) listNew(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time, limit *op.BucketLimit) error {
+// written over as it was read. It answers the entry it wrote over, nil for none.
+func (s *Store) listNew(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time, limit *op.BucketLimit) (*user.BucketEntry, error) {
 	return s.enter(ctx, owner, b, created, limit, true)
 }
 
@@ -99,7 +100,8 @@ func (s *Store) listNew(ctx context.Context, owner meta.Owner, b meta.BucketID, 
 // counts again: whichever gateways they run on, the list never takes a bucket
 // past the limit, and one of two that want its last place has it. One that finds
 // no place left is ErrTooManyBuckets. The count leaves out an entry under b's
-// name, which b's takes the place of. With fresh it is listNew.
+// name, which b's takes the place of. With fresh it is listNew, and answers what
+// that does.
 //
 // The list of a user whose removal has marked it takes the entry only once that
 // removal is stopped (keepOwner, ownermark.go), and a user who is gone is
@@ -109,11 +111,12 @@ func (s *Store) listNew(ctx context.Context, owner meta.Owner, b meta.BucketID, 
 // The first try rests on what the caller counted, so a creation nothing
 // interferes with sends no more than one without a limit. The first bucket of a
 // user costs the read of the user, and without a limit a try more.
-func (s *Store) enter(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time, limit *op.BucketLimit, fresh bool) error {
+func (s *Store) enter(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time, limit *op.BucketLimit, fresh bool) (wrote *user.BucketEntry, err error) {
 	pool, oid, err := s.ownerBucketsPool(ctx, owner)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var there *user.BucketEntry
 	entries := []user.BucketEntry{{Bucket: clsBucket(b), CreationTime: s.createdOr(created)}}
 	create, over, at := false, false, uint64(0)
 	if limit != nil {
@@ -138,40 +141,43 @@ func (s *Store) enter(ctx context.Context, owner meta.Owner, b meta.BucketID, cr
 		user.SetBucketsInfo(wop, entries, true, s.sysobj.now(), s.release)
 		_, err := pool.Write(ctx, oid, wop, radosclient.OpFlagNone)
 		if err == nil && create && owner.User != nil {
-			return s.stillThere(ctx, owner, b)
+			return nil, s.stillThere(ctx, owner, b)
+		}
+		if err == nil && over {
+			return there, nil
 		}
 		if err == nil || !radosclient.ReplyVersion(err) {
-			return err
+			return nil, err
 		}
 		l, err := s.readList(ctx, owner, b.Name)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if len(l.mark) > 0 {
 			if err := s.keepOwner(ctx, owner); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if l.ent != nil && l.ent.Bucket.BucketID == b.ID {
-			return nil
+			return nil, nil
 		}
 		create, over, at = !l.there, false, 0
 		if fresh && l.ent != nil {
 			switch _, err := s.readEntryPointFrom(ctx, b.Tenant, b.Name, true); {
 			case err == nil:
-				return op.ErrBucketAlreadyExists
+				return nil, op.ErrBucketAlreadyExists
 			case !errors.Is(err, op.ErrNoSuchBucket):
-				return err
+				return nil, err
 			}
-			over, at = true, l.at
+			over, at, there = true, l.at, l.ent
 		}
 		if limit != nil {
 			c, err := s.countPlaces(ctx, owner, limit.Max, b.Name)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if c.N >= limit.Max {
-				return fmt.Errorf("%s has %d buckets and may have %d: %w", owner, c.N, limit.Max, op.ErrTooManyBuckets)
+				return nil, fmt.Errorf("%s has %d buckets and may have %d: %w", owner, c.N, limit.Max, op.ErrTooManyBuckets)
 			}
 			if at != 0 && c.At != at {
 				over = false // the entry judged above may be another now
@@ -179,7 +185,7 @@ func (s *Store) enter(ctx context.Context, owner meta.Owner, b meta.BucketID, cr
 			at, create = c.At, c.At == 0
 		}
 	}
-	return fmt.Errorf("the bucket list of %s keeps changing: %w", owner, op.ErrConcurrentModification)
+	return nil, fmt.Errorf("the bucket list of %s keeps changing: %w", owner, op.ErrConcurrentModification)
 }
 
 // stillThere reads the user whose list was made again for b, past the cache, and
@@ -255,22 +261,16 @@ func (s *Store) countEntries(ctx context.Context, owner meta.Owner, atMost int, 
 const freeLook = 1000
 
 // freePlaces takes off the full list of an owner the buckets that are not there:
-// those of a creation that stopped before the entry point, and those of a delete
-// that stopped after the instance. Each would keep the owner from a bucket for
-// good. It reports whether it took any.
+// those of a creation that stopped before the entry point, which it ends
+// (EndCreation), and those of a delete that stopped after the instance. Each would
+// keep the owner from a bucket until its note is settled (listchange.go), or for
+// good where it has none. It reports whether it took any.
 //
-// Only an entry whose bucket was created op.RemovalClaimLife ago or before is
-// one: the creation of a younger one may be about to write its entry point,
-// which would then be of a bucket no list holds. Only one whose name loads
-// nothing is, and whose instance is gone, or has not been written since the
-// creation and counts no object: a rename lists its new name before that loads,
-// too, and a bucket whose entry point an operator removed holds its objects.
-// Only the entry goes: a rename that stopped can leave such an instance under
-// its old name, whose index is that of the bucket under the new one. A creation
-// that takes half as long lists its bucket again (CreateBucket). A list longer
-// than freeLook is looked at from a place taken at random, so that creations sent
-// again get to all of it. The names' entry points come from the metadata cache,
-// and one it lacks is read again past it.
+// Only an entry whose bucket was created aheadLife ago or before is one, so that
+// creations at a full list do not end one another. A list longer than freeLook is
+// looked at from a place taken at random, so that creations sent again get to all
+// of it. The names' entry points come from the metadata cache, and one it lacks is
+// read again past it.
 func (s *Store) freePlaces(ctx context.Context, owner meta.Owner, length int, name string) (freed bool, err error) {
 	marker := ""
 	if length > freeLook {
@@ -282,13 +282,13 @@ func (s *Store) freePlaces(ctx context.Context, owner meta.Owner, length int, na
 	}
 	for i := range ents {
 		b := ents[i].Bucket
-		if b.Name == name || b.ID == "" || s.sysobj.now().Sub(ents[i].CreationTime.Time) < op.RemovalClaimLife {
+		if b.Name == name || b.ID == "" || s.sysobj.now().Sub(ents[i].CreationTime.Time) < aheadLife {
 			continue
 		}
 		if e, err := s.readEntryPoint(ctx, b.Tenant, b.Name); err == nil && e.ep.Bucket.ID == b.ID {
 			continue
 		}
-		gone, err := s.neverMade(ctx, owner, b)
+		gone, err := s.EndCreation(ctx, owner, b)
 		if err != nil {
 			slog.WarnContext(ctx, "could not tell whether a bucket in its owner's full list is there", slog.String("bucket", b.Name), slog.Any("error", err))
 			continue
@@ -297,51 +297,12 @@ func (s *Store) freePlaces(ctx context.Context, owner meta.Owner, length int, na
 			continue
 		}
 		slog.WarnContext(ctx, "taking a bucket that was never made, or is gone, off its owner's full list", slog.String("bucket", b.Name), slog.String("id", b.ID))
-		if err := s.unlinkInstance(ctx, owner, b); err != nil {
+		if err := s.dropEntry(ctx, owner, b, nil); err != nil {
 			return freed, err
 		}
 		freed = true
 	}
 	return freed, nil
-}
-
-// neverMade is freePlaces's judgement of one entry, on what RADOS holds.
-func (s *Store) neverMade(ctx context.Context, owner meta.Owner, b meta.BucketID) (bool, error) {
-	e, err := s.readEntryPointFrom(ctx, b.Tenant, b.Name, true)
-	switch {
-	case err == nil:
-		// The owner's own bucket of the name needs the entry, whichever id it has.
-		return e.ep.Bucket.ID != b.ID && e.ep.Owner.String() != owner.String(), nil
-	case !errors.Is(err, op.ErrNoSuchBucket):
-		return false, err
-	}
-	in, err := s.readInstanceFrom(ctx, b, true)
-	switch {
-	case errors.Is(err, op.ErrNoSuchBucket):
-		return true, nil
-	case err != nil:
-		return false, err
-	}
-	if in.v.read.Ver != 1 || !in.mtime.Equal(in.info.CreationTime.Time) || in.info.Owner.String() != owner.String() {
-		return false, nil
-	}
-	n, err := s.indexEntries(ctx, &in.info)
-	return err == nil && n == 0, err
-}
-
-// unlinkBucket is buckets::remove
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/buckets.cc#L62-L78):
-// the class removes the owner's entry for b, a missing one being no
-// failure.
-func (s *Store) unlinkBucket(ctx context.Context, owner meta.Owner, b meta.BucketID) error {
-	pool, oid, err := s.ownerBucketsPool(ctx, owner)
-	if err != nil {
-		return err
-	}
-	wop := radosclient.NewWriteOp()
-	user.RemoveBucket(wop, clsBucket(b), s.release)
-	_, err = pool.Write(ctx, oid, wop, radosclient.OpFlagNone)
-	return err
 }
 
 // writeOwnerBucketStats is buckets::write_stats

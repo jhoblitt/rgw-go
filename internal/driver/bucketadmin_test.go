@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -510,19 +511,29 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 				{rookMetaPool, rookRoot, srcInst},
 				{alicePool.Name, alicePool.NS, aliceOID},
 				{rookMetaPool, rookRoot, dstInst},
-				{alicePool.Name, alicePool.NS, bobOID + "#2"},
+				{alicePool.Name, alicePool.NS, bobOID + "#3"},
 				{rookMetaPool, rookRoot, srcInst + "#2"},
 				{rookMetaPool, rookRoot, "src"},
 				{rookMetaPool, rookRoot, dstInst + "#2"},
 				{alicePool.Name, alicePool.NS, bobOID},
 			}
 		}
+		// nthWrite is the object of a failAt and which of its writes it is.
+		nthWrite := func(at string) (oid string, nth int) {
+			oid, n, more := strings.Cut(at, "#")
+			if !more {
+				return oid, 1
+			}
+			nth, err := strconv.Atoi(n)
+			Expect(err).NotTo(HaveOccurred())
+			return oid, nth
+		}
 		// afterWrite runs fn once after the write f is.
 		afterWrite := func(f failAt, fn func()) {
-			oid, second := strings.CutSuffix(f.oid, "#2")
+			oid, nth := nthWrite(f.oid)
 			seen := 0
 			c.AfterWrite(f.pool, f.ns, oid, func() {
-				if seen++; second && seen < 2 {
+				if seen++; seen < nth {
 					return
 				}
 				c.AfterWrite(f.pool, f.ns, oid, nil)
@@ -531,12 +542,12 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 		}
 		// failWrite has the write f is time out.
 		failWrite := func(f failAt) {
-			oid, second := strings.CutSuffix(f.oid, "#2")
-			if !second {
+			oid, nth := nthWrite(f.oid)
+			if nth == 1 {
 				c.FailNextWrite(f.pool, f.ns, oid, syscall.ETIMEDOUT)
 				return
 			}
-			afterWrite(failAt{f.pool, f.ns, oid}, func() { c.FailNextWrite(f.pool, f.ns, oid, syscall.ETIMEDOUT) })
+			afterWrite(failAt{f.pool, f.ns, fmt.Sprintf("%s#%d", oid, nth-1)}, func() { c.FailNextWrite(f.pool, f.ns, oid, syscall.ETIMEDOUT) })
 		}
 		// failRenameWith runs the rename of src to dst for bob with its write
 		// at step failing, for the bucket setup changes first, and expects it
@@ -670,11 +681,14 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 			// one, as it would a bucket created in between.
 			c.BeforeWrite(rookMetaPool, rookRoot, "dst", func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, rookRoot, "dst", nil)
-				c.Put(rookMetaPool, rookRoot, "dst", []byte("another bucket's"))
+				ep := meta.NewBucketEntryPoint()
+				ep.Bucket, ep.Owner, ep.Linked = meta.BucketID{Name: "dst", ID: "another", Marker: "another"}, carolOwner, true
+				_, err := driver.WriteEntryPoint(s, ctx, ep, true, meta.ObjVersion{}, meta.ObjVersion{Ver: 1, Tag: "another"})
+				Expect(err).NotTo(HaveOccurred())
 			})
 			c.ResetCounters()
 			Expect(s.ChangeBucketOwner(ctx, rec, bobOwner, "Bob", &meta.BucketID{Name: "dst"})).To(MatchError(op.ErrBucketAlreadyExists))
-			Expect(c.WriteOrder(rookMetaPool, rookRoot)).To(BeEmpty(), "no write after the refused claim")
+			Expect(c.WriteOrder(rookMetaPool, rookRoot)).To(Equal([]string{"dst"}), "no write but the other bucket's")
 			pool, bobOID := driver.OwnerBucketsObj(s, bobOwner)
 			Expect(c.WriteOrder(pool.Name, pool.NS)).To(Equal([]string{bobOID, bobOID}), "the name entered in his list and taken back")
 			c.Remove(rookMetaPool, rookRoot, "dst")

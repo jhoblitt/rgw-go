@@ -241,3 +241,37 @@ Add an entry whenever work meets a format cost, and update it when a measurement
   are unchanged.
 - **Found:** phase 2 task V24, 2026-11-21, choosing between this record and
   `bi_list` scans for lifecycle and the listing.
+
+## An rgw-go object noting the bucket creations and changes of owner under way
+
+- **Format element:** a new object, `list-changes`, in the pool of the zone's domain
+  root and in that namespace with `.rgw-go-list-changes` appended. Its omap holds one
+  key per CreateBucket, link, rename, chown or metadata put of an entry point that a
+  gateway has begun and not ended, or that is less than ten minutes old and was settled:
+  16 random characters, whose value is a JSON record of the owner the bucket is for,
+  its name and id, whether it moves, the owners and the name it moves from, and the
+  time. No radosgw format holds this. A user's bucket list, the entry point and the
+  instance are three objects that no RADOS op writes together, and none of them says
+  that a change of the other two is under way.
+- **Cost:** the owner's list has to name a bucket before the bucket can be used, or a
+  gateway that dies leaves a bucket that no suspension of the owner reaches. So one that dies
+  a write later leaves an entry that names no bucket, on which `radosgw-admin user
+  suspend` fails
+  ([rgw_rados.cc:5405-5441](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5405-L5441),
+  [rgw_rados.cc:6052-6088](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6052-L6088)).
+  Without the notes the only way to find such an entry is to read the entry point of
+  every bucket of every user. With them it costs two small writes for each of these
+  requests, and one read a minute for each gateway.
+- **Proposal:** adopted in rgw-go as described (`internal/driver/listchange.go`;
+  `docs/differences.md`, "What a creation or a change of owner that stopped left is
+  settled within minutes"). One object serves the whole zone. CreateBucket is rare
+  enough for that; if it ever is not, the notes spread over shards by the owner. A form
+  both gateways would read is a time and an op tag in the `cls_user_bucket_entry`
+  itself, which a list's reader could skip while it is young and settle once it is old.
+- **S3 compliance:** nothing in the object is served.
+- **Coexistence:** radosgw neither writes, reads nor removes the object, so what a
+  radosgw that dies leaves is not noted.
+- **Status:** adopted in rgw-go, as an object of its own; radosgw's formats are
+  unchanged.
+- **Found:** phase 2 task F72, 2026-12-28, bounding what a stopped creation leaves in
+  its owner's list.

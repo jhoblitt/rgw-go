@@ -1038,6 +1038,8 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 		It("answers NoSuchUser for a listed bucket that is gone, and removes the user on retry", func(ctx SpecContext) {
 			create(ctx, "leseb", "", "", "")
 			b1 := bucket(ctx, "b1", user("leseb"))
+			_, err := store.PutObject(ctx, b1, meta.ObjKey{Name: "o"}, strings.NewReader("x"), op.PutParams{Size: 1})
+			Expect(err).NotTo(HaveOccurred())
 			// A removal that stopped has taken the bucket's name.
 			pool, ns, oid := store.EntryPoint(b1.Info.Bucket)
 			name := store.Site.Object(pool, ns, oid)
@@ -1046,7 +1048,7 @@ var _ = Describe("admin user ops", cephtest.CheckCluster, func() {
 			d.UID = meta.UserID{ID: "leseb"}
 			d.PurgeData = true
 			Expect(run(ctx, d)).To(MatchError(op.ErrNoSuchUser))
-			_, err := store.GetUser(ctx, d.UID)
+			_, err = store.GetUser(ctx, d.UID)
 			Expect(err).NotTo(HaveOccurred(), "nothing of the user removed")
 			store.Site.Store(pool, ns, oid, name)
 			Expect(run(ctx, d)).To(Succeed(), "once the bucket has its name again")

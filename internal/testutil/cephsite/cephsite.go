@@ -187,6 +187,9 @@ func (s *Site) place(p *meta.ZoneParams) {
 	eachPool(p, func(at meta.Pool, _ string, _ bool) meta.Pool {
 		return s.Place(at.Name, at.NS)
 	})
+	// Any gateway writes there, one on a connection of its own too, whose
+	// namespaces nothing notes (cephstate.Cluster.Own).
+	s.Place(p.DomainRoot.Name, p.DomainRoot.NS+radosclient.ListChangeNSSuffix)
 }
 
 // PutZone stores the zone parameters p, whose pools become namespaces of the
@@ -465,7 +468,7 @@ func (n *namespaces) at(p meta.Pool) meta.Pool {
 	if n.there(p) {
 		return p
 	}
-	for _, suffix := range []string{radosclient.KeyHolderNSSuffix, radosclient.BucketClaimNSSuffix} {
+	for _, suffix := range []string{radosclient.KeyHolderNSSuffix, radosclient.BucketClaimNSSuffix, radosclient.ListChangeNSSuffix} {
 		ns, ok := strings.CutSuffix(p.NS, suffix)
 		if at, known := n.placed[meta.Pool{Name: p.Name, NS: ns}]; ok && known {
 			at.NS += suffix

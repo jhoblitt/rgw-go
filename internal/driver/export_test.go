@@ -18,6 +18,7 @@ import (
 
 	"github.com/jhoblitt/rgw-go/internal/cephconf"
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
+	"github.com/jhoblitt/rgw-go/internal/cls/user"
 	"github.com/jhoblitt/rgw-go/internal/cls/version"
 	"github.com/jhoblitt/rgw-go/internal/compression"
 	"github.com/jhoblitt/rgw-go/internal/denc"
@@ -294,8 +295,19 @@ func SetClock(s *Store, now func() time.Time) { s.sysobj.now = now }
 // LinkBucket is linkBucket for the external specs.
 var LinkBucket = (*Store).linkBucket
 
-// UnlinkBucket is unlinkBucket for the external specs.
-var UnlinkBucket = (*Store).unlinkBucket
+// UnlinkBucket is buckets::remove
+// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/buckets.cc#L62-L78):
+// owner's entry for b goes by its name, whatever the records say.
+func UnlinkBucket(s *Store, ctx context.Context, owner meta.Owner, b meta.BucketID) error {
+	pool, oid, err := s.ownerBucketsPool(ctx, owner)
+	if err != nil {
+		return err
+	}
+	wop := radosclient.NewWriteOp()
+	user.RemoveBucket(wop, clsBucket(b), s.release)
+	_, err = pool.Write(ctx, oid, wop, radosclient.OpFlagNone)
+	return err
+}
 
 // SyncBucketOwnerStats is syncOwnerStats for the external specs.
 var SyncBucketOwnerStats = (*Store).syncOwnerStats
@@ -1195,4 +1207,34 @@ func (s *Store) DropLeftoversForTest(ctx context.Context, rec *op.BucketRecord, 
 		_, err := sh.pool.Write(ctx, sh.oid, w, radosclient.OpFlagNone)
 		return err
 	})
+}
+
+// SettleListChangesForTest is one pass of the worker that settles the changes of
+// bucket lists that stopped.
+func (s *Store) SettleListChangesForTest(ctx context.Context) error { return s.settleListChanges(ctx) }
+
+// RunListChangesForTest is the worker that settles the notes of stopped changes.
+func (s *Store) RunListChangesForTest(ctx context.Context) error { return s.runListChanges(ctx) }
+
+// DropEntryForTest is dropEntry of b.
+func DropEntryForTest(s *Store, ctx context.Context, owner meta.Owner, b meta.BucketID) error {
+	return s.dropEntry(ctx, owner, b, nil)
+}
+
+// RefuseHeldForTest is refuseHeld for the removal of uid.
+func RefuseHeldForTest(s *Store, ctx context.Context, uid meta.UserID) error {
+	return s.refuseHeld(ctx, uid, false)
+}
+
+// NoteMoveForTest leaves the note of a change that stopped as it gave b to owner.
+func NoteMoveForTest(s *Store, ctx context.Context, owner meta.Owner, b meta.BucketID) error {
+	_, err := s.noteChange(ctx, listChange{Owner: owner.String(), Name: b.EntryPointOID(), ID: b.ID, Moved: true}, nil)
+	return err
+}
+
+// SaidNotesForTest is how many notes s remembers having logged as unsettled.
+func (s *Store) SaidNotesForTest() int {
+	s.said.mu.Lock()
+	defer s.said.mu.Unlock()
+	return len(s.said.at)
 }

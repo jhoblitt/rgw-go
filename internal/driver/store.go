@@ -73,6 +73,8 @@ type Store struct {
 	// versions decodes the version replies of heads, meta objects and gc
 	// shards.
 	versions versionReplies
+	// said is which notes of stopped changes the worker has logged (settleNote).
+	said saidNotes
 	// condSleep, when set, is how a conditional link (waitOLHPending) and a refused
 	// index op (settle) wait out a backoff; sleepCtx when nil.
 	condSleep func(ctx context.Context, d time.Duration) error
@@ -202,6 +204,7 @@ func Open(ctx context.Context, cluster radosclient.Cluster, conf *cephconf.Optio
 	}
 	s.AddWorker("control-watch", sys.notify.run)
 	s.AddWorker("index-completions", s.w.completions.run)
+	s.AddWorker("list-changes", s.runListChanges)
 	if wopts.gcThreads {
 		s.AddWorker("gc", newGCWorker(s).run)
 	}

@@ -250,6 +250,13 @@ type BucketStore interface {
 	// answered, or, with owner, that another owner has been given since, is
 	// ErrRemovalRaced and stays.
 	DeleteBucketPurged(ctx context.Context, hold BucketHold, owner *meta.Owner) error
+	// EndCreation ends the creation of b for owner that has not given the bucket
+	// its name, and reports whether nothing of b is left but the entry in owner's
+	// list. A creation that still runs starts again with another instance. One
+	// that has its name, and a bucket without an index, written since its creation or
+	// of another owner, is left, and one that another is ending is
+	// ErrConcurrentModification.
+	EndCreation(ctx context.Context, owner meta.Owner, b meta.BucketID) (bool, error)
 	// UnlinkRemovedBucket removes owner's list entry for b, a bucket whose
 	// instance is gone. An entry naming another instance stays.
 	UnlinkRemovedBucket(ctx context.Context, owner meta.Owner, b meta.BucketID) error

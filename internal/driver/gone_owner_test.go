@@ -266,8 +266,8 @@ var _ = Describe("an unlink a link of the bucket races", cephtest.CheckCluster, 
 				"another user's": func(context.Context, *removalSite) {},
 				"unlinked":       func(ctx context.Context, f *removalSite) { Expect(f.unlinkBy(ctx, f.other, "alice")).To(Succeed()) },
 			} {
-				It("never answers that it is done with a bucket linked to its user and off the list, the bucket "+what+" before", func(ctx SpecContext) {
-					again := 0
+				It("never ends with a bucket linked to its user and off the list, the bucket "+what+" before", func(ctx SpecContext) {
+					landed := 0
 					for n, more := 1, true; more; n++ {
 						f := newRemovalSite(ctx)
 						rec := f.create(ctx, 0)
@@ -277,15 +277,13 @@ var _ = Describe("an unlink a link of the bucket races", cephtest.CheckCluster, 
 						if !more || link != nil {
 							continue
 						}
-						ep := f.entryPoint(ctx)
-						if ep.Linked && ep.Owner.String() == "bob" && len(f.lists()) == 0 {
-							Expect(err).To(MatchError(op.ErrConcurrentModification), "the link landed at step %d", n)
-							again++
-							Expect(f.unlinkBy(ctx, f.s, "bob")).To(Succeed())
-							Expect(f.entryPoint(ctx).Linked).To(BeFalse())
+						landed++
+						if ep := f.entryPoint(ctx); ep.Linked {
+							Expect(ep.Owner.String()).To(Equal("bob"))
+							Expect(f.lists()).To(Equal([]string{"bob"}), "the link landed at step %d, the unlink answered %v", n, err)
 						}
 					}
-					Expect(again).To(BeNumerically(">", 0))
+					Expect(landed).To(BeNumerically(">", 0))
 				})
 			}
 
@@ -301,6 +299,7 @@ var _ = Describe("an unlink a link of the bucket races", cephtest.CheckCluster, 
 			It("is refused while a link that has written the list has yet to write the entry point", func(ctx SpecContext) {
 				f := newRemovalSite(ctx)
 				f.create(ctx, 0)
+				Expect(f.other.LinkBucketForTest(ctx, bobOwner, f.record(ctx, f.other).Info.Bucket)).To(Succeed(), "an entry that a link left")
 				pool, oid := driver.OwnerBucketsObj(f.s, bobOwner)
 				f.c.BeforeWrite(pool.Name, pool.NS, oid, func(*cephstate.Object) {
 					f.c.BeforeWrite(pool.Name, pool.NS, oid, nil)

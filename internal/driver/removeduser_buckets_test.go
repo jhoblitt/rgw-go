@@ -12,7 +12,10 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/jhoblitt/rgw-go/internal/denc"
+	"github.com/jhoblitt/rgw-go/internal/driver"
+	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
@@ -49,6 +52,17 @@ var unlistings = map[string]func(ctx context.Context, f *removalSite){
 		GinkgoHelper()
 		f.chownStops(ctx)
 	},
+}
+
+// lostCreation makes alice's b, and beside it what a creation of b leaves that
+// lost the name to it and whose gateway then died: an instance and its index.
+func (f *removalSite) lostCreation(ctx context.Context) meta.BucketID {
+	GinkgoHelper()
+	lost := f.otherCreates(ctx, "b", aliceOwner).Info.Bucket
+	f.c.Remove(rookMetaPool, rookRoot, "b")
+	f.unlist(aliceOwner, "b")
+	Expect(f.otherCreates(ctx, "b", aliceOwner).Info.Bucket.ID).NotTo(Equal(lost.ID))
+	return lost
 }
 
 var _ = Describe("the removal of a user whom a bucket off the user's list names", cephtest.CheckCluster, func() {
@@ -104,6 +118,72 @@ var _ = Describe("the removal of a user whom a bucket off the user's list names"
 				Expect(rec.Info.Owner).To(Equal(aliceOwner))
 				f.ahead.Add(int64(op.RemovalClaimLife))
 				Expect(alicesRemovals["a removal"](ctx, f)).To(Succeed())
+			})
+
+			It("goes through with purge-data after a creation of the user's that stopped at any write", func(ctx SpecContext) {
+				for n, more := 0, true; more; n++ {
+					f := newRemovalSite(ctx)
+					more = f.dies(n, func() error { return creates(ctx, f.s, bobOwner, "n") })
+					f.ahead.Add(int64(settleAfter))
+					when := fmt.Sprintf("after %d writes", n)
+					Expect(f.removeUser(ctx, "bob")).To(Succeed(), when)
+					Expect(f.c.Object(rookMetaPool, "users.uid", "bob")).To(BeNil(), when)
+					Expect(f.listing("n")).To(BeEmpty(), when)
+					// Shards that a creation made before anything named them stay, as radosgw's do.
+					f.settled(ctx, when, "an index without an instance")
+					Expect(f.c.Objects(rookMetaPool, rookRoot)).To(BeEmpty(), when)
+				}
+			})
+
+			It("takes with the user an instance a creation that lost the name and died left", func(ctx SpecContext) {
+				f := newRemovalSite(ctx)
+				f.lostCreation(ctx)
+				Expect(alicesRemovals["a removal with purge-data"](ctx, f)).To(MatchError(op.ErrBucketAlreadyExists), "a creation may be under way")
+				f.ahead.Add(int64(settleAfter))
+				Expect(alicesRemovals["a removal with purge-data"](ctx, f)).To(Succeed())
+				Expect(f.c.Objects(rookMetaPool, rookRoot)).To(BeEmpty())
+				Expect(f.c.Objects(rookIndexPool, "")).To(BeEmpty())
+			})
+
+			It("names an instance its name does not load, and a link of it to another user under a new name clears the way", func(ctx SpecContext) {
+				f := newRemovalSite(ctx)
+				orphan := f.lostCreation(ctx)
+				rec, err := f.other.GetBucketInstanceUncached(ctx, orphan)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(f.other.PutBucketInfo(ctx, rec)).To(Succeed(), "it is written after its creation")
+				f.ahead.Add(int64(settleAfter))
+				err = alicesRemovals["a removal with purge-data"](ctx, f)
+				Expect(err).To(MatchError(op.ErrBucketAlreadyExists))
+				Expect(op.AsError(err).Message).To(ContainSubstring("bucket-id=" + orphan.ID))
+
+				l := op.NewLinkBucket()
+				l.UID, l.Bucket, l.BucketID, l.NewBucketName = *carolOwner.User, "b", orphan.ID, "kept"
+				Expect(f.run(ctx, f.other.Env(), l)).To(Succeed())
+				Expect(alicesRemovals["a removal with purge-data"](ctx, f)).To(Succeed())
+				Expect(f.listing("kept")).To(Equal([]string{"carol"}))
+				kept, err := f.other.GetBucketUncached(ctx, "", "kept")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(kept.Info.Bucket.ID).To(Equal(orphan.ID))
+				Expect(f.c.Object(rookMetaPool, rookRoot, "b")).To(BeNil())
+			})
+
+			It("keeps the user's list when a change of radosgw's gave the user a bucket as the user went", func(ctx SpecContext) {
+				f := newRemovalSite(ctx)
+				f.create(ctx, 0)
+				from, theirs := driver.OwnerBucketsObj(f.s, aliceOwner)
+				to, his := driver.OwnerBucketsObj(f.s, bobOwner)
+				f.c.On(cephtap.Writes, f.c.At(rookMetaPool, "users.uid", "bob")).After(func(context.Context, cephtap.Op) {
+					entry := f.c.Object(from.Name, from.NS, theirs).Omap["b"]
+					f.c.Edit(to.Name, to.NS, his, func(o *cephstate.Object) { o.Omap = map[string][]byte{"b": entry} })
+					ep, _, v, err := driver.ReadEntryPoint(f.other, ctx, "", "b")
+					Expect(err).NotTo(HaveOccurred())
+					ep.Owner = bobOwner
+					_, err = driver.WriteEntryPoint(f.other, ctx, ep, false, v, meta.ObjVersion{})
+					Expect(err).NotTo(HaveOccurred())
+				}).Send()
+				Expect(f.removeUser(ctx, "bob")).To(Succeed())
+				Expect(f.c.Object(rookMetaPool, "users.uid", "bob")).To(BeNil())
+				Expect(f.listing("b")).To(ConsistOf("alice", "bob"))
 			})
 
 			for what, remove := range alicesRemovals {

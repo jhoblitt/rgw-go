@@ -285,6 +285,12 @@ func ownerOf(id string) (meta.Owner, bool) {
 // rename of radosgw's that stopped midway, whose retry takes both names. Each
 // refusal says why and what to do (refuseLink).
 func (s *Store) ChangeBucketOwner(ctx context.Context, rec *op.BucketRecord, owner meta.Owner, displayName string, newName *meta.BucketID) error {
+	return s.changeBucketOwner(ctx, rec, owner, displayName, newName, nil)
+}
+
+// changeBucketOwner is ChangeBucketOwner, under the note held when a pass carries
+// a change on (settleChange).
+func (s *Store) changeBucketOwner(ctx context.Context, rec *op.BucketRecord, owner meta.Owner, displayName string, newName *meta.BucketID, held *changeNote) error {
 	raw, ok := rec.Attrs[meta.AttrACL]
 	if !ok {
 		return op.ErrInvalidArgument
@@ -309,9 +315,10 @@ func (s *Store) ChangeBucketOwner(ctx context.Context, rec *op.BucketRecord, own
 			return refuseBegun(ctx, rename{src: src, dst: dst}, intent)
 		}
 		if intent.Owner != owner.String() {
+			// A pass finishes a rename for whom its bucket was given to since (finishRename).
 			if gone, gerr := s.ownerGone(ctx, intent.Owner); gerr != nil {
 				return gerr
-			} else if !gone {
+			} else if !gone && held == nil {
 				return refuseBegun(ctx, rename{src: src, dst: dst}, intent)
 			}
 			orphaned = intent.Owner
@@ -345,7 +352,7 @@ func (s *Store) ChangeBucketOwner(ctx context.Context, rec *op.BucketRecord, own
 			from = slices.Compact(from)
 		}
 		return s.renameBucket(ctx, rec, pol, rename{
-			src: src, dst: dst, owner: owner, displayName: displayName, retry: live, orphaned: orphaned,
+			src: src, dst: dst, owner: owner, displayName: displayName, retry: live, orphaned: orphaned, held: held,
 			intent: op.RenameIntent{SrcTenant: src.Tenant, SrcName: src.Name, DstTenant: dst.Tenant, DstName: dst.Name, Owner: owner.String(), From: from},
 		})
 	}
@@ -354,33 +361,52 @@ func (s *Store) ChangeBucketOwner(ctx context.Context, rec *op.BucketRecord, own
 	if err != nil {
 		return err
 	}
-	ctx = context.WithoutCancel(ctx)
-	entry, err := s.enterOwner(ctx, owner, src, rec.Info.CreationTime.Time, false, false)
-	if err != nil {
-		return op.FromRADOS(err, op.ScopeBucket)
-	}
-	cur := withOwner(rec, owner, displayName, nil, s.release)
-	delete(cur.Attrs, op.RenameIntentAttr)
-	if err := s.PutBucketInfo(ctx, &cur); err != nil {
-		if errors.Is(err, op.ErrConcurrentModification) || errors.Is(err, op.ErrNoSuchBucket) {
-			s.leaveOwner(ctx, entry)
-		}
-		return err
-	}
 	from := previousOwners(rec, pol)
 	if named != nil {
 		from = append(from, named.ep.Owner.String())
 		from = append(from, formerOwners(named.attrs)...)
 	}
-	slices.Sort(from)
-	from = slices.DeleteFunc(slices.Compact(from), func(o string) bool { return o == owner.String() })
+	from = movedFrom(from, owner)
+	ctx = context.WithoutCancel(ctx)
+	note, err := s.noteChange(ctx, listChange{Owner: owner.String(), Name: src.EntryPointOID(), ID: src.ID, Moved: true, From: from}, held)
+	if err != nil {
+		return err
+	}
+	defer note.left(ctx)
+	entry, err := s.enterOwner(ctx, owner, src, rec.Info.CreationTime.Time, false, exclusive)
+	if err != nil {
+		return op.FromRADOS(err, op.ScopeBucket)
+	}
+	lists, err := s.ownerLists(ctx, from, src)
+	if err != nil {
+		return err
+	}
+	cur := withOwner(rec, owner, displayName, nil, s.release)
+	delete(cur.Attrs, op.RenameIntentAttr)
+	if err := s.PutBucketInfo(ctx, &cur); err != nil {
+		if (errors.Is(err, op.ErrConcurrentModification) || errors.Is(err, op.ErrNoSuchBucket)) && s.leaveOwner(ctx, entry) {
+			note.done(ctx)
+		}
+		return err
+	}
 	ep := meta.NewBucketEntryPoint()
 	ep.Bucket, ep.Owner, ep.CreationTime, ep.Linked = src, owner, cur.Info.CreationTime, true
 	if err := s.writeEntryPoint(ctx, ep, formerOwnersAttrs(from), exclusive, s.sysobj.now(), epv); err != nil {
+		if errors.Is(err, op.ErrBucketAlreadyExists) {
+			// A bucket created meanwhile has the name.
+			s.leaveOwner(ctx, entry)
+		}
 		return err
 	}
 	cur.EntryPoint, cur.EPVersion = ep, epv.read
-	if err := s.unlinkOwners(ctx, from, src); err != nil {
+	if exclusive {
+		// While the bucket had no name, an operator's unlink of one that is gone
+		// may have taken the entry (UnlinkGoneBucket). None does from here on.
+		if _, err := s.enterOwner(ctx, owner, src, cur.Info.CreationTime.Time, false, false); err != nil {
+			return op.FromRADOS(err, op.ScopeBucket)
+		}
+	}
+	if err := s.unlinkBefore(ctx, lists, from, src); err != nil {
 		return err
 	}
 	if len(from) > 0 {
@@ -391,7 +417,11 @@ func (s *Store) ChangeBucketOwner(ctx context.Context, rec *op.BucketRecord, own
 		cur.EPVersion = epv.read
 	}
 	*rec = cur
-	return s.suspendMoved(ctx, owner, rec)
+	if err := s.suspendMoved(ctx, owner, rec); err != nil {
+		return err
+	}
+	note.done(ctx)
+	return nil
 }
 
 // formerOwnersAttr is the xattr a link writes the entry point with, and removes
@@ -510,12 +540,13 @@ func (s *Store) namedOwners(ctx context.Context, b meta.BucketID) ([]string, err
 }
 
 // unlinkOwners removes, under name b, the list entries naming the bucket of each
-// of the owners, one without an id among them (unvouch), and returns a failure.
+// of the owners, one without an id among them (unvouch), but one a record of the
+// name still vouches for (dropEntry), and returns a failure.
 // radosgw removes the ACL owner's entry by name and logs a failure
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_bucket.cc#L1118-L1122).
 func (s *Store) unlinkOwners(ctx context.Context, owners []string, b meta.BucketID) error {
 	for _, o := range owners {
-		if err := s.unlinkEntry(ctx, meta.ParseOwner(o), b, true); err != nil {
+		if err := s.dropEntry(ctx, meta.ParseOwner(o), b, nil); err != nil {
 			return op.FromRADOS(err, op.ScopeBucket)
 		}
 	}
@@ -636,6 +667,8 @@ type rename struct {
 	// orphaned is the owner the rename was for that r completes for another, as
 	// that user is gone, empty for none.
 	orphaned string
+	// held is the note of the pass that carries r on, nil for none.
+	held *changeNote
 	// named is dst's entry point as step 1 read it, nil for none.
 	named *entryPoint
 }
@@ -701,6 +734,15 @@ func (s *Store) moveBucket(ctx context.Context, rec *op.BucketRecord, pol acl.Po
 	if rerr != nil {
 		return rerr
 	}
+	if r.held != nil {
+		other := prev
+		if rec == prev {
+			other = old
+		}
+		if now := versionOf(other); (now == nil) != (r.held.other == nil) || now != nil && *now != *r.held.other {
+			return fmt.Errorf("bucket %s changed since a pass read it: %w", nameOf(r.src), op.ErrConcurrentModification)
+		}
+	}
 	c, rerr := s.reconcile(ctx, r, old, prev)
 	if rerr != nil {
 		return rerr
@@ -710,7 +752,15 @@ func (s *Store) moveBucket(ctx context.Context, rec *op.BucketRecord, pol acl.Po
 	cur.Attrs[op.RenameIntentAttr] = r.intent.Encode()
 
 	ctx = context.WithoutCancel(ctx)
-	var err error
+	from := append(append(r.from(old), previousOwners(rec, pol)...), r.intent.Held...)
+	note, err := s.noteChange(ctx, listChange{
+		Owner: r.owner.String(), Name: r.dst.EntryPointOID(), ID: r.dst.ID,
+		Moved: true, Old: r.src.EntryPointOID(), From: movedFrom(from, r.owner),
+	}, r.held)
+	if err != nil {
+		return err
+	}
+	defer note.left(ctx)
 	if c.keep {
 		err = s.keepCopy(ctx, &cur, rec, old, prev, pol, r, epv, exclusive)
 	} else {
@@ -719,6 +769,9 @@ func (s *Store) moveBucket(ctx context.Context, rec *op.BucketRecord, pol acl.Po
 	if err == nil {
 		delete(cur.Attrs, op.RenameIntentAttr)
 		err = s.PutBucketInfo(ctx, &cur)
+	}
+	if errors.Is(err, errNothingMoved) {
+		note.done(ctx)
 	}
 	if !r.retry && prev != nil && errors.Is(err, op.ErrConcurrentModification) {
 		return refuseLink(ctx, r, fmt.Sprintf("bucket %s was changed, or its removal begun, by one of its names while the link ran: link again", nameOf(r.src)), err)
@@ -729,8 +782,16 @@ func (s *Store) moveBucket(ctx context.Context, rec *op.BucketRecord, pol acl.Po
 	s.settleClaim(ctx, r.dst)
 	s.moveLCEntry(ctx, &cur, r.src)
 	*rec = cur
-	return s.suspendMoved(ctx, r.owner, rec)
+	if err := s.suspendMoved(ctx, r.owner, rec); err != nil {
+		return err
+	}
+	note.done(ctx)
+	return nil
 }
+
+// errNothingMoved marks the failure of a rename that has taken back what it
+// wrote, so that nothing is left to settle.
+var errNothingMoved = errors.New("the rename changed nothing")
 
 // moveCopies is renameBucket's steps 2 to 8. The claim of dst's entry point
 // records found (copies.found).
@@ -747,16 +808,20 @@ func (s *Store) moveCopies(ctx context.Context, cur, rec, old, prev *op.BucketRe
 	if err != nil {
 		return op.FromRADOS(err, op.ScopeBucket)
 	}
-	if err := s.writeEntryPoint(ctx, ep, attrs, exclusive, s.sysobj.now(), epv); err != nil {
-		if errors.Is(err, op.ErrConcurrentModification) || errors.Is(err, op.ErrBucketAlreadyExists) {
-			s.leaveOwner(ctx, entry)
+	if err = s.writeEntryPoint(ctx, ep, attrs, exclusive, s.sysobj.now(), epv); err != nil {
+		if (errors.Is(err, op.ErrConcurrentModification) || errors.Is(err, op.ErrBucketAlreadyExists)) && s.leaveOwner(ctx, entry) {
+			return fmt.Errorf("%w: %w", errNothingMoved, err)
 		}
 		return err
 	}
-	if err = s.keepOwner(ctx, r.owner); err != nil {
+	// Until the entry point is there nothing vouches for the entry. It is written
+	// again under it, so that dst is in the list before anybody can use it there.
+	if _, err = s.enterOwner(ctx, r.owner, r.dst, cur.Info.CreationTime.Time, true, false); err != nil {
 		if exclusive && errors.Is(err, op.ErrNoSuchUser) {
 			if rerr := s.removeEntryPoint(ctx, r.dst.Tenant, r.dst.Name, epv); rerr != nil {
-				slog.WarnContext(ctx, "leaving the entry point of a rename whose user is gone", slog.String("bucket", nameOf(r.dst)), slog.Any("error", rerr))
+				logChange(ctx, slog.LevelWarn, "leaving the entry point of a rename whose user is gone", slog.String("bucket", nameOf(r.dst)), slog.Any("error", rerr))
+			} else {
+				s.leaveOwner(ctx, entry)
 			}
 		}
 		return op.FromRADOS(err, op.ScopeBucket)
@@ -764,17 +829,24 @@ func (s *Store) moveCopies(ctx context.Context, cur, rec, old, prev *op.BucketRe
 	cur.EntryPoint, cur.EPVersion = ep, epv.read
 	srcv, err := s.markSource(ctx, cur, old, prev, r)
 	if err != nil {
+		if errors.Is(err, op.ErrConcurrentModification) {
+			// Whoever took this rename for one that stopped may have taken the entry
+			// point back before the entry was written again (settleChange).
+			s.leaveOwner(ctx, entry)
+		}
 		return err
 	}
 
 	cur.Info.Bucket = r.dst
-	if err := s.writeCopy(ctx, cur, prev, srcv, r.intent); err != nil {
+	err = s.writeCopy(ctx, cur, prev, srcv, r.intent)
+	if err != nil {
 		return err
 	}
-	if err := s.linkBucket(ctx, r.owner, r.dst, cur.Info.CreationTime.Time); err != nil {
+	if err = s.linkBucket(ctx, r.owner, r.dst, cur.Info.CreationTime.Time); err != nil {
 		return op.FromRADOS(err, op.ScopeBucket)
 	}
-	if err := s.unlinkHolders(ctx, r); err != nil {
+	err = s.unlinkHolders(ctx, r)
+	if err != nil {
 		return err
 	}
 	from := append(r.from(old), previousOwners(rec, pol)...)
@@ -832,15 +904,16 @@ func (s *Store) keepCopy(ctx context.Context, cur, rec, old, prev *op.BucketReco
 			return op.FromRADOS(err, op.ScopeBucket)
 		}
 	}
-	switch now, err := s.rereadInstance(ctx, r.src); {
+	now, err := s.rereadInstance(ctx, r.src)
+	switch {
 	case errors.Is(err, op.ErrNoSuchBucket) || err == nil && now.Version != old.Version:
 		return fmt.Errorf("%w: bucket instance %s changed since the rename read it", op.ErrConcurrentModification, r.src.InstanceOID())
 	case err != nil:
 		return err
 	}
 	cur.Info.Bucket = r.dst
-	if err := s.writeCopy(ctx, cur, prev, old.Version, r.intent); err != nil {
-		if errors.Is(err, op.ErrConcurrentModification) && r.named != nil && r.named.ep.Owner.String() != r.owner.String() {
+	if err = s.writeCopy(ctx, cur, prev, old.Version, r.intent); err != nil {
+		if errors.Is(err, op.ErrConcurrentModification) {
 			s.leaveOwner(ctx, entry)
 		}
 		return err
@@ -851,18 +924,20 @@ func (s *Store) keepCopy(ctx context.Context, cur, rec, old, prev *op.BucketReco
 		ep, attrs = r.named.ep, r.named.attrs
 	}
 	ep.Bucket, ep.Owner, ep.Linked = r.dst, r.owner, true
-	if err := s.writeEntryPoint(ctx, ep, attrs, exclusive, s.sysobj.now(), epv); err != nil {
+	err = s.writeEntryPoint(ctx, ep, attrs, exclusive, s.sysobj.now(), epv)
+	if err != nil {
 		return err
 	}
 	cur.EntryPoint, cur.EPVersion = ep, epv.read
-	if err := s.unlinkHolders(ctx, r); err != nil {
+	err = s.unlinkHolders(ctx, r)
+	if err != nil {
 		return err
 	}
 	last, err := s.removeSource(ctx, cur, r, old.Version, true)
 	if err != nil {
 		return err
 	}
-	if err := s.linkBucket(ctx, r.owner, r.dst, cur.Info.CreationTime.Time); err != nil {
+	if err = s.linkBucket(ctx, r.owner, r.dst, cur.Info.CreationTime.Time); err != nil {
 		return op.FromRADOS(err, op.ScopeBucket)
 	}
 	return s.unlinkSource(ctx, r, append(from, last...))
@@ -930,7 +1005,8 @@ func (s *Store) removeSource(ctx context.Context, cur *op.BucketRecord, r rename
 // instance under dst, under the version cur holds, with a record of the
 // versions read and written, and its removal tried again under the version
 // read. Only what a link of radosgw's to another user changed is not taken: the
-// owner stays the rename's, and an ACL of another's is replaced (withOwner). A write through the new name since this attempt last wrote cur
+// owner stays the rename's, and an ACL of another's is replaced (withOwner); a pass
+// (finishRename) leaves such a bucket to the next, which takes the rename back. A write through the new name since this attempt last wrote cur
 // fails that copy, and maxRemoveRetries lost removals fail the rename, both
 // with ConcurrentModification and both instances left, each holding what
 // was written through its name; the retry then refuses until both names
@@ -955,6 +1031,9 @@ func (s *Store) dropSource(ctx context.Context, cur *op.BucketRecord, r rename, 
 		}
 		if err != nil {
 			return nil, err
+		}
+		if r.held != nil && old.Info.Owner.String() != r.owner.String() {
+			return nil, fmt.Errorf("bucket %s was given to %s as a pass finished its rename: %w", nameOf(src), old.Info.Owner, op.ErrConcurrentModification)
 		}
 		next, own := *cur, withOwner(old, r.owner, r.displayName, old.Attrs[meta.AttrACL], s.release)
 		next.Info, next.Attrs = own.Info, own.Attrs
@@ -1221,7 +1300,7 @@ func refuseLink(ctx context.Context, r rename, why string, cause error) error {
 	if cause != nil {
 		attrs = append(attrs, slog.Any("error", cause))
 	}
-	slog.WarnContext(ctx, "refused a bucket link; see docs/differences.md for the ways out", attrs...)
+	logChange(ctx, slog.LevelWarn, "refused a bucket link; see docs/differences.md for the ways out", attrs...)
 	refused := op.ErrConcurrentModification.WithMessage(why)
 	if cause != nil {
 		return fmt.Errorf("%w: %w", refused, cause)
@@ -1564,10 +1643,9 @@ func sameConfig(a, b *op.BucketRecord) bool {
 // under the version read, which a rename claiming the name after the read
 // fails. Each is read past the metadata cache, which can hold a miss of an
 // instance stored since: the entry point's version, which guards the removal,
-// does not move when an instance is stored. Then the entry the rename put in its
-// owner's list goes, while nothing has written the list since it was read, before
-// the entry point went: a rename that finds the name free after that writes the
-// entry again (enterOwner). radosgw frees no such name
+// does not move when an instance is stored. Then the owner's entry goes
+// (dropEntry): a rename that finds the name free after that writes the entry again
+// once it has the name (moveCopies). radosgw frees no such name
 // (docs/differences.md, "Bucket link and unlink write differently from
 // radosgw").
 func (s *Store) RemoveDanglingEntryPoint(ctx context.Context, tenant, name string) error {
@@ -1575,13 +1653,7 @@ func (s *Store) RemoveDanglingEntryPoint(ctx context.Context, tenant, name strin
 	if err != nil {
 		return err
 	}
-	var entered ownerEntryWrite
 	if i, ok := op.DecodeRenameIntent(e.attrs); ok {
-		l, lerr := s.readList(ctx, e.ep.Owner, name)
-		if lerr != nil {
-			return op.FromRADOS(lerr, op.ScopeBucket)
-		}
-		entered = ownerEntryWrite{owner: e.ep.Owner, b: e.ep.Bucket, made: l.ent != nil && l.ent.Bucket.BucketID == "", at: l.at}
 		src := meta.BucketID{Tenant: i.SrcTenant, Name: i.SrcName, ID: e.ep.Bucket.ID}
 		old, gerr := s.rereadInstance(ctx, src)
 		switch {
@@ -1606,8 +1678,7 @@ func (s *Store) RemoveDanglingEntryPoint(ctx context.Context, tenant, name strin
 	if err := s.removeEntryPoint(ctx, tenant, name, &objv{read: e.v.read}); err != nil {
 		return err
 	}
-	s.leaveOwner(context.WithoutCancel(ctx), entered)
-	return nil
+	return op.FromRADOS(s.dropEntry(context.WithoutCancel(ctx), e.ep.Owner, e.ep.Bucket, nil), op.ScopeBucket)
 }
 
 // ClaimRemoval implements op.BucketStore: the bucket's instance, which must
@@ -1635,6 +1706,11 @@ func (s *Store) ClaimRemoval(ctx context.Context, rec *op.BucketRecord) (*op.Buc
 
 // markRemoval is ClaimRemoval's write.
 func (s *Store) markRemoval(ctx context.Context, rec *op.BucketRecord) (*op.BucketRecord, error) {
+	return s.claimInstance(ctx, rec, "")
+}
+
+// claimInstance is markRemoval with a claim whose tag starts with prefix.
+func (s *Store) claimInstance(ctx context.Context, rec *op.BucketRecord, prefix string) (*op.BucketRecord, error) {
 	if _, live, err := s.liveRename(ctx, rec); err != nil || live {
 		return nil, cmp.Or(err, op.ErrRenamePending)
 	}
@@ -1643,7 +1719,7 @@ func (s *Store) markRemoval(ctx context.Context, rec *op.BucketRecord) (*op.Buck
 	if marked.Attrs == nil {
 		marked.Attrs = map[string][]byte{}
 	}
-	marked.Attrs[op.RemovingAttr] = op.NewRemovalClaim(randAlnum(writeTagLen), s.sysobj.now())
+	marked.Attrs[op.RemovingAttr] = op.NewRemovalClaim(prefix+randAlnum(writeTagLen), s.sysobj.now())
 	if err := s.putInfoOver(ctx, &marked, nil); err != nil {
 		return nil, err
 	}
@@ -1773,10 +1849,10 @@ func (s *Store) dropClaim(ctx context.Context, cur *op.BucketRecord) {
 // https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_bucket.cc#L3416-L3460;
 // v20.2.4 unlink_bucket
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L3506-L3540):
-// owner's list entry for the bucket's name removed, then the entry point
-// read, a missing or already unlinked one being done, one another owner
-// holds EINVAL, and otherwise written with linked false under the version
-// read. The entry is removed by name, as radosgw removes it, so an unlink
+// the entry point written with linked false under the version read, a missing or
+// already unlinked one being done and one another owner holds EINVAL, and owner's
+// list entry for the bucket's name removed. radosgw removes the entry first; an
+// unlink that stops here leaves the bucket listed. The entry is removed by name, as radosgw removes it, so an unlink
 // also clears an entry a re-created bucket of the name left behind; radosgw
 // logs a failure to remove it and goes on, where rgw-go returns it. A
 // bucket an unfinished rename marks is ConcurrentModification until a retry
@@ -1789,64 +1865,113 @@ func (s *Store) dropClaim(ctx context.Context, cur *op.BucketRecord) {
 // to that owner, on every retry. An entry point whose instance is gone is
 // ErrNoSuchBucket.
 //
-// No version guards the list entry's removal, so an unlink that has no entry
-// point to write reads the two again after it: a link to owner that ran in
-// between may have lost its list entry, and is ErrConcurrentModification, whose
-// retry unlinks the bucket whole.
+// The entry goes at the version the list had before the two were read. A link that
+// is giving owner the bucket has written the list since, or loses the write it has
+// yet to make: where the entry point is not owner's to write, the instance is
+// written as it is, or once that names owner the entry point. An unlink that finds
+// such a link has taken its entry, and is ErrConcurrentModification.
 func (s *Store) UnlinkBucketOwner(ctx context.Context, rec *op.BucketRecord, owner meta.Owner) error {
 	b := rec.Info.Bucket
-	loads := b
-	e, err := s.readEntryPointFrom(ctx, b.Tenant, b.Name, true)
-	switch {
-	case err == nil:
-		loads = e.ep.Bucket
-	case !errors.Is(err, op.ErrNoSuchBucket):
-		return err
-	}
 	held := ""
-	switch cur, ierr := s.GetBucketInstanceUncached(ctx, loads); {
-	case ierr == nil:
-		held = cur.Info.Owner.String()
-		if _, live, lerr := s.liveRename(ctx, cur); lerr != nil || live {
-			return cmp.Or(lerr, op.ErrRenamePending)
+	for round := range maxMarkRounds {
+		l, err := s.readList(ctx, owner, b.Name)
+		if err != nil {
+			return op.FromRADOS(err, op.ScopeBucket)
 		}
-	case e != nil || !errors.Is(ierr, op.ErrNoSuchBucket):
-		return ierr
-	}
-	if err := s.unlinkBucket(ctx, owner, b); err != nil {
-		return op.FromRADOS(err, op.ScopeBucket)
-	}
-	if e == nil || !e.ep.Linked || e.ep.Owner.String() != owner.String() {
-		if err := s.refuseLinkedSince(ctx, b, owner, held); err != nil {
+		loads := b
+		e, err := s.readEntryPointFrom(ctx, b.Tenant, b.Name, true)
+		switch {
+		case err == nil:
+			loads = e.ep.Bucket
+		case !errors.Is(err, op.ErrNoSuchBucket):
 			return err
 		}
+		cur, err := s.GetBucketInstanceUncached(ctx, loads)
+		switch {
+		case err == nil:
+			if _, live, lerr := s.liveRename(ctx, cur); lerr != nil || live {
+				return cmp.Or(lerr, op.ErrRenamePending)
+			}
+			if round == 0 {
+				held = cur.Info.Owner.String()
+			}
+		case e != nil || !errors.Is(err, op.ErrNoSuchBucket):
+			return err
+		}
+		mine := e != nil && e.ep.Owner.String() == owner.String()
+		switch {
+		case mine && e.ep.Linked:
+			ep := e.ep
+			ep.Linked = false
+			err = s.writeEntryPoint(ctx, ep, e.attrs, false, s.sysobj.now(), &objv{read: e.v.read})
+		case l.ent == nil || cur == nil || cur.Version.Ver == 0:
+			err = nil
+		case cur.Info.Owner.String() != owner.String():
+			err = mapBucketErr(s.touchInstance(ctx, cur))
+		case e != nil:
+			err = mapBucketErr(s.sysobj.setAttrs(ctx, s.epObj(b.Tenant, b.Name), nil, nil, false, &objv{read: e.v.read}))
+		default:
+			err = nil
+		}
+		if errors.Is(err, op.ErrConcurrentModification) && (!mine || !e.ep.Linked) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if l.ent != nil {
+			if err := s.takeEntry(ctx, owner, b, l.at); radosclient.ReplyVersion(err) {
+				continue
+			} else if err != nil {
+				return op.FromRADOS(err, op.ScopeBucket)
+			}
+		}
+		switch {
+		case e != nil && e.ep.Linked && !mine:
+			if held != owner.String() && cur.Info.Owner.String() == owner.String() {
+				break
+			}
+			return op.ErrInvalidArgument
+		case mine || cur == nil || held == owner.String() || cur.Info.Owner.String() != owner.String():
+			return nil
+		}
+		return fmt.Errorf("bucket %s was linked to %s during the unlink; unlink it again: %w", b.Name, owner, op.ErrConcurrentModification)
 	}
-	switch {
-	case e == nil:
-		return nil
-	case !e.ep.Linked:
-		return nil
-	case e.ep.Owner.String() != owner.String():
-		return op.ErrInvalidArgument
-	}
-	ep := e.ep
-	ep.Linked = false
-	return s.writeEntryPoint(ctx, ep, e.attrs, false, s.sysobj.now(), &objv{read: e.v.read})
+	return fmt.Errorf("the bucket list of %s keeps changing: %w", owner, op.ErrConcurrentModification)
 }
 
-// UnlinkGoneBucket implements op.BucketAdminStore. The name is read past the
-// cache after the entry, and the entry removed in an op that compares it with what
-// was read, so the entry of a bucket created under the name in between stays. The
-// name is read once more then, and a bucket of owner's gets its entry back, and is
-// suspended with its owner, whose suspension may have walked the list meanwhile. An
-// entry whose name cannot be read then is put back. A client that leaves stops none
-// of it once the entry's removal is sent. A
-// link, a rename or a delete of the bucket that runs meanwhile can still lose a live
-// bucket its entry: radosgw's link and rename write the list before the entry point,
-// a rename here can leave the bytes compared as they were, and a delete that fails
-// puts back the entry point it took.
+// takeEntry takes the entry of b's name off owner's list while that is at the
+// version at.
+func (s *Store) takeEntry(ctx context.Context, owner meta.Owner, b meta.BucketID, at uint64) error {
+	pool, oid, err := s.ownerBucketsPool(ctx, owner)
+	if err != nil {
+		return err
+	}
+	wop := radosclient.NewWriteOp()
+	wop.AssertVersion(at)
+	user.RemoveBucket(wop, clsBucket(b), s.release)
+	_, err = pool.Write(ctx, oid, wop, radosclient.OpFlagNone)
+	return err
+}
+
+// UnlinkGoneBucket implements op.BucketAdminStore. An entry whose bucket is one
+// that a creation has not given its name yet ends that creation, which starts
+// again with a new instance and lists that (EndCreation). A removal that is under
+// way and fails gives the bucket back its name, and then writes the entry again,
+// whether it is there or not (restoreRemoval).
+//
+// The entry goes at the version the list had before the records were read, and
+// once the instance that may be left has been written as it is, so that a change
+// that is giving the bucket back its name loses the one or the other, or writes
+// the entry again under the name (ChangeBucketOwner). The name is read once more
+// after that, for radosgw's link and rename, which write the list before the
+// entry point: a bucket of owner's gets its entry back, and is suspended with its
+// owner, whose suspension may have walked the list meanwhile. An entry whose name
+// cannot be read then is put back. A client that leaves stops none of it once the
+// entry's removal is sent.
 func (s *Store) UnlinkGoneBucket(ctx context.Context, owner meta.Owner, tenant, name string) error {
 	gone := fmt.Errorf("bucket %s in the list of %s: %w", name, owner, op.ErrNoSuchBucket)
+	exists := fmt.Errorf("unlinking only a bucket that is gone: bucket %s exists: %w", name, op.ErrBucketAlreadyExists)
 	listed, err := s.ownerTenant(ctx, owner)
 	if err != nil {
 		return err
@@ -1858,18 +1983,17 @@ func (s *Store) UnlinkGoneBucket(ctx context.Context, owner meta.Owner, tenant, 
 	if err != nil {
 		return op.FromRADOS(err, op.ScopeBucket)
 	}
-	b := meta.BucketID{Tenant: tenant, Name: name}
-	for range maxUnlinkRetries {
-		ent, val, err := s.ownerEntry(ctx, owner, b)
+	for range maxMarkRounds {
+		l, err := s.readList(ctx, owner, name)
 		if err != nil {
 			return op.FromRADOS(err, op.ScopeBucket)
 		}
-		if ent == nil {
+		if l.ent == nil {
 			return gone
 		}
 		switch _, err = s.GetBucketUncached(ctx, tenant, name); {
 		case err == nil:
-			return fmt.Errorf("unlinking only a bucket that is gone: bucket %s exists: %w", name, op.ErrBucketAlreadyExists)
+			return exists
 		case !errors.Is(err, op.ErrNoSuchBucket):
 			return err
 		}
@@ -1877,37 +2001,66 @@ func (s *Store) UnlinkGoneBucket(ctx context.Context, owner meta.Owner, tenant, 
 			return op.FromRADOS(err, op.ScopeBucket)
 		}
 		kept := context.WithoutCancel(ctx)
-		wop := radosclient.NewWriteOp()
-		wop.OmapCmp(name, radosclient.CmpEQ, val)
-		user.RemoveBucket(wop, clsBucket(b), s.release)
-		_, err = pool.Write(ctx, oid, wop, radosclient.OpFlagNone)
+		b := meta.BucketID{Tenant: tenant, Name: name, ID: l.ent.Bucket.BucketID, Marker: l.ent.Bucket.Marker}
+		if err = s.endOrTouch(kept, owner, b); err != nil {
+			if errors.Is(err, errInstanceMoved) {
+				continue
+			}
+			return err
+		}
+		err = s.takeEntry(kept, owner, b, l.at)
 		switch {
-		case errors.Is(err, radosclient.ErrCanceled):
+		case radosclient.ReplyVersion(err):
 			continue
 		case errors.Is(err, radosclient.ErrNotFound):
 			return gone
 		case err != nil:
 			return op.FromRADOS(err, op.ScopeBucket)
 		}
-		// A rename, a creation or a delete that failed may have given the name its
-		// bucket meanwhile.
 		rec, err := s.GetBucketUncached(kept, tenant, name)
 		switch {
 		case err == nil && rec.Info.Owner.String() == owner.String():
 			if err = s.linkBucket(kept, owner, rec.Info.Bucket, rec.Info.CreationTime.Time); err != nil {
 				return op.FromRADOS(err, op.ScopeBucket)
 			}
-			if err = s.suspendMoved(kept, owner, rec); err != nil {
-				return err
+			if serr := s.suspendMoved(kept, owner, rec); serr != nil {
+				return serr
 			}
-			return fmt.Errorf("unlinking only a bucket that is gone: bucket %s exists: %w", name, op.ErrBucketAlreadyExists)
+			return exists
 		case err != nil && !errors.Is(err, op.ErrNoSuchBucket):
-			return errors.Join(err, s.putBackEntry(kept, pool, oid, *ent))
+			return errors.Join(err, s.putBackEntry(kept, pool, oid, *l.ent))
 		}
-		s.logInstanceLeft(ctx, meta.BucketID{Tenant: tenant, Name: name, ID: ent.Bucket.BucketID, Marker: ent.Bucket.Marker})
+		s.logInstanceLeft(kept, b)
 		return nil
 	}
 	return fmt.Errorf("the entry of bucket %s in the list of %s kept changing: %w", name, owner, op.ErrConcurrentModification)
+}
+
+// errInstanceMoved is endOrTouch's answer for an instance another wrote meanwhile.
+var errInstanceMoved = errors.New("the bucket's instance changed meanwhile")
+
+// endOrTouch ends the creation of b, whose name loads nothing (EndCreation), or
+// writes the instance that is left as it is, under the version read.
+func (s *Store) endOrTouch(ctx context.Context, owner meta.Owner, b meta.BucketID) error {
+	if ended, err := s.EndCreation(ctx, owner, b); err != nil || ended || b.ID == "" {
+		return err
+	}
+	rec, err := s.GetBucketInstanceUncached(ctx, b)
+	if err != nil {
+		return ignoring(err, op.ErrNoSuchBucket)
+	}
+	if _, live, lerr := s.liveRename(ctx, rec); lerr != nil || live {
+		return cmp.Or(lerr, op.ErrRenamePending)
+	}
+	if s.refuseClaimed(b, rec.Attrs) != nil {
+		return nil //nolint:nilerr // a removal has it, and refuses every change that would give it a name
+	}
+	if err := s.touchInstance(ctx, rec); radosclient.ReplyVersion(err) {
+		return errInstanceMoved
+	} else if err != nil {
+		return mapBucketErr(err)
+	}
+	return nil
 }
 
 // putBackEntry puts ent, just taken off the list oid, back on it, unless the list
@@ -1937,23 +2090,6 @@ func (s *Store) logInstanceLeft(ctx context.Context, b meta.BucketID) {
 	case !errors.Is(err, op.ErrNoSuchBucket):
 		slog.WarnContext(ctx, "took a bucket that is gone off its owner's list; its instance may be left", append(at, slog.Any("error", err))...)
 	}
-}
-
-// refuseLinkedSince refuses an unlink whose owner a link has given b's name to
-// since held owned the instance: the entry point names owner now, or the
-// instance, which a link writes first, does and did not.
-func (s *Store) refuseLinkedSince(ctx context.Context, b meta.BucketID, owner meta.Owner, held string) error {
-	now, err := s.GetBucketUncached(ctx, b.Tenant, b.Name)
-	switch {
-	case errors.Is(err, op.ErrNoSuchBucket):
-		return nil
-	case err != nil:
-		return err
-	case now.EntryPoint.Linked && now.EntryPoint.Owner.String() == owner.String(),
-		now.Info.Owner.String() == owner.String() && held != owner.String():
-		return fmt.Errorf("bucket %s was linked to %s during the unlink; unlink it again: %w", b.Name, owner, op.ErrConcurrentModification)
-	}
-	return nil
 }
 
 // maxChownRounds is adopt_user_bucket's retry count
@@ -2002,14 +2138,26 @@ const maxChownRounds = 10
 // pays no listing, as the chown gives the new owner's list no more than the old
 // one's said.
 func (s *Store) ChownBucket(ctx context.Context, rec *op.BucketRecord, owner meta.Owner, displayName string) error {
+	return s.chownBucket(ctx, rec, owner, displayName, nil)
+}
+
+// chownBucket is ChownBucket, or with held, the note of the pass that calls it, the
+// rest of a chown whose instance is owner's already (finishLink): one that is not
+// any more has been given away since, and stays with whom it was given to.
+func (s *Store) chownBucket(ctx context.Context, rec *op.BucketRecord, owner meta.Owner, displayName string, held *changeNote) error {
 	id, from := rec.Info.Bucket, rec.Info.Owner
-	var entry ownerEntryWrite
+	var (
+		entry ownerEntryWrite
+		note  *changeNote
+	)
 	for range maxChownRounds {
 		cur, err := s.GetBucketUncached(ctx, id.Tenant, id.Name)
 		if err != nil {
 			return err
 		}
-		if cur.Info.Bucket.ID != id.ID || !chownable(cur, from, owner) {
+		if cur.Info.Bucket.ID != id.ID || !chownable(cur, from, owner) || held != nil && cur.Info.Owner.String() != owner.String() {
+			// The note stays: a round before may have written the instance, and
+			// whoever took the bucket from owner since knows nothing of from's list.
 			s.leaveOwner(ctx, entry)
 			return op.ErrNoSuchBucket
 		}
@@ -2025,12 +2173,16 @@ func (s *Store) ChownBucket(ctx context.Context, rec *op.BucketRecord, owner met
 			}
 		}
 		ctx = context.WithoutCancel(ctx) //nolint:fatcontext // a few layers at most, a retry each
-		e, err := s.enterOwner(ctx, owner, cur.Info.Bucket, cur.Info.CreationTime.Time, false, false)
+		if note == nil {
+			note, err = s.noteChange(ctx, listChange{Owner: owner.String(), Name: id.EntryPointOID(), ID: id.ID, Moved: true, From: []string{from.String()}}, held)
+			if err != nil {
+				return err
+			}
+			defer note.left(ctx) //nolint:gocritic // once: the note is nil in the first round alone
+		}
+		entry, err = s.enterOwner(ctx, owner, cur.Info.Bucket, cur.Info.CreationTime.Time, false, false)
 		if err != nil {
 			return op.FromRADOS(err, op.ScopeBucket)
-		}
-		if e.made {
-			entry = e
 		}
 		err = s.chownRound(ctx, cur, from, owner, displayName)
 		if errors.Is(err, op.ErrConcurrentModification) {
@@ -2040,7 +2192,11 @@ func (s *Store) ChownBucket(ctx context.Context, rec *op.BucketRecord, owner met
 			return err
 		}
 		*rec = *cur
-		return s.suspendMoved(ctx, owner, rec)
+		if err := s.suspendMoved(ctx, owner, rec); err != nil {
+			return err
+		}
+		note.done(ctx)
+		return nil
 	}
 	return op.ErrConcurrentModification
 }
@@ -2057,13 +2213,20 @@ func chownable(cur *op.BucketRecord, from, owner meta.Owner) bool {
 }
 
 // chownRound is one RadosBucket::chown over cur, whom owner's list names, which
-// it leaves at the bucket as written, skipping a write an earlier round made.
-// cur was loaded by
-// its name, so the old owner's entry without an id names it too.
+// it leaves at the bucket as written, skipping a write an earlier round made. The
+// instance is written all the same before the entry point is: a rename under way to
+// the name, which has written that and not the instance, then fails. cur was loaded
+// by its name, so the old owner's entry without an id names it too.
 func (s *Store) chownRound(ctx context.Context, cur *op.BucketRecord, from, owner meta.Owner, displayName string) error {
 	b := cur.Info.Bucket
+	olds := movedFrom([]string{from.String()}, owner)
+	lists, err := s.ownerLists(ctx, olds, b)
+	if err != nil {
+		return err
+	}
 	_, claimed := cur.Attrs[op.RemovingAttr]
-	if owned := cur.Info.Owner.String() == owner.String(); !owned || claimed {
+	entered := cur.EntryPoint.Linked && cur.EntryPoint.Owner.String() == owner.String()
+	if owned := cur.Info.Owner.String() == owner.String(); !owned || claimed || !entered {
 		if !owned {
 			cur.Info.Owner = owner
 			cur.Attrs = s.chownACL(cur.Attrs, owner, displayName)
@@ -2074,7 +2237,7 @@ func (s *Store) chownRound(ctx context.Context, cur *op.BucketRecord, from, owne
 			return err
 		}
 	}
-	if !cur.EntryPoint.Linked || cur.EntryPoint.Owner.String() != owner.String() {
+	if !entered {
 		ep := meta.NewBucketEntryPoint()
 		ep.Bucket, ep.Owner, ep.CreationTime, ep.Linked = b, owner, cur.Info.CreationTime, true
 		epv := &objv{read: cur.EPVersion}
@@ -2084,10 +2247,7 @@ func (s *Store) chownRound(ctx context.Context, cur *op.BucketRecord, from, owne
 		}
 		cur.EntryPoint, cur.EPVersion = ep, epv.read
 	}
-	if from.String() == owner.String() {
-		return nil
-	}
-	return op.FromRADOS(s.unlinkEntry(ctx, from, b, true), op.ScopeBucket)
+	return s.unlinkBefore(ctx, lists, olds, b)
 }
 
 // chownACL is attrs with the ACL's owner and its FULL_CONTROL grant given to

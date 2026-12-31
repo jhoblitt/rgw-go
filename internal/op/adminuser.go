@@ -1239,6 +1239,16 @@ func removeListed(ctx context.Context, env *Env, owner meta.Owner, b meta.Bucket
 		case lerr != nil:
 			return lerr
 		case left.Info.Owner.String() == owner.String():
+			ended, eerr := env.Buckets.EndCreation(ctx, owner, b)
+			if eerr != nil {
+				return eerr
+			}
+			if ended {
+				if uerr := env.Buckets.UnlinkRemovedBucket(ctx, owner, b); uerr != nil || named == nil {
+					return uerr
+				}
+				break
+			}
 			slog.WarnContext(ctx, "the user's bucket list names a bucket its name does not load, leaving it and the user; "+
 				"link the bucket by its id first, 10 minutes after a removal of it stopped, with a new bucket name if another bucket has its name; "+
 				"if an unused new name is refused with BucketAlreadyExists too, another name loads the bucket: see docs/differences.md",
