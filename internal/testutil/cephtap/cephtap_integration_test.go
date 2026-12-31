@@ -1179,6 +1179,23 @@ var _ = Describe("a tap on a real cluster", cephtest.CheckCluster, func() {
 		Expect(after.Steps()).To(HaveExactElements(BeAssignableToTypeOf(&radosclient.CreateStep{})))
 	})
 
+	It("does not take a write that the gateway withdrew for one that Ceph answered", func(ctx SpecContext) {
+		log, landed := tap.Record(cephtap.Writes), 0
+		tap.After(func(context.Context, cephtap.Op) { landed++ }, cephtap.Writes)
+		write := func(submit func(send func()) error) error {
+			op := radosclient.NewWriteOp()
+			op.WriteFull([]byte("data"))
+			op.OnSubmit(submit)
+			_, err := pool.Write(ctx, "o", op, none)
+			return err
+		}
+		withdrawn := errors.New("withdrawn")
+		Expect(write(func(func()) error { return withdrawn })).To(MatchError(withdrawn))
+		Expect(write(func(send func()) error { send(); return nil })).To(Succeed())
+		Expect(log.Ops()).To(HaveExactElements(HaveField("Sent", 0), HaveField("Sent", 1)))
+		Expect(landed).To(Equal(1))
+	})
+
 	It("lets no function of the spec's change what the gateway asks, or what it is told", func(ctx SpecContext) {
 		op := radosclient.NewWriteOp()
 		op.WriteFull([]byte("data"))

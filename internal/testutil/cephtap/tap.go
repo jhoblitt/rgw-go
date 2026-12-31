@@ -171,6 +171,9 @@ type request struct {
 	// waited says whether there are any.
 	landed func()
 	waited func() bool
+	// withdrawn says that the function a write is handed over by refused it
+	// (radosclient.WriteOp.OnSubmit), so that Ceph has nothing of it.
+	withdrawn bool
 }
 
 // through sends the request with send and writes the answer down.
@@ -179,7 +182,7 @@ func (r *request) through(ctx context.Context, send sender) (uint64, error) {
 		ctx = context.WithoutCancel(ctx)
 	}
 	ver, err := send(ctx)
-	if !unsent(ctx, err) {
+	if !unsent(ctx, err) && !r.withdrawn {
 		r.kept.mu.Lock()
 		r.kept.op.Sent++
 		r.kept.op.Version, r.kept.op.Err = ver, ownError(err)
@@ -308,7 +311,19 @@ func (p *pool) Write(ctx context.Context, oid string, op *radosclient.WriteOp, f
 	}
 	o := p.op(KindWrite, oid)
 	o.Flags, o.Write = flags, op
-	return p.tap.meet(ctx, &request{op: o, send: send(op), again: func() sender { return send(cloneWrite(op)) }})
+	r := &request{op: o, send: send(op), again: func() sender { return send(cloneWrite(op)) }}
+	asked := *op
+	op.OnSubmit(func(send func()) error {
+		err := asked.Submit(func() {
+			if r.kept != nil {
+				p.tap.runHooks(ctx, r.kept, handedOf)
+			}
+			send()
+		})
+		r.withdrawn = err != nil
+		return err
+	})
+	return p.tap.meet(ctx, r)
 }
 
 // ListObjects implements radosclient.Pool.

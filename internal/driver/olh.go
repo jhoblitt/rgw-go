@@ -519,10 +519,10 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 		}
 		if errors.Is(err, radosclient.ErrCanceled) {
 			// An entry that is gone needs no repair: a link above its epochs
-			// takes it as absent, and one cleared since condEntry read it is
-			// read again.
+			// takes it as absent, one cleared since condEntry read it is read
+			// again, and a name with none yet had its data's entry changed.
 			rerr := s.repairRefused(after, idx, head, opTag)
-			if (above || a.entry != nil) && errors.Is(rerr, radosclient.ErrNotFound) {
+			if (above || a.entry != nil || p.Entry != nil) && errors.Is(rerr, radosclient.ErrNotFound) {
 				rerr = nil
 			}
 			if rerr != nil && !errors.Is(rerr, radosclient.ErrCanceled) {
@@ -549,7 +549,11 @@ func (s *Store) setOLH(ctx context.Context, rec *op.BucketRecord, key meta.ObjKe
 		}
 		return unlinked(fmt.Errorf("linking %s: %w", what, err))
 	}
-	return unlinked(fmt.Errorf("%w: linking %s: every one of %d attempts lost to another writer", op.ErrUnknown, what, olhAttempts))
+	answer := op.ErrUnknown
+	if p.Entry != nil {
+		answer = op.ErrSlowDown // a null version's, as linkNull has it
+	}
+	return unlinked(fmt.Errorf("%w: linking %s: every one of %d attempts lost to another writer", answer, what, olhAttempts))
 }
 
 // repairRefused repairs head, on which opTag's link was refused with ECANCELED,

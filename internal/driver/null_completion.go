@@ -53,6 +53,10 @@ func (x *indexOp) completeNullDel(ctx context.Context, ver rgw.EntryVer, removed
 		}
 		prepared = &en
 	}
+	// Its compare keeps it from doing wrong, and the order the older ones of the
+	// entry that this gateway has yet to send.
+	comp := x.s.w.completions.awaited(x, x.completion(rgw.OpDel, ver, rgw.DirEntryMeta{Category: rgw.CategoryNone}))
+	defer x.s.w.completions.answeredAwaited(comp)
 	b := &bucketOLHIndex{x: x}
 	for i := range olhAttempts {
 		var en rgw.DirEntry

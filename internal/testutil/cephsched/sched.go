@@ -373,6 +373,18 @@ func (s *Sched) Let(a *Actor) bool {
 	return ok
 }
 
+// LetOne is Let for the first of a's steps that at takes: a gateway can have
+// several of its own to send.
+func (s *Sched) LetOne(a *Actor, at func(Step) bool) bool {
+	s.quiet()
+	_, by := s.choices()
+	i := slices.IndexFunc(by[a.Name], func(h *held) bool { return at(h.Step) })
+	if i >= 0 {
+		s.step(a.Name, by[a.Name][i:], nil)
+	}
+	return i >= 0
+}
+
 // Until runs a, with what is no actor's, up to a step that at takes, and
 // reports whether a came to one before it answered or died.
 func (s *Sched) Until(a *Actor, at func(Step) bool) bool {

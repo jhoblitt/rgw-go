@@ -18088,6 +18088,10 @@ does the following.
   - A completion whose head another completion answered 200 for, or an abort
     kept, still answers 500 itself.
 
+  The null version whose head a completion has removed again can be listed all the
+  same, without data, by the link of an older PUT of the key that comes only then.
+  Plan task WP-73 is to end that.
+
   Some states an abort leaves are no worse than radosgw's, but are not clean:
   - A write to the head between its landing and its removal, of the object's
     tags or ACL, or for a null version the link of any version of the key,
@@ -20307,8 +20311,8 @@ does the following.
   being no removal to name: the write's data stays on the head unlisted, a
   stat of the key answers the previous write's entry and a read its bytes,
   and a later write or delete of the key clears it. Rounds that keep losing
-  their compare to other writers of the entry end at 100 with UnknownError,
-  500, as a relink's rounds do. A conditional write of the null version
+  their compare to other writers of the entry end at 100 with 503 SlowDown
+  (entry "A cancel leaves an index entry its version"). A conditional write of the null version
   follows the same rule, its link carrying no condition (above). A named
   version's first link is unchanged.
 
@@ -22583,13 +22587,16 @@ rgw-go does the following.
   of its own, and two can change places. The gateway remembers the newest
   completion of an index entry, by the pool and epoch the class compares, until
   a second after the entry's last has answered (`entryOrder`,
-  `internal/driver/completion.go`). A completion that is older as it leaves
-  goes as a cancel, which leaves the entry its version, as every cancel does
-  (the next entry). No ordinary completion waits for another. The
-  completions rgw-go awaits have no part in this: those of a version, those of
-  a key's plain or null entry on a bucket that was ever versioned, and the one
-  that undoes a multipart completion whose upload another request ended. What
-  differs:
+  `internal/driver/completion.go`). It judges each at the instant that it hands
+  it to librados, one at a time for an entry (`submission`,
+  `internal/driver/completion_submit.go`), so that they land in the order they
+  were judged in. A completion that is older then goes as a cancel, which leaves
+  the entry its version, as every cancel does (the next entry). So does the
+  earlier of two of one version, as DELETEs that found nothing can be, where
+  the class skips whichever lands second. No completion
+  waits for another's answer. The completions that a request awaits go so too,
+  and one that was overtaken answers its request as one that the class skips
+  does. What differs:
   - A write overtaken before its completion left is never listed. radosgw
     sends both, and a listing between the two shows the first. The cancel
     clears its pending op, and removes the entries it names, as the class does
@@ -22600,23 +22607,15 @@ rgw-go does the following.
     listed in place of the newer one stored, or an older delete removes the
     entry, and the stored object is neither listed nor counted. The requests
     of one radosgw do this to each other behind a failed write's cancel. Those
-    of one rgw-go do not, however many fail, but for three completions that land
-    with the newest first and the oldest last, the one between lowering the
-    entry's version. That takes one of:
-    - three completions of one entry that change places in the instant between
-      leaving and librados, which only writes at the very same time can do
-      (`docs/cgo-limitations.md`, "Bucket index completions to one shard can
-      land out of order", has the rate);
-    - a completion that comes over a second after the entry's others have
-      answered, as a multipart completion's can while another request holds its
-      upload ("CompleteMultipartUpload checks its lock again once its head is
-      written");
-    - the awaited completions named above;
-    - a zone that logs its bucket index, below.
+    of one rgw-go do not, however many fail, but for a completion that comes over
+    a second after the entry's others have answered, as a multipart completion's
+    can while another request holds its upload ("CompleteMultipartUpload checks
+    its lock again once its head is written"), and is then decided as another
+    gateway's is, below; and in a zone that logs its bucket index, below.
 
-    With requests through a second rgw-go the same three completions are
-    needed, and any three will do. Beside a radosgw, whose cancels go at -1:0,
-    both can still happen as between radosgws.
+    Through a second rgw-go the class's skip can still lower the version, for
+    a third completion to land over (the next entry). Beside a radosgw, whose
+    cancels go at -1:0, both can happen as between radosgws.
   - In a zone that logs its bucket index each completion goes as it is, so
     there an older write can stay listed after two of one key made in turn. The
     class logs no cancel
@@ -22650,23 +22649,48 @@ rgw-go does the following.
     of that key at their prepare until one lands. No ADD and no DEL that a
     request awaits waits for the cancels (`awaitCompleted`).
   - The link of a null version compares the entry too, so that each op that
-    lands there refuses the links under way. One that has lost a round goes on
-    in turn with the others of its gateway (`linkTurn`), as all at once they
-    refuse one another, and fail the writes that lose every round.
+    lands there refuses the links under way. Once one has lost a round, the links
+    of its name go in turn in its gateway (`linkTurn`), as all at once they
+    refuse one another. One that loses three rounds in its turn holds the
+    gateway's new writes of that version at their prepare until it ends, as the
+    cancels do, for those writes would go on refusing it.
 
-    That trades time for writes that succeed. Where clients write one key of a
-    suspended bucket all at once, the turns make their PUTs slower on a fast
-    cluster and faster on a slow one. Where a PUT takes 5 ms, 20 clients took
-    2.3 times as long as without turns (0.56 s for 0.24 s), and 200 clients
-    between a third of the time and 2.8 times, by the run and the time added to
-    each op. Where a PUT takes 80 ms, 800 PUTs by 200 clients took 34 to 54 s for
-    over 310 s. None failed, where up to 39 had with UnknownError. One PUT can
-    wait long: the slowest there took 50 s, and 96 s through two gateways, for
-    283 s without turns. Those that wait have no order among them. What bounds
-    the wait is the writers ahead: each link ends within `olhAttempts` rounds,
-    100, and one that makes no progress for a second (`turnWait`) loses its
-    turn. No time limit does, and the client's leaving does not end it, as the
-    data is stored by then. A key that one client writes waits for nothing.
+    A link loses its rounds then to another gateway alone. Past `olhAttempts` of
+    them, 100, the write is 503 SlowDown, its data stored and not listed, and the
+    client's retry lists it. Amazon S3 answers such a PUT 200, as of simultaneous
+    writes of a key it keeps the last
+    ([PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html)).
+    It has that code for a client that is to send a request again, "Reduce your
+    request rate" ([the S3 API's list of error
+    codes](https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html)),
+    and its SDKs retry it as throttling. Both are read in the AWS SDK for Go v2's
+    copy at `service/s3` v1.99.0.
+
+    The turns trade time for writes that succeed. Against links that take none,
+    and before a turn held anything, 20 clients of a key whose PUT takes 5 ms
+    took 2.3 times as long (0.56 s for 0.24 s), and 800 PUTs by 200 clients took
+    34 to 54 s for over 310 s where a PUT takes 80 ms, with none failed for up
+    to 39. 2,000 PUTs of one key by 200 clients, on a busy host:
+
+    | release | gateways | took | slowest PUT | failed |
+    |---|---|---|---|---|
+    | v19.2.7, turns in no order that held nothing | 1 | 2,151 s | 879 s | 224 |
+    | v19.2.7 | 1 | 137 and 157 s | 37 and 27 s | 0 |
+    | v19.2.7 | 2 | 271 and 296 s | 48 and 44 s | 0 |
+    | v20.2.4 | 1 | 86 and 95 s | 25 and 22 s | 0 |
+    | v20.2.4 | 2 | 140 and 159 s | 26 and 24 s | 0 |
+
+    Those that wait for a turn have it in the order they came. What bounds a wait
+    is then the writers ahead, each of whose links lands a few rounds into its
+    turn, and one that makes no progress for a second (`turnWait`) loses its turn,
+    and waits for the next before it goes on. No time limit does, and the client's
+    leaving does not end it, as the data is stored by then. The request of a client
+    that has left keeps its place, and its slot of `rgw_max_concurrent_requests`,
+    beside the slot of the client's retry. That option, 1024 by default, bounds how
+    many there are, and a gateway whose slots one key's writers have filled answers
+    every further request 503 SlowDown ("The request cap is fixed at startup"). At
+    0 nothing bounds them. A key that one client writes waits for nothing, and costs
+    no request more.
   - A cancel does not remove the entry of a version with data that a link has
     listed, whose list entry no delete would find again
     (`docs/ceph-upstream-bugs.md`, "[radosgw lists an empty null version when a
@@ -22711,17 +22735,69 @@ rgw-go does the following.
   It was after 4, 6, 11 and 18 of the first 1000 while a cancel went one epoch
   below the newest completion that its gateway remembered, or at -1:0.
 
-  What is left, through one gateway too, are three completions of an entry that
-  land newest, oldest and middle, whether a request awaits them or not: the
-  class skips the oldest and leaves its version on the entry, over which the
-  middle one is applied (tracker [#80894](https://tracker.ceph.com/issues/80894)).
-  Task V64, on the order of one gateway's completions, tracks it.
-  The listing then shows the middle write, or a removed object where the newest
-  is a delete, until the key's next change.
+  Three completions of an entry that land newest, oldest and middle end wrong
+  too: the class skips the oldest and leaves its version on the entry, over which
+  the middle one is applied (tracker
+  [#80894](https://tracker.ceph.com/issues/80894)). The listing then shows the
+  middle write, or a removed object where the newest is a delete, until the key's
+  next change. Those of one gateway do not land so ("An index completion older
+  than its entry's newest goes as a cancel"). Of another gateway's completions a
+  gateway knows nothing. But a head write that changes data has seen the one
+  before it, so three of those meet only where a completion was held up. rgw-go
+  therefore decides two kinds on what is stored (`indexOp.onStored`,
+  `internal/driver/completion_submit.go`):
+  - the completion of a delete that found its object gone. Any number of those
+    can answer beside a write, and radosgw sends the entry a DEL for each. Only
+    a delete that another overtook after it had read the object gets there;
+  - one that goes to librados over a second after its head write was sent. That
+    is not when the write landed, which its answer may be long in telling. A
+    completion without a head write of its own is never such a one: a part's or an
+    upload's, one that lists the entry of a version which another request
+    recorded, and one that removes an entry without a head.
 
-  A radosgw's cancels and stale completions still lower an entry, and so does an
-  rgw-go's stale completion of a write that made new data or of an unversioned
-  delete, which goes as it is so that no such write costs a read more.
+  Such a one goes as a cancel where the class would skip it, where the head,
+  read after the entry, holds a newer write than its own, and where an ADD finds
+  no data or a DEL finds some. That costs a read of the shard and one of the
+  head. No other request costs more, but for one whose head write, or whose old
+  tail to queue, took over a second.
+
+  Two kinds are left, which plan task V96 is to end:
+  - a completion that goes within that second, while another gateway carries out a
+    whole write of the key. Where the answers to a gateway's PUT and DELETE, one
+    after the other, come 100 ms late on a bucket never versioned, and another's
+    PUT lands and is completed meanwhile, that PUT is answered 200 and is in no
+    listing, each time. With a second PUT for the DELETE, on a suspended bucket
+    too, the older write is listed over the newer, or, where the other gateway's
+    request is a DELETE, an object that is gone. Run on v19.2.7 and v20.2.4. With
+    answers five seconds late every order ends right;
+  - one that librados, or its connection to the OSD, holds once it has been
+    submitted, for however long that is.
+
+  Of 5,000 random orders of a few requests through two gateways, with
+  completions held for as long as the order had them, 5 ended wrong on a bucket
+  never versioned and 2 on a suspended one, for 26 and 11 without all this. In
+  real time it did not show. Runs of a PUT beside four deletes of its key, on a
+  v19.2.7 cluster, after which the listing did not say what was stored:
+
+  | bucket | gateways | as it was | now |
+  |---|---|---|---|
+  | never versioned | 1 | 0 of 20,000 | 0 of 40,000 |
+  | never versioned | 2 | 13 of 40,000 | 0 of 40,000 |
+  | never versioned | 3 | 18 of 40,000 | 0 of 40,000 |
+  | suspended | 3 | 7 of 60,000 | 2 of 40,000 |
+
+  On v20.2.4 there is none now either, in 10,000 runs with one, two and three
+  gateways each on a bucket never versioned and in 4,000 on a suspended one.
+  Each on a bucket never versioned was a stored object in no listing. Those on a
+  suspended one are a null version listed over no data by its own link, and are not
+  of this (entry "A versioned write whose version a delete removes before its link
+  succeeds").
+
+  A radosgw's cancels and stale completions still lower an entry, and so do an
+  rgw-go's other stale completions, which go as they are so that no such write
+  costs a read more. Beside a radosgw's PUT whose completion is held up, an
+  rgw-go DELETE of the null version can also leave that version listed without
+  data, which plan task V97 is to end.
 - **An OLH replay awaits the index completion of each version it
   removes.** radosgw's `apply_olh_log` removes each version its log names
   through the unversioned delete, whose `bucket_complete_op` it sends with

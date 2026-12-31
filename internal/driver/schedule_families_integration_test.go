@@ -309,7 +309,7 @@ func (e *schedEnv) copiesItself(gateway int, name string) *request {
 		if st.Key.Instance == "v1" {
 			r.stores = e.body("one")
 		}
-		_, err = g.CopyObject(ctx, st, e.rec, schedKey(""), op.CopyParams{Attrs: e.attrs, ReplaceAttrs: true, Tag: "tag-" + name})
+		_, err = g.CopyObject(ctx, st, e.rec, schedKey(""), op.CopyParams{Attrs: e.attrs, ReplaceAttrs: true, Tag: e.tagOf(gateway, "tag-"+name)})
 		return err
 	})
 }
@@ -417,7 +417,7 @@ func manyWrites(l *schedLane, s *cephsched.Sched, kind string) cephsched.Outcome
 			schedMust("reading a copy's source", err)
 			begin = append(begin, func() {
 				e.joins(r, name, func(ctx context.Context) error {
-					_, err := g.CopyObject(ctx, src, e.rec, key, op.CopyParams{Attrs: e.attrs, ReplaceAttrs: true, Tag: fmt.Sprint("tag-copy", i)})
+					_, err := g.CopyObject(ctx, src, e.rec, key, op.CopyParams{Attrs: e.attrs, ReplaceAttrs: true, Tag: e.tagOf(gateway, fmt.Sprint("tag-copy", i))})
 					return err
 				})
 			})

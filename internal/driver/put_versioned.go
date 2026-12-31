@@ -538,10 +538,11 @@ var errNullLinkGaveWay = fmt.Errorf("%w: a removal of the null version's data is
 // recorded, there being no removal to name, and is cleared by a later write
 // or delete of the key. A conditional write of the null version follows the
 // same rule, its condition checked at its head write and its link carrying
-// none (linkCond). A link that has lost a round goes on when it has its turn
-// among this gateway's (linkTurn). Rounds that keep losing their compare to
-// other writers end at olhAttempts with UnknownError, as a relink's rounds do.
+// none (linkCond). A link goes on when it has its turn among this gateway's
+// (linkTurn), once it or another has lost a round. Rounds that keep losing their
+// compare to other writers end at olhAttempts with SlowDown.
 func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
+	ctx = context.WithValue(ctx, linking{}, true)
 	rec, key := hw.rec, hw.key
 	what := versionName(rec, key)
 	idx := s.newOLHIndex(rec, key)
@@ -553,6 +554,14 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 	var w removalWait
 	var turn *linkTurn
 	defer func() { turn.done() }()
+	if s.w.completions.linksInTurn(idx.x.waitKey()) {
+		cancelInited() // as the wait can be long
+		l.Inited = nil
+		var err error
+		if turn, err = s.w.completions.linkTurn(ctx, idx.x.waitKey()); err != nil {
+			return fmt.Errorf("linking %s: %w", what, err)
+		}
+	}
 	for range olhAttempts {
 		entry, err := s.linkEntry(ctx, idx, key, &w)
 		var ru *removalUnderway
@@ -595,12 +604,17 @@ func (s *Store) linkNull(ctx context.Context, hw *headWrite, l olhLink) error {
 		}
 		l.Inited = nil
 		if turn != nil {
-			turn.again()
-		} else if turn, err = s.w.completions.linkTurn(ctx, idx.x.waitKey()); err != nil {
+			if err = s.condBackoff(ctx, turn.again()); err == nil {
+				err = turn.retake(ctx)
+			}
+		} else {
+			turn, err = s.w.completions.linkTurn(ctx, idx.x.waitKey())
+		}
+		if err != nil {
 			return fmt.Errorf("linking %s: %w", what, err)
 		}
 	}
-	return fmt.Errorf("%w: linking %s: every one of %d rounds lost to another writer", op.ErrUnknown, what, olhAttempts)
+	return fmt.Errorf("%w: linking %s: every one of %d rounds lost to another writer", op.ErrSlowDown, what, olhAttempts)
 }
 
 // errTransitionGaveWay ends a lifecycle transition's link, or keepCurrent's,

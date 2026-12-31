@@ -765,6 +765,7 @@ func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, 
 			}
 		}
 	}
+	sent := time.Now()
 	epoch, err := ref.pool.Write(ctx, ref.oid, w, radosclient.OpFlagNone)
 	if err != nil {
 		if assumeNoent && !hw.nonAtomic && errors.Is(err, radosclient.ErrExists) {
@@ -778,6 +779,7 @@ func (s *Store) doWriteMeta(ctx context.Context, hw *headWrite, x *indexOp, st, 
 		}
 		return s.cancelWrite(hw, x, err)
 	}
+	x.headSent = sent
 	if hw.hold != nil {
 		if err = hw.hold.check(ctx); err != nil {
 			return s.loseHold(ctx, hw, x, st, in, ref, epoch, err)

@@ -5217,7 +5217,7 @@ V54's third review found it and forced it on both releases, on the emulator (202
   completion. If nothing is left but what a skipped completion lowers, the task ends with its specs.
   **Done:** the schedule leaves the newer write listed, through one gateway and through two. Three awaited
   completions that land newest, oldest, middle still leave the middle one listed (tracker #80894), as on main.
-  Behaviours 1 and 2 were not built, and wait on V64.
+  Behaviours 1 and 2 were not built there, and came with V64.
 - V26 mends the order above for two gateways as well. **PR:** one. **Brief:** about 25 lines.
 
 ### Task V61: a write begun before versioning leaves the null version's list entry pending
@@ -5487,10 +5487,10 @@ V54's fourth review met what is left of it on a Tentacle cluster, 2026-12-23. It
      completions alone, and no lock another entry needs. One that fails before librados has it lets the next one go.
   4. A completion that a reshard refused is judged anew as it is sent again, and takes its place in the order then.
   5. A stop ends every such wait.
-  6. *To settle: sync mode.* There the call returns when the op has been answered, so it has no submission to report.
-     The completions go as V54 sends them, and the docs say so, unless the brief finds a way.
-- **Seams:** the client reports an op's submission. *To settle in the brief: its shape,* a method of `Pool` or a report through the
-  write op.
+  6. In sync mode the call returns when the op has been answered, so it has no submission to report. The
+     completions are judged just before they go, as V54 sends them, and the docs say so.
+- **Seams:** the client reports an op's submission. **Settled:** through the write op. `WriteOp.OnSubmit` gives the
+  function that hands the op over, which may refuse it, so that the judging and the submission are one step.
 - **Specs:** ops on one object, each submitted once the one before was, land in that order, in callback and in pipe
   mode; a failed submission reports too. The schedule above, with the DEL and the cancel held between the judging and
   the submission: the ADD stays behind them, and the object is listed. The order of seed 3331, with the two ADDs held there:
@@ -5505,6 +5505,8 @@ V54's fourth review met what is left of it on a Tentacle cluster, 2026-12-23. It
 - **First step, once V26 is in:** measure again. In the schedule above the DEL applies because the cancel lowered the
   entry, and V26 ends that. What stays is three completions that change places, the oldest landing between the other
   two: the class skips it and leaves its version. Seed 3331 is one of those, so V26 alone does not make this task needless: run it first.
+  **Done:** V26's specs have the first schedule end right, and seed 3331's order, run by hand, does too, as the tag
+  write's ADD is decided on its entry. Two PUTs and a DELETE through one gateway still end wrong on main.
 - **PR:** one. **Brief:** about 25 lines.
 
 ### Task V65: the late link of an overwritten null write undoes an acknowledged DELETE
@@ -6794,6 +6796,98 @@ v19.2.7. The seed shows it on both releases. Main has it, without V71: no DELETE
 - **s3-tests (PP-19):** none: the order needs steps held apart.
 - **Exclusions and registry:** none is known yet. If radosgw's class or gateway does it too, the registry gains an entry.
 - **PR:** one. **Brief:** about 20 lines.
+
+### Task V85: completions of one key that land newest, oldest, middle list the newest write and no removed object
+
+V26's review found it (2026-12-28), and forced three histories of it. It is older than V26. It joins V64 and V60: one
+branch and one PR.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/completion_submit.go`, `internal/driver/entry_floor.go` (`settled`),
+  `internal/driver/indexop.go`, `internal/driver/headwrite.go`, `internal/driver/attrs.go`, `internal/driver/delete.go`,
+  specs; `docs/differences.md`, `docs/cgo-limitations.md`, `docs/ceph-upstream-bugs.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:**
+  - The class skips a completion older than the version its entry has, and still leaves that completion's version there
+    (tracker #80894). A third completion, older than the newest and newer than the skipped one, then applies.
+  - **The histories.** On a bucket never versioned, through three gateways, PUT A, PUT B and DELETE D of a key answer
+    in that order, and their completions land D, A, B: B is listed and counted for good, and no object is stored. On a
+    suspended bucket, PUTs A, B and N answer in that order and their completions land N, A, B: B stays listed over N's
+    data, through one gateway and through two.
+  - V64 and V60 end those of one gateway, which knows its own completions. No gateway knows another's.
+  - **What really happens.** A traced race of four DELETEs beside a PUT through two or three gateways lost the stored
+    object's entry about once in 2,000 runs, though all of its completions left within 2 ms. Two of the DELETEs had
+    found the object gone, and radosgw's rule has each send a DEL for it all the same.
+- **Decision:** the completions that can meet are decided on what is stored, and every other goes as it is. A head write
+  that changes data has seen the one before it, so prompt completions of three do not meet. Those that can are the one
+  of a delete that found nothing, and one held up between its head write and librados for as long as another gateway's
+  whole write takes. Rejected: a limit under a second for the second kind, which on a busy host costs ordinary writes
+  two reads by chance and did not lower the race's rate, a read before every completion, which costs each write a round
+  trip (V60's Behaviour 4 forbids it), and a compare without a read, as the OSD compares no part of an omap value.
+- **Behaviour:**
+  1. The completion of a delete that found the head gone reads its entry and the head, and goes in an op that compares
+     that entry (V26's `settle`). So does one that is handed to librados over a second after its head write was sent.
+     When that landed only its answer tells, which can come as late as the completion.
+  2. It goes as a cancel at the entry's own version where the class would skip it, where the head holds a newer write,
+     and where an ADD finds no data or a DEL finds some.
+  3. A head whose writer the entry does not know proves nothing: a reader's fence changes the tag and completes no op.
+  4. Every other completion costs nothing more than on main. One whose head write takes over a second is late, and so is
+     an overwrite whose tail takes that long to queue.
+  5. A zone that logs its index sends each as it is, as V54 has it.
+- **What it cannot end:** completions that librados or the connection holds, and a delay shorter than the limit, which
+  are V96's, and a radosgw's completions beside rgw-go's. The class alone could, as ceph/ceph#72097 has it.
+- **Seams:** V64's.
+- **Specs:** the three histories, and the traced one, on both releases; a late completion whose head is its
+  own, whose entry another op changes under it, and whose head a fence retagged.
+- **s3-tests (PP-19):** none: the race needs steps held apart.
+- **Exclusions and registry:** what is left goes in `docs/differences.md`, "A cancel leaves an index entry its
+  version", with its rate, and in the #80894 entry.
+- **PR:** one, with V64 and V60. **Brief:** about 25 lines.
+
+### Task V91: a PUT of a null key that many writers contend for is not answered 500, and its spec holds under load
+
+Found on main (2026-12-29) by the many-writers spec that V26 added, which fails about once in a whole driver suite on
+each release. It joins V64, V60 and V85: one branch and one PR.
+
+- **Layer:** driver. **Cluster:** yes, both releases.
+- **Files:** `internal/driver/entry_turn.go`, `internal/driver/indexop.go`, `internal/driver/put_versioned.go`,
+  `internal/driver/olh.go`, specs; `docs/differences.md`.
+- **Security boundary:** yes, the request path. Adversarial review applies (PP-14).
+- **Why:**
+  - The link of a null version compares the index entry it read (V26). With 200 writers of one key of a suspended
+    bucket on a loaded cluster, a PUT is answered 500 UnknownError, "every one of 100 rounds lost to another writer".
+  - V26's turn puts the links of one gateway in line only against one another, and only once each has lost a round.
+    The prepares and completions of the PUTs still coming in, and the first links of others, change the entry too. A
+    slow cluster fits several of them between a link's read and its write, a hundred rounds running.
+  - AWS never answers 500 for contention. Its error for a client that is to send a request again is 503 SlowDown,
+    "Reduce your request rate" (the S3 API reference's list of error codes, which the AWS SDK for Go carries on
+    `types.Error`), and its SDKs retry it as throttling.
+- **Decision:** the writer is given its turn, by the means V26 already has for the ops it ends on an entry: a turn
+  refused three times holds this gateway's writes of the key at their prepare until it lands. What another gateway's
+  writers refuse a hundred times is 503 SlowDown. Rejected: more rounds, or a longer limit in the spec, which only move
+  the odds, and a lock across gateways, which radosgw would not take.
+- **Behaviour:**
+  1. A link that has lost three rounds in its turn holds this gateway's prepares of a write of the null version until
+     it ends, and waits up to 32 ms after each round that it loses from then on.
+  2. It holds no removal, whose pending op a link waits for, and nothing that its own replay prepares.
+  3. A link whose name has others taking turns takes one before its first round, after it has cancelled the
+     modification its head write left on the OLH head. One whose name has none goes as before, at no cost.
+  4. A link whose round outlasts the turn's second, so that another has taken the turn over, takes one again before its
+     next round. Otherwise links on a slow shard come to be many at once again.
+  5. Those that wait for a turn, of links and of the ops that V26 ends on an entry, have it in the order they came. V26's
+     woke each second and went to the end of the queue, so that with more of them than turns in a second a late comer
+     passed the others, and a PUT of a key that many write without a pause was never answered. Only the end of the link
+     whose turn it is lets the writes go on that it holds, and not that of one which gives up waiting.
+  6. A link that loses 100 rounds all the same, or 100 inits of its OLH head, is 503 SlowDown. The data is stored, and
+     the retry links it. Amazon S3 answers such a PUT 200, which `docs/differences.md` says.
+- **Seams:** none new.
+- **Specs:** the order of those that wait; the hold and what it lets by; a PUT that its own gateway's writes would refuse for ever is linked within
+  five links; one that another gateway's refuse is SlowDown and its retry lists the key; the many-writers spec, whose
+  bounds are the product's.
+- **s3-tests (PP-19):** none: one client cannot refuse a hundred rounds.
+- **Exclusions and registry:** `docs/differences.md`, "A cancel leaves an index entry its version", the item on the
+  link's turn.
+- **PR:** one, with V64, V60 and V85. **Brief:** about 25 lines.
 
 ## Defects
 

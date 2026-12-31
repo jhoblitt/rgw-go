@@ -4,20 +4,26 @@ package driver_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/onsi/gomega/gbytes"
+	"golang.org/x/sync/errgroup"
 
 	rgwcls "github.com/jhoblitt/rgw-go/internal/cls/rgw"
 	"github.com/jhoblitt/rgw-go/internal/denc"
@@ -26,6 +32,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -302,6 +309,92 @@ var _ = Describe("DeleteObjects over the RADOS store on a versioned bucket", cep
 		}
 		oneByOne(ctx, "single", inOrder()...)
 		expectSameState(ctx, groupedRec, single, false)
+	})
+	// One name's deletes run in turn, but two requests' do not, and neither waits
+	// for a PUT. The shard's version after each completion tells the order that
+	// Ceph had them in.
+	It("has the completions of each version's entry land in order while requests delete all of a key's beside PUTs", func(ctx SpecContext) {
+		rec := bucket(ctx, "grouped")
+		stored := func() {
+			GinkgoHelper()
+			Expect(s.PutBucketInfo(ctx, rec)).To(Succeed())
+			var err error
+			rec, err = s.GetBucket(ctx, "", "grouped")
+			Expect(err).NotTo(HaveOccurred())
+		}
+		rec.Info.Quota = meta.Quota{MaxSize: -1, MaxObjects: -1, Enabled: true}
+		stored()
+		var tags atomic.Int64
+		s.SetRandForTest(func(n int) string { return fmt.Sprintf("%0*d", n, tags.Add(1)) })
+		put := func(instance, data string) error {
+			_, err := s.PutObject(ctx, rec, meta.ObjKey{Name: "k", Instance: instance}, strings.NewReader(data), op.PutParams{Attrs: attrsWithACL(initiator), Size: int64(len(data))})
+			return err
+		}
+		for i := 4; i <= 20; i++ {
+			Expect(put(fmt.Sprintf("v%d", i), "data")).To(Succeed())
+		}
+		rec.Info.Flags |= meta.BucketVersionsSuspended
+		stored()
+		Expect(put("", "null")).To(Succeed())
+		settle(s)
+
+		log := c.Record(cephtap.Calls("bucket_complete_op"))
+		null := meta.ObjKey{Name: "k", Instance: meta.NullInstance}
+		all := []op.DeleteObjectsEntry{{Key: null}}
+		for i := range 20 {
+			all = append(all, op.DeleteObjectsEntry{Key: meta.ObjKey{Name: "k", Instance: fmt.Sprintf("v%d", i+1)}})
+		}
+		var g errgroup.Group
+		for range 3 {
+			g.Go(func() error {
+				results, derr := deleteObjects(ctx, "grouped", "16", all...)
+				for _, res := range results {
+					if res.Key == null && errors.Is(res.Err, op.ErrConcurrentModification) {
+						continue // a PUT's data is in the place of what it was to remove
+					}
+					derr = errors.Join(derr, res.Err)
+				}
+				return derr
+			})
+		}
+		g.Go(func() error {
+			for i := range 10 {
+				if perr := put("", fmt.Sprint("null ", i)); perr != nil {
+					return perr
+				}
+			}
+			return nil
+		})
+		Expect(g.Wait()).To(Succeed())
+		settle(s)
+
+		ops := slices.DeleteFunc(log.Ops(), func(o cephtap.Op) bool { return o.Err != nil || o.Sent == 0 }) // the gateway withdraws some
+		slices.SortFunc(ops, func(a, b cephtap.Op) int { return cmp.Compare(a.Version, b.Version) })
+		newest, deleted := map[rgwcls.ObjKey]uint64{}, 0
+		for _, o := range ops {
+			sent, ok := completionOf(o.Write)
+			Expect(ok).To(BeTrue())
+			if sent.Op == rgwcls.OpCancel {
+				continue
+			}
+			Expect(sent.Ver.Epoch).To(BeNumerically(">=", newest[sent.Key]), "%v", sent.Key)
+			newest[sent.Key] = sent.Ver.Epoch
+			if sent.Op == rgwcls.OpDel && sent.Key.Instance != "" {
+				deleted++
+			}
+		}
+		Expect(deleted).To(BeNumerically(">=", 20))
+		// Of the null version, what is stored is listed.
+		var want []listedVersion
+		st, err := s.StatObject(ctx, rec, null)
+		if err == nil && st.Exists {
+			want = append(want, listedVersion{Flags: rgwcls.FlagVer | rgwcls.FlagCurrent})
+		}
+		got := listed(rec, "k")
+		for i := range got {
+			got[i].Epoch = 0
+		}
+		Expect(got).To(ConsistOf(want))
 	})
 	// Another request's replay can apply every delete of a name and clear its
 	// OLH between the last delete's log read and its head op, as

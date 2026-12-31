@@ -126,6 +126,11 @@ type indexOp struct {
 	// readback is the null version's data entry as the prepare left it, when
 	// readBack has read it.
 	readback *rgw.BIEntry
+	// headSent is when the op's head write or removal was sent, once it was answered
+	// (onStored). It is zero for an op that has none of its own.
+	headSent time.Time
+	// foundNothing marks a removal that found the head gone.
+	foundNothing bool
 }
 
 // newIndexOp starts the index change of key in rec's bucket under tag, or,
@@ -283,13 +288,36 @@ func (x *indexOp) completeSync(ctx context.Context, ver rgw.EntryVer, m rgw.DirE
 }
 
 // sendSync is guardedWrite of c, an ADD or a DEL, which follows the
-// completions of its name but not the cancels (awaitCompleted).
+// completions of its name but not the cancels (awaitCompleted). It goes in its
+// entry's order as an unawaited one does (submission). One that a newer
+// completion has overtaken answers as one that the class skips, nil, once its op
+// is off the entry: what the caller does next it decides on what is stored.
 func (x *indexOp) sendSync(ctx context.Context, c rgw.CompleteOp) error {
+	m := x.s.w.completions
+	var comp *completion
+	defer func() { m.answeredAwaited(comp) }()
 	return x.guardReshard(ctx, func(sh indexShard) error {
-		if _, err := x.s.w.completions.awaitCompleted(ctx, x.waitKey()); err != nil {
+		if _, err := m.awaitCompleted(ctx, x.waitKey()); err != nil {
 			return err
 		}
-		_, err := sh.pool.Write(ctx, sh.oid, x.completeOp(c), radosclient.OpFlagNone)
+		if comp == nil { // not while those before it may still go as they are
+			comp = m.awaited(x, c)
+		}
+		sent, err := m.sendAsIs(ctx, comp, sh, x.completeOp(c))
+		if sent {
+			return err
+		}
+		err = x.settle(ctx, comp.c, false)
+		stopped := err != nil && m.ctx.Err() != nil && ctx.Err() == nil // settle ends with the manager
+		if !stopped && !errors.Is(err, radosclient.ErrCanceled) {
+			return err
+		}
+		// Or other gateways kept changing the entry.
+		if comp.c.Op == rgw.OpCancel {
+			x.cancel()
+			return nil
+		}
+		_, err = sh.pool.Write(ctx, sh.oid, x.completeOp(c), radosclient.OpFlagNone)
 		return err
 	})
 }
@@ -400,7 +428,7 @@ func (x *indexOp) prepare(ctx context.Context, mod rgw.ModifyOp) error {
 	if x.blind() {
 		return nil
 	}
-	if err := x.s.w.completions.admit(ctx, x.entryKey()); err != nil {
+	if err := x.s.w.completions.admit(ctx, x, mod); err != nil {
 		return err
 	}
 	err := x.guardReshard(ctx, func(sh indexShard) error {

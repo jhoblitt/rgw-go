@@ -130,7 +130,7 @@ var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 	}
 
 	for _, ops := range [][2]string{{"ADD", "ADD"}, {"ADD", "DEL"}, {"DEL", "ADD"}, {"DEL", "DEL"}} {
-		It(fmt.Sprintf("sends an entry's newer %s at once though the %s before it has not answered", ops[1], ops[0]), func(ctx SpecContext) {
+		It(fmt.Sprintf("sends an entry's newer %s at once though the %s before it is held up on its way, which then goes as a cancel", ops[1], ops[0]), func(ctx SpecContext) {
 			open := hold(ctx, "first")
 			first, second := prepared(ctx, key, "first"), prepared(ctx, key, "second")
 			complete(ops[0], first, ver(2))
@@ -139,9 +139,8 @@ var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 			Eventually(landed).WithTimeout(soon).Should(Equal([]string{"second"}))
 			open("first")
 			drained()
-			for i, op := range []string{ops[1], ops[0]} {
-				Expect(sent.all()[i].Op).To(Equal(map[string]rgwcls.ModifyOp{"ADD": rgwcls.OpAdd, "DEL": rgwcls.OpDel}[op]))
-			}
+			Expect(sent.all()[0].Op).To(Equal(map[string]rgwcls.ModifyOp{"ADD": rgwcls.OpAdd, "DEL": rgwcls.OpDel}[ops[1]]))
+			Expect(sent.all()[1].Op).To(Equal(rgwcls.OpCancel))
 			listsAs(map[string]uint64{"ADD": 3, "DEL": 0}[ops[1]])
 		})
 	}
@@ -223,7 +222,23 @@ var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 		Expect(cancels).NotTo(BeZero())
 	})
 
-	It("sends a completion that a newer one overtakes while its shard is looked up as a cancel", func(ctx SpecContext) {
+	// An entry's own removal, without a head's, has no version (deleteObjIndex).
+	It("sends each of two DELs without a version as it is", func(ctx SpecContext) {
+		open := hold(ctx, "first")
+		first, second := prepared(ctx, key, "first"), prepared(ctx, key, "second")
+		complete("DEL", first, ver(0))
+		hasLeft("first")
+		complete("DEL", second, ver(0))
+		Eventually(landed).WithTimeout(soon).Should(Equal([]string{"second"}))
+		open("first")
+		drained()
+		for _, o := range sent.all() {
+			Expect(o.Op).To(Equal(rgwcls.OpDel), o.Tag)
+		}
+		listsAs(0)
+	})
+
+	DescribeTable("sends a completion that another overtakes while its shard is looked up as a cancel,", func(ctx SpecContext, epoch uint64) {
 		hold(ctx)
 		prepared(ctx, key, "older")
 		older, newer := st.NewIndexOpForTest(rec, key, "older"), prepared(ctx, key, "newer") // older has yet to look its shard up
@@ -233,14 +248,18 @@ var _ = Describe("the completion manager", cephtest.CheckCluster, func() {
 		stacks := make([]byte, 1<<22)
 		goroutines := func() string { return string(stacks[:runtime.Stack(stacks, true)]) }
 		Eventually(goroutines).WithTimeout(soon).Should(ContainSubstring("driver.(*poolCache).get("), "the look-up waits")
-		complete("ADD", newer, ver(3))
+		complete("ADD", newer, ver(epoch))
 		Eventually(landed).WithTimeout(soon).Should(Equal([]string{"newer"}))
 		release()
 		drained()
 		o := sent.all()[1]
-		Expect([]any{o.Tag, o.Op, o.Ver}).To(Equal([]any{"older", rgwcls.OpCancel, ver(3)}))
-		listsAs(3)
-	})
+		Expect([]any{o.Tag, o.Op, o.Ver}).To(Equal([]any{"older", rgwcls.OpCancel, ver(epoch)}))
+		listsAs(epoch)
+	},
+		Entry("a newer one", uint64(3)),
+		// Two DELETEs that find nothing have the version of the write before them.
+		Entry("a later one of its own version", uint64(2)),
+	)
 
 	It("remembers an entry's newest completion for a second after the last has answered, and has older ones go as cancels", func(ctx SpecContext) {
 		hold(ctx)
