@@ -724,6 +724,10 @@ its checks against the source at a named tag.
 | [radosgw answers 200 to an append it dropped for another write of the object](#radosgw-answers-200-to-an-append-it-dropped-for-another-write-of-the-object) | none | none | ✓ |
 | [radosgw's copy ignores If-Match and If-None-Match on its destination](#radosgws-copy-ignores-if-match-and-if-none-match-on-its-destination) | [#79570](https://tracker.ceph.com/issues/79570) | [ceph/ceph#71588](https://github.com/ceph/ceph/pull/71588) |  |
 | [radosgw's main answers 200 to a copy with If-Match: * whose data it dropped](#radosgws-main-answers-200-to-a-copy-with-if-match--whose-data-it-dropped) | [#80906](https://tracker.ceph.com/issues/80906) | [ceph/ceph#72109](https://github.com/ceph/ceph/pull/72109) |  |
+| [radosgw lets CreateBuckets at the same moment past max_buckets](#radosgw-lets-createbuckets-at-the-same-moment-past-max_buckets) | none | none | ✓ |
+| [radosgw leaves a bucket's suspension as it was when its owner changes](#radosgw-leaves-a-buckets-suspension-as-it-was-when-its-owner-changes) | none | none | ✓ |
+| [radosgw carries out a metadata put of a user suspended while its body arrives](#radosgw-carries-out-a-metadata-put-of-a-user-suspended-while-its-body-arrives) | none | none | ✓ |
+| [radosgw's user removal with purge-data destroys a bucket given to another owner meanwhile](#radosgws-user-removal-with-purge-data-destroys-a-bucket-given-to-another-owner-meanwhile) | [#83804](https://tracker.ceph.com/issues/83804) | [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611) | ✓ |
 
 A ✓ under Found by us marks a defect first found by this project's own work -- rgw-go's port, the sibling rgw-rs port, and the reviews and triage around them -- with no earlier upstream report or fix PR.
 
@@ -17289,10 +17293,13 @@ Every new entry adds its row to this table, in document order.
 ## radosgw lets a CreateBucket under way outlive its user's suspension
 
 - **Kind:** possible security defect, unfixed at v19.2.7 and v20.2.4: a suspended
-  user gets a new bucket that is not suspended. Unreproduced on radosgw: derived from
-  the source. rgw-go has it too, run on an in-memory stand-in for RADOS since
-  removed.
+  user gets a new bucket that is not suspended. Reproduced on a radosgw of each
+  release.
 - **Evidence:**
+  - Run on v19.2.7 and v20.2.4: a user is suspended between the first bytes of the
+    body of its CreateBucket and the rest. The suspension answers 200, and so does the
+    create after it. The user's next request answers 403 UserSuspended, and an object
+    PUT without a key into the new bucket 200.
   - The user's suspension is checked once, after authentication and before the op
     runs
     ([rgw_process.cc:372-376](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_process.cc#L372-L376),
@@ -17312,9 +17319,11 @@ Every new entry adds its row to this table, in document order.
   the bucket, until an administrator sends the suspension again. Each request held
   open gives one more bucket.
 - **Releases:** v19.2.7 and v20.2.4.
-- **rgw-go:** the same. Plan task F68 has the create read the user again after it has
-  written the owner's list, and suspend the bucket. `docs/differences.md`, "A user is
-  suspended whatever the user's bucket list names", states it.
+- **rgw-go:** does not reproduce it: the create reads the user past the cache once the
+  bucket is in the owner's list and has its name, and suspends the bucket of a user who
+  is suspended (`suspendWithOwner`, `internal/driver/bucketops.go`).
+  `docs/differences.md`, "A user is suspended whatever the user's bucket list names",
+  states it.
 - **Upstream:** no issue or pull request. A search of tracker.ceph.com and of
   ceph/ceph's pull requests on 2026-12-23, by the operation and by
   `set_buckets_enabled`, found
@@ -45449,7 +45458,7 @@ Every new entry adds its row to this table, in document order.
   The way through a secondary zone's sync was not run.
 - **Releases:** v19.2.7, v20.2.4 and v20.2.6; v21.1.2 has v20.2.4's code.
 - **rgw-go:** not affected: `initIndex` takes back only the shards whose create succeeded
-  (`internal/driver/bucketops.go`). It leaves some of its own behind, which task F72 mends.
+  (`internal/driver/bucketops.go`), and those only at the version it made them at.
 - **Upstream:** none found on 2026-12-24. The tracker was searched for `init_index`, `CLSRGWIssueBucketIndexInit` and
   a metadata put that loses index shards, and ceph/ceph's pull requests for `init_index` and `RevertibleWriter`. The
   nearest is another way for the same put to lose the index, which stores generation 0 for a bucket that was resharded:
@@ -45572,12 +45581,11 @@ Every new entry adds its row to this table, in document order.
   have the same removal, and an unlink that does the same. ceph main at
   b2f7fff4efe (2026-12-23) adds a purge of the user's vector buckets, and leaves
   the rest as it is.
-- **rgw-go:** the same, with purge-data and without. Run on an in-memory
-  stand-in for RADOS since removed, at both releases, 2026-12-23: the removal
-  answers 200, and the bucket, its index and its object stay.
-  `docs/differences.md`, "The admin user routes answer store failures, and
-  keep the account users index clean where radosgw leaves entries behind",
-  names it, and plan task F76 is to settle whether the removal refuses.
+- **rgw-go:** does not reproduce it: a removal looks for a bucket that names the
+  user among all the zone's, and refuses, with purge-data and without, naming the
+  bucket (`RefuseUnlistedBuckets`, `internal/driver/removeduser_buckets.go`;
+  `docs/differences.md`, "The admin user routes answer store failures, and keep the
+  account users index clean where radosgw leaves entries behind").
 - **Upstream:** none. On 2026-12-23 searches of the tracker's full text for
   `unlink_bucket`, `execute_remove`, `purge-data`, `purge-data unlinked bucket`,
   `user rm purge-data bucket` and `bucket unlink user rm`, and of ceph/ceph's pull
@@ -47017,3 +47025,142 @@ Every new entry adds its row to this table, in document order.
   answers 409 in `Object::Write::_do_write_meta`, which a copy uses too. Neither
   names CopyObject. Searched 2026-12-28.
 - **Found:** by reading, for phase 2 task WP-64, 2026-12-26.
+
+## radosgw lets CreateBuckets at the same moment past max_buckets
+
+- **Kind:** defect, unfixed at v19.2.7 and v20.2.4: a limit an administrator sets on
+  a user's or an account's buckets does not hold against requests sent at once.
+  Reproduced on both.
+- **Evidence:**
+  - `RGWCreateBucket::verify_permission` ends with the count of the owner's buckets
+    ([rgw_op.cc:3243](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3243),
+    [rgw_op.cc:3471](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3471)),
+    which `check_owner_max_buckets` makes from the owner's list
+    ([rgw_op.cc:3170-3213](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3170-L3213),
+    [rgw_op.cc:3398-3441](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3398-L3441)).
+  - The bucket gets into that list only at the end of the creation, after its index,
+    its instance and its entry point
+    ([rgw_sal_rados.cc:190](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L190),
+    [rgw_sal_rados.cc:207](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L207)),
+    and nothing counts again. The class call that adds the entry takes no limit
+    ([cls_user.cc:122-204](https://github.com/ceph/ceph/blob/v19.2.7/src/cls/user/cls_user.cc#L122-L204),
+    [cls_user.cc:122-204](https://github.com/ceph/ceph/blob/v20.2.4/src/cls/user/cls_user.cc#L122-L204)).
+  - A user with `max_buckets` 1 sent ten CreateBuckets of different names at once to a
+    radosgw of each release. All ten answered 200, and ListBuckets named all ten. One
+    more, sent afterwards, answered 400 TooManyBuckets.
+- **Impact:** an owner goes past the limit by as many buckets as creations overlap.
+  Nothing is lost, and the next creation is refused.
+- **Releases:** v19.2.7 and v20.2.4.
+- **rgw-go:** differs (docs/differences.md, "max_buckets holds for creations at the
+  same moment"): it adds the entry on the condition that the list is the one counted,
+  before it writes the entry point.
+- **Upstream:** no report and no fix. The nearest is
+  [#46447](https://tracker.ceph.com/issues/46447), which asks for a bucket count on
+  the user so that a creation need not list the buckets. Searches on 2026-12-27 of
+  tracker.ceph.com's full text ("max_buckets", "max_buckets race", "max_buckets
+  concurrent", `check_owner_max_buckets`, `TooManyBuckets`) and of ceph/ceph's pull
+  requests (the same) found nothing nearer.
+- **Found:** the review of [#967](https://github.com/jhoblitt/rgw-go/pull/967),
+  2026-12-26, on rgw-go; run on radosgw for plan task F93, 2026-12-27.
+
+## radosgw leaves a bucket's suspension as it was when its owner changes
+
+- **Kind:** defect: a bucket moved to a suspended user stays open. Reproduced on
+  radosgw v20.2.6; v19.2.7 and v20.2.4 by source.
+- **Evidence:**
+  - Only `set_buckets_enabled`, which a user's suspension or enable and `bucket
+    suspend` or `enable` call, writes the flag
+    ([rgw_rados.cc:5405-5441](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5405-L5441),
+    [rgw_rados.cc:6052-6088](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6052-L6088)).
+    A link and a chown rewrite the owner and the ACL and store the rest of the record,
+    the flag included, as they read it
+    ([rgw_bucket.cc:1117-1183](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1117-L1183),
+    [rgw_bucket.cc:1268-1334](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1268-L1334);
+    [rgw_sal_rados.cc:699-751](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L699-L751),
+    [rgw_sal_rados.cc:717-769](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L717-L769)).
+  - Run on v20.2.6: a bucket moved to a user who was suspended before, by `bucket
+    link`, by `bucket chown` and by `bucket link --bucket-new-name`, keeps `suspended`
+    false and answers an anonymous GET its ACL allows with 200. The buckets the user
+    owned when it was suspended answer 403 BucketSuspended.
+  - Run on v20.2.6: a bucket moved from a suspended user to an active one keeps
+    `suspended` true, and the new owner's own GET answers 403.
+- **Impact:** a suspension of the new owner has to be sent again to close the bucket,
+  and nothing says so. The other way round fails closed: enabling the new owner opens
+  the bucket. The flag does not record why it was set, so a change cannot clear it
+  without opening a bucket that an administrator suspended on purpose.
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6, and main at 5bbea4fe4ff.
+- **rgw-go:** suspends a bucket moved to a suspended user, and leaves a suspended one
+  suspended (`suspendMoved`, `internal/driver/bucketops.go`; `docs/differences.md`,
+  "Bucket link and unlink write differently from radosgw").
+- **Upstream:** no report and no fix. The nearest are
+  [#79320](https://tracker.ceph.com/issues/79320),
+  [#70561](https://tracker.ceph.com/issues/70561) and
+  [#79540](https://tracker.ceph.com/issues/79540).
+- **Found:** plan task F72, 2026-12-27.
+
+## radosgw carries out a metadata put of a user suspended while its body arrives
+
+- **Kind:** defect of small worth: a suspension is undone by its subject. Reproduced on
+  radosgw v19.2.7, v20.2.4 and v20.2.6.
+- **Evidence:**
+  - radosgw looks at a user's suspension once, before it runs the op
+    ([rgw_process.cc:372-376](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_process.cc#L372-L376),
+    [rgw_process.cc:374-378](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_process.cc#L374-L378)),
+    and `RGWOp_Metadata_Put` reads its body only then, and stores it
+    ([rgw_rest_metadata.cc:234-288](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest_metadata.cc#L234-L288),
+    [rgw_rest_metadata.cc:234-288](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest_metadata.cc#L234-L288)).
+  - Run on v19.2.7, v20.2.4 and v20.2.6: a user with the cap `metadata=*` sends the head
+    and half of the body of a `PUT /admin/metadata/user` of its own record as it stands.
+    The user is suspended, and then the rest is sent. It answers 204, and the stored
+    user is enabled. On v20.2.6 the gateway went on answering 403 until its cached
+    record of the user expired, which takes 900 s at most.
+  - Run on v20.2.6: a held `PUT /admin/user?quota` answers 409 ConcurrentModification,
+    and the user stays suspended.
+- **Impact:** small. `metadata=write` replaces any user's whole record, the admin and
+  system flags included, so whoever has it is an administrator, and a second user
+  made beforehand enables the first again without any held request.
+- **Releases:** v19.2.7, v20.2.4 and v20.2.6.
+- **rgw-go:** does not reproduce it: it judges the user again once the body is in
+  (`metadataPut.Execute`, `internal/admin/metadata.go`; `docs/differences.md`, "A user
+  is suspended whatever the user's bucket list names").
+- **Upstream:** no report and no fix known.
+- **Found:** the review of plan task F72, 2026-12-27.
+
+## radosgw's user removal with purge-data destroys a bucket given to another owner meanwhile
+
+- **Kind:** defect: data loss of a user who is not being removed. Reproduced on radosgw
+  v19.2.7 and v20.2.4.
+- **Evidence:**
+  - `RGWUser::execute_remove` lists the user's buckets, a page at a time, and then
+    loads and removes each, objects included, with no look at its owner
+    ([rgw_user.cc:1954-1983](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L1954-L1983),
+    [rgw_user.cc:1960-1989](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1960-L1989)).
+    It loads an entry that has an instance id by that id. `bucket link` keeps the id,
+    so the bucket that is loaded is the one that has changed hands.
+  - Run on v19.2.7 and v20.2.4: while `radosgw-admin user rm --purge-data` of the old
+    owner deleted a first bucket's objects, `radosgw-admin bucket link` gave a second
+    bucket to another user and answered 0. The removal answered 0 too, and the second
+    bucket and its object were gone.
+  - `account rm --purge-data` has the same shape
+    ([rgw_account.cc:332-362](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_account.cc#L332-L362),
+    [rgw_account.cc:332-362](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_account.cc#L332-L362)); not run.
+- **Impact:** the new owner loses the bucket and every object in it, after both commands
+  answered success.
+- **Releases:** v19.2.7 and v20.2.4; by source v20.2.6 and main at 5bbea4fe4ff.
+- **rgw-go:** does not reproduce it, nor the narrower race that ceph/ceph#74611 leaves: a
+  removal judges the owner in both of the bucket's records and claims the instance
+  before it deletes anything, and a link, a rename or a chown of rgw-go's is refused with
+  409 ConcurrentModification while the claim stands (`purge.claim`,
+  `internal/op/adminpurge.go`; `docs/differences.md`, "An admin purge claims its
+  bucket first"). Run on both releases with the change of owner at every step of the
+  removal, the emptying of the bucket included. radosgw's link knows no claim, so one
+  that lands while rgw-go empties the bucket loses at most the page in hand, 1000
+  objects.
+- **Upstream:** [#83804](https://tracker.ceph.com/issues/83804), and its fix in review,
+  [ceph/ceph#74611](https://github.com/ceph/ceph/pull/74611), which looks at the
+  owner and the instance just before each bucket's removal. By source that stops the
+  race as run and leaves a narrower one: a link that lands while the removal is
+  emptying that same bucket still loses the objects.
+  [ceph/ceph#75297](https://github.com/ceph/ceph/pull/75297), open, for
+  [#82442](https://tracker.ceph.com/issues/82442), changes the same lines.
+- **Found:** the review of plan task F72, 2026-12-27.

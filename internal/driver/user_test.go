@@ -259,7 +259,7 @@ var _ = Describe("UserStore", cephtest.CheckCluster, func() {
 			for i := range 8 {
 				total += len(c.Notifies("ceph-objectstore.rgw.control", "", fmt.Sprintf("notify.%d", i)))
 			}
-			Expect(total).To(Equal(4), "the key's holder entry, the uid object, the key index and the email index")
+			Expect(total).To(Equal(6), "the key's holder entry and the email index, each before the uid object and after, that, and the key index")
 		})
 	})
 
@@ -289,7 +289,9 @@ var _ = Describe("UserStore", cephtest.CheckCluster, func() {
 			rec := create(ctx, info)
 			c.Put(rookMetaPool, "users.uid", "alice.buckets", nil)
 			Expect(s.RemoveUser(ctx, rec)).To(Succeed())
-			Expect(object("users.uid", "alice.buckets")).NotTo(BeNil(), ":592-600")
+			list := object("users.uid", "alice.buckets")
+			Expect(list).NotTo(BeNil(), ":592-600")
+			Expect(list.Xattrs).NotTo(HaveKey(op.RemovingAttr))
 			Expect(object("users.uid", "alice")).To(BeNil())
 		})
 

@@ -207,8 +207,32 @@ func (s *Store) putEntryPoint(ctx context.Context, key string, e op.MetadataEntr
 	if old != nil {
 		attrs = old.attrs
 	}
+	var (
+		entry ownerEntryWrite
+		note  *changeNote
+	)
+	if ep.Linked {
+		// Listed before anybody can use it, as a link has it (ChangeBucketOwner).
+		c := listChange{Owner: ep.Owner.String(), Name: key, ID: ep.Bucket.ID, Moved: true}
+		if old != nil {
+			c.From = movedFrom([]string{old.ep.Owner.String()}, ep.Owner)
+		}
+		if note, err = s.noteChange(ctx, c, nil); err != nil {
+			s.abandonMark(ctx, claim, err)
+			return err
+		}
+		defer note.left(ctx)
+		entry, err = s.enterOwner(ctx, ep.Owner, ep.Bucket, ep.CreationTime.Time, false, false)
+		if err != nil {
+			s.abandonMark(ctx, claim, err)
+			return op.FromRADOS(err, op.ScopeBucket)
+		}
+	}
 	err = s.writeEntryPoint(ctx, ep, attrs, old == nil, e.Mtime, writeVersion(read, old != nil))
 	if err != nil {
+		if s.leaveOwner(ctx, entry) {
+			note.done(ctx)
+		}
 		s.abandonMark(ctx, claim, err)
 		return err
 	}
@@ -217,13 +241,17 @@ func (s *Store) putEntryPoint(ctx context.Context, key string, e op.MetadataEntr
 		return err
 	}
 	if old != nil && old.ep.Owner.String() != ep.Owner.String() {
-		err = s.unlinkInstance(ctx, old.ep.Owner, ep.Bucket)
+		err = s.dropEntry(ctx, old.ep.Owner, ep.Bucket, nil)
 		if err != nil {
 			return op.FromRADOS(err, op.ScopeBucket)
 		}
 	}
 	if ep.Linked {
+		// Again, as an unlink of a bucket that is gone may have come before the name.
 		err = s.linkBucket(ctx, ep.Owner, ep.Bucket, ep.CreationTime.Time)
+		if err == nil {
+			note.done(ctx)
+		}
 	} else {
 		err = s.unlinkInstance(ctx, ep.Owner, ep.Bucket)
 	}

@@ -242,7 +242,7 @@ func checkMetadataUser(ctx context.Context, users UserStore, accounts AccountSto
 	}
 	switch {
 	case info.AccountID != "":
-		acct, err := accounts.GetAccount(ctx, info.AccountID)
+		acct, err := accounts.GetAccountUncached(ctx, info.AccountID)
 		if errors.Is(err, ErrNoSuchEntity) {
 			return fmt.Errorf("%w: account %s does not exist", ErrInvalidArgument, info.AccountID)
 		}
@@ -282,7 +282,8 @@ func checkMetadataUser(ctx context.Context, users UserStore, accounts AccountSto
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L2853-L2868 at v20.2.4):
 // the user the key names, read and then removed under the version read,
 // then its entry in its account's users index. A user whose own bucket list
-// holds a bucket, in an account or not, is ErrBucketAlreadyExists, as the user
+// holds a bucket, in an account or not, or whom a bucket off that list names, is
+// ErrBucketAlreadyExists, as the user
 // removal route refuses it, since the bucket would be left with an owner that
 // is gone; radosgw's metadata remove does not check. A missing user is
 // ErrNoSuchKey.
@@ -300,6 +301,9 @@ func RemoveMetadataUser(ctx context.Context, users UserStore, accounts AccountSt
 	}
 	if len(ents) > 0 {
 		return ErrBucketAlreadyExists
+	}
+	if err := users.RefuseUnlistedBuckets(ctx, rec.Info.UserID); err != nil {
+		return storeErr(err)
 	}
 	if err := users.RemoveUser(ctx, rec); err != nil {
 		if errors.Is(err, ErrNoSuchUser) {

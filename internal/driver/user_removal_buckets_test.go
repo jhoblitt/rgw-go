@@ -86,11 +86,18 @@ var _ = Describe("removing a user a bucket is changing hands from or to", cephte
 								err, cerr error
 							)
 							more = f.beforeWrite(ctx, n, func() { cerr = change(ctx, f) }, func() { theirs, err = remove(ctx, uid) })
-							Expect(cerr).NotTo(HaveOccurred(), "write %d", n)
 							if !theirs {
 								Expect(err).NotTo(HaveOccurred(), "write %d", n)
+								if uid == "bob" && more {
+									Expect(cerr).To(Or(MatchError(op.ErrNoSuchUser), MatchError(op.ErrConcurrentModification)), "write %d", n)
+									instance, ep, _ := f.owners(ctx)
+									Expect([]string{instance, ep}).To(HaveEach("alice"), "write %d", n)
+									continue
+								}
+								Expect(cerr).NotTo(HaveOccurred(), "write %d", n)
 								continue
 							}
+							Expect(cerr).NotTo(HaveOccurred(), "write %d", n)
 							refused++
 							Expect(err).To(MatchError(op.ErrBucketAlreadyExists), "write %d", n)
 							Expect(f.s.GetUser(ctx, meta.UserID{ID: uid})).Error().NotTo(HaveOccurred())
@@ -105,7 +112,7 @@ var _ = Describe("removing a user a bucket is changing hands from or to", cephte
 							f.create(ctx, 0)
 							var cerr error
 							more = f.stopped(n, func() { cerr = change(ctx, f) })
-							Expect(cerr != nil).To(Equal(more), "stopped after %d writes: %v", n, cerr)
+							Expect(cerr != nil || len(f.notes()) > 0).To(Equal(more), "stopped after %d writes: %v", n, cerr)
 							theirs, err := remove(ctx, uid)
 							if !theirs {
 								Expect(err).NotTo(HaveOccurred(), "after %d writes", n)
@@ -115,7 +122,7 @@ var _ = Describe("removing a user a bucket is changing hands from or to", cephte
 							Expect(f.link(ctx, "carol", "b", "")).To(Succeed(), "after %d writes", n)
 							instance, ep, lists := f.owners(ctx)
 							Expect([]string{instance, ep}).To(HaveEach("carol"))
-							Expect(lists).To(ConsistOf("carol"), "after %d writes", n)
+							Expect(lists).To(And(ContainElement("carol"), Not(ContainElement(uid))), "after %d writes", n)
 							_, err = remove(ctx, uid)
 							Expect(err).NotTo(HaveOccurred(), "after %d writes", n)
 						}
@@ -127,7 +134,7 @@ var _ = Describe("removing a user a bucket is changing hands from or to", cephte
 							f.create(ctx, 0)
 							var cerr error
 							more = f.stopped(n, func() { cerr = change(ctx, f) })
-							Expect(cerr != nil).To(Equal(more), "stopped after %d writes: %v", n, cerr)
+							Expect(cerr != nil || len(f.notes()) > 0).To(Equal(more), "stopped after %d writes: %v", n, cerr)
 							instance, ep, lists := f.owners(ctx)
 							err := f.removeUser(ctx, uid)
 							if instance == ep || !slices.Contains(lists, uid) {

@@ -53,7 +53,19 @@ func (f *removalSite) missedCreate(ctx context.Context, owner meta.Owner) *op.Bu
 
 func (f *removalSite) otherCreates(ctx context.Context, name string, owner meta.Owner) *op.BucketRecord {
 	GinkgoHelper()
-	rec, err := f.other.CreateBucket(ctx, op.CreateBucketParams{
+	return createThrough(ctx, f.other, name, owner)
+}
+
+// alsoCreates is otherCreates through s, for a bucket beside b: the two stores
+// share a client, so the n-th buckets of both have one id.
+func (f *removalSite) alsoCreates(ctx context.Context, name string, owner meta.Owner) *op.BucketRecord {
+	GinkgoHelper()
+	return createThrough(ctx, f.s, name, owner)
+}
+
+func createThrough(ctx context.Context, st *driver.Store, name string, owner meta.Owner) *op.BucketRecord {
+	GinkgoHelper()
+	rec, err := st.CreateBucket(ctx, op.CreateBucketParams{
 		Name: name, Owner: owner, Zonegroup: "zg-ceph-objectstore", Placement: meta.PlacementRule{Name: "default-placement"},
 		Attrs: attrsWithACL(owner), Exclusive: true,
 	})
@@ -248,7 +260,7 @@ var _ = Describe("a user's move into an account through a gateway whose cache is
 						cur, err := f.other.GetBucketUncached(ctx, "", "b")
 						Expect(err).NotTo(HaveOccurred())
 						Expect(f.stopped(3, func() { Expect(f.other.ChownBucket(ctx, cur, meta.AccountOwner(movedTo), "acme")).NotTo(Succeed()) })).To(BeTrue())
-						Expect(f.lists()).To(BeEmpty())
+						Expect(f.lists()).To(Equal([]string{"bob"}))
 						Expect(f.entryPoint(ctx).Owner).To(Equal(bobOwner))
 					},
 					reads: func() []string { return []string{"b", rec.Info.Bucket.InstanceOID()} },

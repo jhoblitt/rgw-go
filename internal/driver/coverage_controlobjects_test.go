@@ -24,6 +24,7 @@ var _ = Describe("the control objects of a gateway whose metadata cache is disab
 	It("are created, watched and notified on a metadata write", func(ctx SpecContext) {
 		const control = "ceph-objectstore.rgw.control"
 		c := newIndexSite(ctx)
+		seedOwners(c, aliceOwner)
 		s, err := openOn(ctx, c, map[string]string{"rgw_cache_enabled": "false", "rgw_num_control_oids": "8"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
 		for i := range 8 {

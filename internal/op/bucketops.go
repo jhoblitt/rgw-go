@@ -118,6 +118,9 @@ type CreateBucket struct {
 	// which S3 answers as created.
 	Existed bool
 	Result  *BucketRecord
+
+	// limit is the owner's bucket limit, nil without one.
+	limit *BucketLimit
 }
 
 // RequestedIndex is the bucket index a CreateBucketConfiguration asks for.
@@ -160,7 +163,9 @@ func (o *CreateBucket) VerifyPermission(ctx context.Context, r *Request) error {
 	if r.Identity.Tenant != r.Tenant {
 		return ErrAccessDenied
 	}
-	return checkOwnerMaxBuckets(ctx, r)
+	limit, err := checkOwnerMaxBuckets(ctx, r)
+	o.limit = limit
+	return err
 }
 
 // checkOwnerMaxBuckets is check_owner_max_buckets
@@ -169,45 +174,43 @@ func (o *CreateBucket) VerifyPermission(ctx context.Context, r *Request) error {
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3398-L3441):
 // the limit is the account's max_buckets for an account's identity and the
 // user's otherwise. A negative limit refuses every bucket and zero none;
-// otherwise one page of the owner's buckets is counted, of
-// rgw_list_buckets_max_chunk or of the limit when that is more, and holds as
-// many as the limit, TooManyBuckets, or every bucket there is.
-func checkOwnerMaxBuckets(ctx context.Context, r *Request) error {
+// otherwise an owner whose list holds as many as the limit is TooManyBuckets.
+// radosgw counts them here alone, so creations that count at the same moment
+// all have the room of one (docs/ceph-upstream-bugs.md, "radosgw lets
+// CreateBuckets at the same moment past max_buckets"). The limit it returns,
+// nil for none, is for the store to hold the bucket to.
+func checkOwnerMaxBuckets(ctx context.Context, r *Request) (*BucketLimit, error) {
 	owner := r.Identity.Owner
-	var remaining int64
+	var remaining int32
 	if owner.User == nil {
 		acct := r.Identity.Account
 		if acct == nil || acct.ID != owner.Account {
 			rec, err := r.Env.Accounts.GetAccount(ctx, owner.Account)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			acct = &rec.Info
 		}
-		remaining = int64(acct.MaxBuckets)
+		remaining = acct.MaxBuckets
 	} else if u := r.Identity.User; u != nil {
-		remaining = int64(u.MaxBuckets)
+		remaining = u.MaxBuckets
 	}
 	switch {
 	case remaining < 0:
-		return ErrAccessDenied
+		return nil, ErrAccessDenied
 	case remaining == 0:
-		return nil
+		return nil, nil
 	}
-	chunk := DefaultListBucketsChunk
-	if r.Env.Conf != nil {
-		if v, err := r.Env.Conf.Int64("rgw_list_buckets_max_chunk"); err == nil {
-			chunk = ListBucketsChunk(v)
-		}
-	}
-	ents, _, _, err := r.Env.Users.ListUserBuckets(ctx, owner, "", max(chunk, int(remaining)))
+	limit := &BucketLimit{Max: int(remaining)}
+	var err error
+	limit.Counted, err = r.Env.Users.CountUserBuckets(ctx, owner, limit.Max)
 	if err != nil {
-		return FromRADOS(err, ScopeService)
+		return nil, FromRADOS(err, ScopeService)
 	}
-	if int64(len(ents)) >= remaining {
-		return ErrTooManyBuckets
+	if limit.Counted.N >= limit.Max {
+		return nil, ErrTooManyBuckets
 	}
-	return nil
+	return limit, nil
 }
 
 // Execute is RGWCreateBucket::execute
@@ -317,7 +320,7 @@ func (o *CreateBucket) Execute(ctx context.Context, r *Request) error {
 	}
 	want := CreateBucketParams{
 		Tenant: r.Tenant, Name: r.Bucket, Owner: owner, Zonegroup: bucketZG.ID, Placement: rule,
-		Attrs: map[string][]byte{meta.AttrACL: encodeAt(p, zi.Release())}, ObjectLock: lock, Exclusive: true,
+		Attrs: map[string][]byte{meta.AttrACL: encodeAt(p, zi.Release())}, ObjectLock: lock, Exclusive: true, Limit: o.limit,
 	}
 	if o.ObjectOwnership != nil {
 		want.Attrs[acl.AttrOwnershipControls] = encodeAt(*o.ObjectOwnership, zi.Release())
@@ -354,6 +357,9 @@ func (o *CreateBucket) create(ctx context.Context, r *Request, want CreateBucket
 			return cerr
 		}
 		o.Existed = true
+	case errors.Is(err, ErrNoSuchUser):
+		// The user was removed since the request was authenticated.
+		return fmt.Errorf("creating bucket %s: %w: %w", want.Name, ErrInvalidAccessKeyID, err)
 	case err != nil:
 		return err
 	}

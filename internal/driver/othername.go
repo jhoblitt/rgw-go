@@ -124,8 +124,8 @@ func (s *Store) secondName(ctx context.Context, b, dst meta.BucketID) (*meta.Buc
 // reports whether it did. It leaves out, with a warning, a bucket another name
 // has an instance of, or may have: radosgw's rename takes the entry away first,
 // and putting it back would vouch for the bucket to its removal by this name
-// (refuseOtherNames).
-func (s *Store) restoreEntry(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time) (bool, error) {
+// (refuseOtherNames). limit is linkWithin's.
+func (s *Store) restoreEntry(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time, limit *op.BucketLimit) (bool, error) {
 	ent, _, err := s.ownerEntry(ctx, owner, b)
 	if err != nil || ent != nil && ent.Bucket.BucketID == b.ID {
 		return false, err
@@ -136,11 +136,26 @@ func (s *Store) restoreEntry(ctx context.Context, owner meta.Owner, b meta.Bucke
 		for i := range others {
 			names[i] = others[i].Key()
 		}
-		slog.WarnContext(ctx, "the owner's list lacks a bucket another name has or may have, so it is not put back",
+		logChange(ctx, slog.LevelWarn, "the owner's list lacks a bucket another name has or may have, so it is not put back",
 			slog.String("bucket", b.Key()), slog.String("owner", owner.String()), slog.Any("others", names), slog.Any("error", err))
 		return false, nil
 	}
-	return true, s.linkBucket(ctx, owner, b, created)
+	return true, s.linkWithin(ctx, owner, b, created, limit)
+}
+
+// keepEntry is restoreEntry that writes an entry the list has as it is, which moves
+// the list's version: an unlink of a bucket that is gone, which read the list
+// before b had its name again, then does not take it (UnlinkGoneBucket).
+func (s *Store) keepEntry(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time) error {
+	ent, _, err := s.ownerEntry(ctx, owner, b)
+	if err != nil {
+		return err
+	}
+	if ent != nil && ent.Bucket.BucketID == b.ID {
+		return s.linkBucket(ctx, owner, b, ent.CreationTime)
+	}
+	_, err = s.restoreEntry(ctx, owner, b, created, nil)
+	return err
 }
 
 // listedUnderACL reports whether the bucket list of cur's owner names it by
@@ -156,7 +171,7 @@ func (s *Store) listedUnderACL(ctx context.Context, cur *op.BucketRecord) bool {
 	b := cur.Info.Bucket
 	ent, _, err := s.ownerEntry(ctx, cur.Info.Owner, b)
 	if err != nil {
-		slog.WarnContext(ctx, "could not read the owner's list entry of a bucket about to be removed", slog.String("bucket", b.Key()), slog.Any("error", err))
+		logChange(ctx, slog.LevelWarn, "could not read the owner's list entry of a bucket about to be removed", slog.String("bucket", b.Key()), slog.Any("error", err))
 		return false
 	}
 	return ent != nil && ent.Bucket.BucketID == b.ID

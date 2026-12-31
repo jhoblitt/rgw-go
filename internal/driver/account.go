@@ -60,6 +60,7 @@ type redirect struct {
 	kind  string
 	id    string
 	v     objv
+	rados uint64 // the version RADOS keeps, of a read past the cache
 	found bool
 }
 
@@ -68,8 +69,12 @@ type redirect struct {
 // a missing object is no error, one that does not decode is radosgw's
 // -EIO.
 func (s *Store) readRedirect(ctx context.Context, o sysObj, kind string) (redirect, error) {
+	return s.readRedirectFrom(ctx, o, kind, false)
+}
+
+func (s *Store) readRedirectFrom(ctx context.Context, o sysObj, kind string, past bool) (redirect, error) {
 	r := redirect{obj: o, kind: kind}
-	res, err := s.sysobj.read(ctx, o, readParams{data: true, objv: &r.v})
+	res, err := s.sysobj.read(ctx, o, readParams{data: true, objv: &r.v, past: past})
 	switch {
 	case errors.Is(err, radosclient.ErrNotFound), errors.Is(err, errNegativeEntry):
 		r.v = objv{}
@@ -82,7 +87,7 @@ func (s *Store) readRedirect(ctx context.Context, o sysObj, kind string) (redire
 	if err := d.Err(); err != nil {
 		return r, fmt.Errorf("%w: decoding an account %s redirect: %w", op.ErrInternalError, kind, err)
 	}
-	r.found = true
+	r.found, r.rados = true, res.rados
 	return r, nil
 }
 
@@ -116,8 +121,17 @@ func emailHeld(email string) func(meta.AccountInfo) bool {
 // is ErrNoSuchEntity; an object that does not decode or names another id
 // is radosgw's -EIO.
 func (s *Store) GetAccount(ctx context.Context, id string) (*op.AccountRecord, error) {
+	return s.getAccount(ctx, id, false)
+}
+
+// GetAccountUncached implements op.AccountStore.
+func (s *Store) GetAccountUncached(ctx context.Context, id string) (*op.AccountRecord, error) {
+	return s.getAccount(ctx, id, true)
+}
+
+func (s *Store) getAccount(ctx context.Context, id string, past bool) (*op.AccountRecord, error) {
 	v := &objv{}
-	res, err := s.sysobj.read(ctx, s.accountObj(id), readParams{data: true, attrs: true, meta: true, objv: v})
+	res, err := s.sysobj.read(ctx, s.accountObj(id), readParams{data: true, attrs: true, meta: true, objv: v, past: past})
 	switch {
 	case errors.Is(err, radosclient.ErrNotFound), errors.Is(err, errNegativeEntry):
 		return nil, fmt.Errorf("account %s: %w", id, op.ErrNoSuchEntity)
@@ -185,8 +199,9 @@ func (s *Store) accountByRedirect(ctx context.Context, o sysObj, kind string, ho
 // read, or the one the create's first write left; a claim taken over
 // meanwhile fenced that version, so the write then fails
 // ErrConcurrentModification instead of landing a name it lost. Last, as
-// radosgw does after its account write, old's name and email redirects when
-// they still name the account, a failure of each logged and ignored
+// radosgw does after its account write, old's name and email redirects, which
+// were read past the metadata cache before any of it, when they named the account
+// then and are as they were read, a failure of each logged and ignored
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/account.cc#L343-L389).
 // radosgw claims the new redirects after the account object and ignores
 // their failure, so one failure leaves two accounts holding one name.
@@ -209,7 +224,7 @@ func (s *Store) PutAccount(ctx context.Context, rec *op.AccountRecord, old *meta
 
 	var dropName, dropEmail *redirect
 	if old != nil && !sameName && old.Name != "" {
-		r, err := s.readRedirect(ctx, s.accountNameObj(old.Tenant, old.Name), "name")
+		r, err := s.readRedirectFresh(ctx, s.accountNameObj(old.Tenant, old.Name), "name")
 		if err != nil {
 			return err
 		}
@@ -218,7 +233,7 @@ func (s *Store) PutAccount(ctx context.Context, rec *op.AccountRecord, old *meta
 		}
 	}
 	if old != nil && !sameEmail && old.Email != "" {
-		r, err := s.readRedirect(ctx, s.emailIndexObj(old.Email), "email")
+		r, err := s.readRedirectFresh(ctx, s.emailIndexObj(old.Email), "email")
 		if err != nil {
 			return err
 		}
@@ -433,30 +448,21 @@ func (s *Store) readFresh(ctx context.Context, o sysObj) (cacheInfo, bool, error
 	return info, true, nil
 }
 
-// readRedirectFresh is readRedirect past the metadata cache.
+// readRedirectFresh is readRedirect past the metadata cache, whose entry it
+// drops.
 func (s *Store) readRedirectFresh(ctx context.Context, o sysObj, kind string) (redirect, error) {
-	r := redirect{obj: o, kind: kind}
-	info, found, err := s.readFresh(ctx, o)
-	if err != nil || !found {
-		return r, err
-	}
-	d := denc.NewDecoder(info.data)
-	r.id = string(meta.DecodeUID(d))
-	if err := d.Err(); err != nil {
-		return r, fmt.Errorf("%w: decoding an account %s redirect: %w", op.ErrInternalError, kind, err)
-	}
-	r.v = objv{read: info.version}
-	r.found = true
-	return r, nil
+	s.sysobj.cache.invalidateRemove(normalName(o.pool, o.oid))
+	return s.readRedirectFrom(ctx, o, kind, true)
 }
 
-// dropRedirect removes r under the version it was read at, when it named
-// account id. A failure is logged.
+// dropRedirect removes r as it was read, by readRedirectFresh, when it named
+// account id: the version RADOS keeps tells, which a redirect radosgw wrote has
+// too, so one another claim wrote since stays. A failure is logged.
 func (s *Store) dropRedirect(ctx context.Context, r redirect, id string) {
 	if !r.found || r.id != id {
 		return
 	}
-	if err := s.sysobj.remove(ctx, r.obj, &objv{read: r.v.read}); err != nil {
+	if err := s.sysobj.removeAt(ctx, r.obj, r.rados); err != nil {
 		redirectFailed(ctx, "removing", r.kind, id, err)
 	}
 }
@@ -727,7 +733,7 @@ func (s *Store) ReleaseAccountUser(ctx context.Context, accountID string, info m
 		case err != nil:
 			return op.FromRADOS(err, op.ScopeService)
 		}
-		cur, err := s.getUserUncached(ctx, info.UserID)
+		cur, err := s.GetUserUncached(ctx, info.UserID)
 		switch {
 		case err == nil && cur.Info.AccountID == accountID && rgwtext.EqualFold(cur.Info.DisplayName, info.DisplayName):
 			return nil

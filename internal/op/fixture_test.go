@@ -31,6 +31,7 @@ type fixtureStore interface {
 	op.StatsStore
 	op.UsageLogger
 	AddUser(info meta.UserInfo) *op.UserRecord
+	AddOwner(owner meta.Owner)
 	// Usage is what the code under test has logged.
 	Usage() []op.UsageEntry
 	// Settle waits for the index entries of a write, which complete after its answer.

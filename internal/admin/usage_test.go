@@ -93,6 +93,7 @@ var _ = Describe("admin usage routes", cephtest.CheckCluster, func() {
 			{"plain", meta.UserOwner(meta.UserID{ID: "alice"})},
 			{"acctb", meta.AccountOwner(acct)},
 		} {
+			fx.store.AddOwner(b.owner)
 			_, err := fx.store.CreateBucket(context.Background(), op.CreateBucketParams{
 				Name: b.name, Owner: b.owner, Placement: meta.PlacementRule{Name: "default-placement"},
 			})

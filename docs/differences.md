@@ -1010,11 +1010,11 @@ review and verified against the tree.
     it. So does a write of the user that finds the user gone, however it ends.
     Each is released only when the user, read past the cache after it, is still
     gone, so a user made again keeps its keys. radosgw leaves such an index
-    behind. One release does not look: a write that gives up an email or a key
-    removes its index, and the key's holder entry, while they name the user. When
-    another write of the user has taken them back by then, or a user made again
-    has them, the user holds an email another user can take, or a key that does
-    not authenticate (plan task F67).
+    behind. A write that gives up an email or a key looks the same way: it removes
+    the index, and the key's holder entry, only when the user, read past the cache
+    after it, does not hold what it names. So another write of the user that has
+    taken the email or the key back by then keeps it, where radosgw leaves the
+    user an email another user can take, or a key that does not authenticate.
 
     The user goes last. A removal that stops or fails between two steps leaves
     the user, and a second one finishes. Until then the keys whose index it
@@ -1047,7 +1047,7 @@ review and verified against the tree.
     names a bucket whose instance or entry point names the user, the removal
     answers 409 BucketAlreadyExists, as one without purge-data does that finds
     a bucket, and leaves the list and the user's keys as they were. The list
-    goes only as it was read, and an entry of a bucket that is gone, or that
+    goes last, only as it was read, and an entry of a bucket that is gone, or that
     both records give to others, goes with it. A bucket whose name a delete has
     taken is judged by its instance. The list a user in an account can still have
     refuses the removal the same way, and otherwise stays, as radosgw's does.
@@ -1066,33 +1066,49 @@ review and verified against the tree.
 
     A rename that stopped is finished only by the same rename, with the `uid` and
     the `new-bucket-name` it had ("Bucket link and unlink write differently from
-    radosgw"). One that stopped before it wrote the new owner's list lets that
-    user be removed. The rename then answers 404 NoSuchKey, and every other link,
-    unlink and metadata put of the bucket 409 ConcurrentModification, so an old
-    owner whose list still names the bucket is refused for good. The way out is
-    to create the new owner again and run the rename again.
+    radosgw"). When the user it was for is gone, which a radosgw's removal can
+    leave, the same rename with any other user's `uid` finishes it for that user.
 
-    The removal knows of the buckets the user's own list names. When one of a
-    bucket's records names the user and that list lacks it, the removal answers
-    200 and leaves the bucket with an owner that is gone. A user made later with
-    that uid owns it:
+    A removal and a change that gives the user a bucket, a CreateBucket included,
+    never both succeed when they run at once through rgw-go. The removal marks the
+    user's bucket list, in the xattr `user.rgw.rgw-go-removing`, before it looks at
+    what the list names, and a change writes its entry into the list before any
+    record names the user, in an op that a marked list refuses. A change that meets
+    the mark writes the user as it is, which fails the removal, clears the mark and
+    goes on. A change that finds the user gone answers so, a CreateBucket 403
+    InvalidAccessKeyId, and gives the user nothing. The mark a removal that died
+    left is cleared by the user's next bucket or removal. radosgw neither writes
+    nor reads the mark.
 
-    - A change of owner that stopped, as its gateway died or its client left.
-      It names the new owner in the instance before that owner's list has the
-      bucket, and the old one in the entry point after that owner's list has let
-      it go. After the second write of a link neither list has the bucket, and
-      both users can be removed. A chown, a rename and the adoption of a user's
-      buckets into an account stop in such states too (plan task F70), and a
-      create that stops before it writes the list leaves one (plan task F72).
-    - An unlink, `POST /admin/bucket`, which takes the bucket off the list and
-      leaves the user in both records, as radosgw's does. A removal with
-      purge-data then leaves the bucket's objects as well ([radosgw's user removal
-      with purge-data leaves a bucket an unlink took off the user's
-      list](ceph-upstream-bugs.md#radosgws-user-removal-with-purge-data-leaves-a-bucket-an-unlink-took-off-the-users-list);
-      plan task F76).
-    - A bucket made for the user, or given to them, whose list entry is written
-      once the removal has deleted the list. The list made again with it names
-      the bucket (plan task F70).
+    An unlink, `POST /admin/bucket`, takes a bucket off the list and leaves the
+    user in both records, as radosgw's does. radosgw then removes the user, with
+    purge-data or without, and leaves the bucket and its objects to an owner that
+    is gone, whom a user made later with that uid is taken for ([radosgw's user
+    removal with purge-data leaves a bucket an unlink took off the user's
+    list](ceph-upstream-bugs.md#radosgws-user-removal-with-purge-data-leaves-a-bucket-an-unlink-took-off-the-users-list)).
+    rgw-go looks for such a bucket among all the zone's before it takes anything,
+    and refuses the removal, purge-data or not, with 409 BucketAlreadyExists and
+    the bucket's name in the message. A bucket it cannot read refuses it too, with
+    the read's error. The way out is to link the bucket to a user, this one or
+    another, and purge or keep it as such. An instance that its bucket's name does
+    not load, as a creation leaves that lost the name and died, goes with the user
+    when nothing was written to it since and it is two minutes old. Any other refuses
+    the removal too, and the message gives its id: link it to another user with
+    `bucket-id` and a `new-bucket-name` nobody has. The look reads every bucket's records,
+    so a removal takes longer the more buckets the zone has. A metadata removal of
+    the user, `DELETE /admin/metadata/user`, looks the same way.
+
+    A bucket still ends with an owner that is gone when it comes off the list, or
+    is written without one, after that look:
+
+    - An unlink that lands while the removal runs.
+    - A radosgw's link, chown or CreateBucket beside the removal, which loads the
+      user once and writes the list without a condition, so it makes a list the
+      removal has deleted again
+      ([buckets.cc:27-43](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/buckets.cc#L27-L43),
+      [buckets.cc:27-43](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/buckets.cc#L27-L43)).
+      The other way round, a radosgw's removal of a user beside a change of
+      rgw-go's looks at neither the mark nor the records.
     - radosgw's chown between its write of the new owner's list and of the entry
       point, which looks as an entry left from a bucket another owner holds
       does.
@@ -1161,6 +1177,16 @@ review and verified against the tree.
   had it. A user create sent again, which answers 409 as the user exists, writes it too
   when the user holds that key id active with the same secret. An index that names
   another user refuses the request before the user is written.
+- **An account and its users are decided on as RADOS holds them.** Where radosgw reads
+  through its metadata cache, which misses a change whose notify was lost, rgw-go reads
+  past it: the users an account's removal looks for and those whose display name a new
+  one is compared with, the account a user joins, and the user or account a bucket is
+  linked to. So an account is not removed while a user made since is in it, no user joins
+  an account that is gone, two users of an account do not get one name, and no bucket is
+  linked to an owner that is gone. An account that changes its name or email, or is
+  removed, releases the old one by its redirect as RADOS holds it, whether or not the
+  redirect has a version. One of these reads that fails refuses the request with nothing
+  written. Each is one RADOS read more for the record it decides on.
 - **The admin key, subuser, caps and quota routes differ from radosgw in
   eight ways.** On `/admin/user?key`, `?subuser`, `?caps` and `?quota`
   (`driver/rados/rgw_rest_user.cc` and `driver/rados/rgw_user.cc` at
@@ -1376,13 +1402,20 @@ review and verified against the tree.
   at v19.2.6, `:717-769` at v20.2.4), rgw-go keeps to one rule: no failure
   of an rgw-go request between two of its writes, followed by any later
   rgw-go admin or S3 request, leaves two owners reaching one bucket's data,
-  a live bucket without its name, or an instance object carrying a live
-  bucket's id that no entry point names. Only while a rename or a link of
-  a bucket is unfinished can its owner's list lack it. An unfinished
-  rename can also leave its old owner's list naming it, which grants no
-  access; the rename's retry, the one change the bucket then admits, puts
-  the lists right for every user that the bucket's names or the rename's
-  record still name (below, "A user's list can keep a bucket"). And no rgw-go link names an instance whose id another
+  a live bucket without its name, an instance object carrying a live
+  bucket's id that no entry point names, or a record naming an owner whose
+  list lacks the bucket: the new owner's list has it before any record names
+  that owner, and the old owner's until none names the old one. The same holds
+  for changes of one bucket that run at once, through any of rgw-go's gateways. A
+  change writes the owner's list, even when that names the bucket already, between
+  its read of the bucket's instance and its write of it; whatever takes an entry
+  off a list reads the list, then the records, writes the instance as it is, and
+  removes the entry only while the list is as it was. So one of the two starts
+  over. From its first write on, a change runs to its end though its client has
+  left. One that stops, as its gateway dies, can leave the list of an owner no
+  record names with the bucket, which grants no access, until a gateway settles it
+  ("What a creation or a change of owner that stopped left is settled within
+  minutes"). And no rgw-go link names an instance whose id another
   entry point already loads, so what radosgw's own failed rename leaves is
   not turned into a second owner either.
   - A link whose bucket ends under a name another bucket's entry point
@@ -1469,11 +1502,12 @@ review and verified against the tree.
     old name gets the new owner, a default ACL, or on a retry the ACL of that
     owner's it holds, and the record, under the
     version read, so a rename that loses that write to a removal or to the
-    freeing of its claim below has changed nothing of the bucket; the old
-    owners' list entries go, those the record names too; the instance
-    under the new name is written; the owner's list gains the new name;
-    the old instance goes, then the old entry point, while it names the
-    bucket and under the version read; last the record goes.
+    freeing of its claim below has changed nothing of the bucket; the instance
+    under the new name is written; the old instance goes, then the old entry
+    point, while it names the bucket and under the version read; then the old
+    owners' list entries, those the record names too; last the record goes. The
+    owner's list has the new name before its entry point is written, in an entry
+    without the bucket's id until the instance under the new name is there.
     radosgw writes the new instance before its entry point, gives the new
     owner only to the new instance and removes the old entry point before
     the old instance (docs/ceph-upstream-bugs.md, "radosgw's failed bucket
@@ -1494,7 +1528,8 @@ review and verified against the tree.
     claim records in the new name's entry point, is live, which answers 409
     ConcurrentModification. It first rewrites that rename's old instance,
     when one is left, under the version read, so a retry of the rename that
-    read it before fails, having changed nothing of the bucket. The old
+    read it before fails, having changed nothing of the bucket, and takes the
+    name off the bucket list of the user the rename was for. The old
     name's entry point carries no claim, so it is freed even while the
     rename's record is live: that is the rename's own next step, and a
     retry through the new name completes the rename. radosgw answers
@@ -1502,7 +1537,8 @@ review and verified against the tree.
   - A rename that loses its new name to a bucket created after its check
     answers 409 BucketAlreadyExists having written nothing, and one that
     loses its first instance write answers 409 ConcurrentModification
-    having written only its claim of the new name: the bucket
+    having written only its claim of the new name and that name in the
+    new owner's list: the bucket
     keeps its old name, its owner, its ACL and its owner's list entry, and
     carries no record, so a later request is not refused.
   - A bucket configuration write made through either name while a rename
@@ -1730,10 +1766,13 @@ review and verified against the tree.
       with the same `bucket` and `uid`, puts it back. An entry may name an instance
       that is left, as after that rename, and the log then gives the instance's id,
       as nothing else leads to it.
-      Do not send the unlink while a link, a rename or a delete of the bucket runs,
-      through either gateway or `radosgw-admin`: even with `gone-only` it can then
-      take a live bucket off the list. The same link of the bucket to its owner puts
-      it back.
+      Beside a creation, a link, a rename or a delete that rgw-go runs, the unlink is
+      safe: a creation starts again with another instance, the others write the entry
+      again once the bucket has its name, and a delete that fails, and gives the bucket
+      back its name, writes the entry again. Do not send it while radosgw or `radosgw-admin` runs a
+      link, a rename or a delete of the bucket: it puts the entry of a bucket back that
+      got its name meanwhile, but one still running can then lose a live bucket its
+      place in the list. A link of the bucket to its owner puts it back.
   - A bucket rename moves the lifecycle entry to the new name. An entry is
     keyed by the bucket's tenant, name and marker, and radosgw's rename
     moves none, so the renamed bucket's rules stop running
@@ -1755,20 +1794,22 @@ review and verified against the tree.
     ([rgw_lc.cc:1776-1783](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_lc.cc#L1776-L1783)),
     which costs one bucket load per pass until the bucket's next lifecycle
     configuration put or delete, or its removal.
-  - A link without a rename and the adoption's chown write the bucket's
-    instance first, under the version they read, and the lists and the entry
-    point after it. radosgw's link takes the old owner's list entry first
+  - A link without a rename and the adoption's chown write the new owner's list
+    first, then the bucket's instance, under the version they read, then the entry
+    point, and take the bucket off the old owner's list last. radosgw's link takes the old owner's list entry first
     ([rgw_bucket.cc:1117-1159](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_bucket.cc#L1117-L1159),
     [rgw_bucket.cc:1268-1310](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_bucket.cc#L1268-L1310)),
     and its chown writes both lists and the entry point before the instance
     ([rgw_sal_rados.cc:704-750](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L704-L750),
     [rgw_sal_rados.cc:722-768](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L722-L768)).
     So one that loses the instance to another write, a removal's claim
-    included, has changed nothing, and answers 409 ConcurrentModification or,
+    included, has changed no record, takes its list entry back, and answers 409 ConcurrentModification or,
     for a chown, reads the bucket again. One that stops later leaves the
     bucket its new owner's, with the entry point still naming the old one, and
     its retry finishes it: a link takes the old owner from the entry point,
-    and an adoption looks for the bucket in the moving user's list and then,
+    which carries the former owners in the xattr `user.rgw.rgw-go-former-owners`
+    from the link's write of it until their lists have let the bucket go, and an
+    adoption looks for the bucket in the moving user's list and then,
     by the entry point, among the account's, which it reads whole.
   - Until the old owner's list entry goes, that list names a bucket another
     owner holds, and a radosgw or radosgw-admin that removes the old owner
@@ -1776,9 +1817,11 @@ review and verified against the tree.
     removes each bucket the list names without judging its owner
     ([rgw_user.cc:1970-1981](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L1970-L1981),
     [rgw_user.cc:1976-1987](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1976-L1987)).
-    A link removes the entry in the write after the instance's. An adoption's
-    chown writes the account's list between the two, as its retry has no other
-    way to find a bucket in neither list. A gateway that dies in the window
+    The window runs from the instance's write to the change's last, one write
+    longer than if the entry went before the entry point is written. Without the
+    entry, though, a change that stopped there would leave the old owner in a
+    record no list leads to, and a user made later with that uid would own the
+    bucket. A gateway that dies in the window
     leaves it open until the link or the user's modify is sent to rgw-go
     again, or the user is removed through rgw-go, which leaves the bucket;
     radosgw-admin's link does not close it, as it unlinks the ACL's owner, by
@@ -1790,7 +1833,21 @@ review and verified against the tree.
     bucket's instance, and a failure is returned; radosgw removes the ACL
     owner's entry by name and logs a failure. An unlink removes the named
     owner's entry by name, as radosgw does, and returns a failure that
-    radosgw logs and skips.
+    radosgw logs and skips. It marks the entry point unlinked before it takes the
+    entry, where radosgw takes the entry first, so one that stops in between leaves
+    the bucket listed. One that meets a link which is giving the user the bucket
+    fails that link or answers 409 ConcurrentModification.
+  - A change of a bucket's owner or name to a user who is suspended suspends the
+    bucket. radosgw leaves its flag as it was, so the bucket stays open to whomever
+    its ACL or policy lets in while the rest of the user's are closed
+    (docs/ceph-upstream-bugs.md, "[radosgw leaves a bucket's suspension as it was when
+    its owner
+    changes](ceph-upstream-bugs.md#radosgw-leaves-a-buckets-suspension-as-it-was-when-its-owner-changes)").
+    rgw-go reads the user past its cache after the change's last record, one read
+    more, so a suspension that runs beside the change does not miss the bucket. A
+    bucket that is suspended stays so whoever gets it, as in radosgw: nothing in its
+    record tells one that was closed with its owner from one an administrator closed
+    (`radosgw-admin bucket suspend`). Enabling the new owner opens it.
   - An unlink reads the bucket's entry point and instance past the metadata
     cache before it writes anything. radosgw takes the user's list entry and
     then judges the entry point through its cache
@@ -1882,6 +1939,11 @@ review and verified against the tree.
   the buckets it reached enabled, open to whomever their policies let in. Send the
   enable again to finish it, or the suspension to go back.
 
+  A suspension or an enable reads the entry point and the instance of each listed
+  bucket, one bucket after another as radosgw does, and writes the instance of each it
+  changes. A list of 100,000 names took it 88 to 158 s on a test cluster, so give the
+  client of such a request a timeout to match.
+
   In rgw-go, a suspension and an enable skip, with a warning that names it, a
   listed name that loads no bucket when read past the metadata cache. radosgw
   answers NoSuchUser there and changes nothing of the user.
@@ -1890,22 +1952,43 @@ review and verified against the tree.
   - A gateway that missed the notify of the user's write serves the user until its
     cached record expires, 900 s by default.
   - A request is checked when it is authenticated, before its body is read. One whose
-    body is still on its way goes on: a PUT of an object or its tags and a
-    DeleteObjects in any bucket, and a change of the settings of a bucket another
-    owner holds. A change of a suspended bucket's settings is refused. A CreateBucket
-    makes a bucket that is not suspended, which others can use as its ACL allows,
-    until the suspension is sent again. The next paragraph has one that this does not
-    reach (docs/ceph-upstream-bugs.md, "[radosgw lets a CreateBucket under way outlive its user's
-    suspension](ceph-upstream-bugs.md#radosgw-lets-a-createbucket-under-way-outlive-its-users-suspension)").
-    Plan task F68 has rgw-go suspend it.
+    body is still on its way goes on: a write of an object, of its tags, its
+    retention or its legal hold, a multipart completion, and a DeleteObjects, in a
+    bucket another owner holds. Each finishes only what was begun. It can take as
+    long as the client likes: a gateway waits 65 s for each read of a body
+    (`request_timeout_ms`) and sets no limit on the whole, so a client that sends a few
+    bytes a minute keeps the request open. Restart the gateways to end such requests.
 
-  In rgw-go, no suspension reaches a bucket whose CreateBucket lost its client
-  between the write of the entry point and that of the owner's list, whenever it was
-  made. The bucket is there and in no list: ListBuckets does not show it, and others
-  use it as its ACL allows, with every suspension answered 200. `radosgw-admin
-  metadata list bucket` names it. Link it to its owner, `PUT /admin/bucket` with
-  `bucket` and `uid`, and send the suspension again. Plan task F72 has the create
-  finish without its client.
+  Three more go on in radosgw. A change of the settings of a bucket another owner
+  holds, or of the ACL of an object in it, is stored, and so is a metadata put, `PUT
+  /admin/metadata`: with the cap `metadata=write` a user who holds one of its own
+  record over its suspension is enabled again by it (docs/ceph-upstream-bugs.md,
+  "[radosgw carries out a metadata put of a user suspended while its body
+  arrives](ceph-upstream-bugs.md#radosgw-carries-out-a-metadata-put-of-a-user-suspended-while-its-body-arrives)").
+  rgw-go judges the user again, by its cached record, once the body
+  is read, and answers 403 UserSuspended. That cap still replaces any user's whole
+  record, caps included, so whoever has it is an administrator, and a second user of
+  theirs undoes a suspension of the first: take the cap away, or remove the user. And a
+  CreateBucket makes a bucket that is
+  not suspended, which others can use as its ACL allows, until the suspension is sent
+  again (docs/ceph-upstream-bugs.md, "[radosgw lets a CreateBucket under way outlive
+  its user's
+  suspension](ceph-upstream-bugs.md#radosgw-lets-a-createbucket-under-way-outlive-its-users-suspension)").
+  rgw-go reads the user past its cache once the new bucket is in the user's list and
+  has its name, one read more for each creation, and suspends the bucket of a user who
+  is suspended or cannot be read. The create then answers 403 UserSuspended, or the
+  read's error, and the bucket stays, for an enable of the user to open. An enable that
+  runs beside such a create can miss the bucket and leave it suspended; the enable sent
+  again clears it. An account's bucket is left alone, as a suspension leaves it.
+
+  No suspension, in either gateway, reaches a bucket that is in no list: one whose
+  radosgw died between the write of the entry point and that of the owner's list, or
+  failed to write the list. rgw-go writes the list first ("A new bucket is in its
+  owner's list before anybody can use it"). ListBuckets does not show it, and others use it as
+  its ACL allows, with every suspension answered 200. `radosgw-admin metadata list
+  bucket` names it. The owner's CreateBucket of the name lists it again; or link it
+  to its owner, `PUT /admin/bucket` with `bucket` and `uid`. Then send the suspension
+  again.
 - **Suspending a user leaves another user's bucket alone.** `POST /admin/user`
   with `suspended` sets or clears the suspension of the buckets in the user's
   list. rgw-go skips, with a warning, one whose instance and entry point both name
@@ -10848,6 +10931,25 @@ differ, rgw-go does the following.
     shard count](ceph-upstream-bugs.md#v21s-createbucket-tells-another-user-a-buckets-object-lock-state-index-type-and-shard-count)").
   - A bucket whose ACL does not decode is so taken as its owner's alone. v21.0.0
     compares no owner beside the ACL, and answers 200 to anybody.
+- **A CreateBucket that fails takes back what it wrote.** When an index shard, the
+  instance or the entry point of a new bucket is refused, rgw-go waits for the answers
+  of the writes it has sent and removes the index and the instance before it answers.
+  It does so for a client that has left too, for at most 10 s. radosgw returns when the
+  instance or the entry point fails and leaves the index, and the instance, with
+  nothing that names them
+  ([rgw_rados.cc:2424-2465](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L2424-L2465),
+  [rgw_rados.cc:2519-2560](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L2519-L2560)).
+  A write that times out may have been carried out. After such a write of the instance
+  or the entry point rgw-go removes nothing, as radosgw does not, and logs the bucket's
+  id.
+
+  The metadata put of a bucket instance takes back only the index shards it made
+  itself, and only while nothing has been written to them since. A shard whose write
+  timed out may have been there, with its entries, so it stays, and the log names it;
+  sending the put again finishes the index. radosgw removes the shards that were there
+  too (docs/ceph-upstream-bugs.md, "[radosgw removes a bucket's index when a metadata
+  put fails to initialize one
+  shard](ceph-upstream-bugs.md#radosgw-removes-a-buckets-index-when-a-metadata-put-fails-to-initialize-one-shard)").
 - **CreateBucket of a bucket that exists creates nothing.** For a request that
   passes the checks of a bucket that exists, a radosgw of either release makes a
   whole bucket, index shards and instance, before the entry point refuses it, and
@@ -10872,12 +10974,181 @@ differ, rgw-go does the following.
   layout](ceph-upstream-bugs.md#radosgws-bucket-creation-retry-leaks-the-abandoned-instance-and-repeats-its-log-layout)").
   rgw-go removes the abandoned try's instance and index, logging what it
   cannot remove, and starts each try from a fresh layout.
-- **A failed owner link fails the create.** When adding a new bucket to its
-  owner's bucket list fails, both unlink it again; radosgw then answers 200,
-  rgw-go the link's error (`docs/ceph-upstream-bugs.md`, "[radosgw reports a
-  bucket whose owner link failed as
-  created](ceph-upstream-bugs.md#radosgw-reports-a-bucket-whose-owner-link-failed-as-created)").
-  The bucket stays for its owner's re-create, which links it, on both.
+- **A new bucket is in its owner's list before anybody can use it.** radosgw writes
+  a bucket's entry point, from when on the bucket serves requests, and then adds it to
+  its owner's list
+  ([rgw_sal_rados.cc:190](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L190),
+  [rgw_sal_rados.cc:207](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L207)).
+  rgw-go makes the same two writes the other way round. A gateway that dies between
+  them, or a list that cannot be written, leaves no bucket that serves requests and
+  that neither its owner's ListBuckets nor a suspension of the owner finds.
+  - When the list cannot be written the create fails and nothing of the bucket stays.
+    radosgw unlinks the bucket again and answers 200, with the bucket there and
+    unlisted (`docs/ceph-upstream-bugs.md`, "[radosgw reports a bucket whose owner link
+    failed as
+    created](ceph-upstream-bugs.md#radosgw-reports-a-bucket-whose-owner-link-failed-as-created)").
+  - Between the two writes, a few milliseconds, the list names a bucket that is not
+    there. A gateway that dies between them leaves it so for about three minutes (the
+    next entry). ListBuckets shows the name, which answers NoSuchBucket, and rgw-go
+    suspends, enables and removes the owner all the same. An operator of a radosgw or
+    a `radosgw-admin` beside rgw-go sees, on both releases:
+    - `user suspend` and `user enable` fail with "No such file or directory" and leave
+      the user as they were, with some of the buckets changed
+      ([rgw_rados.cc:5405-5441](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_rados.cc#L5405-L5441),
+      [rgw_rados.cc:6052-6088](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L6052-L6088),
+      [rgw_user.cc:2098-2133](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L2098-L2133),
+      [rgw_user.cc:2104-2139](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L2104-L2139)).
+      Send the command again: that is all it takes when a creation was under way. Or
+      suspend the user through rgw-go.
+    - `user rm` without `--purge-data` refuses, as for any listed bucket. With it, the
+      command removes the instance the entry names, and fails when that is gone
+      ([rgw_user.cc:1964-1982](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L1964-L1982),
+      [rgw_user.cc:1970-1988](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1970-L1988)).
+      `account rm` does the same
+      ([rgw_account.cc:343-360](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_account.cc#L343-L360),
+      [rgw_account.cc:343-360](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_account.cc#L343-L360)).
+    - `user rename` stops at the entry when the instance is gone
+      ([rgw_user.cc:1621-1627](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_user.cc#L1621-L1627),
+      [rgw_user.cc:1627-1633](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_user.cc#L1627-L1633)).
+    - `user stats --sync-stats`, the quota's sync and a user's info with `sync` log it
+      and go on
+      ([rgw_user.cc:32-38](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_user.cc#L32-L38),
+      [rgw_user.cc:32-38](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_user.cc#L32-L38));
+      so do `bucket limit check`, `bucket check` by user, and a user's move into an
+      account. `bucket list --uid` prints the name, the usage of a user shows it empty,
+      and it counts for `max_buckets`
+      ([rgw_op.cc:3196-3210](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3196-L3210),
+      [rgw_op.cc:3424-3438](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3424-L3438)).
+- **What a creation or a change of owner that stopped left is settled within
+  minutes.** rgw-go notes each CreateBucket, link, rename and chown, and each metadata
+  put of an entry point, before its first write of an owner's list, in one object,
+  `list-changes`, in the domain root's pool under the domain root's namespace with
+  `.rgw-go-list-changes` appended (`root.rgw-go-list-changes` in a default zone). It
+  takes the note out once the lists and the records agree and the bucket of a
+  suspended user is suspended: two RADOS writes more for each. Every gateway goes over
+  the notes once a minute and settles those two minutes old or older, so within about
+  three minutes of a gateway's death while another runs, or of its start: a creation
+  without its entry point is removed, its instance, its index and its place in the
+  list; a link, a rename or a chown that has changed a record is finished, and one that
+  has not is taken back; each list is made to name what the records say; and a bucket
+  of a suspended user is suspended. radosgw neither reads nor writes the notes.
+  - The requests to Ceph the driver sends for one change of a bucket with 11 index
+    shards whose owner has a list, as reads and writes, then the notifies and listings beside
+    them, and in brackets the same without the notes and the checks of this section:
+    CreateBucket 18 and 2 (15 and 2), a link 15 and 4 (9 and 3), a chown 15 and 2 (10
+    and 2), a rename 32 and 9 (20 and 9), a delete 69 and 3 (68 and 3). An owner's
+    first bucket takes 3 more. A pass over the notes is one read a minute when there
+    are none. With one note, that read counted, a pass over a change that is settled
+    already is 5 or 6 reads and writes for a creation, 10 for a link or a chown, and 15
+    to 20 for a rename. The pass that finishes or undoes the change is up to 45 for a
+    creation, 21 for a link or a chown and 47 for a rename, and up to 8 notifies and
+    listings. A settled note is gone over until it is ten minutes old, about eight
+    passes.
+  - A change that is only slow may be taken for one that stopped, after two minutes
+    or by a gateway whose clock is ahead. Its note stays all the same until it is ten
+    minutes old, and is settled again each minute, so what the change writes later is
+    settled too, even when its gateway dies first. A change that ends without
+    everything in agreement writes its note anew, with the time of its end, however long
+    it took.
+  - One change can still stay unsettled: one that stood still for more than eight
+    minutes after its note was first settled, wrote again, and died before its end. No
+    note tells of what that leaves:
+    - A bucket whose records name two owners, or that is missing in its owner's list. A
+      link of the bucket to the owner it is to have mends both, unless a rename left
+      it. Then the link answers 409 ConcurrentModification, and so does `DELETE
+      /admin/metadata/bucket` of the new name. The same rename sent again finishes it.
+      Where its new owner was suspended meanwhile, enable them first, as below.
+    - A name in the list of a user who does not have the bucket. An unlink of the bucket
+      from that user takes it off and leaves the bucket with its owner. It answers 400
+      InvalidArgument all the same, as the bucket is not that user's.
+    - A bucket that stays open though its user was suspended while the change stood
+      still. Its objects are served to whomever its ACL lets in. Suspending the user
+      again shuts it, and so does linking it to that user again.
+    - An instance without a name, of a creation. It holds no objects, only a record and at
+      most an empty index. On Squid `DELETE
+      /admin/metadata/bucket.instance?key=<name>:<id>` removes the record. On Tentacle
+      that request removes nothing, as in radosgw.
+    - A name without a bucket: the entry point of a creation whose instance another
+      gateway had taken. CreateBucket of that name answers 404 NoSuchKey, however often
+      it is sent, and does not mend it. `DELETE /admin/metadata/bucket?key=<name>`
+      removes the entry point and the entry in the owner's list, and CreateBucket then
+      makes the bucket.
+
+    Plan task F109 is to close this.
+  - A note is settled by what the records say then, not by what it was written for.
+    The bucket belongs to the owner in its instance, and an entry point that names
+    another, as a radosgw's chown that lost its last write leaves it, is made to name
+    that one. A bucket given to another since stays with that one, and its entry point
+    and lists are made to say so. When a radosgw gave it away by one of the two names of
+    a rename that stopped, the bucket keeps that name and loses the other: by the new
+    name the rename is finished for the owner it has there, and by the old name it is
+    taken back. Given by each name to an owner of its own, it stays as it is. The note
+    then cannot be settled, and the rename sent again gives the bucket to the rename's
+    owner under the new name. The same holds for a bucket that had two names before the
+    rename, from a rename of a radosgw's that stopped, and was given away by the old one
+    after it.
+  - A note that cannot be settled is tried again each minute until it is an hour old,
+    under the same note, with the same requests each time. The log has the reason at the
+    first try and then every ten minutes.
+  - A creation taken for stopped meets the gateway that ends it in the bucket's
+    instance and in its index. That gateway claims the instance, reads each shard of
+    the index with its version, looks for the entry point, and removes each empty shard
+    only at that version, before the instance. The creation reads the instance once
+    more after its entry point, one RADOS read: it makes the claimed bucket whole again,
+    or starts over with another instance. A write of an object needs its shard, on both
+    gateways, so no object that was acknowledged is lost, and one sent while shards are
+    missing is refused. A gateway that dies while it ends such a creation, just as
+    the entry point comes, leaves the bucket refusing writes until the note is settled.
+  - An indexless bucket has no such shard, so nothing tells the gateway of an object
+    written once it has looked for the entry point, and it leaves such a creation alone.
+    One that stopped keeps its instance and its place in the list. The owner's next
+    CreateBucket of the name makes the bucket and leaves the instance, a record without
+    objects. A link of the bucket by its id gives it its name. Until either, a radosgw's
+    suspension of the owner fails at the name, and the owner's removal is refused.
+  - A rename that stopped and whose bucket was suspended, or had its settings changed,
+    by one of its two names since, is not settled. Until then both names load the
+    bucket, the old one with the old owner's entry point, and a link, a rename to
+    another name and a delete of either name answer 409 ConcurrentModification. Sent
+    again, the rename answers 409 too and names what differs: `b and n hold different
+    settings (suspended): set them alike by both names, then link again`. An operator
+    sets the named settings alike by both names and sends the same rename again. For
+    `suspended` that is to enable the new owner, send the rename and suspend the owner
+    again. After an hour the note is dropped with an error in the log that names the
+    bucket, its instance and the owner, and the two names stay as they are until the
+    rename is sent again as above.
+  - Any other note that cannot be settled for an hour, as when the user of the change
+    is gone or an entry of a list does not decode, is dropped with the same error.
+  - A bucket that is deleted before its creation has answered is made again, where
+    radosgw answers 200 with no bucket there.
+  - A bucket's delete makes no note. One that dies before its last write leaves the
+    name in the list, as in radosgw, until the owner's next creation of the name, a
+    creation at a full list, an unlink with `gone-only` or the owner's removal.
+- **max_buckets holds for creations at the same moment.** Both gateways count an
+  owner's buckets when a CreateBucket is authorized. radosgw does not count them
+  again
+  ([rgw_op.cc:3170-3213](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_op.cc#L3170-L3213),
+  [rgw_op.cc:3398-3441](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L3398-L3441)),
+  so all of those that count before the first is listed for its owner go through
+  (`docs/ceph-upstream-bugs.md`, "[radosgw lets CreateBuckets at the same moment past
+  max_buckets](ceph-upstream-bugs.md#radosgw-lets-createbuckets-at-the-same-moment-past-max_buckets)").
+  rgw-go adds the bucket to the owner's list on the condition that the list is the
+  one it counted, and counts again when it is not. Of the creations rgw-go serves at
+  once, on one gateway or several, as many succeed as there is room for. The others
+  answer 400 TooManyBuckets, and as the list comes before the entry point ("A new
+  bucket is in its owner's list before anybody can use it") their buckets never
+  served a request. A creation that nothing interferes with sends no more than one
+  without a limit does, beside the count itself, which radosgw makes too. A radosgw
+  beside rgw-go takes no part, and can still go past the limit.
+- **A bucket that was never made does not count for max_buckets for long.** A gateway
+  that dies in a CreateBucket or a DeleteBucket can leave its owner's list naming a
+  bucket that is not there. In radosgw it counts for `max_buckets` until the owner makes
+  a bucket of that name again. rgw-go, before it refuses a creation for a full list,
+  takes such names off it: each whose bucket is two minutes old or older, whose entry
+  point is gone, and whose instance is gone as well, or is as its creation wrote it with
+  no object in its index; that instance goes with its index. A
+  younger one may be a creation that is under way, and still counts. A list of more than 1000 buckets is looked at a thousand
+  names at a time, from a place taken at random. The entry points come from the
+  metadata cache.
 - **A bucket delete retries an instance removal that lost to another
   write.** Both gateways read the instance again by its id when a delete
   begins (`RadosBucket::remove`, `driver/rados/rgw_sal_rados.cc:356-360` at

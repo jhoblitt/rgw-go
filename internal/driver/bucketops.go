@@ -83,9 +83,17 @@ func (s *Store) hasIndexObjects(info *meta.BucketInfo) bool {
 // https://github.com/ceph/ceph/blob/v19.2.6/src/cls/rgw/cls_rgw_client.h#L305-L314 at v19.2.6;
 // IndexInitWriter,
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/services/svc_bi_rados.cc#L411-L492 at v20.2.4).
-// The first failure stops further shards, and every shard this call created is
-// removed again before its error is returned.
-func (s *Store) initIndex(ctx context.Context, info *meta.BucketInfo) error {
+// The first failure, or the caller's end, stops further shards. The answer of
+// each one already sent is waited for, since the OSD carries out what it was
+// sent whoever still waits, and then every shard this call made is removed
+// before the first error is returned; neither ends with ctx, and each ends
+// after settleBound. A shard that was there before stays, whatever the others
+// answered, and so does one written since this call made it.
+//
+// fresh says that no other bucket has had info's id. A shard whose write may
+// have landed is then this call's and removed with the rest; else it may have
+// been there with its entries, and is left and logged.
+func (s *Store) initIndex(ctx context.Context, info *meta.BucketInfo, fresh bool) error {
 	if !s.hasIndexObjects(info) {
 		return nil
 	}
@@ -95,43 +103,84 @@ func (s *Store) initIndex(ctx context.Context, info *meta.BucketInfo) error {
 	}
 	var (
 		mu      sync.Mutex
-		created []string
+		first   error
+		made    = map[string]uint64{}
+		unknown []string
 	)
-	g, gctx := errgroup.WithContext(ctx)
+	launch, stop := context.WithCancel(ctx)
+	defer stop()
+	wctx, release := outlast(launch, s.settleFor())
+	defer release()
+	var g errgroup.Group
 	g.SetLimit(max(s.opts.bucketIndexMaxAIO, 1))
 	for _, oid := range shardOIDs(info, info.Layout.Current) {
 		g.Go(func() error {
-			if cerr := gctx.Err(); cerr != nil {
-				return cerr
+			if launch.Err() != nil {
+				return nil
 			}
 			wop := radosclient.NewWriteOp()
 			wop.Create(true)
 			rgwcls.BucketInitIndex(wop)
-			_, werr := pool.Write(gctx, oid, wop, radosclient.OpFlagNone)
+			ver, werr := pool.Write(wctx, oid, wop, radosclient.OpFlagNone)
+			mu.Lock()
+			defer mu.Unlock()
 			switch {
+			case werr == nil:
+				made[oid] = ver
+				return nil
 			case errors.Is(werr, radosclient.ErrExists):
 				return nil
-			case werr != nil:
-				return fmt.Errorf("initializing index shard %s: %w", oid, op.FromRADOS(werr, op.ScopeBucket))
+			case mayHaveLanded(werr):
+				unknown = append(unknown, oid)
 			}
-			mu.Lock()
-			created = append(created, oid)
-			mu.Unlock()
+			if first == nil {
+				first = fmt.Errorf("initializing index shard %s: %w", oid, op.FromRADOS(werr, op.ScopeBucket))
+			}
+			stop()
 			return nil
 		})
 	}
-	err = g.Wait()
-	if err == nil {
+	_ = g.Wait() //nolint:errcheck // no goroutine of it returns an error
+	if first == nil {
+		first = ctx.Err()
+	}
+	if first == nil {
 		return nil
 	}
-	for _, oid := range created {
-		wop := radosclient.NewWriteOp()
-		wop.Remove()
-		if _, rerr := pool.Write(ctx, oid, wop, radosclient.OpFlagNone); rerr != nil {
-			slog.WarnContext(ctx, "could not remove an index shard after a failed initialization", slog.String("oid", oid), slog.Any("error", rerr))
+	if fresh {
+		for _, oid := range unknown {
+			made[oid] = 0
 		}
+	} else if len(unknown) > 0 {
+		slog.WarnContext(ctx, "leaving index shards whose initialization did not answer, as they may have been there before",
+			slog.String("bucket", info.Bucket.Key()), slog.Any("oids", unknown))
 	}
-	return err
+	s.removeShards(ctx, pool, made)
+	return first
+}
+
+// removeShards removes the index shards a failed initialization made, each at
+// the version it was made at, or whatever its version is for one whose version
+// is 0. It does not end with ctx, and logs what it cannot remove.
+func (s *Store) removeShards(ctx context.Context, pool radosclient.Pool, made map[string]uint64) {
+	sctx, cancel := s.settling(ctx)
+	defer cancel()
+	var g errgroup.Group
+	g.SetLimit(max(s.opts.bucketIndexMaxAIO, 1))
+	for oid, ver := range made {
+		g.Go(func() error {
+			wop := radosclient.NewWriteOp()
+			if ver != 0 {
+				wop.AssertVersion(ver)
+			}
+			wop.Remove()
+			if _, err := pool.Write(sctx, oid, wop, radosclient.OpFlagNone); err != nil && !errors.Is(err, radosclient.ErrNotFound) {
+				slog.WarnContext(ctx, "could not remove an index shard after a failed initialization", slog.String("oid", oid), slog.Any("error", err))
+			}
+			return nil
+		})
+	}
+	_ = g.Wait() //nolint:errcheck // no goroutine of it returns an error
 }
 
 // cleanIndex is clean_index for the current index: every shard removed, at
@@ -197,13 +246,74 @@ func (s *Store) newBucketInfo(p op.CreateBucketParams, indexType meta.IndexType)
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_rados.cc#L2434-L2447;
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_rados.cc#L2542-L2555).
-func (s *Store) discardInstance(ctx context.Context, info *meta.BucketInfo) {
-	if err := s.cleanIndex(ctx, info); err != nil {
-		slog.WarnContext(ctx, "could not remove bucket index", slog.String("bucket", info.Bucket.Name), slog.Any("error", err))
-	}
-	if err := s.removeInstance(ctx, info.Bucket, nil); err != nil {
+// It does not end with ctx (settling). The instance goes first, as v says the try
+// wrote it: one that another has written since, as an operator's link by the
+// bucket's id does, is a bucket of theirs, and stays with its index and
+// its owner's entry. It reports whether it left it so.
+func (s *Store) discardInstance(ctx context.Context, info *meta.BucketInfo, v *objv) (taken bool) {
+	ctx, cancel := s.settling(ctx)
+	defer cancel()
+	if err := s.removeInstance(ctx, info.Bucket, &objv{read: v.read}); err != nil && !errors.Is(err, op.ErrNoSuchBucket) {
 		slog.WarnContext(ctx, "failed to remove bucket instance info", slog.String("instance", info.Bucket.InstanceOID()), slog.Any("error", err))
+		return errors.Is(err, op.ErrConcurrentModification)
 	}
+	s.discardIndex(ctx, info)
+	return false
+}
+
+// discardListed is discardInstance for a try listNew may have listed for owner,
+// whose creation ends at err before its entry point is there: its entry goes
+// last, and the one it wrote over, over, comes back in its place. Then its note,
+// note, goes, unless anything of it is left, which the note's settling takes.
+func (s *Store) discardListed(ctx context.Context, owner meta.Owner, info *meta.BucketInfo, v *objv, over *user.BucketEntry, note *changeNote, err error) {
+	if s.discardInstance(ctx, info, v) {
+		return
+	}
+	b := info.Bucket
+	if uerr := s.takeBack(ctx, owner, b, over); uerr != nil {
+		slog.WarnContext(ctx, "failed to unlink a bucket that was not created", slog.String("bucket", b.Name), slog.String("id", b.ID),
+			slog.Any("creation", err), slog.Any("error", uerr))
+		return
+	}
+	note.done(ctx)
+}
+
+// discardIndex removes the index of a try without an instance, logging what it
+// cannot remove. It does not end with ctx (settling).
+func (s *Store) discardIndex(ctx context.Context, info *meta.BucketInfo) {
+	ctx, cancel := s.settling(ctx)
+	defer cancel()
+	if err := s.cleanIndex(ctx, info); err != nil {
+		slog.WarnContext(ctx, "could not remove bucket index", slog.String("bucket", info.Bucket.Name), slog.String("id", info.Bucket.ID), slog.Any("error", err))
+	}
+}
+
+// createInstance writes the instance of a new bucket whose index is there, and
+// answers with ctx's error once ctx has ended. A failure removes the index when
+// the instance was not stored, and the instance too when ctx ended after it was.
+// One that does not say whether the instance was stored leaves both, as radosgw
+// leaves the index on every failure, and logs the bucket's id.
+func (s *Store) createInstance(ctx context.Context, info *meta.BucketInfo, attrs map[string][]byte, v *objv) error {
+	if err := ctx.Err(); err != nil {
+		s.discardIndex(ctx, info)
+		return err
+	}
+	wctx, release := outlast(ctx, s.settleFor())
+	defer release()
+	err := s.writeInstance(wctx, info, attrs, true, info.CreationTime.Time, v)
+	switch {
+	case err == nil && ctx.Err() == nil:
+		return nil
+	case err == nil:
+		s.discardInstance(ctx, info, v)
+		return ctx.Err()
+	case mayHaveLanded(err):
+		slog.WarnContext(ctx, "leaving the index of a new bucket whose instance may have been stored",
+			slog.String("bucket", info.Bucket.Name), slog.String("id", info.Bucket.ID), slog.Any("error", err))
+	default:
+		s.discardIndex(ctx, info)
+	}
+	return err
 }
 
 // CreateBucket implements op.BucketStore as RGWRados::create_bucket
@@ -216,8 +326,20 @@ func (s *Store) discardInstance(ctx context.Context, info *meta.BucketInfo) {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L159-L231;
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L168-L248).
-// Each try initializes the index, writes the instance exclusively and then
-// the entry point exclusively, each under a fresh version. When the entry
+// Each try initializes the index, writes the instance exclusively, adds the
+// bucket to its owner's list (listNew) and then writes the entry point
+// exclusively, the two records each under a fresh version. radosgw lists the
+// bucket after its entry point
+// (https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L190 at v19.2.7,
+// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L207 at v20.2.4).
+// The entry point makes the bucket: nobody reaches it before. A creation that is
+// slow may be taken for one that stopped, so it reads its instance once the entry
+// point is there, and starts again without it (keepNew, EndCreation). What one
+// that stopped left is found by the note it made first (listchange.go). So a bucket that
+// can be used is in its owner's list, where a suspension of the owner finds it,
+// wherever a create stops, and one that is refused holds nothing of anybody's.
+// From the list's write on a create runs past the end of ctx; before it, a try
+// whose caller left is removed (initIndex, createInstance). When the entry
 // point exists, the bucket is read by name: when that finds none, the try is
 // abandoned and another made with a new id, and after twenty tries the create
 // fails with radosgw's -ENOENT, NoSuchKey with no message
@@ -227,11 +349,11 @@ func (s *Store) discardInstance(ctx context.Context, info *meta.BucketInfo) {
 // is returned with ErrBucketAlreadyExists. That existing bucket is linked to
 // p.Owner when it is p.Owner's and its list lacks it, repairing a creation that
 // died before its link, but not while another name has the bucket
-// (restoreEntry), and never when it is another owner's. A new bucket is linked to its
-// owner, and a link that fails unlinks it again and is returned. After a link
-// the entry point is read again, and when a concurrent delete has removed it,
-// or it names another instance, the bucket is unlinked once more. Every
-// unlink removes only an owner's entry naming the bucket's own instance.
+// (restoreEntry), and never when it is another owner's; when a concurrent delete
+// has removed its entry point by then, it is unlinked again (unlinkIfRemoved).
+// A new bucket whose link or whose entry point is refused is unlinked and
+// removed. Every unlink removes only an owner's entry naming the bucket's own
+// instance.
 //
 // With p.Exists none of that is tried: the bucket is read past the metadata
 // cache and answered as one that refused the entry point, its owner's link
@@ -239,6 +361,9 @@ func (s *Store) discardInstance(ctx context.Context, info *meta.BucketInfo) {
 // initialize an index and an instance first, and v21 answers from its cache
 // and links nothing (docs/differences.md, "CreateBucket of a bucket that exists
 // creates nothing").
+//
+// An entry point whose write did not answer leaves the bucket as it is, listed
+// and logged: it may be there.
 //
 // radosgw leaves an abandoned try's instance and index behind and carries
 // its layout's log into the next try, and it reports a new bucket whose link
@@ -259,47 +384,92 @@ func (s *Store) CreateBucket(ctx context.Context, p op.CreateBucketParams) (*op.
 		return nil, err
 	}
 	indexType := meta.IndexType(s.zone.Params.PlacementPools[pl.Rule.Name].IndexType)
+	var notes []*changeNote // one a try
+	defer func() {
+		for _, note := range notes {
+			note.left(ctx)
+		}
+	}()
 	for range maxCreateRetries {
 		info := s.newBucketInfo(p, indexType)
-		if err := s.initIndex(ctx, &info); err != nil {
+		if err := s.initIndex(ctx, &info, true); err != nil {
 			return nil, err
 		}
 		mtime := info.CreationTime.Time
 		v := &objv{write: newWriteVersion()}
-		if err := s.writeInstance(ctx, &info, p.Attrs, true, mtime, v); err != nil {
+		note, err := s.noteChange(ctx, listChange{Owner: p.Owner.String(), Name: info.Bucket.EntryPointOID(), ID: info.Bucket.ID}, nil)
+		if err != nil {
+			s.discardIndex(ctx, &info)
 			return nil, err
+		}
+		notes = append(notes, note)
+		err = s.createInstance(ctx, &info, p.Attrs, v)
+		if err != nil {
+			return nil, err
+		}
+		kept := context.WithoutCancel(ctx)
+		over, err := s.listNew(kept, p.Owner, info.Bucket, mtime, p.Limit)
+		if err != nil && !errors.Is(err, op.ErrBucketAlreadyExists) {
+			s.discardListed(kept, p.Owner, &info, v, over, note, err)
+			return nil, fmt.Errorf("linking bucket %s to %s: %w", p.Name, p.Owner, op.FromRADOS(err, op.ScopeBucket))
 		}
 		ep := meta.NewBucketEntryPoint()
 		ep.Bucket, ep.Owner, ep.CreationTime, ep.Linked = info.Bucket, p.Owner, info.CreationTime, true
 		epv := &objv{write: newWriteVersion()}
-		err := s.writeEntryPoint(ctx, ep, nil, true, mtime, epv)
-		if errors.Is(err, op.ErrBucketAlreadyExists) || errors.Is(err, op.ErrConcurrentModification) {
-			existing, rerr := s.existingRecord(ctx, p.Tenant, p.Name)
-			if errors.Is(rerr, op.ErrNoSuchBucket) {
-				s.discardInstance(ctx, &info)
-				continue
+		if err == nil {
+			err = s.writeEntryPoint(kept, ep, nil, true, mtime, epv)
+			if err == nil {
+				rec := &op.BucketRecord{EntryPoint: ep, Info: info, Attrs: p.Attrs, Version: v.read, EPVersion: epv.read, Mtime: mtime}
+				there, kerr := s.keepNew(kept, rec)
+				if kerr != nil {
+					return nil, kerr
+				}
+				if !there {
+					// Another took the creation for one that stopped (EndCreation).
+					if rerr := s.removeEntryPoint(kept, p.Tenant, p.Name, epv); rerr != nil && !errors.Is(rerr, op.ErrNoSuchBucket) && !errors.Is(rerr, op.ErrConcurrentModification) {
+						return nil, rerr
+					}
+					if derr := s.dropEntry(kept, p.Owner, info.Bucket, nil); derr != nil {
+						return nil, op.FromRADOS(derr, op.ScopeBucket)
+					}
+					note.done(kept)
+					continue
+				}
+				// The note goes last: until then a gateway that dies leaves the bucket
+				// to be suspended by whoever settles it.
+				why, failed := s.suspendWithOwner(kept, p.Owner, rec)
+				if failed == nil {
+					note.done(kept)
+				}
+				if why != nil || failed != nil {
+					return nil, errors.Join(why, failed)
+				}
+				return rec, nil
 			}
-			if rerr != nil {
-				s.discardInstance(ctx, &info)
-				return nil, rerr
+			if mayHaveLanded(err) {
+				slog.WarnContext(kept, "leaving a new bucket whose entry point may have been stored",
+					slog.String("bucket", p.Name), slog.String("id", info.Bucket.ID), slog.Any("error", err))
+				return nil, err
 			}
-			if existing.Info.Bucket.ID != info.Bucket.ID {
-				s.discardInstance(ctx, &info)
-			}
-			return s.existingBucket(ctx, p, existing)
 		}
-		if err != nil {
+		if !errors.Is(err, op.ErrBucketAlreadyExists) && !errors.Is(err, op.ErrConcurrentModification) {
+			s.discardListed(kept, p.Owner, &info, v, over, note, err)
 			return nil, err
 		}
-		rec := &op.BucketRecord{EntryPoint: ep, Info: info, Attrs: p.Attrs, Version: v.read, EPVersion: epv.read, Mtime: mtime}
-		if err := s.linkBucket(ctx, p.Owner, info.Bucket, info.CreationTime.Time); err != nil {
-			if uerr := s.unlinkInstance(ctx, p.Owner, info.Bucket); uerr != nil {
-				slog.WarnContext(ctx, "failed to unlink bucket", slog.String("bucket", p.Name), slog.Any("error", uerr))
-			}
-			return nil, fmt.Errorf("linking bucket %s to %s: %w", p.Name, p.Owner, op.FromRADOS(err, op.ScopeBucket))
+		existing, rerr := s.existingRecord(kept, p.Tenant, p.Name)
+		if rerr == nil && existing.Info.Bucket.ID == info.Bucket.ID {
+			return existing, nil
 		}
-		s.unlinkIfRemoved(ctx, p.Owner, info.Bucket)
-		return rec, nil
+		if rerr == nil {
+			// This gives an entry the try wrote over the one of the owner's own
+			// bucket back to that bucket, which so stays listed throughout.
+			existing, rerr = s.existingBucket(kept, p, existing)
+		}
+		s.discardListed(kept, p.Owner, &info, v, over, note, err)
+		if errors.Is(rerr, op.ErrNoSuchBucket) {
+			continue
+		}
+		return existing, rerr
 	}
 	slog.ErrorContext(ctx, "could not create bucket, continuously raced with bucket creation and removal", slog.String("bucket", p.Name))
 	return nil, fmt.Errorf("%w: bucket %s: every try lost to a creation and removal", op.ErrNoSuchKey, p.Name)
@@ -334,7 +504,7 @@ func (s *Store) existingBucket(ctx context.Context, p op.CreateBucketParams, exi
 		return existing, exists
 	}
 	b := existing.Info.Bucket
-	linked, err := s.restoreEntry(ctx, p.Owner, b, existing.Info.CreationTime.Time)
+	linked, err := s.restoreEntry(ctx, p.Owner, b, existing.Info.CreationTime.Time, p.Limit)
 	if err != nil {
 		if errors.Is(err, radosclient.ErrExists) {
 			return existing, exists
@@ -342,9 +512,81 @@ func (s *Store) existingBucket(ctx context.Context, p op.CreateBucketParams, exi
 		return nil, fmt.Errorf("linking bucket %s to %s: %w", p.Name, p.Owner, op.FromRADOS(err, op.ScopeBucket))
 	}
 	if linked {
+		ctx = context.WithoutCancel(ctx)
 		s.unlinkIfRemoved(ctx, p.Owner, b)
+		if err := errors.Join(s.suspendWithOwner(ctx, p.Owner, existing)); err != nil {
+			return nil, err
+		}
 	}
 	return existing, exists
+}
+
+// suspendWithOwner suspends rec's bucket, which has just come into the list of
+// owner under a name that loads, when owner is a user who is suspended. why is
+// then ErrUserSuspended, and failed the error of a bucket it left open. A
+// suspension writes the user before it walks the list, so it finds the bucket
+// there, or this read, past the cache, finds the suspension. It skips a name that
+// does not load yet, so the read comes after the entry point as well as after the
+// list. A user who cannot be read, or is gone, leaves the bucket suspended too. An
+// account's bucket is left alone, as a suspension leaves it.
+func (s *Store) suspendWithOwner(ctx context.Context, owner meta.Owner, rec *op.BucketRecord) (why, failed error) {
+	if owner.User == nil {
+		return nil, nil
+	}
+	u, err := s.GetUserUncached(ctx, *owner.User)
+	if err == nil && u.Info.Suspended == 0 {
+		return nil, nil
+	}
+	if err == nil {
+		err = op.ErrUserSuspended
+	}
+	b := rec.Info.Bucket
+	err = fmt.Errorf("suspending the new bucket %s of %s: %w", b.Name, owner, err)
+	cur := *rec
+	for range maxRemoveRetries {
+		if cur.Info.Bucket.ID != b.ID || cur.Info.Owner.String() != owner.String() || cur.Info.Flags&meta.BucketSuspended != 0 {
+			return err, nil
+		}
+		cur.Info.Flags |= meta.BucketSuspended
+		werr := s.PutBucketInfo(ctx, &cur)
+		if werr == nil {
+			return err, nil
+		}
+		if errors.Is(werr, op.ErrConcurrentModification) {
+			next, rerr := s.GetBucketUncached(ctx, b.Tenant, b.Name)
+			if errors.Is(rerr, op.ErrNoSuchBucket) {
+				return err, nil
+			}
+			if rerr == nil {
+				cur = *next
+				continue
+			}
+			werr = rerr
+		}
+		logChange(ctx, slog.LevelError, "a new bucket of a suspended user stays open to whomever its ACL lets in; suspend the user again",
+			slog.String("bucket", b.Name), slog.String("owner", owner.String()), slog.Any("error", werr))
+		return err, werr
+	}
+	return err, fmt.Errorf("bucket %s kept changing: %w", b.Name, op.ErrConcurrentModification)
+}
+
+// suspendMoved suspends rec's bucket, which a change has just given to owner or to
+// a name, when owner is suspended: a suspension of theirs may have walked the list
+// before the bucket was in it. The user is read past the cache after the last
+// record is written, so one that comes later finds the bucket. A suspended bucket
+// stays so whoever gets it: nothing tells one that was closed with its owner from
+// one an administrator closed. Enabling the new owner opens it.
+func (s *Store) suspendMoved(ctx context.Context, owner meta.Owner, rec *op.BucketRecord) error {
+	why, failed := s.suspendWithOwner(ctx, owner, rec)
+	return errors.Join(ignoring(why, op.ErrUserSuspended), failed)
+}
+
+// ignoring is err, or nil when it is not's.
+func ignoring(err, not error) error {
+	if errors.Is(err, not) {
+		return nil
+	}
+	return err
 }
 
 // unlinkIfRemoved reads the entry point of b once its link is written and,
@@ -353,7 +595,9 @@ func (s *Store) existingBucket(ctx context.Context, p op.CreateBucketParams, exi
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L200-L227;
 // v20.2.4
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L217-L244).
-// The read goes through the metadata cache, as radosgw's does, and the
+// The read goes past the metadata cache, where radosgw's goes through it, since
+// a link or a chown of another gateway's may have taken b from owner before the
+// entry was back, and found nothing to remove. The
 // unlink removes only an entry naming b. An entry point naming another
 // instance is a bucket created under the name after b was deleted. Another
 // owner's bucket leaves b's entry stale, so b is unlinked, where radosgw
@@ -362,25 +606,29 @@ func (s *Store) existingBucket(ctx context.Context, p op.CreateBucketParams, exi
 // entry point's instance is linked again, unless another name has it too
 // (restoreEntry), and the owner's list names the live bucket.
 func (s *Store) unlinkIfRemoved(ctx context.Context, owner meta.Owner, b meta.BucketID) {
-	e, err := s.readEntryPoint(ctx, b.Tenant, b.Name)
+	e, err := s.readEntryPointFrom(ctx, b.Tenant, b.Name, true)
+	drop := func() error { return s.dropEntry(ctx, owner, b, nil) }
 	switch {
 	case errors.Is(err, op.ErrNoSuchBucket):
-		slog.WarnContext(ctx, "the bucket entry point has been deleted by a concurrent delete bucket request; unlinking the bucket", slog.String("bucket", b.Name))
-	case err != nil || e.ep.Bucket.ID == b.ID:
+		logChange(ctx, slog.LevelWarn, "the bucket entry point has been deleted by a concurrent delete bucket request; unlinking the bucket", slog.String("bucket", b.Name))
+		drop = func() error { return s.dropNameless(ctx, owner, b) }
+	case err != nil || e.ep.Bucket.ID == b.ID && e.ep.Owner.String() == owner.String():
 		return
+	case e.ep.Bucket.ID == b.ID:
+		logChange(ctx, slog.LevelWarn, "the bucket has another owner by now; unlinking it from the one before", slog.String("bucket", b.Name))
 	case e.ep.Owner.String() == owner.String():
-		slog.WarnContext(ctx, "the bucket entry point names the owner's newer instance; linking it again", slog.String("bucket", b.Name),
+		logChange(ctx, slog.LevelWarn, "the bucket entry point names the owner's newer instance; linking it again", slog.String("bucket", b.Name),
 			slog.String("instance", b.ID), slog.String("entry_point", e.ep.Bucket.ID))
-		if _, lerr := s.restoreEntry(ctx, owner, e.ep.Bucket, e.ep.CreationTime.Time); lerr != nil {
-			slog.WarnContext(ctx, "failed to link bucket", slog.String("bucket", b.Name), slog.Any("error", lerr))
+		if _, lerr := s.restoreEntry(ctx, owner, e.ep.Bucket, e.ep.CreationTime.Time, nil); lerr != nil {
+			logChange(ctx, slog.LevelWarn, "failed to link bucket", slog.String("bucket", b.Name), slog.Any("error", lerr))
 		}
 		return
 	default:
-		slog.WarnContext(ctx, "the bucket entry point names another owner's instance; unlinking this one", slog.String("bucket", b.Name),
+		logChange(ctx, slog.LevelWarn, "the bucket entry point names another owner's instance; unlinking this one", slog.String("bucket", b.Name),
 			slog.String("instance", b.ID), slog.String("entry_point", e.ep.Bucket.ID))
 	}
-	if err := s.unlinkInstance(ctx, owner, b); err != nil {
-		slog.WarnContext(ctx, "failed to unlink bucket", slog.String("bucket", b.Name), slog.Any("error", err))
+	if err := drop(); err != nil {
+		logChange(ctx, slog.LevelWarn, "failed to unlink bucket", slog.String("bucket", b.Name), slog.Any("error", err))
 	}
 }
 
@@ -487,23 +735,36 @@ func (s *Store) relistBeforeDelete(ctx context.Context, rec *op.BucketRecord) er
 // indexEntries is the number of entries the class's recount finds in the
 // shards of info's current index generation (checkIndexCount).
 func (s *Store) indexEntries(ctx context.Context, info *meta.BucketInfo) (uint64, error) {
+	n, _, err := s.countShards(ctx, info, false)
+	return n, err
+}
+
+// countShards is indexEntries that answers too at which version it read each
+// shard. With gone, a shard that is not there is left out, and is else
+// ErrBucketNotEmpty.
+func (s *Store) countShards(ctx context.Context, info *meta.BucketInfo, gone bool) (n uint64, at map[string]uint64, err error) {
 	if info.Layout.Current.Layout.Type != meta.IndexNormal {
-		return 0, nil
+		return 0, nil, nil
 	}
 	pool, err := s.indexPool(ctx, info)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	oids := shardOIDs(info, info.Layout.Current)
-	counts := make([]uint64, len(oids))
+	var mu sync.Mutex
+	at = make(map[string]uint64, len(oids))
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(max(s.opts.bucketIndexMaxAIO, 1))
-	for i, oid := range oids {
+	for _, oid := range oids {
 		g.Go(func() error {
 			rop := radosclient.NewReadOp()
 			res := rgwcls.BucketCheckIndex(rop, s.release)
-			if _, err := pool.Read(gctx, oid, rop, radosclient.OpFlagNone); err != nil {
+			ver, err := pool.Read(gctx, oid, rop, radosclient.OpFlagNone)
+			if err != nil {
 				if errors.Is(err, radosclient.ErrNotFound) {
+					if gone {
+						return nil
+					}
 					return fmt.Errorf("bucket %s: index shard %s is gone: %w", info.Bucket.Name, oid, op.ErrBucketNotEmpty)
 				}
 				return fmt.Errorf("checking index shard %s: %w", oid, op.FromRADOS(err, op.ScopeBucket))
@@ -512,20 +773,19 @@ func (s *Store) indexEntries(ctx context.Context, info *meta.BucketInfo) (uint64
 			if err != nil {
 				return fmt.Errorf("%w: checking index shard %s: %w", op.ErrUnknown, oid, err)
 			}
+			mu.Lock()
+			defer mu.Unlock()
+			at[oid] = ver
 			for _, st := range ret.CalculatedHeader.Stats {
-				counts[i] += st.NumEntries
+				n += st.NumEntries
 			}
 			return nil
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	var n uint64
-	for _, c := range counts {
-		n += c
-	}
-	return n, nil
+	return n, at, nil
 }
 
 // indexAwaitCap bounds a bucket delete's wait for its index completions
@@ -741,6 +1001,9 @@ func (s *Store) restoreRemoval(ctx context.Context, cur, next *op.BucketRecord, 
 	if ep != nil {
 		if err := s.writeEntryPoint(ctx, ep.ep, ep.attrs, true, ep.mtime, &objv{write: newWriteVersion()}); err != nil {
 			slog.ErrorContext(ctx, "could not restore the entry point of a bucket whose removal stopped; its instance and index stay",
+				slog.String("bucket", b.Name), slog.String("instance", b.ID), slog.Any("error", err))
+		} else if err := s.keepEntry(ctx, ep.ep.Owner, b, ep.ep.CreationTime.Time); err != nil {
+			slog.ErrorContext(ctx, "could not make sure a bucket whose removal stopped is in its owner's list",
 				slog.String("bucket", b.Name), slog.String("instance", b.ID), slog.Any("error", err))
 		}
 	}
@@ -996,16 +1259,6 @@ const maxUnlinkRetries = 5
 // An entry that keeps changing is left after maxUnlinkRetries reads, with a
 // warning (docs/differences.md).
 func (s *Store) unlinkInstance(ctx context.Context, owner meta.Owner, b meta.BucketID) error {
-	return s.unlinkEntry(ctx, owner, b, false)
-}
-
-// unlinkEntry is unlinkInstance that, with byName, also removes an entry
-// carrying no bucket id, which names whatever bucket its name loads, as
-// load_bucket reads an rgw_bucket without an id by its name
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/rgw_sal_rados.cc#L616-L622 at v19.2.6,
-// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L636-L641 at v20.2.4).
-// A caller passes byName only when the name loads b.
-func (s *Store) unlinkEntry(ctx context.Context, owner meta.Owner, b meta.BucketID, byName bool) error {
 	pool, oid, err := s.ownerBucketsPool(ctx, owner)
 	if err != nil {
 		return err
@@ -1015,7 +1268,7 @@ func (s *Store) unlinkEntry(ctx context.Context, owner meta.Owner, b meta.Bucket
 		if err != nil || ent == nil {
 			return err
 		}
-		if ent.Bucket.BucketID != b.ID && (!byName || ent.Bucket.BucketID != "") {
+		if ent.Bucket.BucketID != b.ID {
 			slog.InfoContext(ctx, "leaving the owner's entry of another instance of the bucket",
 				slog.String("bucket", b.Name), slog.String("instance", b.ID), slog.String("entry", ent.Bucket.BucketID))
 			return nil

@@ -782,7 +782,11 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 						f.ahead.Store(int64(op.RemovalClaimLife))
 						Expect(f.linkByID(ctx, rec, "alice")).To(Succeed(), "died at write %d", n)
 					}
-					Expect(f.removeUser(ctx, "alice")).To(Succeed(), "died at write %d", n)
+					done := Succeed()
+					if f.c.Object(rookMetaPool, "users.uid", "alice") == nil {
+						done = MatchError(op.ErrNoSuchUser)
+					}
+					Expect(f.removeUser(ctx, "alice")).To(done, "died at write %d", n)
 					f.gone(ctx, rec)
 					Expect(f.lists()).To(BeEmpty(), "died at write %d", n)
 				}
@@ -913,8 +917,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 			})
 
 			for how, give := range giveaways {
-				It("takes the old owner's list entry away next after the new owner has the bucket in a "+how, func(ctx SpecContext) {
-					after := map[string]int{"link": 1, "chown": 2}[how]
+				It("takes the old owner's list entry away once the new owner has the bucket in a "+how, func(ctx SpecContext) {
 					hazard := 0
 					for n := 1; ; n++ {
 						f = newRemovalSite(ctx)
@@ -928,7 +931,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 							hazard++
 						}
 						if !slices.Contains(lists, "alice") {
-							Expect(ep).To(Equal("alice"), "the last write, which the retry finds the bucket's old owner by")
+							Expect(ep).To(Equal("bob"), "only the note of the old owner is left to clear")
 						}
 						now, err := f.other.GetBucketUncached(ctx, "", "b")
 						Expect(err).NotTo(HaveOccurred())
@@ -940,7 +943,7 @@ var _ = Describe("the admin removals on a gateway that missed another's change",
 						Expect([]string{instance, ep}).To(Equal([]string{"bob", "bob"}))
 						Expect(lists).To(Equal([]string{"bob"}))
 					}
-					Expect(hazard).To(Equal(after), "writes from the instance's to the entry's removal")
+					Expect(hazard).To(Equal(2), "writes from the instance's to the entry's removal")
 				})
 			}
 

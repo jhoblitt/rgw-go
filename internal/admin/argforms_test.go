@@ -56,11 +56,11 @@ func formsStore(ctx context.Context) *siteFixture {
 		Expect(res.StatusCode).To(Equal(http.StatusOK), "%s: %s", path, body(res))
 	}
 	user("root")
+	user("target") // before its bucket
 	atOnce(
 		func() { user("alice") },
 		func() { user("bob") },
 		func() {
-			user("target")
 			request(http.MethodPost, "/admin/user?uid=target&display-name=T&email=t%40example.com&access-key=AKT&secret-key=S")
 			request(http.MethodPut, "/admin/user?subuser&uid=target&subuser=target:sub&access=full&key-type=swift&secret-key=S")
 		},
@@ -399,6 +399,7 @@ var _ = Describe("a uid that names a tenant or a namespace and no user", cephtes
 	It("gives the tenant of the bucket a bucket info and a bucket quota name", func(ctx SpecContext) {
 		fx := formsStore(ctx)
 		owner := meta.UserOwner(meta.UserID{Tenant: "acme", ID: "bob"})
+		fx.store.AddOwner(owner)
 		_, err := fx.store.CreateBucket(ctx, op.CreateBucketParams{
 			Tenant: "acme", Name: "data", Owner: owner, Zonegroup: fx.store.ZoneGroup().ID, Placement: meta.PlacementRule{Name: "default-placement"},
 		})

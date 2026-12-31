@@ -292,7 +292,7 @@ func (s *Store) putInstance(ctx context.Context, key string, e op.MetadataEntry,
 	if err != nil {
 		return err
 	}
-	err = s.initIndex(ctx, &info)
+	err = s.initIndex(ctx, &info, false)
 	if err != nil {
 		return err
 	}

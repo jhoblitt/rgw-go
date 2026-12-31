@@ -98,7 +98,7 @@ func (s *Store) AddAccount(info meta.AccountInfo) *op.AccountRecord {
 // since a gateway refuses to write to a bucket whose owner it cannot read.
 func (s *Store) AddBucket(name string, owner meta.Owner, change func(rec *op.BucketRecord)) *op.BucketRecord {
 	GinkgoHelper()
-	s.addOwner(owner)
+	s.AddOwner(owner)
 	zg := s.ZoneGroup()
 	rec, err := s.CreateBucket(s.Site.base, op.CreateBucketParams{
 		Name: name, Owner: owner, Zonegroup: zg.ID, Placement: zg.DefaultPlacement, Exclusive: true,
@@ -115,7 +115,9 @@ func (s *Store) AddBucket(name string, owner meta.Owner, change func(rec *op.Buc
 	return rec
 }
 
-func (s *Store) addOwner(owner meta.Owner) {
+// AddOwner puts the user or the account owner is, unless it is there: a bucket
+// is made for no other.
+func (s *Store) AddOwner(owner meta.Owner) {
 	GinkgoHelper()
 	if owner.User == nil {
 		_, err := s.GetAccount(s.Site.base, owner.Account)

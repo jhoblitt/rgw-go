@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/jhoblitt/rgw-go/internal/cls/user"
-	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
@@ -46,28 +47,8 @@ func (s *Store) ownerBucketsPool(ctx context.Context, owner meta.Owner) (radoscl
 // ownerEntry is owner's list entry for b's name and its stored bytes, nil when
 // the list has none.
 func (s *Store) ownerEntry(ctx context.Context, owner meta.Owner, b meta.BucketID) (ent *user.BucketEntry, val []byte, err error) {
-	pool, oid, err := s.ownerBucketsPool(ctx, owner)
-	if err != nil {
-		return nil, nil, err
-	}
-	rop := radosclient.NewReadOp()
-	res := rop.OmapGetValsByKeys([]string{b.Name})
-	if _, err := pool.Read(ctx, oid, rop, radosclient.OpFlagNone); err != nil {
-		if errors.Is(err, radosclient.ErrNotFound) {
-			return nil, nil, nil
-		}
-		return nil, nil, err
-	}
-	val, ok := res.Values[b.Name]
-	if !ok {
-		return nil, nil, nil
-	}
-	d := denc.NewDecoder(val)
-	e := user.DecodeBucketEntry(d)
-	if err := d.Err(); err != nil {
-		return nil, nil, fmt.Errorf("%w: the entry of bucket %s in %s: %w", op.ErrUnknown, b.Name, oid, err)
-	}
-	return &e, val, nil
+	l, err := s.readList(ctx, owner, b.Name)
+	return l.ent, l.val, err
 }
 
 // setOwnerBucket is buckets.cc's set
@@ -90,25 +71,238 @@ func (s *Store) setOwnerBucket(ctx context.Context, owner meta.Owner, entry user
 // bucket id and created, keeping its stats. A zero created is the clock's
 // time.
 func (s *Store) linkBucket(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time) error {
-	if created.IsZero() {
-		created = s.sysobj.now()
-	}
-	return s.setOwnerBucket(ctx, owner, user.BucketEntry{Bucket: clsBucket(b), CreationTime: created}, true)
+	return s.linkWithin(ctx, owner, b, created, nil)
 }
 
-// unlinkBucket is buckets::remove
-// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/driver/rados/buckets.cc#L62-L78):
-// the class removes the owner's entry for b, a missing one being no
-// failure.
-func (s *Store) unlinkBucket(ctx context.Context, owner meta.Owner, b meta.BucketID) error {
+// linkWithin is linkBucket for an owner who may have limit.Max buckets, nil for
+// any number (enter).
+func (s *Store) linkWithin(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time, limit *op.BucketLimit) error {
+	_, err := s.enter(ctx, owner, b, created, limit, false)
+	return err
+}
+
+// maxListTries bounds the times enter starts over on a list that others write,
+// with another creation of the owner's or a sync of a bucket's stats.
+const maxListTries = 200
+
+// listNew is linkWithin for a new bucket whose entry point is not written yet.
+// It leaves an entry under b's name that is there already, in the op that would
+// write over it: that of a bucket the name loads is ErrBucketAlreadyExists, and
+// one that names nothing, which a creation or a delete that stopped left, is
+// written over as it was read. It answers the entry it wrote over, nil for none.
+func (s *Store) listNew(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time, limit *op.BucketLimit) (*user.BucketEntry, error) {
+	return s.enter(ctx, owner, b, created, limit, true)
+}
+
+// enter writes b's entry into the list of an owner who may have limit.Max
+// buckets, nil for any number. With a limit it does so only over the list whose
+// buckets were counted, so of two that count at the same moment the second
+// counts again: whichever gateways they run on, the list never takes a bucket
+// past the limit, and one of two that want its last place has it. One that finds
+// no place left is ErrTooManyBuckets. The count leaves out an entry under b's
+// name, which b's takes the place of. With fresh it is listNew, and answers what
+// that does.
+//
+// The list of a user whose removal has marked it takes the entry only once that
+// removal is stopped (keepOwner, ownermark.go), and a user who is gone is
+// ErrNoSuchUser: one a removal took had their list taken after them, so the user
+// is read when the list was made again here.
+//
+// The first try rests on what the caller counted, so a creation nothing
+// interferes with sends no more than one without a limit. The first bucket of a
+// user costs the read of the user, and without a limit a try more.
+func (s *Store) enter(ctx context.Context, owner meta.Owner, b meta.BucketID, created time.Time, limit *op.BucketLimit, fresh bool) (wrote *user.BucketEntry, err error) {
 	pool, oid, err := s.ownerBucketsPool(ctx, owner)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	wop := radosclient.NewWriteOp()
-	user.RemoveBucket(wop, clsBucket(b), s.release)
-	_, err = pool.Write(ctx, oid, wop, radosclient.OpFlagNone)
+	var there *user.BucketEntry
+	entries := []user.BucketEntry{{Bucket: clsBucket(b), CreationTime: s.createdOr(created)}}
+	create, over, at := false, false, uint64(0)
+	if limit != nil {
+		at = limit.Counted.At
+		create = at == 0
+	}
+	for range maxListTries {
+		wop := radosclient.NewWriteOp()
+		if create {
+			wop.Create(true)
+		} else {
+			if at != 0 {
+				wop.AssertVersion(at)
+			}
+			if owner.User != nil {
+				wop.CmpXattr(op.RemovingAttr, radosclient.CmpEQ, nil)
+			}
+			if fresh && !over {
+				wop.OmapCmp(b.Name, radosclient.CmpEQ, nil)
+			}
+		}
+		user.SetBucketsInfo(wop, entries, true, s.sysobj.now(), s.release)
+		_, err := pool.Write(ctx, oid, wop, radosclient.OpFlagNone)
+		if err == nil && create && owner.User != nil {
+			return nil, s.stillThere(ctx, owner, b)
+		}
+		if err == nil && over {
+			return there, nil
+		}
+		if err == nil || !radosclient.ReplyVersion(err) {
+			return nil, err
+		}
+		l, err := s.readList(ctx, owner, b.Name)
+		if err != nil {
+			return nil, err
+		}
+		if len(l.mark) > 0 {
+			if err := s.keepOwner(ctx, owner); err != nil {
+				return nil, err
+			}
+		}
+		if l.ent != nil && l.ent.Bucket.BucketID == b.ID {
+			return nil, nil
+		}
+		create, over, at = !l.there, false, 0
+		if fresh && l.ent != nil {
+			switch _, err := s.readEntryPointFrom(ctx, b.Tenant, b.Name, true); {
+			case err == nil:
+				return nil, op.ErrBucketAlreadyExists
+			case !errors.Is(err, op.ErrNoSuchBucket):
+				return nil, err
+			}
+			over, at, there = true, l.at, l.ent
+		}
+		if limit != nil {
+			c, err := s.countPlaces(ctx, owner, limit.Max, b.Name)
+			if err != nil {
+				return nil, err
+			}
+			if c.N >= limit.Max {
+				return nil, fmt.Errorf("%s has %d buckets and may have %d: %w", owner, c.N, limit.Max, op.ErrTooManyBuckets)
+			}
+			if at != 0 && c.At != at {
+				over = false // the entry judged above may be another now
+			}
+			at, create = c.At, c.At == 0
+		}
+	}
+	return nil, fmt.Errorf("the bucket list of %s keeps changing: %w", owner, op.ErrConcurrentModification)
+}
+
+// stillThere reads the user whose list was made again for b, past the cache, and
+// takes b off it when the user is gone.
+func (s *Store) stillThere(ctx context.Context, owner meta.Owner, b meta.BucketID) error {
+	_, _, err := s.readUser(ctx, *owner.User, true)
+	if errors.Is(err, op.ErrNoSuchUser) {
+		if uerr := s.unlinkInstance(ctx, owner, b); uerr != nil {
+			slog.WarnContext(ctx, "leaving a bucket in the list of a removed user", slog.String("bucket", b.Name), slog.String("user", owner.String()), slog.Any("error", uerr))
+		}
+	}
 	return err
+}
+
+// CountUserBuckets implements op.UserStore. A list that is not there is at
+// version 0, and holds none.
+func (s *Store) CountUserBuckets(ctx context.Context, owner meta.Owner, atMost int) (op.BucketCount, error) {
+	return s.countPlaces(ctx, owner, atMost, "")
+}
+
+// countPlaces counts the entries of owner's list, atMost of them at the most, and
+// leaves out one under name. Before it answers atMost it takes off the list what
+// a creation that stopped left there (freePlaces).
+func (s *Store) countPlaces(ctx context.Context, owner meta.Owner, atMost int, name string) (op.BucketCount, error) {
+	c, err := s.countEntries(ctx, owner, atMost, name)
+	if err != nil || c.N < atMost || atMost <= 0 {
+		return c, err
+	}
+	freed, err := s.freePlaces(ctx, owner, atMost, name)
+	if err != nil || !freed {
+		return c, err
+	}
+	return s.countEntries(ctx, owner, atMost, name)
+}
+
+// countEntries is countPlaces without freePlaces. At is the version RADOS keeps
+// for the list as its first page was read, 0 when it is not there.
+func (s *Store) countEntries(ctx context.Context, owner meta.Owner, atMost int, name string) (op.BucketCount, error) {
+	var c op.BucketCount
+	pool, oid, err := s.ownerBucketsPool(ctx, owner)
+	if err != nil {
+		return c, err
+	}
+	marker := ""
+	for more := true; more && c.N < atMost; {
+		rop := radosclient.NewReadOp()
+		res := user.ListBuckets(rop, marker, "", int32(min(atMost-c.N+1, math.MaxInt32)), s.release) //nolint:gosec // within [0, MaxInt32]
+		at, err := pool.Read(ctx, oid, rop, radosclient.OpFlagNone)
+		switch {
+		case errors.Is(err, radosclient.ErrNotFound):
+			return c, nil
+		case err != nil:
+			return op.BucketCount{}, err
+		case c.At == 0:
+			c.At = at
+		}
+		entries, next, truncated, err := res.Entries()
+		if err != nil {
+			return op.BucketCount{}, fmt.Errorf("%w: listing %s: %w", op.ErrUnknown, oid, err)
+		}
+		for i := range entries {
+			if name == "" || entries[i].Bucket.Name != name {
+				c.N++
+			}
+		}
+		marker, more = next, truncated && next != ""
+	}
+	c.N = min(c.N, atMost)
+	return c, nil
+}
+
+// freeLook is how many entries of a full list one creation looks at.
+const freeLook = 1000
+
+// freePlaces takes off the full list of an owner the buckets that are not there:
+// those of a creation that stopped before the entry point, which it ends
+// (EndCreation), and those of a delete that stopped after the instance. Each would
+// keep the owner from a bucket until its note is settled (listchange.go), or for
+// good where it has none. It reports whether it took any.
+//
+// Only an entry whose bucket was created aheadLife ago or before is one, so that
+// creations at a full list do not end one another. A list longer than freeLook is
+// looked at from a place taken at random, so that creations sent again get to all
+// of it. The names' entry points come from the metadata cache, and one it lacks is
+// read again past it.
+func (s *Store) freePlaces(ctx context.Context, owner meta.Owner, length int, name string) (freed bool, err error) {
+	marker := ""
+	if length > freeLook {
+		marker = strings.ToLower(randAlnum(2))
+	}
+	ents, _, _, err := s.ListUserBuckets(ctx, owner, marker, freeLook)
+	if err != nil {
+		return false, err
+	}
+	for i := range ents {
+		b := ents[i].Bucket
+		if b.Name == name || b.ID == "" || s.sysobj.now().Sub(ents[i].CreationTime.Time) < aheadLife {
+			continue
+		}
+		if e, err := s.readEntryPoint(ctx, b.Tenant, b.Name); err == nil && e.ep.Bucket.ID == b.ID {
+			continue
+		}
+		gone, err := s.EndCreation(ctx, owner, b)
+		if err != nil {
+			slog.WarnContext(ctx, "could not tell whether a bucket in its owner's full list is there", slog.String("bucket", b.Name), slog.Any("error", err))
+			continue
+		}
+		if !gone {
+			continue
+		}
+		slog.WarnContext(ctx, "taking a bucket that was never made, or is gone, off its owner's full list", slog.String("bucket", b.Name), slog.String("id", b.ID))
+		if err := s.dropEntry(ctx, owner, b, nil); err != nil {
+			return freed, err
+		}
+		freed = true
+	}
+	return freed, nil
 }
 
 // writeOwnerBucketStats is buckets::write_stats

@@ -25,11 +25,11 @@ import (
 
 // The writes of rgw-go's rename of b to c, counted, after which it stops.
 const (
-	oldMarked       = 3 // b's instance is bob's and carries the record
-	newCopied       = 5 // c's instance is there, a copy of it
-	newListed       = 6
-	oldInstanceGone = 7
-	oldNameGone     = 8
+	oldMarked       = 6 // b's instance is bob's and carries the record
+	newCopied       = 7 // c's instance is there, a copy of it
+	newListed       = 8
+	oldInstanceGone = 9
+	oldNameGone     = 10
 )
 
 // stoppedRename is alice's bucket b of 3 objects and bob's rename of it to c,
@@ -367,33 +367,35 @@ var _ = Describe("a link that finishes a rename onto a name another user has lis
 				f, rec := carolHadC["radosgw's rename for her stopped before the old name went"](ctx)
 				f.before(rec.Info.Bucket.InstanceOID(), func() { f.via(ctx, "b", versioned) })
 				Expect(f.linkBy(ctx, "b")).To(MatchError(op.ErrConcurrentModification))
-				Expect(f.listing("c")).To(Equal([]string{"carol"}))
+				Expect(f.listing("c")).To(Equal([]string{"bob", "carol"}), "the entry point names him by then")
 				Expect(f.refusedBy(ctx, "b")).To(ContainSubstring("(versioning)"))
-				Expect(f.listing("c")).To(Equal([]string{"carol"}))
+				Expect(f.listing("c")).To(Equal([]string{"bob", "carol"}))
 				f.via(ctx, "c", versioned)
 				Expect(f.linkBy(ctx, "b")).To(Succeed())
 				f.finished(ctx, rec, 3)
 			})
 
-			It("takes the old name off the list of a user only its entry point names, after a stop at any write", func(ctx SpecContext) {
-				for n := 0; ; n++ {
-					f := newRemovalSite(ctx)
-					rec := f.create(ctx, 0)
-					f.fill(ctx, 3)
-					Expect(f.stopped(1, func() { Expect(f.link(ctx, "carol", "b", "")).NotTo(Succeed()) })).To(BeTrue())
-					Expect(f.lists()).To(Equal([]string{"alice"}))
-					wanted := f.linkStopped(ctx, "b", n)
-					if !wanted {
+			for links, names := range map[int]string{3: "names", 4: "notes as a former owner"} {
+				It("takes the old name off the list of a user only its entry point "+names+", after a stop at any write", func(ctx SpecContext) {
+					for n := 0; ; n++ {
+						f := newRemovalSite(ctx)
+						rec := f.create(ctx, 0)
+						f.fill(ctx, 3)
+						Expect(f.stopped(links, func() { Expect(f.link(ctx, "carol", "b", "")).NotTo(Succeed()) })).To(BeTrue(), "after her list, the instance and perhaps the entry point")
+						Expect(f.lists()).To(Equal([]string{"alice", "carol"}))
+						wanted := f.linkStopped(ctx, "b", n)
+						if !wanted {
+							f.finished(ctx, rec, 3)
+							Expect(n).To(BeNumerically(">", 9))
+							break
+						}
+						if err := f.linkBy(ctx, "b"); err != nil {
+							Expect(f.linkBy(ctx, "c")).To(Succeed(), "stopped after %d, and by b %v", n, err)
+						}
 						f.finished(ctx, rec, 3)
-						Expect(n).To(BeNumerically(">", 9))
-						break
 					}
-					if err := f.linkBy(ctx, "b"); err != nil {
-						Expect(f.linkBy(ctx, "c")).To(Succeed(), "stopped after %d, and by b %v", n, err)
-					}
-					f.finished(ctx, rec, 3)
-				}
-			})
+				})
+			}
 
 			It("takes the old name off the list of a user only its instance names, given it before the link or while it runs", func(ctx SpecContext) {
 				f, rec := stoppedRename(ctx, newCopied)
@@ -449,7 +451,7 @@ var _ = Describe("a link that finishes a rename onto a name another user has lis
 			It("finds the user who had the new name in the record of the old name's instance, once the other places are another's", func(ctx SpecContext) {
 				f, rec := carolHadC["the same, and only its entry point names her"](ctx)
 				f.reshard(ctx, meta.BucketID{Name: "b"}) // b's is the content then, and is marked
-				Expect(f.linkStopped(ctx, "b", 2)).To(BeTrue(), "after the new entry point and the old instance")
+				Expect(f.linkStopped(ctx, "b", 5)).To(BeTrue(), "after the note, the new entry point between two writes of the list, and the old instance")
 				for name, held := range map[string][]string{"b": {"carol"}, "c": nil} {
 					got, err := f.other.GetBucketUncached(ctx, "", name)
 					Expect(err).NotTo(HaveOccurred())
@@ -466,7 +468,7 @@ var _ = Describe("a link that finishes a rename onto a name another user has lis
 				f := newRemovalSite(ctx)
 				f.create(ctx, 0)
 				f.fill(ctx, 3)
-				Expect(f.stopped(1, func() { Expect(f.link(ctx, "carol", "b", "")).NotTo(Succeed()) })).To(BeTrue())
+				Expect(f.stopped(3, func() { Expect(f.link(ctx, "carol", "b", "")).NotTo(Succeed()) })).To(BeTrue(), "after the note, the list and the instance")
 				u := meta.NewUserInfo()
 				u.UserID, u.DisplayName = *aliceOwner.User, "alice"
 				seedUser(f.c, u, nil, meta.ObjVersion{Ver: 1, Tag: "alice"})
@@ -700,17 +702,16 @@ var _ = Describe("a retry of rgw-go's own rename", cephtest.CheckCluster, func()
 			staged := func() []stagedRetry {
 				return []stagedRetry{
 					{oldMarked, "b", "b", 0},
-					{newCopied - 1, "b", "b", 0},
-					{newCopied, "b", "b", 13},
-					{newCopied, "b", "c", 13},
-					{newCopied, "c", "b", 6},
-					{newCopied, "c", "c", 6},
-					{newListed, "b", "b", 13},
-					{newListed, "b", "c", 13},
-					{newListed, "c", "b", 6},
-					{newListed, "c", "c", 6},
-					{oldInstanceGone, "c", "c", 6},
-					{oldNameGone, "c", "c", 5},
+					{newCopied, "b", "b", 17},
+					{newCopied, "b", "c", 17},
+					{newCopied, "c", "b", 10},
+					{newCopied, "c", "c", 10},
+					{newListed, "b", "b", 17},
+					{newListed, "b", "c", 17},
+					{newListed, "c", "b", 10},
+					{newListed, "c", "c", 10},
+					{oldInstanceGone, "c", "c", 10},
+					{oldNameGone, "c", "c", 9},
 				}
 			}
 			stage := func(ctx context.Context, n int, at string) (*removalSite, *op.BucketRecord) {
@@ -747,8 +748,8 @@ var _ = Describe("a retry of rgw-go's own rename", cephtest.CheckCluster, func()
 					first, step, links int
 				}
 				parts := []part{{"any", 0, 1, s.links}}
-				if s.links == 13 { // over twice the links of the others: two specs
-					parts = []part{{"an even number", 0, 2, 7}, {"an odd number", 1, 2, 6}}
+				if s.links == 17 { // twice the links of the others: two specs
+					parts = []part{{"an even number", 0, 2, 9}, {"an odd number", 1, 2, 8}}
 				}
 				for _, h := range parts {
 					It(fmt.Sprintf("goes on when that retry, by %s, stops after %s of its writes and either name is resharded again: stopped after write %d, resharded by %s", s.by, h.which, s.stop, s.at), func(ctx SpecContext) {
@@ -795,7 +796,7 @@ var _ = Describe("a retry of rgw-go's own rename", cephtest.CheckCluster, func()
 				_, begun = c.Attrs[op.RenameIntentAttr]
 				return f, rec, begun
 			}
-			const recorded, over = 2, 7 // the writes of that link that put the record there and take it away
+			const recorded, over = 4, 9 // the writes of that link that put the record there and take it away
 
 			It("has a link that finishes radosgw's rename record it in the new name's instance for as long as the specs below stop it", func(ctx SpecContext) {
 				for first := range 12 {
@@ -978,9 +979,9 @@ var _ = Describe("a retry of rgw-go's own rename", cephtest.CheckCluster, func()
 					Expect(f.c.Reads(rookIndexPool, "", shard)).To(Equal(index), "it read the index")
 					return [3]int{len(reads.Ops()), len(f.listings.Ops()), len(writes.Ops())}
 				}
-				Expect(cost(func() error { return f.linkBy(ctx, "b") })).To(Equal([3]int{10, 1, 10}), "the ordinary rename: reads, listings, writes")
+				Expect(cost(func() error { return f.linkBy(ctx, "b") })).To(Equal([3]int{18, 1, 14}), "the ordinary rename: reads, listings, writes")
 				f, rec = stoppedRename(ctx, newCopied)
-				Expect(cost(func() error { return f.linkBy(ctx, "b") })).To(Equal([3]int{12, 1, 8}), "the retry: reads, listings, writes")
+				Expect(cost(func() error { return f.linkBy(ctx, "b") })).To(Equal([3]int{19, 1, 13}), "the retry: reads, listings, writes")
 			})
 		})
 	}
@@ -993,7 +994,7 @@ var _ = Describe("the refusal of a bucket link", cephtest.CheckCluster, func() {
 				f, _ := stoppedRename(ctx, newCopied)
 				for _, link := range [][3]string{{"carol", "b", "c"}, {"bob", "b", "d"}, {"carol", "c", ""}} {
 					Expect(f.refuses(ctx, func() error { return f.link(ctx, link[0], link[1], link[2]) })).
-						To(Equal("a rename of the bucket from b to c for bob has begun: run that one again"), "%v", link)
+						To(Equal("a rename of the bucket from b to c for bob has begun: run that one again, for any user if that one is gone"), "%v", link)
 				}
 			})
 

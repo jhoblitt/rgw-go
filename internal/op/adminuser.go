@@ -266,7 +266,7 @@ func linkOf(info *meta.UserInfo) accountLink {
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L272-L290 at v19.2.6):
 // some other user of the account holds the name, compared as cls_user keys
 // it, lowercased. The AccountStore names no user by display name, so the
-// account's users are read one by one.
+// account's users are read one by one, past the store's cache.
 func accountNameTaken(ctx context.Context, env *Env, info *meta.UserInfo) (bool, error) {
 	marker := ""
 	for {
@@ -278,7 +278,7 @@ func accountNameTaken(ctx context.Context, env *Env, info *meta.UserInfo) (bool,
 			if id == info.UserID.ID {
 				continue
 			}
-			rec, err := env.Users.GetUser(ctx, meta.UserID{Tenant: info.UserID.Tenant, ID: id})
+			rec, err := env.Users.GetUserUncached(ctx, meta.UserID{Tenant: info.UserID.Tenant, ID: id})
 			if errors.Is(err, ErrNoSuchUser) {
 				continue
 			}
@@ -583,7 +583,7 @@ func joinAccount(ctx context.Context, env *Env, info *meta.UserInfo, accountID s
 	if !meta.ValidAccountID(accountID) {
 		return ErrInvalidArgument
 	}
-	acct, err := env.Accounts.GetAccount(ctx, accountID)
+	acct, err := env.Accounts.GetAccountUncached(ctx, accountID)
 	if errors.Is(err, ErrNoSuchEntity) {
 		return missing
 	}
@@ -736,6 +736,12 @@ func (o *ModifyUser) Execute(ctx context.Context, r *Request) error {
 			if err := joinAccount(ctx, env, &info, o.AccountID, ErrNoSuchUser); err != nil {
 				return err
 			}
+			// Stopped by its client between two buckets, or before the user is
+			// written, an adoption would leave the account with a part of them.
+			if err := ctx.Err(); err != nil {
+				return storeErr(err)
+			}
+			ctx = context.WithoutCancel(ctx)
 			if err := adoptBuckets(ctx, env, info.UserID, info.AccountID); err != nil {
 				return err
 			}
@@ -1108,7 +1114,9 @@ func (o *RemoveUser) VerifyPermission(_ context.Context, r *Request) error {
 // its objects first. A bucket the list names that another owner now holds
 // is left alone, and refuses the removal as well while its instance or its
 // entry point names the user, as a change of owner that is under way or
-// stopped leaves it. Then the user goes, and after it the user's entry in the
+// stopped leaves it. So does a bucket that names the user and is not in the list,
+// PurgeData or not, before anything is removed: an unlink took it off, which is
+// no leave to delete it (RefuseUnlistedBuckets). Then the user goes, and after it the user's entry in the
 // account users index, an entry already gone taken as removed. radosgw
 // unlinks the entry first
 // (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/services/svc_user_rados.cc#L601-L610
@@ -1134,8 +1142,19 @@ func (o *RemoveUser) Execute(ctx context.Context, r *Request) error {
 		return ErrNoSuchUser
 	}
 	rec := l.rec
+	if o.PurgeData {
+		// Before the purge takes anything.
+		if err := env.Users.RefuseUnlistedBuckets(ctx, rec.Info.UserID); err != nil {
+			return storeErr(err)
+		}
+	}
 	if err := eachUserBucket(ctx, env, rec.Info.UserID, o.removeBuckets(ctx, env, rec.Info.UserID)); err != nil {
 		return err
+	}
+	if !o.PurgeData {
+		if err := env.Users.RefuseUnlistedBuckets(ctx, rec.Info.UserID); err != nil {
+			return storeErr(err)
+		}
 	}
 	if err := env.Users.RemoveUser(ctx, rec); err != nil {
 		return storeErr(err)
@@ -1220,6 +1239,16 @@ func removeListed(ctx context.Context, env *Env, owner meta.Owner, b meta.Bucket
 		case lerr != nil:
 			return lerr
 		case left.Info.Owner.String() == owner.String():
+			ended, eerr := env.Buckets.EndCreation(ctx, owner, b)
+			if eerr != nil {
+				return eerr
+			}
+			if ended {
+				if uerr := env.Buckets.UnlinkRemovedBucket(ctx, owner, b); uerr != nil || named == nil {
+					return uerr
+				}
+				break
+			}
 			slog.WarnContext(ctx, "the user's bucket list names a bucket its name does not load, leaving it and the user; "+
 				"link the bucket by its id first, 10 minutes after a removal of it stopped, with a new bucket name if another bucket has its name; "+
 				"if an unused new name is refused with BucketAlreadyExists too, another name loads the bucket: see docs/differences.md",

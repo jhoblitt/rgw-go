@@ -510,7 +510,7 @@ var _ = Describe("StatsStore", cephtest.CheckCluster, func() {
 		done := make(chan error, 1)
 		go func() { done <- s.Run(runCtx) }()
 		Eventually(clock.Periods).WithTimeout(soon).WithPolling(time.Millisecond).
-			Should(ConsistOf(180*time.Second, 24*time.Hour, 24*time.Hour), "rgw_quota.cc:488-495")
+			Should(ConsistOf(180*time.Second, 24*time.Hour, 24*time.Hour, time.Minute), "rgw_quota.cc:488-495, and the notes of bucket list changes")
 		cancel()
 		Eventually(done).WithTimeout(soon).WithPolling(time.Millisecond).Should(Receive(Succeed()))
 
@@ -518,7 +518,8 @@ var _ = Describe("StatsStore", cephtest.CheckCluster, func() {
 		noThreads := open(ctx, map[string]string{"rgw_enable_quota_threads": "false"})
 		runCtx, cancel = context.WithCancel(ctx)
 		go func() { done <- noThreads.Run(runCtx) }()
-		Consistently(clock.Periods).WithTimeout(50 * time.Millisecond).WithPolling(5 * time.Millisecond).Should(BeEmpty())
+		Eventually(clock.Periods).WithTimeout(soon).WithPolling(time.Millisecond).Should(Equal([]time.Duration{time.Minute}))
+		Consistently(clock.Periods).WithTimeout(50 * time.Millisecond).WithPolling(5 * time.Millisecond).Should(HaveLen(1))
 		cancel()
 		Eventually(done).WithTimeout(soon).WithPolling(time.Millisecond).Should(Receive(Succeed()))
 	})

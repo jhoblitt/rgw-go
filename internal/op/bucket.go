@@ -39,6 +39,18 @@ type CreateBucketParams struct {
 	// answers as for any name that exists, or ErrNoSuchBucket when the bucket
 	// has gone since.
 	Exists bool
+	// Limit is the most buckets the owner may have, nil for no limit.
+	Limit *BucketLimit
+}
+
+// BucketLimit is an owner's limit of Max buckets, which had room for one more
+// when Counted was taken. The store holds the new bucket to it as it lists it
+// for the owner, before anybody can use the bucket, so that creations that
+// counted at the same moment cannot all have the room: one that finds none left
+// is ErrTooManyBuckets, with nothing of its bucket kept.
+type BucketLimit struct {
+	Max     int
+	Counted BucketCount
 }
 
 // ListObjectsParams is one page of a listing over the bucket index.
@@ -238,6 +250,13 @@ type BucketStore interface {
 	// answered, or, with owner, that another owner has been given since, is
 	// ErrRemovalRaced and stays.
 	DeleteBucketPurged(ctx context.Context, hold BucketHold, owner *meta.Owner) error
+	// EndCreation ends the creation of b for owner that has not given the bucket
+	// its name, and reports whether nothing of b is left but the entry in owner's
+	// list. A creation that still runs starts again with another instance. One
+	// that has its name, and a bucket without an index, written since its creation or
+	// of another owner, is left, and one that another is ending is
+	// ErrConcurrentModification.
+	EndCreation(ctx context.Context, owner meta.Owner, b meta.BucketID) (bool, error)
 	// UnlinkRemovedBucket removes owner's list entry for b, a bucket whose
 	// instance is gone. An entry naming another instance stays.
 	UnlinkRemovedBucket(ctx context.Context, owner meta.Owner, b meta.BucketID) error

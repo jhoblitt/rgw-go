@@ -186,6 +186,9 @@ func (o *metadataPut) Execute(ctx context.Context, r *op.Request) error {
 	if err != nil {
 		return err
 	}
+	if err := op.RefuseSuspended(ctx, r); err != nil {
+		return err
+	}
 	o.Body = body
 	if o.hasType {
 		sync, ok := op.ParseSyncType(o.updateType)

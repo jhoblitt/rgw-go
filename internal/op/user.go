@@ -63,6 +63,9 @@ var ErrUserNotStored = errors.New("the user was not stored")
 // UserStore reads and writes users and their index objects.
 type UserStore interface {
 	GetUser(ctx context.Context, id meta.UserID) (*UserRecord, error)
+	// GetUserUncached is GetUser past the store's cache, which can miss another
+	// gateway's write: for a decision that must rest on the user as stored.
+	GetUserUncached(ctx context.Context, id meta.UserID) (*UserRecord, error)
 	GetUserByAccessKey(ctx context.Context, key string) (*UserRecord, error)
 	GetUserByEmail(ctx context.Context, email string) (*UserRecord, error)
 	// PutUser writes the user, maintains the email index and the active
@@ -103,6 +106,11 @@ type UserStore interface {
 	// working. On any other error the user is still there, without the keys
 	// already removed, and a second removal finishes.
 	RemoveUser(ctx context.Context, rec *UserRecord) error
+	// RefuseUnlistedBuckets is ErrBucketAlreadyExists, with the bucket's name,
+	// when a record of a bucket names the user as its owner and the user's list
+	// does not hold the bucket, as after an unlink. It reads every bucket. One
+	// that cannot be read is the store's error.
+	RefuseUnlistedBuckets(ctx context.Context, id meta.UserID) error
 	// FindKeyHolder returns the user holding the access key id among its
 	// keys, active or not: the user PutUser claimed it for, else, since
 	// those claims do not cover every user, the user radosgw's active-key
@@ -120,4 +128,14 @@ type UserStore interface {
 	// (https://github.com/ceph/ceph/blob/v19.2.6/src/rgw/rgw_op.cc#L2604 at v19.2.6,
 	// https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L2836 at v20.2.4).
 	ListUserBuckets(ctx context.Context, owner meta.Owner, marker string, maxEntries int) (ents []meta.BucketEnt, next string, more bool, err error)
+	// CountUserBuckets counts the buckets in the owner's list, atMost of them
+	// at the most, for a limit CreateBucketParams.Limit then carries.
+	CountUserBuckets(ctx context.Context, owner meta.Owner, atMost int) (BucketCount, error)
+}
+
+// BucketCount is how many buckets an owner's list held when it was read. At is
+// the store's own mark of what it read, which is of use to the store alone.
+type BucketCount struct {
+	N  int
+	At uint64
 }

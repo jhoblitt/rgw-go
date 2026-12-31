@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -40,6 +41,7 @@ var renameSteps = []TableEntry{
 	Entry("the old instance's removal", 5),
 	Entry("the old entry point's removal", 6),
 	Entry("the record's removal", 7),
+	Entry("the new name in the new owner's list, before any record", 8),
 }
 
 // entryPointLister is a metadata store whose bucket section lists the
@@ -126,6 +128,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 	}
 	BeforeEach(func(ctx SpecContext) {
 		c = newIndexSite(ctx)
+		seedOwners(c, aliceOwner, bobOwner, carolOwner)
 		st, err := openOn(ctx, c, map[string]string{"rgw_cache_enabled": "false"}, driver.Options{})
 		Expect(err).NotTo(HaveOccurred())
 		s = st
@@ -353,14 +356,14 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 			Expect(rec.Version).To(Equal(got.Version), "rec follows the writes")
 			Expect(rec.EPVersion).To(Equal(got.EPVersion))
 		})
-		It("writes in radosgw's order: the old owner's unlink, the instance, the new owner's link, the entry point", func(ctx SpecContext) {
+		It("writes the new owner's link, the instance, the entry point, and the old owner's unlink last", func(ctx SpecContext) {
 			rec := createBucket(ctx, "plain", aliceOwner)
 			alicePool, aliceOID := driver.OwnerBucketsObj(s, aliceOwner)
 			_, bobOID := driver.OwnerBucketsObj(s, bobOwner)
 			c.ResetCounters()
 			Expect(s.ChangeBucketOwner(ctx, rec, bobOwner, "Bob", nil)).To(Succeed())
-			Expect(c.WriteOrder(alicePool.Name, alicePool.NS)).To(Equal([]string{aliceOID, bobOID}))
-			Expect(c.WriteOrder(rookMetaPool, rookRoot)).To(Equal([]string{rec.Info.Bucket.InstanceOID(), "plain"}))
+			Expect(c.WriteOrder(alicePool.Name, alicePool.NS)).To(Equal([]string{bobOID, aliceOID}))
+			Expect(c.WriteOrder(rookMetaPool, rookRoot)).To(Equal([]string{rec.Info.Bucket.InstanceOID(), "plain", "plain"}), "the entry point last without the old owner's name")
 		})
 		It("renames through link with a new name", func(ctx SpecContext) {
 			rec := createBucket(ctx, "initial-name", aliceOwner)
@@ -508,11 +511,43 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 				{rookMetaPool, rookRoot, srcInst},
 				{alicePool.Name, alicePool.NS, aliceOID},
 				{rookMetaPool, rookRoot, dstInst},
-				{alicePool.Name, alicePool.NS, bobOID},
+				{alicePool.Name, alicePool.NS, bobOID + "#3"},
 				{rookMetaPool, rookRoot, srcInst + "#2"},
 				{rookMetaPool, rookRoot, "src"},
 				{rookMetaPool, rookRoot, dstInst + "#2"},
+				{alicePool.Name, alicePool.NS, bobOID},
 			}
+		}
+		// nthWrite is the object of a failAt and which of its writes it is.
+		nthWrite := func(at string) (oid string, nth int) {
+			oid, n, more := strings.Cut(at, "#")
+			if !more {
+				return oid, 1
+			}
+			nth, err := strconv.Atoi(n)
+			Expect(err).NotTo(HaveOccurred())
+			return oid, nth
+		}
+		// afterWrite runs fn once after the write f is.
+		afterWrite := func(f failAt, fn func()) {
+			oid, nth := nthWrite(f.oid)
+			seen := 0
+			c.AfterWrite(f.pool, f.ns, oid, func() {
+				if seen++; seen < nth {
+					return
+				}
+				c.AfterWrite(f.pool, f.ns, oid, nil)
+				fn()
+			})
+		}
+		// failWrite has the write f is time out.
+		failWrite := func(f failAt) {
+			oid, nth := nthWrite(f.oid)
+			if nth == 1 {
+				c.FailNextWrite(f.pool, f.ns, oid, syscall.ETIMEDOUT)
+				return
+			}
+			afterWrite(failAt{f.pool, f.ns, fmt.Sprintf("%s#%d", oid, nth-1)}, func() { c.FailNextWrite(f.pool, f.ns, oid, syscall.ETIMEDOUT) })
 		}
 		// failRenameWith runs the rename of src to dst for bob with its write
 		// at step failing, for the bucket setup changes first, and expects it
@@ -522,15 +557,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 			rec := createBucket(ctx, "src", aliceOwner)
 			setup(rec)
 			id := rec.Info.Bucket.ID
-			f := renameWrites(id)[step]
-			if oid, second := strings.CutSuffix(f.oid, "#2"); second {
-				c.AfterWrite(f.pool, f.ns, oid, func() {
-					c.AfterWrite(f.pool, f.ns, oid, nil)
-					c.FailNextWrite(f.pool, f.ns, oid, syscall.ETIMEDOUT)
-				})
-			} else {
-				c.FailNextWrite(f.pool, f.ns, f.oid, syscall.ETIMEDOUT)
-			}
+			failWrite(renameWrites(id)[step])
 			Expect(s.ChangeBucketOwner(ctx, rec, bobOwner, "Bob", &meta.BucketID{Name: "dst"})).NotTo(Succeed())
 			holds(ctx, id)
 			return id
@@ -588,7 +615,9 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 		// asBefore is the bucket with id as it was before a rename of src
 		// for bob: alice's under src, in alice's list alone, with no record,
 		// and no instance of its id under another name.
-		asBefore := func(ctx context.Context, id string) {
+		// asBefore finds the bucket as it was. left are the names a rename that
+		// stopped after its first write leaves in bob's list.
+		asBefore := func(ctx context.Context, id string, left ...string) {
 			GinkgoHelper()
 			holds(ctx, id)
 			Expect(instancesOf(id)).To(ConsistOf("src"))
@@ -599,7 +628,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 			Expect(decodeACL(got.Attrs[meta.AttrACL]).Owner.ID).To(Equal("alice"))
 			Expect(got.Attrs).NotTo(HaveKey(op.RenameIntentAttr))
 			Expect(listOwnerBuckets(ctx, aliceOwner)).To(ConsistOf("src"))
-			Expect(listOwnerBuckets(ctx, bobOwner)).To(BeEmpty())
+			Expect(listOwnerBuckets(ctx, bobOwner)).To(ConsistOf(left))
 		}
 		DescribeTable("leaves the bucket as it was when a bucket created under the new name wins, at any step",
 			func(ctx context.Context, step int) {
@@ -619,16 +648,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 						race()
 					})
 				} else {
-					f := renameWrites(id)[step]
-					oid, second := strings.CutSuffix(f.oid, "#2")
-					seen := 0
-					c.AfterWrite(f.pool, f.ns, oid, func() {
-						if seen++; second && seen < 2 {
-							return
-						}
-						c.AfterWrite(f.pool, f.ns, oid, nil)
-						race()
-					})
+					afterWrite(renameWrites(id)[step], race)
 				}
 				err := s.ChangeBucketOwner(ctx, rec, bobOwner, "Bob", &meta.BucketID{Name: "dst"})
 				if err != nil {
@@ -652,21 +672,25 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 			Entry("after the new owner's link", 4),
 			Entry("after the old instance's removal", 5),
 			Entry("after the old entry point's removal", 6),
+			Entry("after the new name is in the new owner's list, before any record", 8),
 		)
-		It("loses a name created between its check and its claim with nothing written", func(ctx SpecContext) {
+		It("loses a name created between its check and its claim with no record written", func(ctx SpecContext) {
 			rec := createBucket(ctx, "src", aliceOwner)
 			id := rec.Info.Bucket.ID
 			// The check reads no entry point; the exclusive claim then meets
 			// one, as it would a bucket created in between.
 			c.BeforeWrite(rookMetaPool, rookRoot, "dst", func(*cephstate.Object) {
 				c.BeforeWrite(rookMetaPool, rookRoot, "dst", nil)
-				c.Put(rookMetaPool, rookRoot, "dst", []byte("another bucket's"))
+				ep := meta.NewBucketEntryPoint()
+				ep.Bucket, ep.Owner, ep.Linked = meta.BucketID{Name: "dst", ID: "another", Marker: "another"}, carolOwner, true
+				_, err := driver.WriteEntryPoint(s, ctx, ep, true, meta.ObjVersion{}, meta.ObjVersion{Ver: 1, Tag: "another"})
+				Expect(err).NotTo(HaveOccurred())
 			})
 			c.ResetCounters()
 			Expect(s.ChangeBucketOwner(ctx, rec, bobOwner, "Bob", &meta.BucketID{Name: "dst"})).To(MatchError(op.ErrBucketAlreadyExists))
-			Expect(c.WriteOrder(rookMetaPool, rookRoot)).To(BeEmpty(), "no write after the refused claim")
-			alicePool, _ := driver.OwnerBucketsObj(s, aliceOwner)
-			Expect(c.WriteOrder(alicePool.Name, alicePool.NS)).To(BeEmpty())
+			Expect(c.WriteOrder(rookMetaPool, rookRoot)).To(Equal([]string{"dst"}), "no write but the other bucket's")
+			pool, bobOID := driver.OwnerBucketsObj(s, bobOwner)
+			Expect(c.WriteOrder(pool.Name, pool.NS)).To(Equal([]string{bobOID, bobOID}), "the name entered in his list and taken back")
 			c.Remove(rookMetaPool, rookRoot, "dst")
 			asBefore(ctx, id)
 		})
@@ -918,7 +942,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 				})
 				Expect(s.ChangeBucketOwner(ctx, rec, bobOwner, "Bob", &meta.BucketID{Name: "dst"})).To(MatchError(op.ErrConcurrentModification))
 				Expect(delErr).To(HaveOccurred())
-				asBefore(ctx, id)
+				asBefore(ctx, id, "dst")
 			})
 			// DeleteBucket's caller is authorized on the record it read, and the
 			// write that beats the claim may give the bucket to another owner.
@@ -988,6 +1012,26 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 				_, _, _, err := driver.ReadEntryPoint(s, ctx, "", "dst")
 				Expect(err).To(MatchError(op.ErrNoSuchBucket))
 				asBefore(ctx, id)
+			})
+			It("leaves the name in the list of a rename that finds it free once it is removed", func(ctx SpecContext) {
+				id := failRename(ctx, 1)
+				_, bobOID := driver.OwnerBucketsObj(s, bobOwner)
+				alicePool, _ := driver.OwnerBucketsObj(s, aliceOwner)
+				srcInst := meta.BucketID{Name: "src", ID: id}.InstanceOID()
+				var stopped bool
+				c.AfterWrite(rookMetaPool, rookRoot, "dst", func() {
+					c.AfterWrite(rookMetaPool, rookRoot, "dst", nil)
+					// The rename stops at its mark, with its claim of the name stored.
+					c.FailNextWrite(rookMetaPool, rookRoot, srcInst, syscall.ETIMEDOUT)
+					Expect(retryRename(ctx)).To(MatchError(op.ErrRequestTimedOut))
+					stopped = true
+				})
+				Expect(s.RemoveDanglingEntryPoint(ctx, "", "dst")).To(Succeed())
+				Expect(stopped).To(BeTrue())
+				Expect(c.Object(alicePool.Name, alicePool.NS, bobOID).Omap).To(HaveKey("dst"))
+				Expect(readEP(ctx, "", "dst").Owner).To(Equal(bobOwner))
+				Expect(retryRename(ctx)).To(Succeed())
+				completed(ctx, id)
 			})
 			It("leaves the bucket as it was after a failure at the mark, and frees the new name", func(ctx SpecContext) {
 				id := failRename(ctx, 1)
@@ -1062,7 +1106,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 				_, recorded := op.DecodeRenameIntent(got.Attrs)
 				Expect(recorded).To(BeFalse(), "a link without a rename records nothing")
 				Expect(listOwnerBuckets(ctx, aliceOwner)).To(ConsistOf("src"))
-				Expect(listOwnerBuckets(ctx, carolOwner)).To(BeEmpty())
+				Expect(listOwnerBuckets(ctx, carolOwner)).To(ConsistOf("src"), "a write that timed out may have landed, so its owner's entry stays")
 				Expect(s.ChangeBucketOwner(ctx, got, carolOwner, "Carol", nil)).To(Succeed(), "nothing refuses the retry")
 				got, err = s.GetBucket(ctx, "", "src")
 				Expect(err).NotTo(HaveOccurred())
@@ -1245,11 +1289,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 				func(ctx context.Context, step int) {
 					rec := createBucket(ctx, "src", aliceOwner)
 					id := rec.Info.Bucket.ID
-					f := renameWrites(id)[step]
-					c.AfterWrite(f.pool, f.ns, f.oid, func() {
-						c.AfterWrite(f.pool, f.ns, f.oid, nil)
-						writeThroughOldName(ctx, `{"v":1}`)
-					})
+					afterWrite(renameWrites(id)[step], func() { writeThroughOldName(ctx, `{"v":1}`) })
 					Expect(s.ChangeBucketOwner(ctx, rec, bobOwner, "Bob", &meta.BucketID{Name: "dst"})).To(Succeed())
 					completed(ctx, id)
 					got, err := s.GetBucket(ctx, "", "dst")
@@ -1257,7 +1297,6 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 					hasWrite(got, `{"v":1}`)
 				},
 				Entry("after the old instance's new owner and record", 1),
-				Entry("after the old owner's unlink", 2),
 				Entry("after the new instance", 3),
 				Entry("after the new owner's link", 4),
 			)
@@ -1441,9 +1480,8 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 				rec := createBucket(ctx, "src", aliceOwner)
 				id := rec.Info.Bucket.ID
 				setup(rec)
-				f := renameWrites(id)[4]
-				c.FailNextWrite(f.pool, f.ns, f.oid, syscall.ETIMEDOUT)
-				Expect(s.ChangeBucketOwner(ctx, loaded(ctx, "src"), bobOwner, "Bob", &meta.BucketID{Name: "dst"})).NotTo(Succeed())
+				failWrite(renameWrites(id)[4])
+				Expect(s.ChangeBucketOwner(ctx, loaded(ctx, "src"), bobOwner, "Bob", &meta.BucketID{Name: "dst"})).To(MatchError(op.ErrRequestTimedOut))
 				holds(ctx, id)
 				return id
 			}
@@ -1473,8 +1511,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 			// the new owner's link.
 			failRetryAtLink := func(ctx context.Context, id string) {
 				GinkgoHelper()
-				f := renameWrites(id)[4]
-				c.FailNextWrite(f.pool, f.ns, f.oid, syscall.ETIMEDOUT)
+				failWrite(renameWrites(id)[8]) // the retry's first: the list has the name already
 				Expect(retryVia(ctx, "src")).To(MatchError(op.ErrRequestTimedOut))
 			}
 			DescribeTable("completes a retry when neither name was written since the last attempt",
@@ -1923,7 +1960,8 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 				var other *driver.Store
 				BeforeEach(func(ctx SpecContext) {
 					other = s
-					st, err := openOn(ctx, c, nil, driver.Options{})
+					// The quota sync writes bob's list, whose writes the specs count.
+					st, err := openOn(ctx, c, map[string]string{"rgw_enable_quota_threads": "false"}, driver.Options{})
 					Expect(err).NotTo(HaveOccurred())
 					runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 					done := make(chan error, 1)
@@ -2032,7 +2070,7 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 			})
 			Expect(s.ChangeBucketOwner(ctx, byID, bobOwner, "Bob", nil)).To(MatchError(op.ErrConcurrentModification))
 			Expect(readEP(ctx, "", "a").Bucket.ID).To(Equal("y"), "the entry point another writer moved stays")
-			Expect(listOwnerBuckets(ctx, bobOwner)).To(BeEmpty(), "the link goes again with the entry point write, as done_err removes it")
+			Expect(listOwnerBuckets(ctx, bobOwner)).To(ConsistOf("a"), "the instance names him by then")
 
 			Expect(driver.RemoveEntryPoint(s, ctx, "", "a", meta.ObjVersion{})).To(Succeed())
 			byID, err = s.GetBucketInstance(ctx, rec.Info.Bucket)
@@ -2186,11 +2224,9 @@ var _ = Describe("BucketAdminStore", cephtest.CheckCluster, func() {
 				}
 				c.FailNextWrite(pool, ns, oid, syscall.ETIMEDOUT)
 				Expect(s.ChownBucket(ctx, &first, bobOwner, "Bob")).NotTo(Succeed())
-				if at != "the entry point" {
-					Expect(listOwnerBuckets(ctx, aliceOwner)).To(ConsistOf("plain"), "where a retry finds it")
-				} else {
-					Expect(listOwnerBuckets(ctx, aliceOwner)).To(BeEmpty(), "and radosgw's purge of alice does not")
-					Expect(listOwnerBuckets(ctx, bobOwner)).To(ConsistOf("plain"))
+				Expect(listOwnerBuckets(ctx, aliceOwner)).To(ConsistOf("plain"), "where a retry finds it")
+				if at != "the new owner's list" {
+					Expect(listOwnerBuckets(ctx, bobOwner)).To(ConsistOf("plain"), "whom the instance names")
 				}
 				Expect(s.ChownBucket(ctx, rec, bobOwner, "Bob")).To(Succeed())
 				got, err := s.GetBucket(ctx, "", "plain")

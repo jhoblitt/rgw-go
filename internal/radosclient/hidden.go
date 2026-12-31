@@ -3,13 +3,14 @@ package radosclient
 // The kinds of object errors and logs name by their pool and kind, never by
 // their id: an index object named by an access key, an email or a Swift
 // key, whose id is a credential or an email, and rgw-go's bucket claims,
-// named by a bucket id.
+// named by a bucket id, and its notes of bucket list changes beside them.
 const (
 	KindUserKeyIndex       = "user key index"
 	KindUserEmailIndex     = "user email index"
 	KindUserSwiftIndex     = "user swift index"
 	KindUserKeyHolderIndex = "user key holder index"
 	KindBucketClaim        = "bucket claim"
+	KindListChange         = "bucket list change"
 )
 
 // hiddenNamespaces are the namespaces radosgw gives those indexes in a
@@ -26,6 +27,7 @@ var hiddenNamespaces = map[string]string{
 	"users.swift":                    KindUserSwiftIndex,
 	"users.keys" + KeyHolderNSSuffix: KindUserKeyHolderIndex,
 	"root" + BucketClaimNSSuffix:     KindBucketClaim,
+	"root" + ListChangeNSSuffix:      KindListChange,
 }
 
 // KeyHolderNSSuffix is what rgw-go's key holder index appends to the
@@ -38,6 +40,11 @@ const KeyHolderNSSuffix = ".rgw-go-key-holders"
 // namespace of the zone's domain root, where an object named by a bucket id
 // could be an entry point.
 const BucketClaimNSSuffix = ".rgw-go-bucket-claims"
+
+// ListChangeNSSuffix is what rgw-go's notes of changes to a bucket list append
+// to the namespace of the zone's domain root, where their object could be an
+// entry point.
+const ListChangeNSSuffix = ".rgw-go-list-changes"
 
 // HiddenIDKind returns the kind of the objects in namespace when their ids
 // are credentials or emails, and "" otherwise. It knows radosgw's default

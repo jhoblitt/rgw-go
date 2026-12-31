@@ -130,6 +130,16 @@ func (f *removalSite) stopped(n int, change func()) bool {
 	return f.dead.Hits() > 0
 }
 
+// dies is stopped for a change whose answer nobody is there to hear.
+func (f *removalSite) dies(n int, change func() error) bool {
+	GinkgoHelper()
+	return f.stopped(n, func() {
+		if err := change(); err != nil {
+			GinkgoWriter.Println("the change that was to stop answered", err)
+		}
+	})
+}
+
 // stopNow refuses every write past the next n, as those of a process that
 // stopped there, until goOn.
 func (f *removalSite) stopNow(n int) {

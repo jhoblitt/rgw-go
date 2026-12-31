@@ -73,6 +73,8 @@ type Store struct {
 	// versions decodes the version replies of heads, meta objects and gc
 	// shards.
 	versions versionReplies
+	// said is which notes of stopped changes the worker has logged (settleNote).
+	said saidNotes
 	// condSleep, when set, is how a conditional link (waitOLHPending) and a refused
 	// index op (settle) wait out a backoff; sleepCtx when nil.
 	condSleep func(ctx context.Context, d time.Duration) error
@@ -86,6 +88,9 @@ type Store struct {
 	// index completions in place of indexAwaitCap, for specs
 	// (awaitIndexCompletions).
 	indexAwaitTimeout time.Duration
+	// settleTimeout, when positive, bounds what a change does past its
+	// caller's end in place of settleBound, for specs (settleFor).
+	settleTimeout time.Duration
 	// bufs is the free list, capped at the memory budget's size, of the
 	// buffers prefetches read the head into, those of
 	// rgw_get_obj_max_req_size that data reads of more than half that go
@@ -199,6 +204,7 @@ func Open(ctx context.Context, cluster radosclient.Cluster, conf *cephconf.Optio
 	}
 	s.AddWorker("control-watch", sys.notify.run)
 	s.AddWorker("index-completions", s.w.completions.run)
+	s.AddWorker("list-changes", s.runListChanges)
 	if wopts.gcThreads {
 		s.AddWorker("gc", newGCWorker(s).run)
 	}
