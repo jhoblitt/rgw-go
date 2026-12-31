@@ -26,8 +26,7 @@ var errBadPart = errors.New("op: a Part without a PartNumber or an ETag")
 // root, but execute never looks one up. They come back sorted by number, the
 // last of a repeated number kept, as the std::map<int, string> holds them. A
 // document the reader refuses, any other root, a bad Part or no parts is
-// ErrMalformedXML. The caller bounds doc, as read_all_input bounds it by
-// rgw_max_put_param_size; the reader keeps no recursion and allocates in
+// ErrMalformedXML. The caller bounds doc (readCompletionBody); the reader keeps no recursion and allocates in
 // proportion to doc alone.
 func ParseCompleteMultipart(doc []byte) ([]CompletePart, error) {
 	root, err := xmltext.ParseFunc(doc, func(e *xmltext.Element) error {
@@ -47,9 +46,9 @@ func ParseCompleteMultipart(doc []byte) ([]CompletePart, error) {
 	default:
 		return nil, ErrMalformedXML
 	}
-	var parts []CompletePart
+	parts := make([]CompletePart, 0, len(root.Children))
 	for p := range root.Find("Part") {
-		parts = append(parts, CompletePart{Number: atoi(p.FindFirst("PartNumber").Text), ETag: p.FindFirst("ETag").Text})
+		parts = append(parts, CompletePart{Number: atoi(p.FindFirst("PartNumber").Text), ETag: p.FindFirst("ETag").Text, Checksum: partChecksum(p)})
 	}
 	if len(parts) == 0 {
 		return nil, ErrMalformedXML

@@ -5,6 +5,7 @@ package op_test
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -144,6 +145,33 @@ var _ = Describe("GetObjectAttributes of stored parts and records", cephtest.Che
 		Entry("a negative marker names no part", nil, new(-1), []int{}, false, -1),
 		Entry("max-parts 0 truncates at the first part, resuming at the marker", new(0), new(1), []int{}, true, 1),
 	)
+	DescribeTable("lists an empty last part from the manifest, reading no head for it",
+		func(ctx SpecContext, maxParts, marker *int, want []int, truncated bool, next int) {
+			st := f.complete(ctx, k, append(threeParts()[:2], ""))
+			reads := f.objectReads()
+			o := &op.GetObjectAttributes{Requested: op.AttrObjectParts, MaxParts: maxParts, PartMarker: marker}
+			Expect(op.Run(ctx, o, f.req("k"))).To(Succeed())
+			Expect(*o.PartsCount).To(Equal(3))
+			all := []op.ObjectPart{{Number: 1, Size: 8 << 10}, {Number: 2, Size: 8 << 10}, {Number: 3}}
+			listed, heads := []op.ObjectPart(nil), []int{}
+			for _, n := range want {
+				listed = append(listed, all[n-1])
+				if n != 3 {
+					heads = append(heads, n)
+				}
+			}
+			Expect(o.Parts).To(Equal(listed))
+			Expect(o.PartsTruncated).To(Equal(truncated))
+			Expect(o.NextPartMarker).To(Equal(next))
+			Expect(f.readOf(reads)).To(Equal(append([]string{"k"}, partHeads(st, heads...)...)))
+		},
+		Entry("all", nil, nil, []int{1, 2, 3}, false, 3),
+		Entry("a page that ends before it, truncated", new(2), nil, []int{1, 2}, true, 2),
+		Entry("the page of it alone", new(1), new(2), []int{3}, false, 3),
+		Entry("a page of none before it", new(0), new(2), nil, true, 2),
+		Entry("a page of the one before it", new(1), new(1), []int{2}, true, 2),
+		Entry("after it", nil, new(3), nil, false, 3),
+	)
 	It("counts and pages an object whose part numbers skip one as list_parts does", func(ctx SpecContext) {
 		f.complete(ctx, k, threeParts()[:2], 1, 3)
 		o := &op.GetObjectAttributes{Requested: op.AttrObjectParts}
@@ -195,13 +223,51 @@ var _ = Describe("GetObjectAttributes of stored parts and records", cephtest.Che
 		Expect(op.Run(ctx, o, f.req("k"))).To(Succeed())
 		Expect(o.Parts).To(Equal(threeListed()))
 	})
-	It("fails at a part head it cannot read, where radosgw answers the parts listed so far", func(ctx SpecContext) {
+	DescribeTable("fails at a part head it cannot read with that failure, where radosgw answers the parts listed so far as all there are",
+		func(ctx SpecContext, part int, why cephtap.Refusal, want error) {
+			st := f.complete(ctx, k, threeParts())
+			f.site().Site.On(cephtap.Reads, f.at(partOf(st, part))).Refuse(why)
+			reads := f.objectReads()
+			o := &op.GetObjectAttributes{Requested: op.AttrObjectParts}
+			err := op.Run(ctx, o, f.req("k"))
+			Expect(err).To(MatchError(want))
+			Expect(err).To(MatchError(ContainSubstring("part "+strconv.Itoa(part))), "the log's error names the part")
+			read := []int{1, 2, 3}[:part]
+			Expect(f.readOf(reads)).To(Equal(append([]string{"k"}, partHeads(st, read...)...)), "no later part's head is read")
+		},
+		Entry("the first, for an EIO", 1, cephtap.EIO, op.ErrUnknown),
+		Entry("the second, for an EIO", 2, cephtap.EIO, op.ErrUnknown),
+		Entry("the last, for an EIO", 3, cephtap.EIO, op.ErrUnknown),
+		Entry("one Ceph does not answer in time", 2, cephtap.ETIMEDOUT, op.ErrRequestTimedOut),
+		Entry("one Ceph refuses to let the gateway read", 2, cephtap.EPERM, op.ErrAccessDenied),
+	)
+	It("answers the pages that do not list the part whose head it cannot read, and fails the one that does", func(ctx SpecContext) {
 		st := f.complete(ctx, k, threeParts())
 		f.site().Site.On(cephtap.Reads, f.at(partOf(st, 2))).Refuse(cephtap.EIO)
-		reads := f.objectReads()
-		o := &op.GetObjectAttributes{Requested: op.AttrObjectParts}
-		Expect(op.Run(ctx, o, f.req("k"))).To(MatchError(op.ErrUnknown))
-		Expect(f.readOf(reads)).To(Equal(append([]string{"k"}, partHeads(st, 1, 2)...)), "part 3's head is not read")
+		page := func(marker int) (*op.GetObjectAttributes, error) {
+			o := &op.GetObjectAttributes{Requested: op.AttrObjectParts, MaxParts: new(1), PartMarker: &marker}
+			return o, op.Run(ctx, o, f.req("k"))
+		}
+		for _, marker := range []int{0, 2} { // before the failing page, which takes the refusal
+			o, err := page(marker)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(o.Parts).To(Equal(threeListed()[marker : marker+1]))
+		}
+		_, err := page(1)
+		Expect(err).To(MatchError(op.ErrUnknown))
+	})
+	It("answers every other attribute though no part's head can be read, as it reads none", func(ctx SpecContext) {
+		st := f.complete(ctx, k, threeParts())
+		var arms []*cephtap.Arm
+		for n := 1; n <= 3; n++ {
+			arms = append(arms, f.site().Site.On(cephtap.Reads, f.at(partOf(st, n))).MayTakeNone().Refuse(cephtap.EIO))
+		}
+		o := &op.GetObjectAttributes{Requested: op.AttrETag | op.AttrChecksum | op.AttrStorageClass | op.AttrObjectSize}
+		Expect(op.Run(ctx, o, f.req("k"))).To(Succeed())
+		Expect(o.ObjSize).To(BeEquivalentTo(20 << 10))
+		for _, arm := range arms {
+			Expect(arm.Hits()).To(BeZero())
+		}
 	})
 	It("fails where the manifest walk does not move forward, where radosgw's never ends", func(ctx SpecContext) {
 		st := f.complete(ctx, k, threeParts())

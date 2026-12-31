@@ -14,7 +14,9 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/jhoblitt/rgw-go/internal/cksum"
 	"github.com/jhoblitt/rgw-go/internal/cls/rgw"
+	"github.com/jhoblitt/rgw-go/internal/denc"
 	"github.com/jhoblitt/rgw-go/internal/meta"
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/radosclient"
@@ -41,7 +43,11 @@ const partHeadStats = 16
 // after the first part, one that differs from the parts before in being
 // compressed, in its compressor, or in its compressor message when the
 // object has one, is ErrInvalidPart; a compressed part's blocks are
-// appended, shifted past the original and the stored bytes before them.
+// appended, shifted past the original and the stored bytes before them. A part
+// without bytes is not handled here: the compressor saw none, so its record has
+// no compression, for which radosgw refuses it after compressed ones
+// (docs/differences.md, "An upload may end with an empty part, which the object
+// keeps").
 func mergeCompression(cs *meta.CompressionInfo, compressed *bool, part meta.CompressionInfo, handled int) error {
 	partCompressed := part.Type != "none"
 	if handled > 0 && (partCompressed != *compressed || cs.Type != part.Type ||
@@ -86,11 +92,16 @@ type assembly struct {
 	manifest   meta.Manifest
 	cs         meta.CompressionInfo
 	compressed bool
-	etag       string
-	size       uint64
-	accounted  uint64
-	cleanup    partCleanup
-	parts      []meta.UploadPartInfo
+	// merged counts the parts cs has taken in, those with bytes.
+	merged int
+	// byHead holds, by their index in parts, those whose named checksum the
+	// record has nothing to hold it to, for checkPartHeads.
+	byHead    map[int]op.CompletePart
+	etag      string
+	size      uint64
+	accounted uint64
+	cleanup   partCleanup
+	parts     []meta.UploadPartInfo
 }
 
 // assemble is complete's validation and assembly
@@ -105,9 +116,24 @@ type assembly struct {
 // an explicit one is ErrInvalidPart (docs/differences.md, "An explicit part
 // manifest is not appended"). Once every part matched, the stored records
 // are the assembly's parts.
-func (s *Store) assemble(key meta.ObjKey, uploadID string, stored []meta.UploadPartInfo, parts []op.CompletePart) (*assembly, error) {
+//
+// On Tentacle the checksums parts name are judged too, typ being the upload's
+// checksum type, cksum.None for none: first whether each could be a part's (op.CheckPartChecksums), then each
+// against the stored part's once its number and ETag match, and before its
+// size, as Amazon S3 orders them
+// (https://github.com/aws/aws-emulator-evaluation-suite/blob/8105249defdbe2bc58a38aabfe5ac240df3eb4e3/wire/s3/multipart-create-forms-part-digests-and-completion-orders.json;
+// docs/differences.md, "CompleteMultipartUpload compares the checksum each part
+// names"). On Squid, whose part records have no field for a checksum, none is
+// read.
+func (s *Store) assemble(key meta.ObjKey, uploadID string, typ cksum.Type, stored []meta.UploadPartInfo, parts []op.CompletePart) (*assembly, error) {
 	if len(parts) == 0 {
 		return nil, fmt.Errorf("%w: a completion names no part", op.ErrInvalidPart)
+	}
+	compare := s.release >= denc.Tentacle
+	if compare {
+		if err := op.CheckPartChecksums(parts); err != nil {
+			return nil, err
+		}
 	}
 	a := &assembly{manifest: meta.NewManifest(), cs: meta.NewCompressionInfo()}
 	etags := make([]string, 0, len(parts))
@@ -117,6 +143,18 @@ func (s *Store) assemble(key meta.ObjKey, uploadID string, stored []meta.UploadP
 			return nil, fmt.Errorf("%w: %d parts listed of %d uploaded", op.ErrInvalidPart, len(parts), len(stored))
 		}
 		for i := start; i < end && i < len(parts); i++ {
+			if compare {
+				byHead, err := matchPartChecksum(typ, stored[i], parts[i])
+				if err != nil {
+					return nil, err
+				}
+				if byHead {
+					if a.byHead == nil {
+						a.byHead = map[int]op.CompletePart{}
+					}
+					a.byHead[i] = parts[i]
+				}
+			}
 			if err := s.assemblePart(a, key, uploadID, stored[i], parts[i], i, len(parts)); err != nil {
 				return nil, err
 			}
@@ -132,6 +170,34 @@ func (s *Store) assemble(key meta.ObjKey, uploadID string, stored []meta.UploadP
 	}
 	a.etag, a.parts = etag, stored
 	return a, nil
+}
+
+// matchPartChecksum holds the checksum p names to that of st, the stored part
+// it stands against, in an upload of type typ. A p of another number or ETag is
+// left for assemblePart to refuse, and in an upload with a type an st whose own
+// checksum does not decode for combineChecksums.
+//
+// The bool asks for the comparison with the part's head instead: st holds no
+// checksum, in an upload without a type. An rgw-go on Squid answers a part's
+// checksum and stores it in the head alone, so a client whose upload spans the
+// upgrade of the cluster names the checksum of a part whose record has none.
+func matchPartChecksum(typ cksum.Type, st meta.UploadPartInfo, p op.CompletePart) (byHead bool, err error) {
+	if p.Checksum.Element == "" || !samePart(st, p) {
+		return false, nil
+	}
+	stored, err := storedPartChecksum(st)
+	if err != nil {
+		stored = nil
+	}
+	if typ == cksum.None && stored == nil {
+		return true, nil
+	}
+	return false, p.MatchChecksum(typ, stored)
+}
+
+// samePart reports whether p names st by its number and its unquoted ETag.
+func samePart(st meta.UploadPartInfo, p op.CompletePart) bool {
+	return int(int32(st.Num)) == p.Number && op.Unquote(p.ETag) == st.ETag //nolint:gosec // compared as (int)obj_iter->first
 }
 
 // assemblePart is one step of complete's loop
@@ -157,8 +223,11 @@ func (s *Store) assemblePart(a *assembly, key meta.ObjKey, uploadID string, st m
 	if prefix != "" {
 		a.cleanup.seen(st.Num, prefix)
 	}
-	if err := mergeCompression(&a.cs, &a.compressed, st.Compression, i); err != nil {
-		return err
+	if st.AccountedSize > 0 {
+		if err := mergeCompression(&a.cs, &a.compressed, st.Compression, a.merged); err != nil {
+			return err
+		}
+		a.merged++
 	}
 	head := meta.ObjKey{Name: meta.MultipartPartName(cmp.Or(prefix, meta.MultipartPrefix(key.Name, uploadID)), st.Num), NS: meta.NSMultipart}
 	a.cleanup.removeObjs = append(a.cleanup.removeObjs, rgw.ObjKey{Name: head.IndexKeyName()})
@@ -176,8 +245,11 @@ func (s *Store) assemblePart(a *assembly, key meta.ObjKey, uploadID string, st m
 // overwritten or deleted, and a head naming it would read as NoSuchKey.
 // radosgw checks only the part infos (docs/differences.md,
 // "CompleteMultipartUpload checks the part heads and keeps the parts until
-// its head is written").
-func (s *Store) checkPartHeads(ctx context.Context, parts []meta.UploadPartInfo) error {
+// its head is written"). A part that byHead holds under its index names a
+// checksum its record has nothing to hold it to (matchPartChecksum): the same
+// request reads the one the head stores, and the two are compared as an upload
+// without a checksum type compares them (op.CompletePart.MatchChecksum).
+func (s *Store) checkPartHeads(ctx context.Context, parts []meta.UploadPartInfo, byHead map[int]op.CompletePart) error {
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(partHeadStats)
 	for i := range parts {
@@ -193,6 +265,8 @@ func (s *Store) checkPartHeads(ctx context.Context, parts []meta.UploadPartInfo)
 				return fmt.Errorf("%w: no data pool for part %d's placement %v", op.ErrUnknown, p.Num, placement)
 			}
 			stripe := meta.Stripe{Obj: obj}
+			named, compare := byHead[i]
+			var attrs *radosclient.XattrsResult
 			h, err := s.pools.get(gctx, pool)
 			if err == nil {
 				if loc := stripe.Locator(); loc != "" {
@@ -200,12 +274,22 @@ func (s *Store) checkPartHeads(ctx context.Context, parts []meta.UploadPartInfo)
 				}
 				rop := radosclient.NewReadOp()
 				rop.Stat()
+				if compare {
+					attrs = rop.GetXattrs()
+				}
 				_, err = h.Read(gctx, stripe.OID(), rop, radosclient.OpFlagNone)
 			}
 			if errors.Is(err, radosclient.ErrNotFound) {
 				return fmt.Errorf("%w: part %d's head %s is missing", op.ErrInvalidPart, p.Num, stripe.OID())
 			}
-			return op.FromRADOS(err, op.ScopeObject)
+			if err != nil || !compare {
+				return op.FromRADOS(err, op.ScopeObject)
+			}
+			var stored *cksum.Cksum
+			if c, derr := cksum.DecodeAttr(attrs.Xattrs[meta.AttrCksum]); derr == nil {
+				stored = &c
+			}
+			return named.MatchChecksum(cksum.None, stored)
 		})
 	}
 	return g.Wait()
@@ -416,14 +500,14 @@ func (s *Store) completeLocked(ctx context.Context, up *op.Upload, hold *complet
 		return nil, false, err
 	}
 	stored := reg.parts
-	a, err := s.assemble(key, up.ID, stored, parts)
+	a, err := s.assemble(key, up.ID, s.uploadChecksum(ms.info).Type, stored, parts)
 	if err != nil {
 		return nil, false, err
 	}
 	if rerr := s.retireParts(reg.rest, &a.cleanup); rerr != nil {
 		return nil, false, rerr
 	}
-	if herr := s.checkPartHeads(ctx, stored); herr != nil {
+	if herr := s.checkPartHeads(ctx, stored, a.byHead); herr != nil {
 		return nil, false, herr
 	}
 	prefixes := uploadPrefixes(key.Name, up.ID, reg.all())

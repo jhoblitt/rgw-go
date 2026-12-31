@@ -4590,12 +4590,16 @@ following.
   the 23,000 tags 1 MiB holds, 69,000 elements and attributes, and 1,000
   rules of S3's ten tags, 43,000; an ACL of the 5,588 grants a body holds,
   39,000, each grantee carrying two attributes; a CompleteMultipartUpload of
-  `rgw_multipart_part_upload_limit` parts, 10,000, 30,000; a PutBucketCors
+  `rgw_multipart_part_upload_limit` parts, 10,000, each with a checksum, 40,000;
+  a PutBucketCors
   of `rgw_cors_rules_max_num` rules of the most headers a body holds,
   33,000; a DeleteObjects of `rgw_delete_multi_obj_max_num` keys with every
   element, 6,000; six levels at most, a lifecycle rule's tag key; and start
   tags of under 100 bytes, an ACL grantee's. The element bound is 1.9 times
-  the densest of these and 3 times the largest an S3 client writes. An
+  the densest of these and 3 times the largest an S3 client writes. A completion
+  of 10,000 parts each with all ten of S3's checksums, which only its own bound
+  lets be read ("A CompleteMultipartUpload names 10,000 parts with their
+  checksums"), holds 130,002. An
   operator who raises `rgw_lc_max_rules` past 3,000 rules of 43 elements,
   `rgw_delete_multi_obj_max_num` past 21,000 keys of 6, or
   `rgw_multipart_part_upload_limit` past 32,000 parts of 4, with
@@ -13083,6 +13087,35 @@ does the following.
     which an SDK does not send again, and ends GetObjectAttributes' list of the
     parts there with 200
     ([rgw_sal_rados.cc:2902-2907](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L2902-L2907)).
+- **An upload may end with an empty part, which the object keeps.** Amazon S3
+  sets no minimum for the last part of an upload
+  ([qfacts.md](https://github.com/awsdocs/amazon-s3-userguide/blob/f71b60ebae39abc1e27e173e61499c1e4cdab0d4/doc_source/qfacts.md)),
+  and a client that streams data of unknown length may end with one of no bytes.
+  - In a storage class that compresses, rgw-go completes such an upload: a part
+    without bytes neither sets the compression of the object nor has to match it
+    (`Store.assemblePart`, `internal/driver/mp_complete.go`). radosgw answers
+    400 InvalidPart to every completion of it
+    ([rgw_sal_rados.cc:3535-3547](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/driver/rados/rgw_sal_rados.cc#L3535-L3547),
+    [rgw_sal_rados.cc:4379-4391](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/driver/rados/rgw_sal_rados.cc#L4379-L4391);
+    `docs/ceph-upstream-bugs.md`, "[radosgw refuses to complete a compressed
+    upload whose last part is
+    empty](ceph-upstream-bugs.md#radosgw-refuses-to-complete-a-compressed-upload-whose-last-part-is-empty)").
+    What is stored is what the same parts without the empty one give, but for the
+    ETag and the manifest's last rule, which an upload without compression stores
+    on both gateways, and radosgw reads the object whole.
+  - `x-amz-mp-parts-count`, ObjectParts and the `-<parts>` of a composite checksum
+    count the empty part, as the `-<parts>` of the ETag does
+    (`Manifest.EmptyLastPart`, `internal/meta/manifest_read.go`). radosgw's count
+    is one less (`docs/ceph-upstream-bugs.md`, "[radosgw forgets an empty last part
+    of a completed
+    upload](ceph-upstream-bugs.md#radosgw-forgets-an-empty-last-part-of-a-completed-upload)").
+  - A GET or HEAD with the empty part's number answers 200, without bytes or
+    `Content-Range`, with the count, the object's ETag, dates and metadata, and no
+    checksum, where radosgw answers 400 InvalidPart. The part's own head is not
+    looked for, as a completion through rgw-go frees it. GetObjectAttributes lists
+    the part last, with size 0 and no checksum.
+  - All of this holds for an object radosgw wrote as well. The only part of an
+    upload, when it is empty, is read as on radosgw.
 - **A read by partNumber names the object's ETag.** A GET or HEAD with
   `partNumber` answers with the ETag of the whole object, on both releases, in a
   304 too, as v21.0.0 does
@@ -22250,6 +22283,90 @@ does the following.
   A Squid upload has no checksum type, so nothing is combined or compared
   on Squid ("Squid clusters get single-object and part checksums, not an
   upload's").
+- **CompleteMultipartUpload compares the checksum each part names.** A `Part`
+  of the completion document may carry a `Checksum<ALG>` element beside its
+  ETag. On Tentacle rgw-go holds it to the checksum the
+  part was stored with (`CheckPartChecksums` and `CompletePart.MatchChecksum`,
+  `internal/op/partchecksum.go`), and refuses the completion, writing nothing and
+  keeping the upload, where they differ. radosgw reads `PartNumber` and `ETag`
+  alone
+  ([rgw_multi.cc:24-71](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_multi.cc#L24-L71),
+  [rgw_multi.cc:24-71](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_multi.cc#L24-L71)),
+  so it completes the upload whatever the element says
+  (`docs/ceph-upstream-bugs.md`, "[radosgw's CompleteMultipartUpload reads no
+  part checksum from its
+  document](ceph-upstream-bugs.md#radosgws-completemultipartupload-reads-no-part-checksum-from-its-document)").
+  - The refusals are Amazon S3's, as its evaluation suite records them: 400
+    InvalidPart for another value than the part's
+    ([complete-multipart-part-checksum-value-mismatch-with-matching-etag.json](https://github.com/aws/aws-emulator-evaluation-suite/blob/8105249defdbe2bc58a38aabfe5ac240df3eb4e3/wire/s3/complete-multipart-part-checksum-value-mismatch-with-matching-etag.json));
+    400 BadDigest for an element of another algorithm than the upload's, one that
+    is right for the part's bytes too
+    ([multipart-complete-part-checksum-elements-per-algorithm.json](https://github.com/aws/aws-emulator-evaluation-suite/blob/8105249defdbe2bc58a38aabfe5ac240df3eb4e3/wire/s3/multipart-complete-part-checksum-elements-per-algorithm.json));
+    and 400 InvalidArgument, before any part is looked at, for a value that is not
+    the base64 of a digest of its algorithm, and for a `Part` with more than one
+    ([multipart-create-forms-part-digests-and-completion-orders.json](https://github.com/aws/aws-emulator-evaluation-suite/blob/8105249defdbe2bc58a38aabfe5ac240df3eb4e3/wire/s3/multipart-create-forms-part-digests-and-completion-orders.json)).
+    A part's checksum is judged before its size, so a part that has both faults
+    answers InvalidPart and not EntityTooSmall.
+  - No element is asked for. Amazon S3 requires one in every `Part` of a COMPOSITE
+    upload, and answers 400 InvalidRequest without it
+    ([complete-multipart-checksums-3.json](https://github.com/aws/aws-emulator-evaluation-suite/blob/8105249defdbe2bc58a38aabfe5ac240df3eb4e3/wire/s3/complete-multipart-checksums-3.json)).
+    rgw-go does not, because a client may not know one: ListParts hides the part
+    checksums of an encrypted upload, and a client that resumes such an upload
+    completes it without them. No radosgw asks for one either, so its clients may
+    send none.
+  - An empty element counts as none, and is never refused. The AWS Common Runtime
+    (CRT), which other SDKs transfer with, sends one for a part whose checksum it
+    does not know, as when it resumes an upload whose ListParts shows none
+    ([s3_request_messages.c:885-912](https://github.com/awslabs/aws-c-s3/blob/84231afd1563d3935446f4cf6c40b9245040c430/source/s3_request_messages.c#L885-L912)).
+  - On Tentacle an upload without a checksum type takes parts of any algorithm, and
+    an element is held to what the part itself was sent with: one that differs is
+    400 InvalidPart, as from Amazon S3
+    ([multipart-complete-2.json](https://github.com/aws/aws-emulator-evaluation-suite/blob/8105249defdbe2bc58a38aabfe5ac240df3eb4e3/wire/s3/multipart-complete-2.json)),
+    and so is one of an algorithm the part was not sent with, which no recording
+    decides. SDKs name what UploadPart answered, or ListParts shows, and each
+    gateway answers there what it stored. A client that names a checksum of its own
+    is refused where a radosgw stored the part and dropped the checksum, as it does
+    with a value sent without an algorithm header
+    ([rgw_cksum_pipe.cc:46-72](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_cksum_pipe.cc#L46-L72)).
+  - On Squid no element is read, not even for its form. Its part record has no field
+    for a checksum
+    ([rgw_basic_types.h:253-300](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_basic_types.h#L253-L300)),
+    and rgw-go stores the one it answers in the part's head alone. An upload begun
+    there may be completed after the cluster's upgrade, by a client that names those
+    checksums, so on Tentacle a part whose record holds none is held to its head's,
+    which the request that checks the head reads
+    (`Store.checkPartHeads`, `internal/driver/mp_complete.go`).
+  - Of two `Part`s with one number the last is kept, with its ETag and its
+    checksum, and nothing of the first is read. A completion sent again after it
+    succeeded is answered from what it stored, and its elements are not compared.
+- **A CompleteMultipartUpload names 10,000 parts with their checksums.** radosgw
+  reads a completion's document up to `rgw_max_put_param_size`, 1 MiB by default,
+  and answers 416 InvalidRange past it
+  ([rgw_rest.cc:1585-1600](https://github.com/ceph/ceph/blob/v19.2.7/src/rgw/rgw_rest.cc#L1585-L1600),
+  [rgw_rest.cc:1585-1600](https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_rest.cc#L1585-L1600);
+  `docs/ceph-upstream-bugs.md`, "[radosgw refuses the completion of an upload of
+  10,000 parts with their
+  checksums](ceph-upstream-bugs.md#radosgw-refuses-the-completion-of-an-upload-of-10000-parts-with-their-checksums)").
+  Amazon S3 takes 10,000 parts
+  ([qfacts.md](https://github.com/awsdocs/amazon-s3-userguide/blob/f71b60ebae39abc1e27e173e61499c1e4cdab0d4/doc_source/qfacts.md)),
+  and SDKs name each one's checksum, which makes 1.77 MB of them with SHA256.
+  - rgw-go reads 8 MiB (`maxCompletionBody`, `internal/op/parambody.go`). A `Part`
+    is at most 100 bytes with a five-digit number and its ETag between `&quot;`
+    entities, 221 with the longest element, SHA512's, and 696 with all ten of
+    Amazon S3's, so 10,000 of those and the root are 6,960,137 bytes, and 142
+    bytes a part are left for a client that indents.
+  - `rgw_max_put_param_size` raises the bound where it is larger, and never lowers
+    it: one lowered to restrain other requests' documents would refuse uploads
+    whose every part is already stored, and the document's cost is bounded anyway.
+  - A longer document is 400 EntityTooLarge, not 416: unread where its
+    Content-Length says so, and otherwise at most 128 KiB past the bound, before any
+    of it is parsed. No recording of Amazon S3's evaluation suite shows its
+    answer.
+  - Measured on one host with go1.27.3, reading and parsing a completion of 10,000
+    parts took 26 ms of CPU and 13 MB of allocation without checksums, and 42 ms and
+    20 MB with a SHA256 each. The most a body within the bound cost was 174 ms, for
+    all ten elements in each part, and 70 MB, for 131,071 elements of text. The
+    requester is authorized before the body is read.
 - **A CRC32 or CRC32C upload created without a checksum type completes with
   its composite too.** On Tentacle, a completion of an upload whose creation
   sent `x-amz-checksum-algorithm: CRC32` or `CRC32C` and no

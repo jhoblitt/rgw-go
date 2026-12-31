@@ -136,9 +136,8 @@ func (o *CompleteMultipart) VerifyPermission(ctx context.Context, r *Request) er
 // https://github.com/ceph/ceph/blob/v20.2.4/src/rgw/rgw_op.cc#L7163-L7211 at v20.2.4):
 // get_params, whose empty upload id is -ENOTSUP, 500 UnknownError; a request
 // that asks for encryption refused (AskedEncryption) before its body is read,
-// so nothing of the upload is read, assembled or written; the body read as
-// ReadParamBody reads it under rgw_max_put_param_size; an
-// empty body, a document that does not parse or holds no part, MalformedXML;
+// so nothing of the upload is read, assembled or written; the body read
+// within a bound of its own (readCompletionBody); an empty body, a document that does not parse or holds no part, MalformedXML;
 // more parts than rgw_multipart_part_upload_limit once repeats collapse,
 // InvalidRange (-ERANGE); then, where execute reads the upload's info
 // (readCompleteUpload), the upload's encryption decided where v20.2.5
@@ -164,7 +163,7 @@ func (o *CompleteMultipart) Execute(ctx context.Context, r *Request) error {
 	if o.AskedEncryption != nil {
 		return o.AskedEncryption
 	}
-	body, err := ReadParamBody(r, confSize(r, "rgw_max_put_param_size", defaultMaxPutParamSize))
+	body, err := readCompletionBody(r)
 	if err != nil {
 		return err
 	}

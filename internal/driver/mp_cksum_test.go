@@ -5,6 +5,7 @@ package driver_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"slices"
 	"strconv"
 	"syscall"
@@ -21,6 +22,7 @@ import (
 	"github.com/jhoblitt/rgw-go/internal/op"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephlink"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephstate"
+	"github.com/jhoblitt/rgw-go/internal/testutil/cephtap"
 	"github.com/jhoblitt/rgw-go/internal/testutil/cephtest"
 )
 
@@ -30,6 +32,12 @@ func encodeTentacle(v encoder) []byte {
 	v.Encode(e, denc.Tentacle)
 	return e.Bytes()
 }
+
+// The checksums of an upload that is composite and of one that is not.
+var (
+	sha256Composite = op.UploadChecksum{Type: cksum.SHA256, Flags: cksum.FlagComposite}
+	crc32Full       = op.UploadChecksum{Type: cksum.CRC32, Flags: cksum.FlagFullObject}
+)
 
 var _ = Describe("a multipart upload's checksum", cephtest.CheckCluster, func() {
 	var (
@@ -347,6 +355,152 @@ var _ = Describe("a multipart upload's checksum", cephtest.CheckCluster, func() 
 			return completeParts([]string{e1, e2})
 		}, op.ErrInvalidPart),
 	)
+
+	Describe("against the checksum each part of a completion names", cephtest.On(denc.Tentacle), func() {
+		// naming is etags' parts, each naming the checksum of its body under
+		// element.
+		naming := func(etags []string, typ cksum.Type, bodies ...[]byte) []op.CompletePart {
+			parts := completeParts(etags)
+			for i, b := range bodies {
+				parts[i].Checksum = op.PartChecksum{Element: typ.Info().Element, Value: base64.StdEncoding.EncodeToString(digestOf(typ, b))}
+			}
+			return parts
+		}
+
+		DescribeTable("completes where each is the part's own",
+			func(ctx SpecContext, uc op.UploadChecksum) {
+				up := newUpload(ctx, s, uc)
+				etags := putParts(ctx, s, up, first, second, last)
+				res, err := s.Complete(ctx, up, naming(etags, uc.Type, first, second, last))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(res.Checksum).To(Equal(new(combinedOf(uc.Type, uc.Flags, first, second, last))))
+			},
+			Entry("composite", sha256Composite), Entry("full-object", crc32Full),
+		)
+		DescribeTable("refuses before anything is written",
+			func(ctx SpecContext, uc op.UploadChecksum, change func(parts []op.CompletePart), want error) {
+				up := newUpload(ctx, s, uc)
+				etags := putParts(ctx, s, up, first, second, last)
+				parts := naming(etags, uc.Type, first, second, last)
+				change(parts)
+				c.ResetCounters()
+				_, err := s.Complete(ctx, up, parts)
+				Expect(err).To(MatchError(want))
+				nothingWritten(up)
+				Expect(s.Complete(ctx, up, naming(etags, uc.Type, first, second, last))).NotTo(BeNil(), "the upload stands")
+			},
+			Entry("another part's value, in the last part of a composite upload", sha256Composite,
+				func(parts []op.CompletePart) { parts[2].Checksum = parts[0].Checksum }, op.ErrInvalidPart),
+			Entry("another part's value, in the first part of a full-object upload", crc32Full,
+				func(parts []op.CompletePart) { parts[0].Checksum = parts[1].Checksum }, op.ErrInvalidPart),
+			Entry("another algorithm's value of the part's bytes", crc32Full,
+				func(parts []op.CompletePart) {
+					parts[1].Checksum = naming([]string{""}, cksum.SHA1, second)[0].Checksum
+				}, op.ErrBadDigest),
+			Entry("a value that is no digest, before the first part's wrong ETag", sha256Composite,
+				func(parts []op.CompletePart) {
+					parts[0].ETag, parts[2].Checksum.Value = "other", "AAAA"
+				}, op.ErrInvalidArgument),
+			Entry("a wrong ETag before that part's wrong value", sha256Composite,
+				func(parts []op.CompletePart) {
+					parts[1].ETag, parts[1].Checksum = "other", naming([]string{""}, cksum.SHA1, second)[0].Checksum
+				}, op.ErrInvalidPart),
+		)
+		DescribeTable("answers a part that is too small as well",
+			func(ctx SpecContext, wrong int, want error) {
+				up := newUpload(ctx, s, sha256Composite)
+				parts := naming(putParts(ctx, s, up, last, first, last), sha256Composite.Type, last, first, last)
+				parts[wrong].Checksum = naming([]string{""}, sha256Composite.Type, second)[0].Checksum
+				_, err := s.Complete(ctx, up, parts)
+				Expect(err).To(MatchError(want))
+			},
+			Entry("InvalidPart for its own wrong value", 0, op.ErrInvalidPart),
+			Entry("EntityTooSmall before a later part's wrong value", 1, op.ErrEntityTooSmall),
+		)
+		DescribeTable("leaves a part whose record cannot be compared to be refused as it is without the element",
+			func(ctx SpecContext, stored func() []byte) {
+				up := newUpload(ctx, s, crc32Full)
+				parts := naming(putParts(ctx, s, up, first, last), crc32Full.Type, first, last)
+				mOID := metaOID(rec, "k", up.ID)
+				info := storedPart(c, mOID, meta.MultipartPartKey(2))
+				info.Cksum = stored()
+				c.Edit(extraPoolName, "", mOID, func(o *cephstate.Object) { o.Omap[meta.MultipartPartKey(2)] = encodeTentacle(info) })
+				_, err := s.Complete(ctx, up, parts)
+				Expect(err).To(MatchError(op.ErrInvalidRequest))
+			},
+			Entry("it holds no checksum", func() []byte { return nil }),
+			Entry("it holds one of another type", func() []byte { return slices.Concat([]byte{1}, cksumRecord(cksum.SHA1, digestOf(cksum.SHA1, last), 0)) }),
+			Entry("it holds one of a type with no Tentacle id", func() []byte { return slices.Concat([]byte{1}, cksumRecord(9, make([]byte, 16), 0)) }),
+		)
+		Describe("in an upload without a type", func() {
+			var (
+				up    *op.Upload
+				parts []op.CompletePart
+			)
+			// record edits what the record of part 2 stores as its checksum.
+			record := func(stored []byte) {
+				GinkgoHelper()
+				mOID := metaOID(rec, "k", up.ID)
+				info := storedPart(c, mOID, meta.MultipartPartKey(2))
+				Expect(info.Cksum).NotTo(BeEmpty())
+				info.Cksum = stored
+				c.Edit(extraPoolName, "", mOID, func(o *cephstate.Object) { o.Omap[meta.MultipartPartKey(2)] = encodeTentacle(info) })
+			}
+			BeforeEach(func(ctx SpecContext) {
+				up = newUpload(ctx, s, op.UploadChecksum{})
+				etags := []string{
+					putPart(ctx, s, up, 1, first, &op.ChecksumRequest{Type: cksum.CRC32}),
+					putPart(ctx, s, up, 2, last, &op.ChecksumRequest{Type: cksum.SHA256}),
+				}
+				parts = slices.Concat(naming(etags[:1], cksum.CRC32, first), naming([]string{"", etags[1]}, cksum.SHA256, last, last)[1:])
+				settle(s)
+			})
+			It("takes a value of each part's own algorithm, and stores no combined one", func(ctx SpecContext) {
+				res, err := s.Complete(ctx, up, parts)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(res.Checksum).To(BeNil())
+			})
+			DescribeTable("compares with the head of a part whose record holds none, as a Squid rgw-go left it before the upgrade",
+				func(ctx SpecContext, stored []byte) {
+					record(stored)
+					named := parts[1].Checksum
+					parts[1].Checksum = naming([]string{""}, cksum.SHA256, first)[0].Checksum
+					c.ResetCounters()
+					_, err := s.Complete(ctx, up, parts)
+					Expect(err).To(MatchError(op.ErrInvalidPart), "another value")
+					nothingWritten(up)
+					parts[1].Checksum = named
+					Expect(s.Complete(ctx, up, parts)).Error().NotTo(HaveOccurred(), "the part's own")
+				},
+				Entry("no checksum", nil),
+				Entry("one that does not decode", slices.Concat([]byte{1}, cksumRecord(9, make([]byte, 16), 0))),
+			)
+			It("refuses the element of a part neither whose record nor whose head holds a checksum", func(ctx SpecContext) {
+				record(nil)
+				c.Edit(testDataPool, "", partHeadOID("k."+up.ID, 2), func(o *cephstate.Object) { delete(o.Xattrs, meta.AttrCksum) })
+				_, err := s.Complete(ctx, up, parts)
+				Expect(err).To(MatchError(op.ErrInvalidPart))
+				parts[1].Checksum = op.PartChecksum{}
+				Expect(s.Complete(ctx, up, parts)).Error().NotTo(HaveOccurred())
+			})
+			It("fails, and not with InvalidPart, where the head cannot be read", func(ctx SpecContext) {
+				record(nil)
+				c.Site.On(cephtap.Reads, cephtap.Object(partHeadOID("k."+up.ID, 2))).Refuse(cephtap.EIO)
+				_, err := s.Complete(ctx, up, parts)
+				Expect(err).To(MatchError(op.ErrUnknown))
+			})
+		})
+		It("compares none of a completion sent again once it succeeded", func(ctx SpecContext) {
+			up := newUpload(ctx, s, crc32Full)
+			etags := putParts(ctx, s, up, first, last)
+			done, err := s.Complete(ctx, up, naming(etags, crc32Full.Type, first, last))
+			Expect(err).NotTo(HaveOccurred())
+			settle(s)
+			again, err := s.Complete(ctx, up, naming(etags, crc32Full.Type, last, last))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(again.ETag).To(Equal(done.ETag))
+		})
+	})
 
 	It("keeps no upload checksum type on Squid, and combines and compares nothing", cephtest.On(denc.Squid), func(ctx SpecContext) {
 		sq := open(ctx, denc.Squid)

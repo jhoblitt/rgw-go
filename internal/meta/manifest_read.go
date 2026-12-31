@@ -214,11 +214,29 @@ func sameObj(a, b Obj) bool {
 	return sameBucket(a.Bucket, b.Bucket) && a.Key.Name == b.Key.Name && a.Key.Instance == b.Key.Instance
 }
 
+// EmptyLastPart is the number of a last part without bytes that follows parts
+// with some, and whether the manifest has one: RGWObjManifest::append keeps it
+// as a rule that starts at the object's end, where no walk of the stripes comes
+// to it.
+func (m Manifest) EmptyLastPart() (int, bool) {
+	if m.ExplicitObjs || m.ObjSize == 0 {
+		return 0, false
+	}
+	n := int32(m.Rules[m.ObjSize].StartPartNum) //nolint:gosec // the C++ converts the u32 to int
+	return int(n), n > 0
+}
+
 // PartsCount is the parts count get_part_obj_state derives from obj_end's
 // part id: 0 for a manifest that is not multipart, and otherwise that id less
 // one, as it is one past the last part, but at least 1, as a single-part
-// upload keeps its part's rule and ends at part 1.
+// upload keeps its part's rule and ends at part 1. Where the last part is empty
+// the id at the end is that part's own, and so is the count, one more than
+// radosgw's (docs/differences.md, "An upload may end with an empty part, which
+// the object keeps").
 func (m Manifest) PartsCount() (int, error) {
+	if n, ok := m.EmptyLastPart(); ok {
+		return n, nil
+	}
 	end, err := m.Seek(m.ObjSize)
 	if err != nil {
 		return 0, err
@@ -234,7 +252,7 @@ func (m Manifest) PartsCount() (int, error) {
 // part it finds: where part n starts in the object, its size up to where the
 // part id next changes or the object ends, and the object holding its first
 // stripe, which is the part's head. ok is false when the manifest is not
-// multipart or has no part n. Like obj_find_part it walks the stripes from
+// multipart or has no part n with bytes. Like obj_find_part it walks the stripes from
 // the start. It fails with denc.ErrMalformed where that walk does not move
 // forward, and with ErrTooManyStripes where the object's tail needs more
 // than MaxWalkStripes stripes, or the walk passes that many.

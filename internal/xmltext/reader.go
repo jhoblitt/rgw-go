@@ -86,12 +86,14 @@ var ErrNotWellFormed = errors.New("xmltext: not well-formed")
 // holds, a tag being three elements in 39 bytes, the densest content in any
 // request document. The largest an S3 client writes holds 43,000
 // (rgw_lc_max_rules, 1,000, rules of S3's ten tags), then 39,000 (an ACL of
-// the 5,588 grants a body holds, each grantee carrying two attributes), 30,000
+// the 5,588 grants a body holds, each grantee carrying two attributes), 40,000
 // (a CompleteMultipartUpload of rgw_multipart_part_upload_limit, 10,000,
-// parts) and 6,000 (a DeleteObjects of rgw_delete_multi_obj_max_num, 1,000,
+// parts, each with a checksum) and 6,000 (a DeleteObjects of rgw_delete_multi_obj_max_num, 1,000,
 // keys with every field). MaxElements is 131,072, 1.9 times the first and 3
 // times the second, and a body of empty elements reaches it in 512 KiB. The
-// deepest document holds 6 levels, a lifecycle rule's tag key
+// one document that may be longer than 1 MiB, that same completion's, holds
+// 130,002 when each part has all ten of S3's checksums. The deepest document
+// holds 6 levels, a lifecycle rule's tag key
 // (LifecycleConfiguration, Rule, Filter, And, Tag, Key), and MaxDepth is 64.
 // The longest start tag is an ACL grantee's, 96 bytes with its two
 // attributes, and MaxStartTag is 16 KiB: encoding/xml builds all of a tag's

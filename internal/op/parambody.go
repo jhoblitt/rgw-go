@@ -115,3 +115,36 @@ func fill(src io.Reader, buf []byte) (int, error) {
 	}
 	return n, nil
 }
+
+// maxCompletionBody is how long a completion's document may be, whatever
+// rgw_max_put_param_size says below it: 8 MiB. The longest an S3 client can
+// mean names 10,000 parts, S3's most. A Part takes 100 bytes with a five-digit
+// number and an ETag of 32 digits between &quot; entities, and 596 with every
+// checksum element of S3's CompletedPart, ten of them
+// (https://github.com/boto/botocore/blob/4c688659d4a2ccc0edcdc3357107a534a52e478d/botocore/data/s3/2006-03-01/service-2.json#L2759),
+// so 6,960,137 bytes with an XML declaration and the namespace. The rest is 142
+// bytes a part for a client that indents. A Part with one element, all that S3
+// takes, is at most 221 bytes, SHA512's, so 2,210,137. The document of every
+// element holds 130,002 elements and attributes, within xmltext.MaxElements,
+// which bounds what a denser one builds.
+const maxCompletionBody = 8 << 20
+
+// readCompletionBody is ReadParamBody for a CompleteMultipartUpload: a body
+// longer than maxCompletionBody, or than rgw_max_put_param_size where an
+// operator set that higher, is ErrEntityTooLarge, and nothing of it is parsed.
+// One whose Content-Length says so is refused unread; ReadParamBody reads a
+// chunked one at most maxReadChunk past the bound. radosgw reads 1 MiB by
+// default, which 10,000 parts with their checksums do not fit
+// (docs/differences.md, "A CompleteMultipartUpload names 10,000 parts with
+// their checksums").
+func readCompletionBody(r *Request) ([]byte, error) {
+	limit := max(confSize(r, "rgw_max_put_param_size", defaultMaxPutParamSize), maxCompletionBody)
+	body, err := ReadParamBody(r, limit)
+	switch {
+	case errors.Is(err, ErrInvalidRange), err == nil && uint64(len(body)) > limit:
+		return nil, fmt.Errorf("%w: a completion over %d bytes", ErrEntityTooLarge, limit)
+	case err != nil:
+		return nil, err
+	}
+	return body, nil
+}

@@ -157,6 +157,43 @@ var _ = Describe("Manifest.Seek", func() {
 		})
 	})
 
+	Describe("an upload of several parts whose last may be empty", func() {
+		assembled := func(sizes map[uint32]uint64, order ...uint32) meta.Manifest {
+			m := meta.NewManifest()
+			for _, n := range order {
+				p := meta.NewPartManifest(partTarget, partRule, meta.PlacementRule{}, "k.2~id", n, 4<<20)
+				p.SetObjSize(sizes[n])
+				Expect(m.Append(p)).To(Succeed())
+			}
+			return m
+		}
+		DescribeTable("counts the empty last part, which no walk of the stripes comes to",
+			func(m func() meta.Manifest, empty, count int) {
+				n, ok := m().EmptyLastPart()
+				Expect(ok).To(Equal(empty != 0))
+				Expect(n).To(Equal(empty))
+				Expect(m().PartsCount()).To(Equal(count))
+				_, _, _, found, err := m().PartBounds(count)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(found).To(Equal(empty == 0), "a part without bytes has no bounds")
+			},
+			Entry("after one part", func() meta.Manifest { return assembled(map[uint32]uint64{1: 6 << 20}, 1, 2) }, 2, 2),
+			Entry("after two of one size", func() meta.Manifest { return assembled(map[uint32]uint64{1: 6 << 20, 2: 6 << 20}, 1, 2, 3) }, 3, 3),
+			Entry("after a gap", func() meta.Manifest { return assembled(map[uint32]uint64{1: 6 << 20}, 1, 5) }, 5, 5),
+			Entry("no empty part", func() meta.Manifest { return assembled(map[uint32]uint64{1: 6 << 20, 2: 1}, 1, 2) }, 0, 2),
+			Entry("one part with bytes", func() meta.Manifest { return assembled(map[uint32]uint64{1: 6 << 20}, 1) }, 0, 1),
+		)
+		It("has no empty last part where the only part is empty, or where the object is not multipart", func() {
+			for name, m := range map[string]meta.Manifest{
+				"the only part": assembled(nil, 1), "a tail without parts": load("squid-large"), "no rule": meta.NewManifest(),
+			} {
+				_, ok := m.EmptyLastPart()
+				Expect(ok).To(BeFalse(), name)
+			}
+			Expect(assembled(nil, 1).PartsCount()).To(Equal(1))
+		})
+	})
+
 	Describe("a single-part upload", func() {
 		// RGWObjManifest::append copies the first part's manifest whole, so a
 		// one-part upload keeps the part's own rule: part 1 with no part size,

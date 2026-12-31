@@ -275,20 +275,30 @@ var _ = Describe("CompleteMultipart", cephtest.CheckCluster, func() {
 		)
 	})
 
-	Describe("the body, as read_all_input reads it", func() {
-		It("is InvalidRange unread when its Content-Length is over rgw_max_put_param_size", func(ctx SpecContext) {
-			f.conf["rgw_max_put_param_size"] = "4"
-			r := f.req(http.MethodPost, "plain", "k")
-			r.Body, r.ContentLength = failingReader{}, 5
-			r.Header.Set("Content-Length", "5")
-			Expect(op.Run(ctx, &op.CompleteMultipart{UploadID: id}, r)).To(MatchError(op.ErrInvalidRange))
-			stillThere(ctx)
-		})
-		It("is read at rgw_max_put_param_size", func(ctx SpecContext) {
-			doc := onePart(ctx)
-			f.conf["rgw_max_put_param_size"] = strconv.Itoa(len(doc))
-			Expect(op.Run(ctx, &op.CompleteMultipart{UploadID: id}, f.bodyReq(http.MethodPost, "k", doc))).To(Succeed())
-		})
+	Describe("the body", func() {
+		// padded is doc with spaces after it, size bytes long.
+		padded := func(doc string, size int) string { return doc + strings.Repeat(" ", size-len(doc)) }
+		const own = 8 << 20
+		DescribeTable("is read as long as its bound, and refused a byte longer as EntityTooLarge, unread and unparsed",
+			func(ctx SpecContext, conf string, bound int) {
+				if conf != "" {
+					f.conf["rgw_max_put_param_size"] = conf
+				}
+				doc := onePart(ctx)
+				r := f.req(http.MethodPost, "plain", "k")
+				r.Body, r.ContentLength = failingReader{}, int64(bound)+1
+				r.Header.Set("Content-Length", strconv.Itoa(bound+1))
+				Expect(op.Run(ctx, &op.CompleteMultipart{UploadID: id}, r)).To(MatchError(op.ErrEntityTooLarge))
+				r = f.req(http.MethodPost, "plain", "k")
+				r.Body, r.ContentLength = strings.NewReader(padded("no document", bound+1)), -1
+				Expect(op.Run(ctx, &op.CompleteMultipart{UploadID: id}, r)).To(MatchError(op.ErrEntityTooLarge), "chunked")
+				stillThere(ctx)
+				Expect(op.Run(ctx, &op.CompleteMultipart{UploadID: id}, f.bodyReq(http.MethodPost, "k", padded(doc, bound)))).To(Succeed())
+			},
+			Entry("its own, by default", "", own),
+			Entry("its own, where rgw_max_put_param_size is smaller", "4", own),
+			Entry("rgw_max_put_param_size, where that is larger", strconv.Itoa(own+1000), own+1000),
+		)
 		It("is MissingContentLength without a Content-Length or a chunked encoding", func(ctx SpecContext) {
 			r := f.req(http.MethodPost, "plain", "k")
 			r.Body, r.ContentLength = failingReader{}, 0
@@ -300,18 +310,8 @@ var _ = Describe("CompleteMultipart", cephtest.CheckCluster, func() {
 				r.Body, r.ContentLength = strings.NewReader(body), -1
 				return r
 			}
-			BeforeEach(func() { f.conf["rgw_max_put_param_size"] = "4096" })
-
-			It("is read to its end while the reads read_all_chunked_input makes stay within the bound", func(ctx SpecContext) {
-				doc := onePart(ctx)
-				padded := doc + strings.Repeat(" ", 4096+8192-1-len(doc))
-				Expect(op.Run(ctx, &op.CompleteMultipart{UploadID: id}, chunked(padded))).To(Succeed())
-			})
-			It("is InvalidRange once a full read leaves the total past the bound", func(ctx SpecContext) {
-				doc := onePart(ctx)
-				padded := doc + strings.Repeat(" ", 4096+8192-len(doc))
-				Expect(op.Run(ctx, &op.CompleteMultipart{UploadID: id}, chunked(padded))).To(MatchError(op.ErrInvalidRange))
-				stillThere(ctx)
+			It("is read to its end, however long the reads read_all_chunked_input makes", func(ctx SpecContext) {
+				Expect(op.Run(ctx, &op.CompleteMultipart{UploadID: id}, chunked(padded(onePart(ctx), own)))).To(Succeed())
 			})
 			It("surfaces the verdict the body ends with", func(ctx SpecContext) {
 				doc := onePart(ctx)
